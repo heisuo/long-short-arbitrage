@@ -1,0 +1,8692 @@
+"""Transactional persistence boundary for deterministic strategy execution state.
+
+This module deliberately contains no exchange calls.  It serializes the small set
+of SQLite writes whose idempotency is required before a trading adapter can be
+enabled.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from fractions import Fraction
+import json
+import math
+import re
+import threading
+from typing import Callable, Generator, TypeVar
+from weakref import WeakKeyDictionary
+
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.core.database import Database
+from app.domain.execution.ledger import (
+    BASE_SHARE,
+    MAX_ACTIVE_BATCHES,
+    plan_rounded_aggregate_exit,
+    select_aggregate_slice,
+)
+from app.domain.execution.pricing import round_trigger_price, validated_execution_decimal
+from app.domain.execution.take_profit import (
+    advance_take_profit,
+    profit_rate,
+    tiers_from_snapshot,
+    trigger_price,
+)
+from app.domain.execution.types import Side, VirtualBatchView
+from app.models import (
+    AccountActionJournal,
+    AccountContractExecutionLease,
+    ApiConnection,
+    AuditLog,
+    ExecutionFill,
+    ExecutionCycleRuntime,
+    ExecutionIntent,
+    ExecutionRunRuntime,
+    FillWatermark,
+    ManagedOrder,
+    SideCycle,
+    StrategyConfig,
+    StrategyRun,
+    VirtualBatch,
+    WorkerLease,
+)
+from app.services.connections import (
+    ConnectionVerificationError,
+    execution_source_namespace,
+    parse_allowed_contracts,
+)
+from app.services.execution_authority import (
+    ExecutionAuthority,
+    ExecutionAuthorityDenied,
+)
+
+
+MAX_JSON_BYTES = 65_536
+MAX_JSON_DEPTH = 32
+MAX_JSON_ITEMS = 10_000
+MAX_JSON_STRING_CHARS = 65_536
+MAX_JSON_KEY_CHARS = 256
+MAX_INTEGER_DIGITS = 100
+MAX_LEASE_TTL_SECONDS = 86_400
+# A normal Gate market order is expected to be far below this bound.  Reaching
+# it pauses accounting for reconciliation/manual recovery instead of allowing
+# unbounded raw-fill scans to become quadratic over an order's lifetime.
+MAX_FILLS_PER_ORDER = 1_000
+# Batch recovery refuses to materialize more historical fill facts than this.
+# Exact quantity/value aggregation remains in Python to avoid SQLite's numeric
+# coercion changing canonical Decimal arithmetic.
+MAX_BATCH_PRIOR_FILL_ROWS = 20_000
+MAX_INT64 = 9_223_372_036_854_775_807
+SQLITE_IN_CHUNK = 500
+# A verified connection can allow at most 30 contracts.  Reading one extra
+# lease proves that no possible connection allowlist can cover the registry.
+MAX_ACCOUNT_CONTRACT_REGISTRY_READ = 31
+ZERO = Decimal("0")
+INTERNAL_IDEMPOTENCY_PREFIX = "repo-"
+_NAMESPACE_RE = re.compile(r"[A-Za-z0-9_.:-]{1,80}\Z")
+_LEASE_NAME_RE = re.compile(r"[A-Za-z0-9_.:-]{1,80}\Z")
+_HOLDER_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,120}\Z")
+_IDENTITY_HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
+_CONTRACT_RE = re.compile(r"[A-Z0-9]{2,20}_[A-Z0-9]{2,20}\Z")
+_CLIENT_TAG_RE = re.compile(r"t-[A-Za-z0-9_.-]{1,28}\Z")
+_PROTECTED_RUN_STATUSES = frozenset(
+    {"starting", "running", "paused", "reconciling", "error"}
+)
+_UNRESOLVED_MANAGED_ORDER_SQL = (
+    "managed_orders.status IN "
+    "('submitted', 'open', 'partially_filled', 'cancel_pending', 'unknown')"
+)
+_TERMINAL_FILL_DEFICIT_SQL = (
+    "managed_orders.status IN ('filled', 'canceled') "
+    "AND managed_orders.terminal_fill_quantity IS NOT NULL "
+    "AND managed_orders.filled_quantity < managed_orders.terminal_fill_quantity"
+)
+_ACCOUNT_ACTION_KINDS = frozenset(
+    {"set_position_mode", "set_leverage", "preflight"}
+)
+_ORDINARY_OPERATIONS = {
+    "long_open": ("long", False, 1),
+    "short_open": ("short", False, -1),
+    "long_close": ("long", True, -1),
+    "short_close": ("short", True, 1),
+}
+_PRICE_OPERATIONS = {
+    "long_replenishment": ("long", "replenishment", False, 1, 1),
+    "short_replenishment": ("short", "replenishment", False, -1, 2),
+    "long_take_profit": ("long", "take_profit", True, -1, 2),
+    "short_take_profit": ("short", "take_profit", True, 1, 1),
+}
+_SPECIALIZED_INTENT_KINDS = frozenset(
+    {
+        "create_ordinary",
+        "cancel_ordinary",
+        "create_price_triggered",
+        "cancel_price_triggered",
+    }
+)
+_ACTION_TRANSITIONS = {
+    "prepared": frozenset({"dispatching"}),
+    "dispatching": frozenset({"submitted", "confirmed", "failed", "unknown"}),
+    "submitted": frozenset({"confirmed", "failed", "unknown"}),
+    "unknown": frozenset({"submitted", "confirmed", "failed"}),
+    "confirmed": frozenset(),
+    "failed": frozenset(),
+}
+_INTENT_TRANSITIONS = _ACTION_TRANSITIONS
+_ORDER_TRANSITIONS = {
+    "prepared": frozenset({"submitted", "open", "partially_filled", "filled", "failed", "unknown"}),
+    "submitted": frozenset({"open", "partially_filled", "filled", "cancel_pending", "failed", "unknown"}),
+    "open": frozenset({"partially_filled", "filled", "cancel_pending", "canceled", "failed", "unknown"}),
+    "partially_filled": frozenset({"filled", "cancel_pending", "canceled", "failed", "unknown"}),
+    "cancel_pending": frozenset({"open", "partially_filled", "filled", "canceled", "failed", "unknown"}),
+    "unknown": frozenset({"submitted", "open", "partially_filled", "filled", "cancel_pending", "canceled", "failed"}),
+    "filled": frozenset(),
+    "canceled": frozenset(),
+    "failed": frozenset(),
+}
+_EXIT_RECEIPT_DECIMAL_FIELDS = frozenset(
+    {
+        "base_authorized_quantity",
+        "tail_authorized_quantity",
+        "requested_quantity",
+        "allocated_quantity",
+        "base_original_quantity",
+        "tail_original_quantity",
+        "base_remaining_before",
+        "tail_remaining_before",
+        "base_average_price",
+        "tail_average_price",
+    }
+)
+_EXIT_RECEIPT_KEYS = _EXIT_RECEIPT_DECIMAL_FIELDS | {
+    "version",
+    "side_cycle_id",
+    "managed_order_id",
+    "base_batch_id",
+    "tail_batch_id",
+}
+
+
+class ExecutionRepositoryError(RuntimeError):
+    """Base class for stable repository failures."""
+
+
+class RepositoryValidationError(ExecutionRepositoryError, ValueError):
+    """A caller supplied a value outside the repository contract."""
+
+
+class RepositoryNotFound(ExecutionRepositoryError, LookupError):
+    """A requested execution record does not exist."""
+
+
+class StateConflict(ExecutionRepositoryError):
+    """Persisted ownership or lifecycle state conflicts with the request."""
+
+
+class IdempotencyConflict(StateConflict):
+    """An idempotency key was reused for different content."""
+
+
+class FillConflict(StateConflict):
+    """A fill identity was reused or would violate order accounting."""
+
+
+class AllocationConflict(StateConflict):
+    """A reduce-only batch allocation cannot be safely applied."""
+
+
+@dataclass(frozen=True)
+class UpdatedCycleTrackers:
+    cycle: SideCycle
+    runtime: ExecutionCycleRuntime
+
+
+@dataclass(frozen=True)
+class ExecutableExitAllocation:
+    cycle: SideCycle
+    runtime: ExecutionCycleRuntime
+    batches: tuple[VirtualBatch, ...]
+
+
+# These capabilities prevent accidental or module-API-level authority bypasses in a
+# trusted worker process.  Arbitrary same-process reflection or memory mutation is
+# equivalent to code execution and is intentionally outside this boundary.
+_CAPABILITY_CONSTRUCTOR_TOKEN = object()
+
+
+class AccountActionDispatchPermit:
+    """Opaque in-process authority for one fresh account-action send flow."""
+
+    __slots__ = ("__opaque_id", "__weakref__")
+
+    def __init__(self, token: object, opaque_id: object) -> None:
+        if token is not _CAPABILITY_CONSTRUCTOR_TOKEN:
+            raise TypeError("AccountActionDispatchPermit cannot be constructed directly")
+        self.__opaque_id = opaque_id
+
+
+class ConsumedAccountActionDispatch:
+    """Opaque authority for exactly one low-level Gate POST."""
+
+    __slots__ = ("__opaque_id", "__weakref__")
+
+    def __init__(self, token: object, opaque_id: object) -> None:
+        if token is not _CAPABILITY_CONSTRUCTOR_TOKEN:
+            raise TypeError("ConsumedAccountActionDispatch cannot be constructed directly")
+        self.__opaque_id = opaque_id
+
+
+class ValidatedPreflightProof:
+    """Opaque, single-use proof that Gate startup state was fully validated."""
+
+    __slots__ = ("__opaque_id", "__weakref__")
+
+    def __init__(self, token: object, opaque_id: object) -> None:
+        if token is not _CAPABILITY_CONSTRUCTOR_TOKEN:
+            raise TypeError("ValidatedPreflightProof cannot be constructed directly")
+        self.__opaque_id = opaque_id
+
+
+@dataclass(frozen=True)
+class _DispatchCapabilityState:
+    action_id: int
+    action_version: int
+    api_connection_id: int
+    environment: str
+    account_identity: str
+    settle: str
+    contract: str
+    kind: str
+    payload_json: str
+    holder_id: str
+    lease_version: int
+
+
+@dataclass(frozen=True)
+class AccountActionDispatchBinding:
+    action_id: int
+    action_version: int
+    api_connection_id: int
+    environment: str
+    account_identity: str
+    settle: str
+    contract: str
+    kind: str
+    holder_id: str
+
+
+@dataclass(frozen=True)
+class AccountActionReconcileBinding:
+    action_id: int
+    action_version: int
+    api_connection_id: int
+    environment: str
+    account_identity: str
+    settle: str
+    contract: str
+    kind: str
+
+
+@dataclass(frozen=True)
+class AccountActionReconcileRoute:
+    action_id: int
+    status: str
+    kind: str
+
+
+@dataclass(frozen=True)
+class PreparedOrdinaryOrder:
+    order: ManagedOrder
+    intent: ExecutionIntent
+
+
+@dataclass(frozen=True)
+class PreparedPriceOrder:
+    order: ManagedOrder
+    intent: ExecutionIntent
+
+
+@dataclass(frozen=True)
+class IntentDispatchBinding:
+    intent_id: int
+    intent_version: int
+    managed_order_id: int
+    managed_order_version: int
+    run_id: int
+    run_version: int
+    api_connection_id: int
+    environment: str
+    account_identity: str
+    source_namespace: str
+    settle: str
+    contract: str
+    side: str
+    kind: str
+    payload_json: str
+    client_tag: str
+    operation: str
+    holder_id: str
+
+
+@dataclass(frozen=True)
+class PriceOrderReconcileBinding:
+    intent_id: int
+    intent_version: int
+    managed_order_id: int
+    managed_order_version: int
+    settle: str
+    contract: str
+    gate_price_order_id: str
+    payload_json: str
+
+
+@dataclass(frozen=True)
+class OrderReconcileRoute:
+    intent_id: int
+    managed_order_id: int
+    managed_order_version: int
+    kind: str
+    intent_status: str
+    order_status: str
+    gate_order_id: str | None
+    gate_price_order_id: str | None
+    replacement_allowed: bool
+
+
+@dataclass(frozen=True)
+class ManagedFillOrderBinding:
+    managed_order_id: int
+    managed_order_version: int
+    side_cycle_id: int
+    source_namespace: str
+    settle: str
+    contract: str
+    gate_order_id: str | None
+    gate_price_order_id: str | None
+    client_tag: str
+    kind: str
+    side: str
+    purpose: str
+    reduce_only: bool
+    layer_no: int
+    requested_quantity: Decimal
+    signed_size: int
+    status: str
+    created_at: datetime
+    create_intent_id: int
+    create_intent_version: int
+    create_intent_status: str
+    create_intent_gate_order_id: str
+
+
+@dataclass(frozen=True)
+class FillRecoveryInspection:
+    source_namespace: str
+    settle: str
+    allowed_contracts: tuple[str, ...]
+    watermark: FillWatermark | None
+    orders: tuple[ManagedFillOrderBinding, ...]
+    earliest_linked_order_at: datetime | None
+
+
+@dataclass
+class _FillOrderAggregate:
+    fill_count: int
+    quantity: Fraction
+    weighted_value: Fraction
+
+
+@dataclass
+class _FillBatchContext:
+    orders_by_id: dict[int, ManagedOrder]
+    cycles_by_id: dict[int, SideCycle]
+    intents_by_order: dict[int, list[ExecutionIntent]]
+    existing_by_trade_id: dict[str, ExecutionFill]
+    batches_by_order: dict[int, VirtualBatch]
+    cycle_batches: dict[int, list[VirtualBatch]]
+    aggregates_by_order: dict[int, _FillOrderAggregate]
+    resequence_cycle_ids: set[int]
+
+
+def _bind_optional_metadata(
+    persisted: str | None, supplied: str | None, conflict_message: str
+) -> tuple[str | None, bool]:
+    if supplied is None:
+        return persisted, False
+    if persisted is None:
+        return supplied, True
+    if persisted != supplied:
+        raise IdempotencyConflict(conflict_message)
+    return persisted, False
+
+
+ModelT = TypeVar("ModelT")
+
+
+def _positive_int(name: str, value: object) -> int:
+    if type(value) is not int or value <= 0 or value > MAX_INT64:
+        raise RepositoryValidationError(f"{name} must be a positive int64 integer")
+    return value
+
+
+def _bounded_text(
+    name: str,
+    value: object,
+    *,
+    maximum: int,
+    allow_empty: bool = False,
+) -> str:
+    if not isinstance(value, str):
+        raise RepositoryValidationError(f"{name} must be a string")
+    if (not allow_empty and not value) or len(value) > maximum:
+        raise RepositoryValidationError(f"{name} has invalid length")
+    return value
+
+
+def _side(value: object) -> str:
+    if value not in {"long", "short"}:
+        raise RepositoryValidationError("side must be long or short")
+    return str(value)
+
+
+def _source_namespace(value: object) -> str:
+    if not isinstance(value, str) or _NAMESPACE_RE.fullmatch(value) is None:
+        raise RepositoryValidationError("source_namespace is not trusted canonical text")
+    return value
+
+
+def _environment(value: object) -> str:
+    if value not in {"testnet", "live"}:
+        raise RepositoryValidationError("environment must be testnet or live")
+    return str(value)
+
+
+def _settle(value: object) -> str:
+    if not isinstance(value, str) or value.lower() != "usdt":
+        raise RepositoryValidationError("settle must be usdt")
+    return "usdt"
+
+
+def _contract(value: object) -> str:
+    if not isinstance(value, str) or _CONTRACT_RE.fullmatch(value) is None:
+        raise RepositoryValidationError("contract is not canonical")
+    return value
+
+
+def _account_identity(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or _IDENTITY_HASH_RE.fullmatch(value) is None
+        or value == "0" * 64
+    ):
+        raise RepositoryValidationError("account_identity is not a valid stable hash")
+    return value
+
+
+def _connection_allows_contract(connection: ApiConnection, contract: str) -> None:
+    try:
+        allowed = parse_allowed_contracts(connection.allowed_contracts_json)
+    except ConnectionVerificationError as error:
+        raise StateConflict("API connection contract allowlist is invalid") from error
+    if contract not in allowed:
+        raise StateConflict("contract is outside the API connection allowlist")
+
+
+def _expected_version(value: object) -> int:
+    return _positive_int("expected_version", value)
+
+
+def _gate_order_id(name: str, value: object) -> str:
+    try:
+        return _gate_trade_id(value)
+    except RepositoryValidationError as error:
+        raise RepositoryValidationError(f"{name} must be a canonical positive int64 string") from error
+
+
+def _ordinary_quantity(value: object) -> Decimal:
+    quantity = _canonical_positive_decimal("requested_quantity", value)
+    if quantity != quantity.to_integral_value() or quantity > MAX_INT64:
+        raise RepositoryValidationError(
+            "requested_quantity must be a positive integral int64 quantity"
+        )
+    return Decimal(int(quantity))
+
+
+def _ordinary_operation(
+    operation: object,
+    *,
+    side: str,
+    purpose: str,
+    reduce_only: bool,
+) -> int:
+    if not isinstance(operation, str) or operation not in _ORDINARY_OPERATIONS:
+        raise RepositoryValidationError("ordinary order operation is unsupported")
+    expected_side, expected_reduce_only, sign = _ORDINARY_OPERATIONS[operation]
+    opening_purpose = purpose in {"initial", "replenishment"}
+    closing_purpose = purpose in {"take_profit", "emergency_close"}
+    if (
+        side != expected_side
+        or reduce_only != expected_reduce_only
+        or (expected_reduce_only and not closing_purpose)
+        or (not expected_reduce_only and not opening_purpose)
+    ):
+        raise RepositoryValidationError(
+            "ordinary order operation conflicts with side, purpose, or reduce_only"
+        )
+    return sign
+
+
+def _price_operation(
+    operation: object,
+    *,
+    side: str,
+    purpose: str,
+    reduce_only: bool,
+) -> tuple[int, int]:
+    if not isinstance(operation, str) or operation not in _PRICE_OPERATIONS:
+        raise RepositoryValidationError("price order operation is unsupported")
+    expected_side, expected_purpose, expected_reduce_only, sign, rule = (
+        _PRICE_OPERATIONS[operation]
+    )
+    if (
+        side != expected_side
+        or purpose != expected_purpose
+        or reduce_only != expected_reduce_only
+    ):
+        raise RepositoryValidationError(
+            "price order operation conflicts with side, purpose, or reduce_only"
+        )
+    return sign, rule
+
+
+def _price_expiration(value: object) -> int:
+    if type(value) is not int or not 1 <= value <= 2_147_483_647:
+        raise RepositoryValidationError(
+            "expiration must be a positive protocol-bounded integer"
+        )
+    return value
+
+
+def _max_trade_age(value: object) -> int:
+    if type(value) is not int or not 1 <= value <= 300:
+        raise RepositoryValidationError(
+            "max_trade_age_seconds must be an integer from 1 to 300"
+        )
+    return value
+
+
+def _expected_specialized_intent_payload(
+    run: StrategyRun, order: ManagedOrder, intent: ExecutionIntent
+) -> str:
+    """Rebuild every specialized order payload from durable provenance."""
+
+    try:
+        payload = json.loads(intent.payload_json)
+    except (TypeError, ValueError):
+        raise StateConflict("order reconcile payload is invalid") from None
+    if not isinstance(payload, dict):
+        raise StateConflict("order reconcile payload is invalid")
+    quantity = _ordinary_quantity(order.requested_quantity)
+    common = {
+        "client_tag": order.client_tag,
+        "contract": _contract(run.contract),
+        "managed_order_id": order.id,
+        "purpose": order.purpose,
+        "settle": _settle(run.settle),
+        "side": order.side,
+        "source_namespace": _source_namespace(run.source_namespace),
+    }
+    if intent.kind in {"create_ordinary", "cancel_ordinary"}:
+        operation = payload.get("operation")
+        if intent.kind == "cancel_ordinary":
+            operation = {
+                ("long", False): "long_open",
+                ("short", False): "short_open",
+                ("long", True): "long_close",
+                ("short", True): "short_close",
+            }[(order.side, order.reduce_only)]
+        sign = _ordinary_operation(
+            operation,
+            side=order.side,
+            purpose=order.purpose,
+            reduce_only=order.reduce_only,
+        )
+        expected = {
+            **common,
+            "operation": operation if intent.kind == "create_ordinary" else "cancel",
+            "order_kind": "ordinary",
+            "quantity": str(quantity),
+            "reduce_only": order.reduce_only,
+            "signed_size": str(int(quantity) * sign),
+        }
+        if intent.kind == "create_ordinary":
+            slip_ratio = payload.get("market_order_slip_ratio")
+            if slip_ratio is not None:
+                if not isinstance(slip_ratio, str):
+                    raise RepositoryValidationError(
+                        "market_order_slip_ratio is invalid"
+                    )
+                try:
+                    canonical_slip = _canonical_positive_decimal(
+                        "market_order_slip_ratio", Decimal(slip_ratio)
+                    )
+                except (ArithmeticError, RepositoryValidationError, ValueError):
+                    raise RepositoryValidationError(
+                        "market_order_slip_ratio is invalid"
+                    ) from None
+                if canonical_slip > Decimal("0.05"):
+                    raise RepositoryValidationError(
+                        "market_order_slip_ratio exceeds the smoke safety bound"
+                    )
+                expected["market_order_slip_ratio"] = format(canonical_slip, "f")
+        if intent.kind == "cancel_ordinary":
+            expected["gate_order_id"] = _gate_order_id(
+                "gate_order_id", order.gate_order_id
+            )
+        return _canonical_json_object("intent payload", expected)
+
+    operation = (
+        payload.get("operation")
+        if intent.kind == "create_price_triggered"
+        else (
+            f"{order.side}_take_profit"
+            if order.reduce_only
+            else f"{order.side}_replenishment"
+        )
+    )
+    sign, rule = _price_operation(
+        operation,
+        side=order.side,
+        purpose=order.purpose,
+        reduce_only=order.reduce_only,
+    )
+    full_close = order.dynamic_full_close
+    if (
+        type(full_close) is not bool
+        or payload.get("full_close") is not full_close
+        or (full_close and not order.reduce_only)
+    ):
+        raise RepositoryValidationError("price full-close payload conflicts")
+    signed_size = 0 if full_close else int(quantity) * sign
+    auto_size = (
+        ("close_long" if order.side == "long" else "close_short")
+        if full_close
+        else None
+    )
+    order_type = None
+    if order.reduce_only:
+        order_type = (
+            f"close-{order.side}-position"
+            if full_close
+            else f"plan-close-{order.side}-position"
+        )
+    trigger_price = _plain_positive_decimal_text(
+        "trigger_price", order.trigger_price
+    )
+    expected = {
+        **common,
+        "auto_size": auto_size,
+        "expiration": _price_expiration(payload.get("expiration")),
+        "full_close": full_close,
+        "operation": operation if intent.kind == "create_price_triggered" else "cancel",
+        "order_kind": "price_triggered",
+        "order_type": order_type,
+        "price_type": 0,
+        "reduce_only": order.reduce_only,
+        "rule": rule,
+        "signed_size": str(signed_size),
+        "strategy_type": 0,
+        "tif": "ioc",
+        "trigger_price": trigger_price,
+    }
+    if intent.kind == "create_price_triggered":
+        expected.update(
+            {
+                "initial_price": "0",
+                "max_trade_age_seconds": _max_trade_age(
+                    payload.get("max_trade_age_seconds")
+                ),
+                "quantity": str(quantity),
+            }
+        )
+    else:
+        expected["gate_price_order_id"] = _gate_order_id(
+            "gate_price_order_id", order.gate_price_order_id
+        )
+    return _canonical_json_object("intent payload", expected)
+
+
+def _validate_price_cancel_against_create(
+    run: StrategyRun,
+    order: ManagedOrder,
+    cancel_intent: ExecutionIntent,
+    create_intent: ExecutionIntent,
+) -> None:
+    """Prove a price cancel freezes the exact canonical create identity."""
+
+    if (
+        cancel_intent.managed_order_id != order.id
+        or cancel_intent.run_id != order.run_id
+        or cancel_intent.side != order.side
+        or cancel_intent.kind != "cancel_price_triggered"
+        or create_intent.managed_order_id != order.id
+        or create_intent.run_id != order.run_id
+        or create_intent.side != order.side
+        or create_intent.kind != "create_price_triggered"
+        or create_intent.payload_json
+        != _expected_specialized_intent_payload(run, order, create_intent)
+        or cancel_intent.payload_json
+        != _expected_specialized_intent_payload(run, order, cancel_intent)
+    ):
+        raise StateConflict("price cancel provenance conflicts")
+    try:
+        cancel_payload = json.loads(cancel_intent.payload_json)
+        create_payload = json.loads(create_intent.payload_json)
+    except (TypeError, ValueError):
+        raise StateConflict("price cancel provenance payload is invalid") from None
+    frozen_fields = {
+        "auto_size",
+        "expiration",
+        "full_close",
+        "order_type",
+        "price_type",
+        "reduce_only",
+        "rule",
+        "signed_size",
+        "strategy_type",
+        "tif",
+        "trigger_price",
+    }
+    if any(cancel_payload.get(field) != create_payload.get(field) for field in frozen_fields):
+        raise StateConflict("price cancel does not match its create intent")
+
+
+def _price_cancel_intents_for_order(
+    session: Session, order: ManagedOrder
+) -> list[ExecutionIntent]:
+    return list(
+        session.scalars(
+            select(ExecutionIntent)
+            .where(
+                ExecutionIntent.managed_order_id == order.id,
+                ExecutionIntent.kind == "cancel_price_triggered",
+            )
+            .limit(2)
+        ).all()
+    )
+
+
+def _price_order_replacement_allowed_in_session(
+    session: Session, order: ManagedOrder
+) -> bool:
+    if order.kind != "price_triggered":
+        return False
+    create_intent = _specialized_create_intent_for_order(
+        session, order, required=True, price_stage="replacement"
+    )
+    run = session.get(StrategyRun, order.run_id)
+    cancel_intents = _price_cancel_intents_for_order(session, order)
+    if run is None or create_intent is None:
+        raise StateConflict("price replacement provenance is incomplete")
+    if len(cancel_intents) == 1:
+        _validate_price_cancel_against_create(
+            run, order, cancel_intents[0], create_intent
+        )
+    return (
+        order.status == "canceled"
+        and order.gate_price_order_id is not None
+        and order.gate_order_id is None
+        and order.filled_quantity == ZERO
+        and order.terminal_fill_quantity == ZERO
+        and len(cancel_intents) == 1
+        and cancel_intents[0].status == "confirmed"
+        and cancel_intents[0].error_code is None
+    )
+
+
+def _validate_order_reconcile_lifecycle(
+    intent: ExecutionIntent, order: ManagedOrder
+) -> None:
+    """Reject impossible specialized intent/order/ID combinations."""
+
+    for name, value, format_version in (
+        (
+            "managed ordinary/child ID",
+            order.gate_order_id,
+            order.gate_order_id_format_version,
+        ),
+        (
+            "intent result ID",
+            intent.gate_order_id,
+            intent.gate_order_id_format_version,
+        ),
+    ):
+        if value is None:
+            continue
+        try:
+            _gate_order_id(name, value)
+        except RepositoryValidationError:
+            raise StateConflict(f"{name} is not canonical") from None
+        if format_version != 1:
+            raise StateConflict(f"{name} format is unsupported")
+    if order.gate_price_order_id is not None:
+        try:
+            _gate_order_id("managed price parent ID", order.gate_price_order_id)
+        except RepositoryValidationError:
+            raise StateConflict("managed price parent ID is not canonical") from None
+
+    pair = (intent.status, order.status)
+    if order.kind == "ordinary":
+        if order.gate_price_order_id is not None:
+            raise StateConflict("ordinary reconcile route has a price parent ID")
+        if intent.kind == "create_ordinary":
+            allowed = {
+                ("prepared", "prepared"),
+                ("dispatching", "prepared"),
+                ("unknown", "unknown"),
+                ("submitted", "open"),
+                ("submitted", "partially_filled"),
+                ("submitted", "cancel_pending"),
+                ("submitted", "unknown"),
+                ("submitted", "filled"),
+                ("submitted", "canceled"),
+                ("confirmed", "filled"),
+                ("confirmed", "canceled"),
+                ("failed", "failed"),
+            }
+            requires_id = pair in {
+                ("submitted", "open"),
+                ("submitted", "partially_filled"),
+                ("submitted", "cancel_pending"),
+                ("submitted", "unknown"),
+                ("submitted", "filled"),
+                ("submitted", "canceled"),
+                ("confirmed", "filled"),
+                ("confirmed", "canceled"),
+            }
+        elif intent.kind == "cancel_ordinary":
+            allowed = {
+                ("prepared", "submitted"),
+                ("prepared", "open"),
+                ("prepared", "partially_filled"),
+                ("dispatching", "cancel_pending"),
+                ("unknown", "unknown"),
+                ("confirmed", "filled"),
+                ("confirmed", "canceled"),
+            }
+            requires_id = True
+        else:
+            raise StateConflict("ordinary reconcile intent kind conflicts")
+        if pair not in allowed:
+            raise StateConflict("ordinary reconcile lifecycle conflicts")
+        if requires_id != (order.gate_order_id is not None):
+            raise StateConflict("ordinary reconcile Gate ID conflicts")
+        if intent.kind == "create_ordinary":
+            if intent.gate_order_id != order.gate_order_id:
+                raise StateConflict("ordinary create Gate ID provenance conflicts")
+        elif intent.status == "confirmed":
+            if intent.gate_order_id != order.gate_order_id:
+                raise StateConflict("ordinary cancel Gate ID provenance conflicts")
+        elif intent.gate_order_id is not None:
+            raise StateConflict("ordinary cancel result ID is premature")
+        return
+
+    if order.kind != "price_triggered":
+        raise StateConflict("order reconcile kind is unsupported")
+    parent = order.gate_price_order_id
+    child = order.gate_order_id
+    if intent.kind == "create_price_triggered":
+        if pair in {("prepared", "prepared"), ("dispatching", "prepared")}:
+            valid = parent is None and child is None and intent.gate_order_id is None
+        elif pair == ("unknown", "unknown"):
+            valid = child is None and intent.gate_order_id == parent
+        elif pair == ("confirmed", "canceled") and child is None:
+            valid = parent is not None and intent.gate_order_id == parent
+        elif pair in {
+            ("submitted", "submitted"),
+            ("submitted", "open"),
+            ("submitted", "cancel_pending"),
+            ("submitted", "unknown"),
+            ("submitted", "canceled"),
+        }:
+            valid = parent is not None and child is None and intent.gate_order_id == parent
+        elif pair in {
+            ("confirmed", "submitted"),
+            ("confirmed", "open"),
+            ("confirmed", "partially_filled"),
+            ("confirmed", "filled"),
+            ("confirmed", "canceled"),
+        }:
+            valid = parent is not None and child is not None and intent.gate_order_id == parent
+        elif pair == ("failed", "failed"):
+            valid = child is None and intent.gate_order_id == parent
+        else:
+            valid = False
+        if not valid:
+            raise StateConflict("price create reconcile lifecycle conflicts")
+        return
+
+    if intent.kind != "cancel_price_triggered" or parent is None:
+        raise StateConflict("price cancel reconcile identity conflicts")
+    if intent.gate_order_id is not None:
+        raise StateConflict("price cancel intent has an unexpected result ID")
+    if pair in {("prepared", "submitted"), ("prepared", "open")}:
+        valid = child is None
+    elif pair == ("dispatching", "cancel_pending"):
+        valid = child is None
+    elif pair == ("unknown", "unknown"):
+        valid = child is None
+    elif pair == ("confirmed", "canceled") and child is None:
+        valid = True
+    elif pair in {
+        ("confirmed", "submitted"),
+        ("confirmed", "open"),
+        ("confirmed", "partially_filled"),
+        ("confirmed", "filled"),
+        ("confirmed", "canceled"),
+    }:
+        valid = child is not None
+    else:
+        valid = False
+    if not valid:
+        raise StateConflict("price cancel reconcile lifecycle conflicts")
+
+
+def _require_intent_order_link(
+    intent: ExecutionIntent, order: ManagedOrder
+) -> None:
+    if intent.managed_order_id != order.id:
+        raise StateConflict("execution intent managed-order link conflicts")
+
+
+def _specialized_create_intent_for_order(
+    session: Session,
+    order: ManagedOrder,
+    *,
+    required: bool,
+    price_stage: str | None = None,
+) -> ExecutionIntent | None:
+    """Resolve and validate the unique create intent from either durable link."""
+
+    create_kind = {
+        "ordinary": "create_ordinary",
+        "price_triggered": "create_price_triggered",
+    }.get(order.kind)
+    if create_kind is None:
+        if required:
+            raise StateConflict("managed order create provenance is unsupported")
+        return None
+    candidates = list(
+        session.scalars(
+            select(ExecutionIntent)
+            .where(
+                ExecutionIntent.kind == create_kind,
+                ExecutionIntent.managed_order_id == order.id,
+            )
+            .limit(2)
+        ).all()
+    )
+    return _validate_specialized_create_intent_candidates(
+        order,
+        candidates,
+        required=required,
+        price_stage=price_stage,
+    )
+
+
+def _validate_specialized_create_intent_candidates(
+    order: ManagedOrder,
+    candidates: list[ExecutionIntent],
+    *,
+    required: bool,
+    price_stage: str | None = None,
+) -> ExecutionIntent | None:
+    create_kind = {
+        "ordinary": "create_ordinary",
+        "price_triggered": "create_price_triggered",
+    }.get(order.kind)
+    if create_kind is None:
+        if required:
+            raise StateConflict("managed order create provenance is unsupported")
+        return None
+    if not candidates:
+        if required:
+            raise StateConflict("managed order has no create intent provenance")
+        return None
+    if len(candidates) != 1:
+        raise StateConflict("managed order create intent provenance is ambiguous")
+    intent = candidates[0]
+    try:
+        payload = json.loads(intent.payload_json)
+    except (TypeError, ValueError):
+        raise StateConflict("managed order create intent payload is invalid") from None
+    if (
+        not isinstance(payload, dict)
+        or type(payload.get("managed_order_id")) is not int
+        or payload.get("managed_order_id") != order.id
+        or intent.managed_order_id != order.id
+        or intent.run_id != order.run_id
+        or intent.side != order.side
+        or intent.kind != create_kind
+        or payload.get("order_kind") != order.kind
+    ):
+        raise StateConflict("managed order create intent provenance link conflicts")
+    if intent.gate_order_id is not None:
+        try:
+            _gate_order_id("create intent result ID", intent.gate_order_id)
+        except RepositoryValidationError:
+            raise StateConflict("create intent result ID is not canonical") from None
+        if intent.gate_order_id_format_version != 1:
+            raise StateConflict("create intent result ID format is unsupported")
+    if order.kind == "ordinary" and order.gate_order_id is not None:
+        if (
+            intent.gate_order_id != order.gate_order_id
+            or intent.status not in {"submitted", "confirmed", "unknown"}
+        ):
+            raise StateConflict("ordinary create intent provenance conflicts")
+    if order.kind == "price_triggered" and order.gate_price_order_id is not None:
+        if intent.gate_order_id != order.gate_price_order_id:
+            raise StateConflict("price parent create intent provenance conflicts")
+        if order.gate_order_id is not None and intent.status != "confirmed":
+            raise StateConflict("price child create intent is not confirmed")
+    if price_stage == "child" and (
+        order.kind != "price_triggered"
+        or order.gate_price_order_id is None
+        or order.gate_order_id is None
+        or intent.status != "confirmed"
+    ):
+        raise StateConflict("price child create intent provenance is incomplete")
+    if price_stage == "replacement" and (
+        order.kind != "price_triggered"
+        or order.gate_price_order_id is None
+    ):
+        raise StateConflict("price replacement create intent provenance is incomplete")
+    return intent
+
+
+def _prefetch_specialized_create_intents(
+    session: Session, orders: list[ManagedOrder]
+) -> dict[int, list[ExecutionIntent]]:
+    grouped: dict[int, list[ExecutionIntent]] = {order.id: [] for order in orders}
+    order_ids = sorted(grouped)
+    for offset in range(0, len(order_ids), SQLITE_IN_CHUNK):
+        chunk = order_ids[offset : offset + SQLITE_IN_CHUNK]
+        intents = session.scalars(
+            select(ExecutionIntent).where(
+                ExecutionIntent.managed_order_id.in_(chunk),
+                ExecutionIntent.kind.in_(
+                    {"create_ordinary", "create_price_triggered"}
+                ),
+            )
+        ).all()
+        for intent in intents:
+            if intent.managed_order_id in grouped:
+                grouped[intent.managed_order_id].append(intent)
+    return grouped
+
+
+def _terminal_fill_quantity(
+    order: ManagedOrder,
+    order_status: str,
+    supplied: object,
+) -> Decimal | None:
+    terminal = order_status in {"filled", "canceled"}
+    if not terminal:
+        if supplied is not None:
+            raise RepositoryValidationError(
+                "nonterminal ordinary order cannot bind terminal fill quantity"
+            )
+        return None
+    if supplied is None:
+        raise RepositoryValidationError(
+            "terminal ordinary order requires terminal fill quantity"
+        )
+    quantity = _canonical_nonnegative_decimal(
+        "terminal_fill_quantity", supplied
+    )
+    if (
+        quantity != quantity.to_integral_value()
+        or quantity > Decimal(MAX_INT64)
+    ):
+        raise RepositoryValidationError(
+            "terminal_fill_quantity must be a nonnegative integral int64 Decimal"
+        )
+    if quantity > order.requested_quantity:
+        raise StateConflict("terminal fill quantity exceeds requested quantity")
+    if order_status == "filled" and quantity != order.requested_quantity:
+        raise StateConflict(
+            "filled terminal order requires the full requested quantity cap"
+        )
+    if order.filled_quantity > quantity:
+        raise StateConflict("recorded fills exceed terminal fill quantity")
+    persisted = order.terminal_fill_quantity
+    if persisted is not None and persisted != quantity:
+        raise IdempotencyConflict("terminal fill quantity conflicts")
+    return quantity
+
+
+def _validate_json_value(
+    value: object,
+    *,
+    depth: int,
+    active: set[int],
+    counter: list[int],
+) -> None:
+    if depth > MAX_JSON_DEPTH:
+        raise RepositoryValidationError("JSON payload exceeds depth limit")
+    counter[0] += 1
+    if counter[0] > MAX_JSON_ITEMS:
+        raise RepositoryValidationError("JSON payload exceeds item limit")
+
+    if value is None or isinstance(value, bool):
+        return
+    if type(value) is int:
+        if abs(value) >= 10**MAX_INTEGER_DIGITS:
+            raise RepositoryValidationError("JSON integer exceeds digit limit")
+        return
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise RepositoryValidationError("JSON numbers must be finite")
+        return
+    if isinstance(value, str):
+        if len(value) > MAX_JSON_STRING_CHARS:
+            raise RepositoryValidationError("JSON string exceeds size limit")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise RepositoryValidationError("JSON strings must contain valid Unicode") from error
+        return
+    if isinstance(value, Decimal):
+        raise RepositoryValidationError(
+            "Decimal JSON values must be encoded explicitly as strings"
+        )
+
+    if type(value) is dict:
+        identity = id(value)
+        if identity in active:
+            raise RepositoryValidationError("JSON payload cannot contain cycles")
+        active.add(identity)
+        try:
+            for key, item in value.items():
+                if not isinstance(key, str) or len(key) > MAX_JSON_KEY_CHARS:
+                    raise RepositoryValidationError("JSON object keys must be bounded strings")
+                try:
+                    key.encode("utf-8")
+                except UnicodeEncodeError as error:
+                    raise RepositoryValidationError(
+                        "JSON object keys must contain valid Unicode"
+                    ) from error
+                _validate_json_value(
+                    item,
+                    depth=depth + 1,
+                    active=active,
+                    counter=counter,
+                )
+        finally:
+            active.remove(identity)
+        return
+
+    if type(value) is list:
+        identity = id(value)
+        if identity in active:
+            raise RepositoryValidationError("JSON payload cannot contain cycles")
+        active.add(identity)
+        try:
+            for item in value:
+                _validate_json_value(
+                    item,
+                    depth=depth + 1,
+                    active=active,
+                    counter=counter,
+                )
+        finally:
+            active.remove(identity)
+        return
+
+    raise RepositoryValidationError("JSON payload contains an unsupported type")
+
+
+def _canonical_json(payload: object) -> str:
+    _validate_json_value(payload, depth=0, active=set(), counter=[0])
+    try:
+        encoded = json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except (TypeError, ValueError, OverflowError) as error:
+        raise RepositoryValidationError("JSON payload cannot be serialized") from error
+    try:
+        encoded_size = len(encoded.encode("utf-8"))
+    except UnicodeEncodeError as error:
+        raise RepositoryValidationError("JSON payload contains invalid Unicode") from error
+    if encoded_size > MAX_JSON_BYTES:
+        raise RepositoryValidationError("JSON payload exceeds size limit")
+    return encoded
+
+
+def _canonical_json_object(name: str, payload: object) -> str:
+    if type(payload) is not dict:
+        raise RepositoryValidationError(f"{name} must be a JSON object")
+    return _canonical_json(payload)
+
+
+def _canonical_integer_leverage(name: str, value: object) -> str:
+    if isinstance(value, Decimal):
+        candidate = value
+    elif type(value) is int:
+        candidate = Decimal(value)
+    elif isinstance(value, str):
+        try:
+            candidate = Decimal(value)
+        except Exception as error:
+            raise RepositoryValidationError(f"{name} is invalid") from error
+    else:
+        raise RepositoryValidationError(f"{name} is invalid")
+    if (
+        not candidate.is_finite()
+        or candidate != candidate.to_integral_value()
+        or not Decimal("1") <= candidate <= Decimal("100")
+    ):
+        raise RepositoryValidationError(f"{name} is invalid")
+    return str(int(candidate))
+
+
+def _canonical_signed_decimal(name: str, value: object) -> Decimal:
+    if not isinstance(value, Decimal):
+        raise RepositoryValidationError(f"{name} must be a Decimal")
+    if not value.is_finite():
+        raise RepositoryValidationError(f"{name} must be finite")
+    if value.is_zero():
+        return ZERO
+    try:
+        magnitude = validated_execution_decimal(name, value.copy_abs())
+    except (TypeError, ValueError) as error:
+        raise RepositoryValidationError(str(error)) from error
+    return magnitude.copy_negate() if value < ZERO else magnitude
+
+
+def _canonical_positive_decimal(name: str, value: object) -> Decimal:
+    if not isinstance(value, Decimal):
+        raise RepositoryValidationError(f"{name} must be a Decimal")
+    try:
+        return validated_execution_decimal(name, value)
+    except (TypeError, ValueError) as error:
+        raise RepositoryValidationError(str(error)) from error
+
+
+def _plain_positive_decimal_text(name: str, value: object) -> str:
+    return format(_canonical_positive_decimal(name, value), "f")
+
+
+def _canonical_nonnegative_decimal(name: str, value: object) -> Decimal:
+    if not isinstance(value, Decimal):
+        raise RepositoryValidationError(f"{name} must be a Decimal")
+    if not value.is_finite() or value < ZERO:
+        raise RepositoryValidationError(f"{name} must be finite and nonnegative")
+    if value.is_zero():
+        return ZERO
+    return _canonical_positive_decimal(name, value)
+
+
+def _decimal_text(value: Decimal) -> str:
+    canonical = _canonical_nonnegative_decimal("receipt decimal", value)
+    return format(canonical, "f")
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+def _parse_exit_receipt(payload_json: str) -> dict[str, object]:
+    if not isinstance(payload_json, str):
+        raise AllocationConflict("batch exit receipt is not text")
+    try:
+        payload_size = len(payload_json.encode("utf-8"))
+    except UnicodeEncodeError as error:
+        raise AllocationConflict("batch exit receipt contains invalid Unicode") from error
+    if payload_size > MAX_JSON_BYTES:
+        raise AllocationConflict("batch exit receipt exceeds its size limit")
+    try:
+        raw = json.loads(payload_json, object_pairs_hook=_unique_json_object)
+    except (TypeError, ValueError, json.JSONDecodeError) as error:
+        raise AllocationConflict("batch exit receipt is invalid") from error
+    if type(raw) is not dict or set(raw) != _EXIT_RECEIPT_KEYS:
+        raise AllocationConflict("batch exit receipt shape is invalid")
+    if raw["version"] != 1:
+        raise AllocationConflict("batch exit receipt version is unsupported")
+    parsed: dict[str, object] = {"version": 1}
+    for key in (
+        "side_cycle_id",
+        "managed_order_id",
+        "base_batch_id",
+        "tail_batch_id",
+    ):
+        try:
+            parsed[key] = _positive_int(key, raw[key])
+        except RepositoryValidationError as error:
+            raise AllocationConflict("batch exit receipt identity is invalid") from error
+    for key in _EXIT_RECEIPT_DECIMAL_FIELDS:
+        value = raw[key]
+        if not isinstance(value, str) or len(value) > 40:
+            raise AllocationConflict("batch exit receipt decimal is invalid")
+        try:
+            decimal_value = Decimal(value)
+            if key in {"allocated_quantity", "base_authorized_quantity"}:
+                parsed[key] = _canonical_nonnegative_decimal(key, decimal_value)
+            else:
+                parsed[key] = _canonical_positive_decimal(key, decimal_value)
+        except (RepositoryValidationError, ValueError) as error:
+            raise AllocationConflict("batch exit receipt decimal is invalid") from error
+        if _decimal_text(parsed[key]) != value:
+            raise AllocationConflict("batch exit receipt decimal is not canonical")
+    requested = parsed["requested_quantity"]
+    authorized = Fraction(parsed["base_authorized_quantity"]) + Fraction(
+        parsed["tail_authorized_quantity"]
+    )
+    if authorized != Fraction(requested):
+        raise AllocationConflict("batch exit receipt authorization is inconsistent")
+    if parsed["allocated_quantity"] > requested:
+        raise AllocationConflict("batch exit receipt allocation exceeds authorization")
+    if parsed["base_batch_id"] == parsed["tail_batch_id"]:
+        if (
+            parsed["base_authorized_quantity"] != ZERO
+            or parsed["base_original_quantity"] != parsed["tail_original_quantity"]
+            or parsed["base_remaining_before"] != parsed["tail_remaining_before"]
+            or parsed["base_average_price"] != parsed["tail_average_price"]
+        ):
+            raise AllocationConflict("single-batch exit receipt is inconsistent")
+    return parsed
+
+
+def _exit_receipt_json(values: dict[str, object]) -> str:
+    rendered = {
+        key: (_decimal_text(value) if key in _EXIT_RECEIPT_DECIMAL_FIELDS else value)
+        for key, value in values.items()
+    }
+    return _canonical_json(rendered)
+
+
+def _authorized_allocations(
+    receipt: dict[str, object], cumulative: Decimal
+) -> tuple[Decimal, Decimal]:
+    cumulative_fraction = Fraction(cumulative)
+    tail_authorized = Fraction(receipt["tail_authorized_quantity"])
+    base_authorized = Fraction(receipt["base_authorized_quantity"])
+    tail = min(cumulative_fraction, tail_authorized)
+    base = cumulative_fraction - tail
+    if base < 0 or base > base_authorized:
+        raise AllocationConflict("cumulative exit exceeds its original authorization")
+    return _terminating_decimal(base), _terminating_decimal(tail)
+
+
+def _terminating_decimal(value: Fraction) -> Decimal:
+    numerator = value.numerator
+    denominator = value.denominator
+    twos = 0
+    fives = 0
+    while denominator % 2 == 0:
+        denominator //= 2
+        twos += 1
+    while denominator % 5 == 0:
+        denominator //= 5
+        fives += 1
+    if denominator != 1:
+        raise RepositoryValidationError("quantity is not exactly representable")
+    scale = max(twos, fives)
+    coefficient = abs(numerator) * 2 ** (scale - twos) * 5 ** (scale - fives)
+    digits = tuple(int(character) for character in str(coefficient)) if coefficient else (0,)
+    return Decimal((int(numerator < 0), digits, -scale))
+
+
+def _exact_sum(name: str, left: Decimal, right: Decimal) -> Decimal:
+    try:
+        return validated_execution_decimal(
+            name, _terminating_decimal(Fraction(left) + Fraction(right))
+        )
+    except ValueError as error:
+        raise FillConflict(f"{name} exceeds the execution decimal domain") from error
+
+
+def _rounded_average(value: Fraction) -> Decimal:
+    """Round an exact positive ratio half-even to DECIMAL(36,18), context-free."""
+    scale = 10**18
+    scaled_numerator = value.numerator * scale
+    quotient, remainder = divmod(scaled_numerator, value.denominator)
+    doubled = remainder * 2
+    if doubled > value.denominator or (
+        doubled == value.denominator and quotient % 2 == 1
+    ):
+        quotient += 1
+    digits = tuple(int(character) for character in str(quotient)) if quotient else (0,)
+    rounded = Decimal((0, digits, -18))
+    try:
+        return validated_execution_decimal("weighted average", rounded)
+    except ValueError as error:
+        raise FillConflict("weighted average exceeds the execution decimal domain") from error
+
+
+def _gate_trade_id(value: object) -> str:
+    if not isinstance(value, str) or not value.isascii() or not value.isdigit():
+        raise RepositoryValidationError("gate_trade_id must be a canonical positive int64 string")
+    if value == "0" or value.startswith("0") or len(value) > 19:
+        raise RepositoryValidationError("gate_trade_id must be a canonical positive int64 string")
+    if int(value) > MAX_INT64:
+        raise RepositoryValidationError("gate_trade_id must be a canonical positive int64 string")
+    return value
+
+
+def _aware_utc_datetime(name: str, value: object) -> datetime:
+    if (
+        not isinstance(value, datetime)
+        or value.tzinfo is None
+        or value.utcoffset() is None
+    ):
+        raise RepositoryValidationError(f"{name} must be a timezone-aware datetime")
+    try:
+        return value.astimezone(timezone.utc)
+    except (OverflowError, ValueError) as error:
+        raise RepositoryValidationError(f"{name} is outside the UTC datetime range") from error
+
+
+def _validated_fill_values(
+    side_cycle_id: object,
+    managed_order_id: object,
+    gate_trade_id: object,
+    layer_no: object,
+    quantity: object,
+    price: object,
+    fee: object,
+    occurred_at: object,
+) -> tuple[int, int, str, int, Decimal, Decimal, Decimal, datetime]:
+    validated_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+    validated_order_id = _positive_int("managed_order_id", managed_order_id)
+    trade_id = _gate_trade_id(gate_trade_id)
+    if type(layer_no) is not int or not 0 <= layer_no <= 30:
+        raise RepositoryValidationError("layer_no must be an integer from 0 to 30")
+    return (
+        validated_cycle_id,
+        validated_order_id,
+        trade_id,
+        layer_no,
+        _canonical_positive_decimal("quantity", quantity),
+        _canonical_positive_decimal("price", price),
+        _canonical_signed_decimal("fee", fee),
+        _aware_utc_datetime("occurred_at", occurred_at),
+    )
+
+
+class ExecutionRepository:
+    """Own complete, short transactions for execution state writes."""
+
+    def __init__(
+        self,
+        database: Database,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        execution_authority: ExecutionAuthority | None = None,
+    ) -> None:
+        if not isinstance(database, Database):
+            raise RepositoryValidationError("database must be a Database")
+        if clock is not None and not callable(clock):
+            raise RepositoryValidationError("clock must be callable")
+        if execution_authority is not None and not isinstance(
+            execution_authority, ExecutionAuthority
+        ):
+            raise RepositoryValidationError("execution_authority is invalid")
+        self._database = database
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._execution_authority = execution_authority
+        self._capability_lock = threading.Lock()
+        self._dispatch_permits: WeakKeyDictionary[
+            AccountActionDispatchPermit, _DispatchCapabilityState
+        ] = WeakKeyDictionary()
+        self._consumed_dispatches: WeakKeyDictionary[
+            ConsumedAccountActionDispatch, _DispatchCapabilityState
+        ] = WeakKeyDictionary()
+        self._preflight_proofs: WeakKeyDictionary[
+            ValidatedPreflightProof, _DispatchCapabilityState
+        ] = WeakKeyDictionary()
+
+    def _now(self) -> datetime:
+        try:
+            value = self._clock()
+        except Exception as error:
+            raise RepositoryValidationError("clock failed") from error
+        if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+            raise RepositoryValidationError("clock must return a timezone-aware datetime")
+        return value.astimezone(timezone.utc)
+
+    def _assert_execution_scope(self, *, environment: str, contract: str) -> None:
+        """Keep TestNet behavior, but require an unforgeable settings authority for live."""
+
+        environment = _environment(environment)
+        contract = _contract(contract)
+        if environment == "testnet":
+            return
+        authority = self._execution_authority
+        if authority is None:
+            raise StateConflict("live execution authority is required")
+        try:
+            authority.assert_repository_scope(
+                environment=environment, contract=contract
+            )
+        except ExecutionAuthorityDenied as error:
+            raise StateConflict("live execution authority denied this route") from error
+
+    @contextmanager
+    def _transaction(self, *, immediate: bool = True) -> Generator[Session, None, None]:
+        connection = None
+        transaction = None
+        session = None
+        try:
+            connection = self._database.engine.connect()
+            if immediate and connection.dialect.name == "sqlite":
+                # Database's begin listener turns this transaction into BEGIN IMMEDIATE.
+                connection.info["migration_transaction"] = True
+            transaction = connection.begin()
+            session = Session(bind=connection, expire_on_commit=False, autoflush=False)
+            yield session
+            session.flush()
+            transaction.commit()
+        except IntegrityError as error:
+            if transaction is not None and transaction.is_active:
+                transaction.rollback()
+            raise StateConflict("repository constraint conflict") from error
+        except SQLAlchemyError as error:
+            if transaction is not None and transaction.is_active:
+                transaction.rollback()
+            raise ExecutionRepositoryError("repository database operation failed") from error
+        except Exception:
+            if transaction is not None and transaction.is_active:
+                transaction.rollback()
+            raise
+        finally:
+            if session is not None:
+                session.close()
+            if connection is not None:
+                connection.close()
+
+    @staticmethod
+    def _detach(session: Session, value: ModelT) -> ModelT:
+        session.flush()
+        session.expunge(value)
+        return value
+
+    @staticmethod
+    def _detach_many(session: Session, values: list[ModelT]) -> tuple[ModelT, ...]:
+        session.flush()
+        for value in values:
+            session.expunge(value)
+        return tuple(values)
+
+    def create_run(
+        self,
+        strategy_id: int,
+        api_connection_id: int,
+        environment: str,
+        config_snapshot: object,
+        *,
+        source_namespace: str,
+    ) -> StrategyRun:
+        strategy_id = _positive_int("strategy_id", strategy_id)
+        api_connection_id = _positive_int("api_connection_id", api_connection_id)
+        environment = _bounded_text("environment", environment, maximum=16)
+        if environment not in {"testnet", "live"}:
+            raise RepositoryValidationError("environment must be testnet or live")
+        namespace = _source_namespace(source_namespace)
+        snapshot_json = _canonical_json_object("config_snapshot", config_snapshot)
+        now = self._now()
+        with self._transaction() as session:
+            strategy = session.get(StrategyConfig, strategy_id)
+            connection = session.get(ApiConnection, api_connection_id)
+            if strategy is None or connection is None:
+                raise RepositoryNotFound("strategy or API connection was not found")
+            if strategy.api_connection_id != api_connection_id:
+                raise StateConflict("strategy does not belong to the API connection")
+            if connection.environment != environment:
+                raise StateConflict("API connection environment does not match the run")
+            if connection.purpose == "trading":
+                raise StateConflict(
+                    "trading runs require an execution lease and confirmed preflight"
+                )
+            settle = _settle(strategy.settle)
+            contract = _contract(strategy.symbol)
+            run = StrategyRun(
+                strategy_id=strategy_id,
+                api_connection_id=api_connection_id,
+                environment=environment,
+                source_namespace=namespace,
+                settle=settle,
+                contract=contract,
+                config_snapshot_json=snapshot_json,
+                started_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(run)
+            return self._detach(session, run)
+
+    def create_side_cycle(self, run_id: int, side: str, cycle_no: int) -> SideCycle:
+        run_id = _positive_int("run_id", run_id)
+        side = _side(side)
+        cycle_no = _positive_int("cycle_no", cycle_no)
+        now = self._now()
+        with self._transaction() as session:
+            if session.get(StrategyRun, run_id) is None:
+                raise RepositoryNotFound("strategy run was not found")
+            existing = session.scalar(
+                select(SideCycle).where(
+                    SideCycle.run_id == run_id,
+                    SideCycle.side == side,
+                    SideCycle.cycle_no == cycle_no,
+                )
+            )
+            if existing is not None:
+                return self._detach(session, existing)
+            cycle = SideCycle(
+                run_id=run_id,
+                side=side,
+                cycle_no=cycle_no,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(cycle)
+            return self._detach(session, cycle)
+
+    def ensure_run_runtime(self, run_id: int) -> ExecutionRunRuntime:
+        run_id = _positive_int("run_id", run_id)
+        now = self._now()
+        with self._transaction() as session:
+            if session.get(StrategyRun, run_id) is None:
+                raise RepositoryNotFound("strategy run was not found")
+            runtime = session.scalar(
+                select(ExecutionRunRuntime).where(
+                    ExecutionRunRuntime.run_id == run_id
+                )
+            )
+            if runtime is None:
+                runtime = ExecutionRunRuntime(
+                    run_id=run_id,
+                    command_kind="start",
+                    command_seq=1,
+                    risk_action="normal",
+                    consecutive_rest_failures=0,
+                    version=1,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(runtime)
+            return self._detach(session, runtime)
+
+    def ensure_cycle_runtime(self, side_cycle_id: int) -> ExecutionCycleRuntime:
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        now = self._now()
+        with self._transaction() as session:
+            if session.get(SideCycle, side_cycle_id) is None:
+                raise RepositoryNotFound("side cycle was not found")
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id == side_cycle_id
+                )
+            )
+            if runtime is None:
+                runtime = ExecutionCycleRuntime(
+                    side_cycle_id=side_cycle_id,
+                    replenishment_armed=False,
+                    replenishment_target_price=None,
+                    active_tier_snapshot=None,
+                    take_profit_target_price=None,
+                    base_exit_entitlement_carry=ZERO,
+                    rolling_base_batch_id=None,
+                    rolling_base_reference_quantity=None,
+                    version=1,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(runtime)
+            return self._detach(session, runtime)
+
+    def issue_run_command(
+        self, run_id: int, command_kind: str, *, expected_version: int
+    ) -> ExecutionRunRuntime:
+        run_id = _positive_int("run_id", run_id)
+        expected_version = _expected_version(expected_version)
+        if command_kind not in {"start", "pause", "stop", "emergency_close"}:
+            raise RepositoryValidationError("run command is unsupported")
+        now = self._now()
+        with self._transaction() as session:
+            runtime = session.scalar(
+                select(ExecutionRunRuntime).where(
+                    ExecutionRunRuntime.run_id == run_id
+                )
+            )
+            if runtime is None:
+                raise RepositoryNotFound("strategy run runtime was not found")
+            if runtime.version != expected_version:
+                raise StateConflict("strategy run runtime version conflicts")
+            runtime.command_kind = command_kind
+            runtime.command_seq += 1
+            runtime.version += 1
+            runtime.updated_at = now
+            return self._detach(session, runtime)
+
+    def update_run_risk(
+        self,
+        run_id: int,
+        *,
+        expected_version: int,
+        risk_action: str,
+        consecutive_rest_failures: int,
+        last_market_at: datetime | None,
+    ) -> ExecutionRunRuntime:
+        run_id = _positive_int("run_id", run_id)
+        expected_version = _expected_version(expected_version)
+        if risk_action not in {"normal", "warn", "stop_adds", "pause", "critical"}:
+            raise RepositoryValidationError("runtime risk action is unsupported")
+        if (
+            type(consecutive_rest_failures) is not int
+            or not 0 <= consecutive_rest_failures <= 3
+        ):
+            raise RepositoryValidationError(
+                "consecutive_rest_failures is outside bounds"
+            )
+        market_at = (
+            None
+            if last_market_at is None
+            else _aware_utc_datetime("last_market_at", last_market_at)
+        )
+        now = self._now()
+        with self._transaction() as session:
+            runtime = session.scalar(
+                select(ExecutionRunRuntime).where(
+                    ExecutionRunRuntime.run_id == run_id
+                )
+            )
+            if runtime is None:
+                raise RepositoryNotFound("strategy run runtime was not found")
+            if runtime.version != expected_version:
+                raise StateConflict("strategy run runtime version conflicts")
+            runtime.risk_action = risk_action
+            runtime.consecutive_rest_failures = consecutive_rest_failures
+            runtime.last_market_at = market_at
+            runtime.version += 1
+            runtime.updated_at = now
+            return self._detach(session, runtime)
+
+    def update_cycle_trackers(
+        self,
+        side_cycle_id: int,
+        *,
+        expected_cycle_version: int,
+        expected_runtime_version: int,
+        next_layer: int,
+        armed: bool,
+        extremum_price: Decimal | None,
+        replenishment_target_price: Decimal | None,
+        peak_profit_rate: Decimal,
+        active_tier: int | None,
+        take_profit_target_price: Decimal | None,
+        base_exit_entitlement_carry: Decimal,
+        last_market_at: datetime,
+    ) -> UpdatedCycleTrackers:
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        expected_cycle_version = _expected_version(expected_cycle_version)
+        expected_runtime_version = _expected_version(expected_runtime_version)
+        next_layer = _positive_int("next_layer", next_layer)
+        if next_layer > 31:
+            raise RepositoryValidationError("next_layer is outside supported bounds")
+        if type(armed) is not bool:
+            raise RepositoryValidationError("armed must be a boolean")
+        if armed:
+            if extremum_price is None or replenishment_target_price is None:
+                raise RepositoryValidationError(
+                    "armed replenishment requires extremum and target prices"
+                )
+            extremum = _canonical_positive_decimal(
+                "extremum_price", extremum_price
+            )
+            replenishment_target = _canonical_positive_decimal(
+                "replenishment_target_price", replenishment_target_price
+            )
+        else:
+            if extremum_price is not None or replenishment_target_price is not None:
+                raise RepositoryValidationError(
+                    "unarmed replenishment cannot retain target state"
+                )
+            extremum = None
+            replenishment_target = None
+        peak = _canonical_nonnegative_decimal("peak_profit_rate", peak_profit_rate)
+        if peak != peak.quantize(Decimal("0.00000001")):
+            raise RepositoryValidationError(
+                "peak_profit_rate exceeds persisted scale"
+            )
+        if active_tier is None:
+            if take_profit_target_price is not None:
+                raise RepositoryValidationError(
+                    "inactive take profit cannot retain a target price"
+                )
+            take_profit_target = None
+        else:
+            if type(active_tier) is not int or not 1 <= active_tier <= 4:
+                raise RepositoryValidationError("active_tier is invalid")
+            if take_profit_target_price is None:
+                raise RepositoryValidationError(
+                    "active take profit requires a target price"
+                )
+            take_profit_target = _canonical_positive_decimal(
+                "take_profit_target_price", take_profit_target_price
+            )
+        base_exit_carry = _canonical_nonnegative_decimal(
+            "base_exit_entitlement_carry", base_exit_entitlement_carry
+        )
+        if base_exit_carry != ZERO:
+            raise RepositoryValidationError(
+                "base_exit_entitlement_carry is retired and must remain zero"
+            )
+        market_at = _aware_utc_datetime("last_market_at", last_market_at)
+        now = self._now()
+        with self._transaction() as session:
+            cycle = session.get(SideCycle, side_cycle_id)
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id == side_cycle_id
+                )
+            )
+            if cycle is None or runtime is None:
+                raise RepositoryNotFound("side cycle runtime was not found")
+            if (
+                cycle.version != expected_cycle_version
+                or runtime.version != expected_runtime_version
+            ):
+                raise StateConflict("side cycle runtime version conflicts")
+            if cycle.status in {"complete", "error"}:
+                raise StateConflict("terminal side cycle trackers cannot advance")
+            cycle.next_layer = next_layer
+            cycle.armed = armed
+            cycle.extremum_price = extremum
+            cycle.peak_profit_rate = peak
+            cycle.active_tier = active_tier
+            cycle.version += 1
+            cycle.updated_at = now
+            runtime.replenishment_armed = armed
+            runtime.replenishment_target_price = replenishment_target
+            runtime.active_tier_snapshot = active_tier
+            runtime.take_profit_target_price = take_profit_target
+            runtime.base_exit_entitlement_carry = base_exit_carry
+            runtime.last_market_at = market_at
+            runtime.version += 1
+            runtime.updated_at = now
+            session.flush()
+            session.expunge(cycle)
+            session.expunge(runtime)
+            return UpdatedCycleTrackers(cycle=cycle, runtime=runtime)
+
+    def activate_strategy_run(
+        self,
+        run_id: int,
+        long_cycle_id: int,
+        short_cycle_id: int,
+        *,
+        expected_run_version: int,
+        expected_cycle_versions: dict[str, int],
+    ) -> tuple[StrategyRun, tuple[SideCycle, SideCycle]]:
+        """Activate one production run only with its exact long/short cycle pair."""
+
+        run_id = _positive_int("run_id", run_id)
+        long_cycle_id = _positive_int("long_cycle_id", long_cycle_id)
+        short_cycle_id = _positive_int("short_cycle_id", short_cycle_id)
+        expected_run_version = _expected_version(expected_run_version)
+        if (
+            type(expected_cycle_versions) is not dict
+            or set(expected_cycle_versions) != {"long", "short"}
+        ):
+            raise RepositoryValidationError(
+                "expected_cycle_versions must contain long and short"
+            )
+        expected = {
+            side: _expected_version(version)
+            for side, version in expected_cycle_versions.items()
+        }
+        now = self._now()
+        with self._transaction() as session:
+            run = session.get(StrategyRun, run_id)
+            selected = [
+                session.get(SideCycle, long_cycle_id),
+                session.get(SideCycle, short_cycle_id),
+            ]
+            if run is None or any(item is None for item in selected):
+                raise RepositoryNotFound("strategy run or side cycle was not found")
+            cycles = [item for item in selected if item is not None]
+            all_cycles = list(
+                session.scalars(
+                    select(SideCycle)
+                    .where(SideCycle.run_id == run.id)
+                    .order_by(SideCycle.side)
+                ).all()
+            )
+            if (
+                len(all_cycles) != 2
+                or {item.id for item in all_cycles} != {long_cycle_id, short_cycle_id}
+                or {item.side for item in all_cycles} != {"long", "short"}
+                or any(item.run_id != run.id for item in cycles)
+            ):
+                raise StateConflict("strategy run does not have one exact dual cycle pair")
+            by_side = {item.side: item for item in cycles}
+            try:
+                snapshot = json.loads(run.config_snapshot_json)
+            except (TypeError, ValueError):
+                raise StateConflict("strategy run snapshot is invalid") from None
+            if snapshot.get("smoke") is True:
+                raise StateConflict("smoke runs cannot use production activation")
+            if (
+                run.version != expected_run_version
+                or run.status != "starting"
+                or run.desired_state != "running"
+                or any(
+                    by_side[side].version != expected[side]
+                    or by_side[side].status != "opening"
+                    for side in ("long", "short")
+                )
+            ):
+                raise StateConflict("strategy run activation state conflicts")
+            run.status = "running"
+            run.version += 1
+            run.updated_at = now
+            for side in ("long", "short"):
+                cycle = by_side[side]
+                cycle.status = "running"
+                cycle.version += 1
+                cycle.updated_at = now
+            session.flush()
+            session.expunge(run)
+            result = tuple(by_side[side] for side in ("long", "short"))
+            for cycle in result:
+                session.expunge(cycle)
+            return run, result  # type: ignore[return-value]
+
+    def apply_entry_order_completion(
+        self, side_cycle_id: int, managed_order_id: int
+    ) -> UpdatedCycleTrackers:
+        """Advance one side exactly once after a fully filled entry order."""
+
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        now = self._now()
+        with self._transaction() as session:
+            cycle = session.get(SideCycle, side_cycle_id)
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id == side_cycle_id
+                )
+            )
+            order = session.get(ManagedOrder, managed_order_id)
+            batch = session.scalar(
+                select(VirtualBatch).where(
+                    VirtualBatch.source_order_id == managed_order_id
+                )
+            )
+            if cycle is None or runtime is None or order is None or batch is None:
+                raise RepositoryNotFound(
+                    "entry completion cycle, runtime, order, or batch was not found"
+                )
+            if (
+                order.side_cycle_id != cycle.id
+                or order.run_id != cycle.run_id
+                or order.side != cycle.side
+                or order.purpose not in {"initial", "replenishment"}
+                or order.reduce_only
+                or order.status != "filled"
+                or order.filled_quantity != order.requested_quantity
+                or order.average_fill_price is None
+                or order.layer_no is None
+                or batch.side_cycle_id != cycle.id
+                or batch.layer_no != order.layer_no
+                or batch.original_quantity != order.filled_quantity
+            ):
+                raise StateConflict("entry completion evidence conflicts")
+            active_batches = list(
+                session.scalars(
+                    select(VirtualBatch)
+                    .where(
+                        VirtualBatch.side_cycle_id == cycle.id,
+                        VirtualBatch.remaining_quantity > ZERO,
+                    )
+                    .order_by(VirtualBatch.sequence_no)
+                ).all()
+            )
+            if runtime.base_exit_entitlement_carry != ZERO:
+                raise StateConflict("retired base exit carry is not zero")
+            if runtime.rolling_base_batch_id is None:
+                if (
+                    runtime.rolling_base_reference_quantity is not None
+                    or len(active_batches) != 1
+                    or active_batches[0].id != batch.id
+                    or order.purpose != "initial"
+                ):
+                    raise StateConflict("rolling base cannot be initialized safely")
+                runtime.rolling_base_batch_id = batch.id
+                runtime.rolling_base_reference_quantity = batch.original_quantity
+            elif (
+                runtime.rolling_base_reference_quantity is None
+                or not active_batches
+                or active_batches[0].id != runtime.rolling_base_batch_id
+            ):
+                raise StateConflict("rolling base binding conflicts with active batches")
+            receipt_key = (
+                f"repo-entry:{order.source_namespace}:{managed_order_id}"
+            )
+            expected_payload = _canonical_json_object(
+                "entry completion receipt",
+                {
+                    "managed_order_id": order.id,
+                    "side_cycle_id": cycle.id,
+                    "layer_no": order.layer_no,
+                    "filled_quantity": str(order.filled_quantity),
+                    "average_fill_price": str(order.average_fill_price),
+                },
+            )
+            receipt = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == receipt_key
+                )
+            )
+            if receipt is not None:
+                if (
+                    receipt.run_id != cycle.run_id
+                    or receipt.side != cycle.side
+                    or receipt.kind != "apply_entry_completion"
+                    or receipt.status != "confirmed"
+                    or receipt.payload_json != expected_payload
+                ):
+                    raise StateConflict("entry completion receipt conflicts")
+                session.expunge(cycle)
+                session.expunge(runtime)
+                return UpdatedCycleTrackers(cycle=cycle, runtime=runtime)
+
+            if order.purpose == "initial":
+                if order.layer_no != 0 or cycle.last_fill_price is not None:
+                    raise StateConflict("initial completion conflicts with side progress")
+                next_layer = 1
+            else:
+                if order.layer_no != cycle.next_layer:
+                    raise StateConflict(
+                        "replenishment completion conflicts with side progress"
+                    )
+                next_layer = order.layer_no + 1
+                if next_layer > 31:
+                    raise StateConflict("replenishment completion exceeds layer bounds")
+
+            # Initial fills are applied before the long/short pair is activated.
+            # Preserve ``opening`` so the pair can cross the production activation
+            # boundary atomically; a resumed already-running cycle stays running.
+            if order.purpose != "initial" or cycle.status != "opening":
+                cycle.status = "running"
+            cycle.next_layer = next_layer
+            cycle.last_fill_price = order.average_fill_price
+            cycle.armed = False
+            cycle.extremum_price = None
+            cycle.peak_profit_rate = ZERO
+            cycle.active_tier = None
+            cycle.version += 1
+            cycle.updated_at = now
+            runtime.replenishment_armed = False
+            runtime.replenishment_target_price = None
+            runtime.active_tier_snapshot = None
+            runtime.take_profit_target_price = None
+            runtime.base_exit_entitlement_carry = ZERO
+            runtime.last_market_at = None
+            runtime.version += 1
+            runtime.updated_at = now
+            session.add(
+                ExecutionIntent(
+                    run_id=cycle.run_id,
+                    side=cycle.side,
+                    kind="apply_entry_completion",
+                    idempotency_key=receipt_key,
+                    payload_json=expected_payload,
+                    status="confirmed",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.flush()
+            session.expunge(cycle)
+            session.expunge(runtime)
+            return UpdatedCycleTrackers(cycle=cycle, runtime=runtime)
+
+    def start_smoke_run(
+        self,
+        run_id: int,
+        side_cycle_id: int,
+        *,
+        expected_run_version: int,
+        expected_cycle_version: int,
+    ) -> tuple[StrategyRun, SideCycle]:
+        """Atomically mark one dedicated audited smoke run as active."""
+
+        run_id = _positive_int("run_id", run_id)
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        expected_run_version = _expected_version(expected_run_version)
+        expected_cycle_version = _expected_version(expected_cycle_version)
+        now = self._now()
+        with self._transaction() as session:
+            run = session.get(StrategyRun, run_id)
+            cycle = session.get(SideCycle, side_cycle_id)
+            if run is None or cycle is None or cycle.run_id != run.id:
+                raise RepositoryNotFound("smoke run or side cycle was not found")
+            try:
+                snapshot = json.loads(run.config_snapshot_json)
+            except (TypeError, ValueError):
+                raise StateConflict("smoke run snapshot is invalid") from None
+            if snapshot.get("smoke") is not True:
+                raise StateConflict("run is not a dedicated smoke run")
+            if (
+                run.version != expected_run_version
+                or cycle.version != expected_cycle_version
+                or run.status != "starting"
+                or run.desired_state != "running"
+                or cycle.status != "opening"
+            ):
+                raise StateConflict("smoke run activation state conflicts")
+            run.status = "running"
+            run.version += 1
+            run.updated_at = now
+            cycle.status = "running"
+            cycle.version += 1
+            cycle.updated_at = now
+            session.flush()
+            session.expunge(run)
+            session.expunge(cycle)
+            return run, cycle
+
+    def finish_smoke_run(
+        self,
+        run_id: int,
+        side_cycle_id: int,
+        *,
+        expected_run_version: int,
+        expected_cycle_version: int,
+        outcome: str,
+        error_code: str | None = None,
+    ) -> tuple[StrategyRun, SideCycle]:
+        """Finish a smoke run without deleting its durable execution history."""
+
+        run_id = _positive_int("run_id", run_id)
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        expected_run_version = _expected_version(expected_run_version)
+        expected_cycle_version = _expected_version(expected_cycle_version)
+        if outcome not in {"stopped", "error"}:
+            raise RepositoryValidationError("smoke outcome is unsupported")
+        if outcome == "error":
+            error_code = _bounded_text("error_code", error_code, maximum=120)
+        elif error_code is not None:
+            raise RepositoryValidationError("successful smoke cannot have an error code")
+        now = self._now()
+        with self._transaction() as session:
+            run = session.get(StrategyRun, run_id)
+            cycle = session.get(SideCycle, side_cycle_id)
+            if run is None or cycle is None or cycle.run_id != run.id:
+                raise RepositoryNotFound("smoke run or side cycle was not found")
+            try:
+                snapshot = json.loads(run.config_snapshot_json)
+            except (TypeError, ValueError):
+                raise StateConflict("smoke run snapshot is invalid") from None
+            if snapshot.get("smoke") is not True:
+                raise StateConflict("run is not a dedicated smoke run")
+            if (
+                run.version != expected_run_version
+                or cycle.version != expected_cycle_version
+                or run.status != "running"
+                or cycle.status != "running"
+            ):
+                raise StateConflict("smoke run finish state conflicts")
+            run.status = outcome
+            run.desired_state = "stopped"
+            run.stopped_at = now
+            run.last_error_code = error_code
+            run.version += 1
+            run.updated_at = now
+            cycle.status = "complete" if outcome == "stopped" else "error"
+            cycle.version += 1
+            cycle.updated_at = now
+            session.flush()
+            session.expunge(run)
+            session.expunge(cycle)
+            return run, cycle
+
+    def finish_recovered_smoke_run(
+        self,
+        run_id: int,
+        side_cycle_id: int,
+        *,
+        expected_run_version: int,
+        expected_cycle_version: int,
+    ) -> tuple[StrategyRun, SideCycle]:
+        """Stop an errored smoke only after its persisted entry and exit fills balance."""
+
+        run_id = _positive_int("run_id", run_id)
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        expected_run_version = _expected_version(expected_run_version)
+        expected_cycle_version = _expected_version(expected_cycle_version)
+        with self._transaction() as session:
+            now = self._now()
+            run = session.get(StrategyRun, run_id)
+            cycle = session.get(SideCycle, side_cycle_id)
+            if run is None or cycle is None or cycle.run_id != run.id:
+                raise RepositoryNotFound("smoke run or side cycle was not found")
+            try:
+                snapshot = json.loads(run.config_snapshot_json)
+            except (TypeError, ValueError):
+                raise StateConflict("smoke run snapshot is invalid") from None
+            if snapshot.get("smoke") is not True:
+                raise StateConflict("run is not a dedicated smoke run")
+            if (
+                run.version != expected_run_version
+                or cycle.version != expected_cycle_version
+                or run.status != "error"
+                or cycle.status != "error"
+            ):
+                raise StateConflict("recovered smoke state conflicts")
+            cycles = list(
+                session.scalars(
+                    select(SideCycle).where(SideCycle.run_id == run.id)
+                ).all()
+            )
+            if len(cycles) != 1 or cycles[0].id != cycle.id:
+                raise StateConflict("recovered smoke cycle identity conflicts")
+            orders = list(
+                session.scalars(
+                    select(ManagedOrder).where(ManagedOrder.run_id == run.id)
+                ).all()
+            )
+            if not orders or any(
+                order.side_cycle_id != cycle.id
+                or (
+                    order.status not in {"filled", "canceled"}
+                    and not (
+                        order.status == "failed" and order.filled_quantity == ZERO
+                    )
+                )
+                for order in orders
+            ):
+                raise StateConflict("recovered smoke has unresolved orders")
+            opened = sum(
+                (
+                    Fraction(order.filled_quantity)
+                    for order in orders
+                    if not order.reduce_only
+                ),
+                Fraction(0),
+            )
+            closed = sum(
+                (
+                    Fraction(order.filled_quantity)
+                    for order in orders
+                    if order.reduce_only
+                ),
+                Fraction(0),
+            )
+            if opened <= 0 or opened != closed:
+                raise StateConflict("recovered smoke entry and exit fills do not balance")
+            run.status = "stopped"
+            run.desired_state = "stopped"
+            run.stopped_at = now
+            run.last_error_code = "smoke_recovered_flat"
+            run.version += 1
+            run.updated_at = now
+            cycle.status = "complete"
+            cycle.version += 1
+            cycle.updated_at = now
+            session.flush()
+            session.expunge(run)
+            session.expunge(cycle)
+            return run, cycle
+
+    def create_managed_order(
+        self,
+        run_id: int,
+        side_cycle_id: int,
+        *,
+        kind: str,
+        purpose: str,
+        client_tag: str,
+        requested_quantity: Decimal,
+        reduce_only: bool,
+        trigger_price: Decimal | None = None,
+        layer_no: int | None = None,
+        attempt_no: int = 1,
+    ) -> ManagedOrder:
+        run_id = _positive_int("run_id", run_id)
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        if kind not in {"ordinary", "price_triggered"}:
+            raise RepositoryValidationError("managed order kind is unsupported")
+        if purpose not in {"initial", "replenishment", "take_profit", "emergency_close"}:
+            raise RepositoryValidationError("managed order purpose is unsupported")
+        if not isinstance(client_tag, str) or _CLIENT_TAG_RE.fullmatch(client_tag) is None:
+            raise RepositoryValidationError("client_tag is invalid")
+        requested_quantity = _canonical_positive_decimal(
+            "requested_quantity", requested_quantity
+        )
+        if type(reduce_only) is not bool:
+            raise RepositoryValidationError("reduce_only must be a boolean")
+        expects_reduce_only = purpose in {"take_profit", "emergency_close"}
+        if reduce_only != expects_reduce_only:
+            raise RepositoryValidationError("purpose conflicts with reduce_only")
+        if kind == "ordinary" and trigger_price is not None:
+            raise RepositoryValidationError("ordinary orders cannot have a trigger price")
+        if kind == "price_triggered" and trigger_price is None:
+            raise RepositoryValidationError("price-triggered orders require a trigger price")
+        if trigger_price is not None:
+            trigger_price = _canonical_positive_decimal("trigger_price", trigger_price)
+        if layer_no is not None and (type(layer_no) is not int or not 0 <= layer_no <= 30):
+            raise RepositoryValidationError("layer_no must be null or an integer from 0 to 30")
+        attempt_no = _positive_int("attempt_no", attempt_no)
+        now = self._now()
+        with self._transaction() as session:
+            run = session.get(StrategyRun, run_id)
+            cycle = session.get(SideCycle, side_cycle_id)
+            if run is None or cycle is None:
+                raise RepositoryNotFound("strategy run or side cycle was not found")
+            if cycle.run_id != run.id:
+                raise StateConflict("side cycle does not belong to the strategy run")
+            existing = session.scalar(
+                select(ManagedOrder).where(ManagedOrder.client_tag == client_tag)
+            )
+            supplied = (
+                run.id,
+                cycle.id,
+                cycle.side,
+                run.source_namespace,
+                purpose,
+                kind,
+                requested_quantity,
+                trigger_price,
+                reduce_only,
+                layer_no,
+                attempt_no,
+            )
+            if existing is not None:
+                persisted = (
+                    existing.run_id,
+                    existing.side_cycle_id,
+                    existing.side,
+                    existing.source_namespace,
+                    existing.purpose,
+                    existing.kind,
+                    existing.requested_quantity,
+                    existing.trigger_price,
+                    existing.reduce_only,
+                    existing.layer_no,
+                    existing.attempt_no,
+                )
+                if supplied != persisted:
+                    raise IdempotencyConflict("client tag content conflicts")
+                return self._detach(session, existing)
+            order = ManagedOrder(
+                run_id=run.id,
+                side_cycle_id=cycle.id,
+                side=cycle.side,
+                source_namespace=run.source_namespace,
+                purpose=purpose,
+                kind=kind,
+                client_tag=client_tag,
+                requested_quantity=requested_quantity,
+                trigger_price=trigger_price,
+                reduce_only=reduce_only,
+                layer_no=layer_no,
+                attempt_no=attempt_no,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(order)
+            return self._detach(session, order)
+
+    def prepare_ordinary_order_create(
+        self,
+        run_id: int,
+        side_cycle_id: int,
+        *,
+        expected_run_version: int,
+        operation: str,
+        purpose: str,
+        client_tag: str,
+        requested_quantity: Decimal,
+        reduce_only: bool,
+        market_order_slip_ratio: Decimal | None = None,
+        idempotency_key: str,
+        layer_no: int | None = None,
+        attempt_no: int = 1,
+    ) -> PreparedOrdinaryOrder:
+        """Atomically prepare one ordinary ManagedOrder and its create intent."""
+
+        run_id = _positive_int("run_id", run_id)
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        expected_run_version = _positive_int(
+            "expected_run_version", expected_run_version
+        )
+        if purpose not in {
+            "initial",
+            "replenishment",
+            "take_profit",
+            "emergency_close",
+        }:
+            raise RepositoryValidationError("managed order purpose is unsupported")
+        if not isinstance(client_tag, str) or _CLIENT_TAG_RE.fullmatch(client_tag) is None:
+            raise RepositoryValidationError("client_tag is invalid")
+        quantity = _ordinary_quantity(requested_quantity)
+        if type(reduce_only) is not bool:
+            raise RepositoryValidationError("reduce_only must be a boolean")
+        if market_order_slip_ratio is not None:
+            market_order_slip_ratio = _canonical_positive_decimal(
+                "market_order_slip_ratio", market_order_slip_ratio
+            )
+            if market_order_slip_ratio > Decimal("0.05"):
+                raise RepositoryValidationError(
+                    "market_order_slip_ratio exceeds the smoke safety bound"
+                )
+        idempotency_key = _bounded_text(
+            "idempotency_key", idempotency_key, maximum=160
+        )
+        if idempotency_key.startswith(INTERNAL_IDEMPOTENCY_PREFIX):
+            raise RepositoryValidationError(
+                "idempotency_key uses a reserved internal prefix"
+            )
+        if layer_no is not None and (
+            type(layer_no) is not int or not 0 <= layer_no <= 30
+        ):
+            raise RepositoryValidationError(
+                "layer_no must be null or an integer from 0 to 30"
+            )
+        attempt_no = _positive_int("attempt_no", attempt_no)
+        now = self._now()
+        with self._transaction() as session:
+            run = session.get(StrategyRun, run_id)
+            cycle = session.get(SideCycle, side_cycle_id)
+            if run is None or cycle is None:
+                raise RepositoryNotFound("strategy run or side cycle was not found")
+            if run.version != expected_run_version:
+                raise StateConflict("strategy run version conflicts")
+            if cycle.run_id != run.id:
+                raise StateConflict("side cycle does not belong to the strategy run")
+            side = _side(cycle.side)
+            sign = _ordinary_operation(
+                operation,
+                side=side,
+                purpose=purpose,
+                reduce_only=reduce_only,
+            )
+            settle = _settle(run.settle)
+            contract = _contract(run.contract)
+            namespace = _source_namespace(run.source_namespace)
+            existing_order = session.scalar(
+                select(ManagedOrder).where(ManagedOrder.client_tag == client_tag)
+            )
+            existing_intent = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == idempotency_key
+                )
+            )
+            if (existing_order is None) != (existing_intent is None):
+                raise IdempotencyConflict(
+                    "ordinary order and create intent must already exist together"
+                )
+            if existing_order is None:
+                order = ManagedOrder(
+                    run_id=run.id,
+                    side_cycle_id=cycle.id,
+                    side=side,
+                    source_namespace=namespace,
+                    purpose=purpose,
+                    kind="ordinary",
+                    client_tag=client_tag,
+                    requested_quantity=quantity,
+                    reduce_only=reduce_only,
+                    layer_no=layer_no,
+                    attempt_no=attempt_no,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(order)
+                session.flush()
+            else:
+                order = existing_order
+            payload = {
+                "client_tag": client_tag,
+                "contract": contract,
+                "managed_order_id": order.id,
+                "operation": operation,
+                "order_kind": "ordinary",
+                "purpose": purpose,
+                "quantity": str(quantity),
+                "reduce_only": reduce_only,
+                "settle": settle,
+                "side": side,
+                "signed_size": str(int(quantity) * sign),
+                "source_namespace": namespace,
+            }
+            if market_order_slip_ratio is not None:
+                payload["market_order_slip_ratio"] = _plain_positive_decimal_text(
+                    "market_order_slip_ratio", market_order_slip_ratio
+                )
+            payload_json = _canonical_json_object("intent payload", payload)
+            if existing_intent is None:
+                intent = ExecutionIntent(
+                    run_id=run.id,
+                    managed_order_id=order.id,
+                    side=side,
+                    kind="create_ordinary",
+                    idempotency_key=idempotency_key,
+                    payload_json=payload_json,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(intent)
+            else:
+                intent = existing_intent
+                persisted_order = (
+                    order.run_id,
+                    order.side_cycle_id,
+                    order.side,
+                    order.source_namespace,
+                    order.purpose,
+                    order.kind,
+                    order.client_tag,
+                    order.requested_quantity,
+                    order.reduce_only,
+                    order.layer_no,
+                    order.attempt_no,
+                )
+                supplied_order = (
+                    run.id,
+                    cycle.id,
+                    side,
+                    namespace,
+                    purpose,
+                    "ordinary",
+                    client_tag,
+                    quantity,
+                    reduce_only,
+                    layer_no,
+                    attempt_no,
+                )
+                if persisted_order != supplied_order or (
+                    intent.managed_order_id,
+                    intent.run_id,
+                    intent.side,
+                    intent.kind,
+                    intent.payload_json,
+                ) != (order.id, run.id, side, "create_ordinary", payload_json):
+                    raise IdempotencyConflict(
+                        "ordinary order create content conflicts"
+                    )
+            session.flush()
+            session.expunge(order)
+            session.expunge(intent)
+            return PreparedOrdinaryOrder(order=order, intent=intent)
+
+    def prepare_price_order_create(
+        self,
+        run_id: int,
+        side_cycle_id: int,
+        *,
+        expected_run_version: int,
+        operation: str,
+        purpose: str,
+        client_tag: str,
+        requested_quantity: Decimal,
+        trigger_price: Decimal,
+        expiration: int,
+        max_trade_age_seconds: int,
+        full_close: bool,
+        idempotency_key: str,
+        layer_no: int | None = None,
+        attempt_no: int = 1,
+    ) -> PreparedPriceOrder:
+        """Atomically prepare one price-triggered order and create intent."""
+
+        run_id = _positive_int("run_id", run_id)
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        expected_run_version = _positive_int(
+            "expected_run_version", expected_run_version
+        )
+        if not isinstance(client_tag, str) or _CLIENT_TAG_RE.fullmatch(client_tag) is None:
+            raise RepositoryValidationError("client_tag is invalid")
+        quantity = _ordinary_quantity(requested_quantity)
+        trigger_price = _canonical_positive_decimal("trigger_price", trigger_price)
+        expiration = _price_expiration(expiration)
+        max_trade_age_seconds = _max_trade_age(max_trade_age_seconds)
+        if type(full_close) is not bool:
+            raise RepositoryValidationError("full_close must be a boolean")
+        if full_close:
+            raise RepositoryValidationError(
+                "price-order full close is disabled until whole-side position "
+                "authority and same-side growth can be proven atomically"
+            )
+        idempotency_key = _bounded_text(
+            "idempotency_key", idempotency_key, maximum=160
+        )
+        if idempotency_key.startswith(INTERNAL_IDEMPOTENCY_PREFIX):
+            raise RepositoryValidationError(
+                "idempotency_key uses a reserved internal prefix"
+            )
+        if layer_no is not None and (
+            type(layer_no) is not int or not 0 <= layer_no <= 30
+        ):
+            raise RepositoryValidationError(
+                "layer_no must be null or an integer from 0 to 30"
+            )
+        attempt_no = _positive_int("attempt_no", attempt_no)
+        now = self._now()
+        with self._transaction() as session:
+            run = session.get(StrategyRun, run_id)
+            cycle = session.get(SideCycle, side_cycle_id)
+            if run is None or cycle is None:
+                raise RepositoryNotFound("strategy run or side cycle was not found")
+            if run.version != expected_run_version:
+                raise StateConflict("strategy run version conflicts")
+            if cycle.run_id != run.id:
+                raise StateConflict("side cycle does not belong to the strategy run")
+            side = _side(cycle.side)
+            reduce_only = purpose == "take_profit"
+            sign, rule = _price_operation(
+                operation,
+                side=side,
+                purpose=purpose,
+                reduce_only=reduce_only,
+            )
+            if full_close and not reduce_only:
+                raise RepositoryValidationError(
+                    "full close conflicts with a replenishment price order"
+                )
+            settle = _settle(run.settle)
+            contract = _contract(run.contract)
+            namespace = _source_namespace(run.source_namespace)
+            signed_size = 0 if full_close else int(quantity) * sign
+            auto_size = (
+                ("close_long" if side == "long" else "close_short")
+                if full_close
+                else None
+            )
+            order_type = None
+            if reduce_only:
+                order_type = (
+                    f"close-{side}-position"
+                    if full_close
+                    else f"plan-close-{side}-position"
+                )
+            existing_order = session.scalar(
+                select(ManagedOrder).where(ManagedOrder.client_tag == client_tag)
+            )
+            existing_intent = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == idempotency_key
+                )
+            )
+            if (existing_order is None) != (existing_intent is None):
+                raise IdempotencyConflict(
+                    "price order and create intent must already exist together"
+                )
+            if existing_order is None:
+                stream_filter = (
+                    ManagedOrder.run_id == run.id,
+                    ManagedOrder.side_cycle_id == cycle.id,
+                    ManagedOrder.side == side,
+                    ManagedOrder.kind == "price_triggered",
+                    ManagedOrder.purpose == purpose,
+                )
+                active = session.scalar(
+                    text(
+                        "SELECT id FROM managed_orders INDEXED BY "
+                        "uq_managed_orders_active_price_stream WHERE "
+                        "run_id=:run_id AND side_cycle_id=:cycle_id AND "
+                        "side=:side AND purpose=:purpose AND "
+                        "kind='price_triggered' AND status IN "
+                        "('prepared', 'submitted', 'open', 'partially_filled', "
+                        "'cancel_pending', 'failed', 'unknown') LIMIT 1"
+                    ),
+                    {
+                        "run_id": run.id,
+                        "cycle_id": cycle.id,
+                        "side": side,
+                        "purpose": purpose,
+                    },
+                )
+                if active is not None:
+                    raise StateConflict(
+                        "price-order business slot has an active or unresolved predecessor"
+                    )
+                latest_stream = session.scalar(
+                    select(ManagedOrder)
+                    .where(*stream_filter)
+                    .order_by(ManagedOrder.id.desc())
+                    .limit(1)
+                )
+                latest_slot = session.scalar(
+                    select(ManagedOrder)
+                    .where(*stream_filter, ManagedOrder.layer_no == layer_no)
+                    .order_by(ManagedOrder.attempt_no.desc(), ManagedOrder.id.desc())
+                    .limit(1)
+                )
+                if latest_slot is None:
+                    if latest_stream is not None and latest_stream.status != "filled":
+                        raise StateConflict(
+                            "a canceled price-order layer can only replace the same layer"
+                        )
+                    expected_layer = (
+                        cycle.next_layer
+                        if purpose == "replenishment"
+                        else cycle.next_layer - 1
+                    )
+                    if layer_no is not None and layer_no != expected_layer:
+                        raise StateConflict(
+                            "price-order layer conflicts with strategy progress"
+                        )
+                    if attempt_no != 1:
+                        raise StateConflict(
+                            "first price-order slot attempt must be one"
+                        )
+                else:
+                    cancel_intents = _price_cancel_intents_for_order(
+                        session, latest_slot
+                    )
+                    canceled_predecessor = (
+                        latest_slot.status == "canceled"
+                        and latest_slot.gate_price_order_id is not None
+                        and latest_slot.gate_order_id is None
+                        and latest_slot.terminal_fill_quantity == ZERO
+                        and latest_slot.filled_quantity == ZERO
+                        and len(cancel_intents) == 1
+                        and cancel_intents[0].status == "confirmed"
+                    )
+                    filled_take_profit_predecessor = (
+                        purpose == "take_profit"
+                        and latest_slot.status == "filled"
+                        and latest_slot.gate_price_order_id is not None
+                        and latest_slot.gate_order_id is not None
+                        and latest_slot.terminal_fill_quantity
+                        == latest_slot.requested_quantity
+                        and latest_slot.filled_quantity
+                        == latest_slot.requested_quantity
+                        and not cancel_intents
+                    )
+                    depleted_batch = (
+                        session.scalar(
+                            select(VirtualBatch).where(
+                                VirtualBatch.source_order_id == latest_slot.id
+                            )
+                        )
+                        if purpose == "replenishment"
+                        and latest_slot.status == "filled"
+                        else None
+                    )
+                    depleted_replenishment_predecessor = (
+                        purpose == "replenishment"
+                        and latest_slot.status == "filled"
+                        and latest_slot.gate_price_order_id is not None
+                        and latest_slot.gate_order_id is not None
+                        and latest_slot.terminal_fill_quantity
+                        == latest_slot.requested_quantity
+                        and latest_slot.filled_quantity
+                        == latest_slot.requested_quantity
+                        and not cancel_intents
+                        and depleted_batch is not None
+                        and depleted_batch.side_cycle_id == cycle.id
+                        and depleted_batch.layer_no == latest_slot.layer_no
+                        and depleted_batch.original_quantity
+                        == latest_slot.requested_quantity
+                        and depleted_batch.remaining_quantity == ZERO
+                        and cycle.next_layer == layer_no
+                    )
+                    if not (
+                        canceled_predecessor
+                        or filled_take_profit_predecessor
+                        or depleted_replenishment_predecessor
+                    ):
+                        raise StateConflict(
+                            "price-order slot predecessor is not safely terminal"
+                        )
+                    expected_attempt = latest_slot.attempt_no + 1
+                    if attempt_no != expected_attempt:
+                        raise StateConflict(
+                            "price-order replacement attempt is not the exact next attempt"
+                        )
+                order = ManagedOrder(
+                    run_id=run.id,
+                    side_cycle_id=cycle.id,
+                    side=side,
+                    source_namespace=namespace,
+                    purpose=purpose,
+                    kind="price_triggered",
+                    client_tag=client_tag,
+                    requested_quantity=quantity,
+                    trigger_price=trigger_price,
+                    reduce_only=reduce_only,
+                    dynamic_full_close=full_close,
+                    authorized_max_quantity=quantity if full_close else None,
+                    layer_no=layer_no,
+                    attempt_no=attempt_no,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(order)
+                session.flush()
+            else:
+                order = existing_order
+            payload = {
+                "auto_size": auto_size,
+                "client_tag": client_tag,
+                "contract": contract,
+                "expiration": expiration,
+                "full_close": full_close,
+                "initial_price": "0",
+                "managed_order_id": order.id,
+                "max_trade_age_seconds": max_trade_age_seconds,
+                "operation": operation,
+                "order_kind": "price_triggered",
+                "order_type": order_type,
+                "price_type": 0,
+                "purpose": purpose,
+                "quantity": str(quantity),
+                "reduce_only": reduce_only,
+                "rule": rule,
+                "settle": settle,
+                "side": side,
+                "signed_size": str(signed_size),
+                "source_namespace": namespace,
+                "strategy_type": 0,
+                "tif": "ioc",
+                "trigger_price": _plain_positive_decimal_text(
+                    "trigger_price", trigger_price
+                ),
+            }
+            payload_json = _canonical_json_object("intent payload", payload)
+            if existing_intent is None:
+                intent = ExecutionIntent(
+                    run_id=run.id,
+                    managed_order_id=order.id,
+                    side=side,
+                    kind="create_price_triggered",
+                    idempotency_key=idempotency_key,
+                    payload_json=payload_json,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(intent)
+            else:
+                intent = existing_intent
+                persisted_order = (
+                    order.run_id,
+                    order.side_cycle_id,
+                    order.side,
+                    order.source_namespace,
+                    order.purpose,
+                    order.kind,
+                    order.client_tag,
+                    (
+                        order.authorized_max_quantity
+                        if order.dynamic_full_close
+                        else order.requested_quantity
+                    ),
+                    order.trigger_price,
+                    order.reduce_only,
+                    order.dynamic_full_close,
+                    order.authorized_max_quantity,
+                    order.layer_no,
+                    order.attempt_no,
+                )
+                supplied_order = (
+                    run.id,
+                    cycle.id,
+                    side,
+                    namespace,
+                    purpose,
+                    "price_triggered",
+                    client_tag,
+                    quantity,
+                    trigger_price,
+                    reduce_only,
+                    full_close,
+                    quantity if full_close else None,
+                    layer_no,
+                    attempt_no,
+                )
+                if persisted_order != supplied_order or (
+                    intent.managed_order_id,
+                    intent.run_id,
+                    intent.side,
+                    intent.kind,
+                    intent.payload_json,
+                ) != (
+                    order.id,
+                    run.id,
+                    side,
+                    "create_price_triggered",
+                    payload_json,
+                ):
+                    raise IdempotencyConflict(
+                        "price order create content conflicts"
+                    )
+            session.flush()
+            session.expunge(order)
+            session.expunge(intent)
+            return PreparedPriceOrder(order=order, intent=intent)
+
+    def complete_price_create_dispatch(
+        self,
+        binding: IntentDispatchBinding,
+        *,
+        gate_price_order_id: str,
+    ) -> PreparedPriceOrder:
+        gate_price_order_id = _gate_order_id(
+            "gate_price_order_id", gate_price_order_id
+        )
+        now = self._now()
+        with self._transaction() as session:
+            intent = session.get(ExecutionIntent, binding.intent_id)
+            order = session.get(ManagedOrder, binding.managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound("execution intent or managed order was not found")
+            _require_intent_order_link(intent, order)
+            if (
+                intent.version != binding.intent_version
+                or intent.status != "dispatching"
+                or intent.kind != "create_price_triggered"
+                or order.version != binding.managed_order_version
+                or order.status != "prepared"
+                or order.kind != "price_triggered"
+                or order.run_id != binding.run_id
+                or order.side != binding.side
+            ):
+                raise StateConflict("price create result binding conflicts")
+            if order.gate_price_order_id not in {None, gate_price_order_id}:
+                raise IdempotencyConflict("price-order parent ID conflicts")
+            order.gate_price_order_id = gate_price_order_id
+            order.status = "submitted"
+            order.version += 1
+            order.updated_at = now
+            intent.gate_order_id = gate_price_order_id
+            intent.gate_order_id_format_version = 1
+            intent.status = "submitted"
+            intent.version += 1
+            intent.updated_at = now
+            session.flush()
+            session.expunge(order)
+            session.expunge(intent)
+            return PreparedPriceOrder(order=order, intent=intent)
+
+    def prepare_price_order_cancel(
+        self,
+        run_id: int,
+        managed_order_id: int,
+        *,
+        idempotency_key: str,
+    ) -> ExecutionIntent:
+        run_id = _positive_int("run_id", run_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        idempotency_key = _bounded_text(
+            "idempotency_key", idempotency_key, maximum=160
+        )
+        if idempotency_key.startswith(INTERNAL_IDEMPOTENCY_PREFIX):
+            raise RepositoryValidationError(
+                "idempotency_key uses a reserved internal prefix"
+            )
+        now = self._now()
+        with self._transaction() as session:
+            run = session.get(StrategyRun, run_id)
+            order = session.get(ManagedOrder, managed_order_id)
+            if run is None or order is None:
+                raise RepositoryNotFound("strategy run or managed order was not found")
+            existing_by_key = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == idempotency_key
+                )
+            )
+            if existing_by_key is not None:
+                create_intent = _specialized_create_intent_for_order(
+                    session, order, required=True
+                )
+                if (
+                    existing_by_key.managed_order_id != order.id
+                    or existing_by_key.run_id != run.id
+                    or existing_by_key.side != order.side
+                    or existing_by_key.kind != "cancel_price_triggered"
+                    or existing_by_key.payload_json
+                    != _expected_specialized_intent_payload(
+                        run, order, existing_by_key
+                    )
+                ):
+                    raise IdempotencyConflict("price cancel content conflicts")
+                if create_intent is None:
+                    raise StateConflict("price cancel create provenance is missing")
+                _validate_price_cancel_against_create(
+                    run, order, existing_by_key, create_intent
+                )
+                return self._detach(session, existing_by_key)
+            if (
+                order.run_id != run.id
+                or order.kind != "price_triggered"
+                or order.status not in {"submitted", "open"}
+                or order.gate_price_order_id is None
+                or order.gate_order_id is not None
+            ):
+                raise StateConflict(
+                    "only an untriggered unfinished price order can be canceled"
+                )
+            create_intents = list(
+                session.scalars(
+                    select(ExecutionIntent)
+                    .where(
+                        ExecutionIntent.managed_order_id == order.id,
+                        ExecutionIntent.kind == "create_price_triggered",
+                    )
+                    .order_by(ExecutionIntent.id)
+                    .limit(2)
+                ).all()
+            )
+            if len(create_intents) != 1:
+                raise StateConflict("price create intent identity is ambiguous")
+            try:
+                create_payload = json.loads(create_intents[0].payload_json)
+            except (TypeError, ValueError):
+                raise StateConflict("price create intent identity is invalid") from None
+            if (
+                create_payload.get("client_tag") != order.client_tag
+                or create_payload.get("contract") != run.contract
+                or create_payload.get("settle") != run.settle
+                or create_payload.get("side") != order.side
+                or create_payload.get("purpose") != order.purpose
+                or _canonical_positive_decimal(
+                    "trigger_price", Decimal(str(create_payload.get("trigger_price")))
+                )
+                != _canonical_positive_decimal("trigger_price", order.trigger_price)
+                or create_payload.get("reduce_only") is not order.reduce_only
+            ):
+                raise StateConflict("price create intent identity conflicts")
+            payload_json = _canonical_json_object(
+                "intent payload",
+                {
+                    "client_tag": order.client_tag,
+                    "contract": _contract(run.contract),
+                    "auto_size": create_payload.get("auto_size"),
+                    "expiration": create_payload.get("expiration"),
+                    "full_close": create_payload.get("full_close"),
+                    "gate_price_order_id": _gate_order_id(
+                        "gate_price_order_id", order.gate_price_order_id
+                    ),
+                    "managed_order_id": order.id,
+                    "operation": "cancel",
+                    "order_kind": "price_triggered",
+                    "order_type": create_payload.get("order_type"),
+                    "price_type": 0,
+                    "purpose": order.purpose,
+                    "reduce_only": order.reduce_only,
+                    "rule": create_payload.get("rule"),
+                    "settle": _settle(run.settle),
+                    "side": order.side,
+                    "signed_size": create_payload.get("signed_size"),
+                    "source_namespace": _source_namespace(run.source_namespace),
+                    "strategy_type": 0,
+                    "tif": "ioc",
+                    "trigger_price": create_payload.get("trigger_price"),
+                },
+            )
+            existing = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == idempotency_key
+                )
+            )
+            existing_for_order = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.managed_order_id == order.id,
+                    ExecutionIntent.kind == "cancel_price_triggered",
+                )
+            )
+            if existing_for_order is not None and existing_for_order is not existing:
+                raise StateConflict("price order already has a durable cancel intent")
+            if existing is not None:
+                if (
+                    existing.managed_order_id,
+                    existing.run_id,
+                    existing.side,
+                    existing.kind,
+                    existing.payload_json,
+                ) != (
+                    order.id,
+                    run.id,
+                    order.side,
+                    "cancel_price_triggered",
+                    payload_json,
+                ):
+                    raise IdempotencyConflict("price cancel content conflicts")
+                return self._detach(session, existing)
+            intent = ExecutionIntent(
+                run_id=run.id,
+                managed_order_id=order.id,
+                side=order.side,
+                kind="cancel_price_triggered",
+                idempotency_key=idempotency_key,
+                payload_json=payload_json,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(intent)
+            return self._detach(session, intent)
+
+    def apply_price_order_snapshot(
+        self,
+        intent_id: int,
+        managed_order_id: int,
+        *,
+        expected_intent_version: int,
+        expected_order_version: int,
+        gate_price_order_id: str,
+        lifecycle_state: str,
+        gate_order_id: str | None,
+    ) -> PreparedPriceOrder:
+        intent_id = _positive_int("intent_id", intent_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        expected_intent_version = _expected_version(expected_intent_version)
+        expected_order_version = _expected_version(expected_order_version)
+        parent_id = _gate_order_id("gate_price_order_id", gate_price_order_id)
+        if gate_order_id is not None:
+            gate_order_id = _gate_order_id("gate_order_id", gate_order_id)
+        if lifecycle_state not in {"open", "triggered", "canceled", "failed", "unknown"}:
+            raise RepositoryValidationError("price order lifecycle is unsupported")
+        if (lifecycle_state == "triggered") != (gate_order_id is not None):
+            raise StateConflict("triggered price order requires exactly one child ID")
+        now = self._now()
+        with self._transaction() as session:
+            intent = session.get(ExecutionIntent, intent_id)
+            order = session.get(ManagedOrder, managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound("price order records were not found")
+            _require_intent_order_link(intent, order)
+            if (
+                intent.kind != "create_price_triggered"
+                or order.kind != "price_triggered"
+                or intent.run_id != order.run_id
+                or intent.side != order.side
+                or order.gate_price_order_id != parent_id
+                or intent.gate_order_id != parent_id
+            ):
+                raise StateConflict("price order snapshot binding conflicts")
+            target_order_status = {
+                "open": "open",
+                "triggered": "submitted",
+                "canceled": "canceled",
+                "failed": "failed",
+                "unknown": "unknown",
+            }[lifecycle_state]
+            if lifecycle_state == "triggered" and order.gate_order_id is not None:
+                target_order_status = order.status
+            target_intent_status = {
+                "open": "submitted",
+                "triggered": "confirmed",
+                "canceled": "confirmed",
+                "failed": "failed",
+                "unknown": "unknown",
+            }[lifecycle_state]
+            fresh_binding = (
+                intent.version == expected_intent_version
+                and order.version == expected_order_version
+            )
+            if not fresh_binding:
+                current_lifecycle = None
+                if order.gate_order_id is not None and intent.status == "confirmed":
+                    current_lifecycle = "triggered"
+                elif (
+                    order.gate_order_id is None
+                    and order.status == "canceled"
+                    and intent.status == "confirmed"
+                ):
+                    current_lifecycle = "canceled"
+                elif order.status == "failed" and intent.status == "failed":
+                    current_lifecycle = "failed"
+                elif order.status == "open" and intent.status == "submitted":
+                    current_lifecycle = "open"
+                elif order.status == "unknown" and intent.status == "unknown":
+                    current_lifecycle = "unknown"
+                if current_lifecycle is None:
+                    raise StateConflict("price order snapshot binding conflicts")
+
+                terminal_lifecycles = {"triggered", "canceled", "failed"}
+                if (
+                    current_lifecycle == "triggered"
+                    and lifecycle_state == "triggered"
+                    and order.gate_order_id != gate_order_id
+                ):
+                    raise IdempotencyConflict(
+                        "price order child Gate order ID conflicts"
+                    )
+                if (
+                    current_lifecycle in terminal_lifecycles
+                    and lifecycle_state in terminal_lifecycles
+                    and current_lifecycle != lifecycle_state
+                ):
+                    raise StateConflict("price order terminal snapshots conflict")
+
+                lifecycle_rank = {
+                    "unknown": 0,
+                    "open": 1,
+                    "triggered": 2,
+                    "canceled": 2,
+                    "failed": 2,
+                }
+                one_snapshot_ahead = (
+                    intent.version
+                    in {expected_intent_version, expected_intent_version + 1}
+                    and order.version
+                    in {expected_order_version, expected_order_version + 1}
+                )
+                if current_lifecycle == lifecycle_state:
+                    if not one_snapshot_ahead:
+                        raise StateConflict(
+                            "price order snapshot binding conflicts"
+                        )
+                    return PreparedPriceOrder(
+                        order=self._detach(session, order),
+                        intent=self._detach(session, intent),
+                    )
+                if (
+                    lifecycle_rank[current_lifecycle]
+                    > lifecycle_rank[lifecycle_state]
+                ):
+                    return PreparedPriceOrder(
+                        order=self._detach(session, order),
+                        intent=self._detach(session, intent),
+                    )
+                if (
+                    not one_snapshot_ahead
+                    or lifecycle_rank[current_lifecycle]
+                    >= lifecycle_rank[lifecycle_state]
+                ):
+                    raise StateConflict("price order snapshot binding conflicts")
+
+            if order.gate_order_id is not None and order.gate_order_id != gate_order_id:
+                raise IdempotencyConflict("price order child Gate order ID conflicts")
+            if order.gate_order_id is not None and lifecycle_state != "triggered":
+                raise StateConflict(
+                    "price parent cannot overwrite an already-bound child lifecycle"
+                )
+            if (
+                order.status in {"filled", "canceled", "failed"}
+                and order.status != target_order_status
+            ):
+                raise StateConflict("terminal price order snapshot conflicts")
+            changed = False
+            if gate_order_id is not None and order.gate_order_id is None:
+                order.gate_order_id = gate_order_id
+                order.gate_order_id_format_version = 1
+                changed = True
+            if order.status != target_order_status:
+                order.status = target_order_status
+                changed = True
+            if target_order_status == "canceled" and lifecycle_state == "canceled":
+                if order.filled_quantity != ZERO:
+                    raise StateConflict("untriggered canceled price order has fills")
+                if order.terminal_fill_quantity not in {None, ZERO}:
+                    raise IdempotencyConflict("price cancel terminal fill cap conflicts")
+                if order.terminal_fill_quantity is None:
+                    order.terminal_fill_quantity = ZERO
+                    changed = True
+            if changed:
+                order.version += 1
+                order.updated_at = now
+            if intent.status != target_intent_status:
+                if target_intent_status not in _INTENT_TRANSITIONS[intent.status]:
+                    raise StateConflict("price intent snapshot transition is forbidden")
+                intent.status = target_intent_status
+                intent.version += 1
+                intent.updated_at = now
+            session.flush()
+            session.expunge(order)
+            session.expunge(intent)
+            return PreparedPriceOrder(order=order, intent=intent)
+
+    def apply_price_child_snapshot(
+        self,
+        managed_order_id: int,
+        *,
+        expected_order_version: int,
+        gate_order_id: str,
+        order_status: str,
+        terminal_fill_quantity: Decimal | None = None,
+    ) -> ManagedOrder:
+        """Bind an exchange-observed child lifecycle without replaying its parent."""
+
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        expected_order_version = _expected_version(expected_order_version)
+        gate_order_id = _gate_order_id("gate_order_id", gate_order_id)
+        if order_status not in {"open", "partially_filled", "filled", "canceled"}:
+            raise RepositoryValidationError("price child order status is unsupported")
+        now = self._now()
+        with self._transaction() as session:
+            order = session.get(ManagedOrder, managed_order_id)
+            if order is None:
+                raise RepositoryNotFound("price child managed order was not found")
+            _specialized_create_intent_for_order(
+                session, order, required=True, price_stage="child"
+            )
+            if (
+                order.version != expected_order_version
+                or order.kind != "price_triggered"
+                or order.gate_price_order_id is None
+                or order.gate_order_id != gate_order_id
+                or order.status
+                not in {"submitted", "open", "partially_filled", "filled", "canceled"}
+            ):
+                raise StateConflict("price child snapshot binding conflicts")
+
+            target_status = order_status
+            supplied_cap = terminal_fill_quantity
+            if order.dynamic_full_close:
+                authorized = _ordinary_quantity(order.authorized_max_quantity)
+                if order.status != "filled" and order.requested_quantity != authorized:
+                    raise StateConflict(
+                        "dynamic full-close authorization has already diverged"
+                    )
+                if order_status in {"filled", "canceled"}:
+                    cap = _canonical_nonnegative_decimal(
+                        "terminal_fill_quantity", terminal_fill_quantity
+                    )
+                    if cap != cap.to_integral_value() or cap > Decimal(MAX_INT64):
+                        raise RepositoryValidationError(
+                            "terminal_fill_quantity must be a nonnegative integral int64 Decimal"
+                        )
+                    if cap > authorized:
+                        raise StateConflict(
+                            "dynamic full-close quantity exceeds its authorized maximum"
+                        )
+                    if order_status == "filled" and cap == ZERO:
+                        target_status = "canceled"
+                    elif order_status == "filled":
+                        order.requested_quantity = cap
+                    supplied_cap = cap
+            quantity = _terminal_fill_quantity(order, target_status, supplied_cap)
+            if order.status in {"filled", "canceled"} and order.status != target_status:
+                raise StateConflict("terminal price child snapshot conflicts")
+            if (
+                order.status != target_status
+                and target_status not in _ORDER_TRANSITIONS[order.status]
+                and not (
+                    target_status == "canceled"
+                    and order.status in {"submitted", "open", "partially_filled"}
+                )
+            ):
+                raise StateConflict("price child snapshot transition is forbidden")
+            changed = (
+                order.status != target_status
+                or order.terminal_fill_quantity != quantity
+            )
+            if changed:
+                order.status = target_status
+                order.terminal_fill_quantity = quantity
+                order.version += 1
+                order.updated_at = now
+            return self._detach(session, order)
+
+    def complete_price_cancel_dispatch(
+        self,
+        binding: IntentDispatchBinding,
+        *,
+        lifecycle_state: str = "canceled",
+        gate_order_id: str | None = None,
+    ) -> PreparedPriceOrder:
+        if lifecycle_state not in {"canceled", "triggered"}:
+            raise RepositoryValidationError("price cancel result is unsupported")
+        if gate_order_id is not None:
+            gate_order_id = _gate_order_id("gate_order_id", gate_order_id)
+        if (lifecycle_state == "triggered") != (gate_order_id is not None):
+            raise StateConflict("triggered price cancel requires a child order ID")
+        now = self._now()
+        with self._transaction() as session:
+            intent = session.get(ExecutionIntent, binding.intent_id)
+            order = session.get(ManagedOrder, binding.managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound("price cancel records were not found")
+            _require_intent_order_link(intent, order)
+            run = session.get(StrategyRun, order.run_id)
+            create_intent = _specialized_create_intent_for_order(
+                session,
+                order,
+                required=True,
+                price_stage=("child" if order.gate_order_id is not None else None),
+            )
+            if run is None or create_intent is None:
+                raise StateConflict("price cancel create provenance is incomplete")
+            _validate_price_cancel_against_create(
+                run, order, intent, create_intent
+            )
+            if (
+                intent.kind == "cancel_price_triggered"
+                and intent.status == "confirmed"
+                and intent.error_code is None
+                and intent.version == binding.intent_version + 1
+                and order.version == binding.managed_order_version + 1
+                and (
+                    (
+                        lifecycle_state == "canceled"
+                        and order.status == "canceled"
+                        and order.gate_order_id is None
+                        and order.terminal_fill_quantity == ZERO
+                    )
+                    or (
+                        lifecycle_state == "triggered"
+                        and order.status == "submitted"
+                        and order.gate_order_id == gate_order_id
+                        and order.terminal_fill_quantity is None
+                    )
+                )
+            ):
+                return PreparedPriceOrder(
+                    order=self._detach(session, order),
+                    intent=self._detach(session, intent),
+                )
+            if (
+                intent.version != binding.intent_version
+                or intent.status not in {"dispatching", "unknown"}
+                or intent.kind != "cancel_price_triggered"
+                or order.version != binding.managed_order_version
+                or order.status not in {"cancel_pending", "unknown"}
+                or order.kind != "price_triggered"
+                or order.gate_price_order_id is None
+                or (order.gate_order_id is not None and order.gate_order_id != gate_order_id)
+                or (lifecycle_state == "canceled" and order.filled_quantity != ZERO)
+            ):
+                raise StateConflict("price cancel result binding conflicts")
+            if lifecycle_state == "canceled":
+                order.status = "canceled"
+                order.terminal_fill_quantity = ZERO
+            else:
+                order.status = "submitted"
+                order.gate_order_id = gate_order_id
+                order.gate_order_id_format_version = 1
+                if create_intent.status != "confirmed":
+                    if create_intent.status not in {"submitted", "unknown"}:
+                        raise StateConflict(
+                            "triggered price create intent cannot be confirmed"
+                        )
+                    create_intent.status = "confirmed"
+                    create_intent.error_code = None
+                    create_intent.version += 1
+                    create_intent.updated_at = now
+            order.version += 1
+            order.updated_at = now
+            intent.status = "confirmed"
+            intent.error_code = None
+            intent.version += 1
+            intent.updated_at = now
+            session.flush()
+            session.expunge(order)
+            session.expunge(intent)
+            return PreparedPriceOrder(order=order, intent=intent)
+
+    def mark_price_dispatch_unknown(
+        self,
+        binding: IntentDispatchBinding,
+        *,
+        error_code: str,
+    ) -> PreparedPriceOrder:
+        error_code = _bounded_text("error_code", error_code, maximum=120)
+        now = self._now()
+        with self._transaction() as session:
+            intent = session.get(ExecutionIntent, binding.intent_id)
+            order = session.get(ManagedOrder, binding.managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound("price dispatch records were not found")
+            _require_intent_order_link(intent, order)
+            if (
+                intent.version != binding.intent_version
+                or intent.status != "dispatching"
+                or intent.kind not in {"create_price_triggered", "cancel_price_triggered"}
+                or order.version != binding.managed_order_version
+                or order.status not in {"prepared", "cancel_pending"}
+                or order.kind != "price_triggered"
+            ):
+                raise StateConflict("price unknown result binding conflicts")
+            order.status = "unknown"
+            order.version += 1
+            order.updated_at = now
+            intent.status = "unknown"
+            intent.error_code = error_code
+            intent.version += 1
+            intent.updated_at = now
+            session.flush()
+            session.expunge(order)
+            session.expunge(intent)
+            return PreparedPriceOrder(order=order, intent=intent)
+
+    def mark_price_create_failed(
+        self,
+        binding: IntentDispatchBinding,
+        *,
+        error_code: str,
+    ) -> PreparedPriceOrder:
+        """Record a proven non-accepted create after durable dispatching."""
+
+        error_code = _bounded_text("error_code", error_code, maximum=120)
+        now = self._now()
+        with self._transaction() as session:
+            intent = session.get(ExecutionIntent, binding.intent_id)
+            order = session.get(ManagedOrder, binding.managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound("price create records were not found")
+            _require_intent_order_link(intent, order)
+            if (
+                intent.version != binding.intent_version
+                or intent.status != "dispatching"
+                or intent.kind != "create_price_triggered"
+                or order.version != binding.managed_order_version
+                or order.status != "prepared"
+                or order.kind != "price_triggered"
+                or order.gate_price_order_id is not None
+                or order.gate_order_id is not None
+            ):
+                raise StateConflict("price pre-send failure binding conflicts")
+            order.status = "failed"
+            order.version += 1
+            order.updated_at = now
+            intent.status = "failed"
+            intent.error_code = error_code
+            intent.version += 1
+            intent.updated_at = now
+            session.flush()
+            session.expunge(order)
+            session.expunge(intent)
+            return PreparedPriceOrder(order=order, intent=intent)
+
+    def price_order_replacement_allowed(self, managed_order_id: int) -> bool:
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        with self._transaction(immediate=False) as session:
+            order = session.get(ManagedOrder, managed_order_id)
+            if order is None:
+                raise RepositoryNotFound("managed order was not found")
+            return _price_order_replacement_allowed_in_session(session, order)
+
+    def inspect_price_order_for_reconcile(
+        self, intent_id: int, managed_order_id: int
+    ) -> PriceOrderReconcileBinding:
+        intent_id = _positive_int("intent_id", intent_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        with self._transaction(immediate=False) as session:
+            intent = session.get(ExecutionIntent, intent_id)
+            order = session.get(ManagedOrder, managed_order_id)
+            run = None if intent is None else session.get(StrategyRun, intent.run_id)
+            connection = None if run is None else session.get(ApiConnection, run.api_connection_id)
+            if intent is None or order is None or run is None or connection is None:
+                raise RepositoryNotFound("price reconcile records were not found")
+            _require_intent_order_link(intent, order)
+            create_intent = _specialized_create_intent_for_order(
+                session, order, required=True
+            )
+            if (
+                intent.kind != "create_price_triggered"
+                or create_intent is None
+                or create_intent.id != intent.id
+                or intent.status not in {"submitted", "confirmed", "unknown"}
+                or order.kind != "price_triggered"
+                or order.status not in {"submitted", "open", "unknown"}
+                or order.gate_price_order_id is None
+                or order.gate_order_id is not None
+                or intent.gate_order_id != order.gate_price_order_id
+                or intent.run_id != order.run_id
+                or intent.side != order.side
+                or run.status not in _PROTECTED_RUN_STATUSES
+            ):
+                raise StateConflict("price order is not eligible for ID reconciliation")
+            try:
+                payload = json.loads(intent.payload_json)
+                quantity = _ordinary_quantity(order.requested_quantity)
+                sign, rule = _price_operation(
+                    payload.get("operation"),
+                    side=order.side,
+                    purpose=order.purpose,
+                    reduce_only=order.reduce_only,
+                )
+                full_close = payload.get("full_close")
+                if type(full_close) is not bool:
+                    raise RepositoryValidationError("full_close is invalid")
+                expected_signed = 0 if full_close else int(quantity) * sign
+                if (
+                    payload.get("managed_order_id") != order.id
+                    or payload.get("client_tag") != order.client_tag
+                    or payload.get("contract") != run.contract
+                    or payload.get("settle") != run.settle
+                    or payload.get("side") != order.side
+                    or payload.get("purpose") != order.purpose
+                    or payload.get("quantity") != str(quantity)
+                    or _canonical_positive_decimal(
+                        "trigger_price", Decimal(str(payload.get("trigger_price")))
+                    )
+                    != _canonical_positive_decimal(
+                        "trigger_price", order.trigger_price
+                    )
+                    or payload.get("signed_size") != str(expected_signed)
+                    or payload.get("rule") != rule
+                    or payload.get("reduce_only") is not order.reduce_only
+                    or payload.get("order_kind") != "price_triggered"
+                    or payload.get("strategy_type") != 0
+                    or payload.get("price_type") != 0
+                    or payload.get("initial_price") != "0"
+                    or payload.get("tif") != "ioc"
+                    or payload.get("source_namespace") != order.source_namespace
+                ):
+                    raise RepositoryValidationError("payload conflicts")
+                _price_expiration(payload.get("expiration"))
+                _max_trade_age(payload.get("max_trade_age_seconds"))
+            except (AttributeError, RepositoryValidationError, TypeError, ValueError):
+                raise StateConflict("price reconcile payload is invalid") from None
+            identity = _account_identity(connection.account_identity)
+            settle = _settle(run.settle)
+            contract = _contract(run.contract)
+            namespace = execution_source_namespace(run.environment, identity, settle)
+            self._assert_execution_scope(
+                environment=run.environment, contract=contract
+            )
+            if (
+                connection.environment != run.environment
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+                or run.source_namespace != namespace
+                or order.source_namespace != namespace
+            ):
+                raise StateConflict("price reconcile execution identity conflicts")
+            _connection_allows_contract(connection, contract)
+            return PriceOrderReconcileBinding(
+                intent_id=intent.id,
+                intent_version=intent.version,
+                managed_order_id=order.id,
+                managed_order_version=order.version,
+                settle=settle,
+                contract=contract,
+                gate_price_order_id=_gate_order_id(
+                    "gate_price_order_id", order.gate_price_order_id
+                ),
+                payload_json=intent.payload_json,
+            )
+
+    def bind_managed_order_ids(
+        self,
+        managed_order_id: int,
+        *,
+        expected_version: int,
+        gate_order_id: str | None = None,
+        gate_price_order_id: str | None = None,
+    ) -> ManagedOrder:
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        expected_version = _expected_version(expected_version)
+        if gate_order_id is None and gate_price_order_id is None:
+            raise RepositoryValidationError("at least one Gate order ID is required")
+        if gate_order_id is not None:
+            gate_order_id = _gate_order_id("gate_order_id", gate_order_id)
+        if gate_price_order_id is not None:
+            gate_price_order_id = _gate_order_id(
+                "gate_price_order_id", gate_price_order_id
+            )
+        now = self._now()
+        with self._transaction() as session:
+            order = session.get(ManagedOrder, managed_order_id)
+            if order is None:
+                raise RepositoryNotFound("managed order was not found")
+            _specialized_create_intent_for_order(
+                session,
+                order,
+                required=False,
+            )
+            if order.version != expected_version:
+                raise StateConflict("managed order version is stale")
+            if order.kind == "price_triggered":
+                raise StateConflict(
+                    "price-triggered order IDs require a specialized lifecycle binder"
+                )
+            if gate_price_order_id is not None and order.kind != "price_triggered":
+                raise StateConflict("ordinary orders cannot bind a price-order parent")
+            for field, supplied in (
+                ("gate_order_id", gate_order_id),
+                ("gate_price_order_id", gate_price_order_id),
+            ):
+                if supplied is None:
+                    continue
+                persisted = getattr(order, field)
+                if persisted is not None and persisted != supplied:
+                    raise IdempotencyConflict(f"managed order {field} conflicts")
+            changed = (
+                (gate_order_id is not None and order.gate_order_id is None)
+                or (
+                    gate_price_order_id is not None
+                    and order.gate_price_order_id is None
+                )
+            )
+            if changed:
+                if gate_order_id is not None:
+                    order.gate_order_id = gate_order_id
+                if gate_price_order_id is not None:
+                    order.gate_price_order_id = gate_price_order_id
+                order.version += 1
+                order.updated_at = now
+            return self._detach(session, order)
+
+    def complete_ordinary_create_dispatch(
+        self,
+        intent_id: int,
+        managed_order_id: int,
+        *,
+        expected_intent_version: int,
+        expected_order_version: int,
+        gate_order_id: str,
+        order_status: str,
+        terminal_fill_quantity: Decimal | None = None,
+    ) -> PreparedOrdinaryOrder:
+        """Atomically bind a known Gate create result to its order and intent."""
+
+        intent_id = _positive_int("intent_id", intent_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        expected_intent_version = _expected_version(expected_intent_version)
+        expected_order_version = _expected_version(expected_order_version)
+        gate_order_id = _gate_order_id("gate_order_id", gate_order_id)
+        if order_status not in {"open", "partially_filled", "filled", "canceled"}:
+            raise RepositoryValidationError("ordinary order result status is unsupported")
+        intent_status = (
+            "confirmed" if order_status in {"filled", "canceled"} else "submitted"
+        )
+        now = self._now()
+        with self._transaction() as session:
+            intent = session.get(ExecutionIntent, intent_id)
+            order = session.get(ManagedOrder, managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound("execution intent or managed order was not found")
+            _require_intent_order_link(intent, order)
+            if (
+                order_status in {"filled", "canceled"}
+                and intent.kind == "create_ordinary"
+                and intent.status == "confirmed"
+                and intent.error_code is None
+                and intent.version == expected_intent_version + 1
+                and intent.gate_order_id == gate_order_id
+                and order.version >= expected_order_version + 1
+                and order.status == order_status
+                and order.gate_order_id == gate_order_id
+            ):
+                quantity = _terminal_fill_quantity(
+                    order, order_status, terminal_fill_quantity
+                )
+                if order.terminal_fill_quantity != quantity:
+                    raise IdempotencyConflict("terminal fill quantity conflicts")
+                return PreparedOrdinaryOrder(
+                    order=self._detach(session, order),
+                    intent=self._detach(session, intent),
+                )
+            if (
+                intent.version != expected_intent_version
+                or intent.status != "dispatching"
+                or order.version != expected_order_version
+                or order.status != "prepared"
+                or intent.kind != "create_ordinary"
+                or intent.run_id != order.run_id
+                or intent.side != order.side
+            ):
+                raise StateConflict("ordinary create result binding conflicts")
+            try:
+                payload = json.loads(intent.payload_json)
+            except (TypeError, ValueError):
+                raise StateConflict("ordinary create intent payload is invalid") from None
+            if payload.get("managed_order_id") != order.id or payload.get("client_tag") != order.client_tag:
+                raise StateConflict("ordinary create intent payload conflicts")
+            quantity = _terminal_fill_quantity(
+                order, order_status, terminal_fill_quantity
+            )
+            order.gate_order_id = gate_order_id
+            order.gate_order_id_format_version = 1
+            order.status = order_status
+            order.terminal_fill_quantity = quantity
+            order.version += 1
+            order.updated_at = now
+            intent.gate_order_id = gate_order_id
+            intent.gate_order_id_format_version = 1
+            intent.status = intent_status
+            intent.version += 1
+            intent.updated_at = now
+            session.flush()
+            session.expunge(order)
+            session.expunge(intent)
+            return PreparedOrdinaryOrder(order=order, intent=intent)
+
+    def prepare_ordinary_order_cancel(
+        self,
+        run_id: int,
+        managed_order_id: int,
+        *,
+        idempotency_key: str,
+    ) -> ExecutionIntent:
+        """Persist a cancel intent before any DELETE authority can be minted."""
+
+        run_id = _positive_int("run_id", run_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        idempotency_key = _bounded_text(
+            "idempotency_key", idempotency_key, maximum=160
+        )
+        if idempotency_key.startswith(INTERNAL_IDEMPOTENCY_PREFIX):
+            raise RepositoryValidationError(
+                "idempotency_key uses a reserved internal prefix"
+            )
+        now = self._now()
+        with self._transaction() as session:
+            run = session.get(StrategyRun, run_id)
+            order = session.get(ManagedOrder, managed_order_id)
+            if run is None or order is None:
+                raise RepositoryNotFound("strategy run or managed order was not found")
+            existing_by_key = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == idempotency_key
+                )
+            )
+            if existing_by_key is not None:
+                if (
+                    existing_by_key.managed_order_id != order.id
+                    or existing_by_key.run_id != run.id
+                    or existing_by_key.side != order.side
+                    or existing_by_key.kind != "cancel_ordinary"
+                    or existing_by_key.payload_json
+                    != _expected_specialized_intent_payload(
+                        run, order, existing_by_key
+                    )
+                ):
+                    raise IdempotencyConflict("ordinary cancel content conflicts")
+                return self._detach(session, existing_by_key)
+            if (
+                order.run_id != run.id
+                or order.source_namespace != run.source_namespace
+                or order.kind != "ordinary"
+                or order.status not in {"submitted", "open", "partially_filled"}
+                or order.gate_order_id is None
+            ):
+                raise StateConflict("only a matching unfinished ordinary order can be canceled")
+            payload_json = _canonical_json_object(
+                "intent payload",
+                {
+                    "client_tag": order.client_tag,
+                    "contract": _contract(run.contract),
+                    "gate_order_id": _gate_order_id(
+                        "gate_order_id", order.gate_order_id
+                    ),
+                    "managed_order_id": order.id,
+                    "operation": "cancel",
+                    "order_kind": "ordinary",
+                    "purpose": order.purpose,
+                    "quantity": str(_ordinary_quantity(order.requested_quantity)),
+                    "reduce_only": order.reduce_only,
+                    "settle": _settle(run.settle),
+                    "side": order.side,
+                    "signed_size": str(
+                        int(_ordinary_quantity(order.requested_quantity))
+                        * _ordinary_operation(
+                            {
+                                ("long", False): "long_open",
+                                ("short", False): "short_open",
+                                ("long", True): "long_close",
+                                ("short", True): "short_close",
+                            }[(order.side, order.reduce_only)],
+                            side=order.side,
+                            purpose=order.purpose,
+                            reduce_only=order.reduce_only,
+                        )
+                    ),
+                    "source_namespace": _source_namespace(run.source_namespace),
+                },
+            )
+            existing = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == idempotency_key
+                )
+            )
+            existing_for_order = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.managed_order_id == order.id,
+                    ExecutionIntent.kind == "cancel_ordinary",
+                )
+            )
+            if existing_for_order is not None and existing_for_order is not existing:
+                raise StateConflict("ordinary order already has a durable cancel intent")
+            if existing is not None:
+                if (
+                    existing.managed_order_id,
+                    existing.run_id,
+                    existing.side,
+                    existing.kind,
+                    existing.payload_json,
+                ) != (
+                    order.id,
+                    run.id,
+                    order.side,
+                    "cancel_ordinary",
+                    payload_json,
+                ):
+                    raise IdempotencyConflict("ordinary cancel content conflicts")
+                return self._detach(session, existing)
+            intent = ExecutionIntent(
+                run_id=run.id,
+                managed_order_id=order.id,
+                side=order.side,
+                kind="cancel_ordinary",
+                idempotency_key=idempotency_key,
+                payload_json=payload_json,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(intent)
+            return self._detach(session, intent)
+
+    def inspect_order_reconcile_route(
+        self, intent_id: int, managed_order_id: int
+    ) -> OrderReconcileRoute:
+        """Return only durable routing facts; this grants no write authority."""
+
+        intent_id = _positive_int("intent_id", intent_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        with self._transaction(immediate=False) as session:
+            intent = session.get(ExecutionIntent, intent_id)
+            order = session.get(ManagedOrder, managed_order_id)
+            run = None if intent is None else session.get(StrategyRun, intent.run_id)
+            connection = (
+                None if run is None else session.get(ApiConnection, run.api_connection_id)
+            )
+            if intent is None or order is None or run is None or connection is None:
+                raise RepositoryNotFound("order reconcile route was not found")
+            _require_intent_order_link(intent, order)
+            expected_order_kind = {
+                "create_ordinary": "ordinary",
+                "cancel_ordinary": "ordinary",
+                "create_price_triggered": "price_triggered",
+                "cancel_price_triggered": "price_triggered",
+            }.get(intent.kind)
+            if (
+                expected_order_kind is None
+                or order.kind != expected_order_kind
+                or intent.run_id != order.run_id
+                or intent.side != order.side
+                or run.status not in _PROTECTED_RUN_STATUSES
+            ):
+                raise StateConflict("order reconcile route conflicts")
+            identity = _account_identity(connection.account_identity)
+            settle = _settle(run.settle)
+            contract = _contract(run.contract)
+            namespace = execution_source_namespace(run.environment, identity, settle)
+            _connection_allows_contract(connection, contract)
+            self._assert_execution_scope(
+                environment=run.environment, contract=contract
+            )
+            if (
+                connection.environment != run.environment
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+                or run.source_namespace != namespace
+                or order.source_namespace != namespace
+                or intent.payload_json
+                != _expected_specialized_intent_payload(run, order, intent)
+            ):
+                raise StateConflict("order reconcile route provenance conflicts")
+            _validate_order_reconcile_lifecycle(intent, order)
+            create_intent = _specialized_create_intent_for_order(
+                session,
+                order,
+                required=True,
+                price_stage=None,
+            )
+            if intent.kind.startswith("create_") and create_intent.id != intent.id:
+                raise StateConflict("order reconcile create provenance conflicts")
+            if intent.kind == "cancel_price_triggered":
+                _validate_price_cancel_against_create(
+                    run, order, intent, create_intent
+                )
+            replacement_allowed = False
+            if (
+                intent.kind == "cancel_price_triggered"
+                and
+                order.kind == "price_triggered"
+                and order.status == "canceled"
+                and order.gate_price_order_id is not None
+            ):
+                replacement_allowed = _price_order_replacement_allowed_in_session(
+                    session, order
+                )
+            return OrderReconcileRoute(
+                intent_id=intent.id,
+                managed_order_id=order.id,
+                managed_order_version=order.version,
+                kind=intent.kind,
+                intent_status=intent.status,
+                order_status=order.status,
+                gate_order_id=order.gate_order_id,
+                gate_price_order_id=order.gate_price_order_id,
+                replacement_allowed=replacement_allowed,
+            )
+
+    def inspect_ordinary_cancel_for_reconcile(
+        self, intent_id: int, managed_order_id: int
+    ) -> IntentDispatchBinding:
+        return self._inspect_cancel_for_reconcile(
+            intent_id, managed_order_id, expected_kind="cancel_ordinary"
+        )
+
+    def inspect_price_cancel_for_reconcile(
+        self, intent_id: int, managed_order_id: int
+    ) -> IntentDispatchBinding:
+        return self._inspect_cancel_for_reconcile(
+            intent_id, managed_order_id, expected_kind="cancel_price_triggered"
+        )
+
+    def _inspect_cancel_for_reconcile(
+        self,
+        intent_id: int,
+        managed_order_id: int,
+        *,
+        expected_kind: str,
+    ) -> IntentDispatchBinding:
+        """Bind cancellation recovery to one durable numeric Gate ID."""
+
+        intent_id = _positive_int("intent_id", intent_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        if expected_kind not in {"cancel_ordinary", "cancel_price_triggered"}:
+            raise RepositoryValidationError("cancel reconcile kind is invalid")
+        with self._transaction(immediate=False) as session:
+            intent = session.get(ExecutionIntent, intent_id)
+            order = session.get(ManagedOrder, managed_order_id)
+            run = None if intent is None else session.get(StrategyRun, intent.run_id)
+            connection = (
+                None if run is None else session.get(ApiConnection, run.api_connection_id)
+            )
+            if intent is None or order is None or run is None or connection is None:
+                raise RepositoryNotFound("cancel reconcile records were not found")
+            _require_intent_order_link(intent, order)
+            expected_order_kind = (
+                "ordinary" if expected_kind == "cancel_ordinary" else "price_triggered"
+            )
+            if (
+                intent.kind != expected_kind
+                or intent.status not in {"dispatching", "unknown"}
+                or order.status not in {"cancel_pending", "unknown"}
+                or order.kind != expected_order_kind
+                or order.run_id != run.id
+                or intent.side != order.side
+                or run.status not in _PROTECTED_RUN_STATUSES
+            ):
+                raise StateConflict("cancel is not eligible for reconciliation")
+            try:
+                payload = json.loads(intent.payload_json)
+            except (TypeError, ValueError):
+                raise StateConflict("cancel reconcile payload is invalid") from None
+            identity = _account_identity(connection.account_identity)
+            settle = _settle(run.settle)
+            contract = _contract(run.contract)
+            namespace = execution_source_namespace(run.environment, identity, settle)
+            _connection_allows_contract(connection, contract)
+            self._assert_execution_scope(
+                environment=run.environment, contract=contract
+            )
+            durable_gate_id = (
+                order.gate_order_id
+                if expected_kind == "cancel_ordinary"
+                else order.gate_price_order_id
+            )
+            payload_gate_id = payload.get(
+                "gate_order_id"
+                if expected_kind == "cancel_ordinary"
+                else "gate_price_order_id"
+            )
+            if (
+                durable_gate_id is None
+                or payload_gate_id != durable_gate_id
+                or payload.get("operation") != "cancel"
+                or payload.get("managed_order_id") != order.id
+                or payload.get("client_tag") != order.client_tag
+                or payload.get("contract") != contract
+                or payload.get("settle") != settle
+                or payload.get("side") != order.side
+                or payload.get("purpose") != order.purpose
+                or payload.get("order_kind") != expected_order_kind
+                or payload.get("source_namespace") != namespace
+                or connection.environment != run.environment
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+                or order.source_namespace != namespace
+                or run.source_namespace != namespace
+                or intent.payload_json
+                != _expected_specialized_intent_payload(run, order, intent)
+            ):
+                raise StateConflict("cancel reconcile binding conflicts")
+            create_intent = _specialized_create_intent_for_order(
+                session, order, required=True
+            )
+            if expected_kind == "cancel_price_triggered":
+                if create_intent is None:
+                    raise StateConflict("price cancel create provenance is missing")
+                _validate_price_cancel_against_create(
+                    run, order, intent, create_intent
+                )
+            return IntentDispatchBinding(
+                intent_id=intent.id,
+                intent_version=intent.version,
+                managed_order_id=order.id,
+                managed_order_version=order.version,
+                run_id=run.id,
+                run_version=run.version,
+                api_connection_id=connection.id,
+                environment=run.environment,
+                account_identity=identity,
+                source_namespace=namespace,
+                settle=settle,
+                contract=contract,
+                side=order.side,
+                kind=intent.kind,
+                payload_json=intent.payload_json,
+                client_tag=order.client_tag,
+                operation="cancel",
+                holder_id="",
+            )
+
+    def inspect_ordinary_create_for_reconcile(
+        self, intent_id: int, managed_order_id: int
+    ) -> IntentDispatchBinding:
+        """Return a query-only create binding; this mints no write capability."""
+
+        intent_id = _positive_int("intent_id", intent_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        with self._transaction(immediate=False) as session:
+            intent = session.get(ExecutionIntent, intent_id)
+            order = session.get(ManagedOrder, managed_order_id)
+            run = None if intent is None else session.get(StrategyRun, intent.run_id)
+            connection = None if run is None else session.get(ApiConnection, run.api_connection_id)
+            if intent is None or order is None or run is None or connection is None:
+                raise RepositoryNotFound("ordinary reconcile records were not found")
+            _require_intent_order_link(intent, order)
+            if (
+                intent.kind != "create_ordinary"
+                or intent.status not in {"dispatching", "unknown"}
+                or order.status not in {"prepared", "unknown"}
+                or order.kind != "ordinary"
+                or intent.run_id != order.run_id
+                or intent.side != order.side
+                or run.status not in _PROTECTED_RUN_STATUSES
+            ):
+                raise StateConflict("ordinary create is not eligible for reconciliation")
+            try:
+                payload = json.loads(intent.payload_json)
+                operation = payload.get("operation")
+                sign = _ordinary_operation(
+                    operation,
+                    side=order.side,
+                    purpose=order.purpose,
+                    reduce_only=order.reduce_only,
+                )
+                quantity = _ordinary_quantity(order.requested_quantity)
+                expected_payload: dict[str, object] = {
+                    "client_tag": order.client_tag,
+                    "contract": _contract(run.contract),
+                    "managed_order_id": order.id,
+                    "operation": operation,
+                    "order_kind": "ordinary",
+                    "purpose": order.purpose,
+                    "quantity": str(quantity),
+                    "reduce_only": order.reduce_only,
+                    "settle": _settle(run.settle),
+                    "side": order.side,
+                    "signed_size": str(int(quantity) * sign),
+                    "source_namespace": _source_namespace(run.source_namespace),
+                }
+                slip_ratio = payload.get("market_order_slip_ratio")
+                if slip_ratio is not None:
+                    if not isinstance(slip_ratio, str):
+                        raise RepositoryValidationError(
+                            "market_order_slip_ratio is invalid"
+                        )
+                    canonical_slip = _canonical_positive_decimal(
+                        "market_order_slip_ratio", Decimal(slip_ratio)
+                    )
+                    if canonical_slip > Decimal("0.05"):
+                        raise RepositoryValidationError(
+                            "market_order_slip_ratio exceeds the smoke safety bound"
+                        )
+                    expected_payload["market_order_slip_ratio"] = format(
+                        canonical_slip, "f"
+                    )
+                expected_payload_json = _canonical_json_object(
+                    "intent payload", expected_payload
+                )
+            except (AttributeError, RepositoryValidationError, TypeError, ValueError):
+                raise StateConflict("ordinary create intent payload is invalid") from None
+            identity = _account_identity(connection.account_identity)
+            namespace = execution_source_namespace(run.environment, identity, _settle(run.settle))
+            try:
+                _connection_allows_contract(connection, _contract(run.contract))
+            except StateConflict:
+                raise StateConflict("ordinary reconcile binding conflicts") from None
+            self._assert_execution_scope(
+                environment=run.environment, contract=_contract(run.contract)
+            )
+            if (
+                intent.payload_json != expected_payload_json
+                or connection.environment != run.environment
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+                or order.source_namespace != namespace
+                or run.source_namespace != namespace
+            ):
+                raise StateConflict("ordinary reconcile binding conflicts")
+            return IntentDispatchBinding(
+                intent_id=intent.id,
+                intent_version=intent.version,
+                managed_order_id=order.id,
+                managed_order_version=order.version,
+                run_id=run.id,
+                run_version=run.version,
+                api_connection_id=connection.id,
+                environment=run.environment,
+                account_identity=identity,
+                source_namespace=namespace,
+                settle=_settle(run.settle),
+                contract=_contract(run.contract),
+                side=order.side,
+                kind=intent.kind,
+                payload_json=intent.payload_json,
+                client_tag=order.client_tag,
+                operation=payload.get("operation"),
+                holder_id="",
+            )
+
+    def complete_ordinary_create_recovery(
+        self,
+        binding: IntentDispatchBinding,
+        *,
+        gate_order_id: str,
+        order_status: str,
+        terminal_fill_quantity: Decimal | None = None,
+    ) -> PreparedOrdinaryOrder:
+        gate_order_id = _gate_order_id("gate_order_id", gate_order_id)
+        if order_status not in {"open", "partially_filled", "filled", "canceled"}:
+            raise RepositoryValidationError("ordinary order result status is unsupported")
+        now = self._now()
+        with self._transaction() as session:
+            intent = session.get(ExecutionIntent, binding.intent_id)
+            order = session.get(ManagedOrder, binding.managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound("ordinary reconcile records were not found")
+            _require_intent_order_link(intent, order)
+            expected_intent_status = (
+                "confirmed"
+                if order_status in {"filled", "canceled"}
+                else "submitted"
+            )
+            if (
+                intent.kind == "create_ordinary"
+                and intent.status == expected_intent_status
+                and intent.error_code is None
+                and intent.version == binding.intent_version + 1
+                and intent.gate_order_id == gate_order_id
+                and order.version >= binding.managed_order_version + 1
+                and order.status == order_status
+                and order.gate_order_id == gate_order_id
+            ):
+                quantity = _terminal_fill_quantity(
+                    order, order_status, terminal_fill_quantity
+                )
+                if order.terminal_fill_quantity != quantity:
+                    raise IdempotencyConflict("terminal fill quantity conflicts")
+                return PreparedOrdinaryOrder(
+                    order=self._detach(session, order),
+                    intent=self._detach(session, intent),
+                )
+            if (
+                intent.version != binding.intent_version
+                or intent.status not in {"dispatching", "unknown"}
+                or order.version != binding.managed_order_version
+                or order.status not in {"prepared", "unknown"}
+                or intent.payload_json != binding.payload_json
+            ):
+                raise StateConflict("ordinary reconcile result binding conflicts")
+            quantity = _terminal_fill_quantity(
+                order, order_status, terminal_fill_quantity
+            )
+            order.gate_order_id = gate_order_id
+            order.gate_order_id_format_version = 1
+            order.status = order_status
+            order.terminal_fill_quantity = quantity
+            order.version += 1
+            order.updated_at = now
+            intent.gate_order_id = gate_order_id
+            intent.gate_order_id_format_version = 1
+            intent.error_code = None
+            intent.status = "confirmed" if order_status in {"filled", "canceled"} else "submitted"
+            intent.version += 1
+            intent.updated_at = now
+            session.flush()
+            session.expunge(order)
+            session.expunge(intent)
+            return PreparedOrdinaryOrder(order=order, intent=intent)
+
+    def complete_ordinary_cancel_dispatch(
+        self,
+        binding: IntentDispatchBinding,
+        *,
+        order_status: str,
+        terminal_fill_quantity: Decimal,
+    ) -> PreparedOrdinaryOrder:
+        if order_status not in {"filled", "canceled"}:
+            raise RepositoryValidationError(
+                "ordinary cancel confirmation must be terminal"
+            )
+        now = self._now()
+        with self._transaction() as session:
+            intent = session.get(ExecutionIntent, binding.intent_id)
+            order = session.get(ManagedOrder, binding.managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound("ordinary cancel records were not found")
+            _require_intent_order_link(intent, order)
+            if (
+                intent.kind == "cancel_ordinary"
+                and intent.status == "confirmed"
+                and intent.error_code is None
+                and intent.version == binding.intent_version + 1
+                and order.version >= binding.managed_order_version + 1
+                and order.status == order_status
+                and intent.gate_order_id == order.gate_order_id
+            ):
+                quantity = _terminal_fill_quantity(
+                    order, order_status, terminal_fill_quantity
+                )
+                if order.terminal_fill_quantity != quantity:
+                    raise IdempotencyConflict("terminal fill quantity conflicts")
+                return PreparedOrdinaryOrder(
+                    order=self._detach(session, order),
+                    intent=self._detach(session, intent),
+                )
+            if (
+                intent.kind != "cancel_ordinary"
+                or intent.status not in {"dispatching", "unknown"}
+                or intent.version != binding.intent_version
+                or order.status not in {"cancel_pending", "unknown"}
+                or order.version != binding.managed_order_version
+                or intent.payload_json != binding.payload_json
+            ):
+                raise StateConflict("ordinary cancel result binding conflicts")
+            quantity = _terminal_fill_quantity(
+                order, order_status, terminal_fill_quantity
+            )
+            intent.gate_order_id = order.gate_order_id
+            intent.gate_order_id_format_version = 1
+            intent.status = "confirmed"
+            intent.error_code = None
+            intent.version += 1
+            intent.updated_at = now
+            order.status = order_status
+            order.terminal_fill_quantity = quantity
+            order.version += 1
+            order.updated_at = now
+            session.flush()
+            session.expunge(order)
+            session.expunge(intent)
+            return PreparedOrdinaryOrder(order=order, intent=intent)
+
+    def mark_ordinary_dispatch_unknown(
+        self,
+        intent_id: int,
+        managed_order_id: int,
+        *,
+        expected_intent_version: int,
+        expected_order_version: int,
+        error_code: str = "gate_outcome_unknown",
+    ) -> PreparedOrdinaryOrder:
+        """Atomically pause local create accounting without inferring absence."""
+
+        intent_id = _positive_int("intent_id", intent_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        expected_intent_version = _expected_version(expected_intent_version)
+        expected_order_version = _expected_version(expected_order_version)
+        error_code = _bounded_text("error_code", error_code, maximum=120)
+        now = self._now()
+        with self._transaction() as session:
+            intent = session.get(ExecutionIntent, intent_id)
+            order = session.get(ManagedOrder, managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound("execution intent or managed order was not found")
+            _require_intent_order_link(intent, order)
+            if (
+                intent.version != expected_intent_version
+                or intent.status != "dispatching"
+                or order.version != expected_order_version
+                or order.status not in {"prepared", "cancel_pending"}
+                or intent.kind not in {"create_ordinary", "cancel_ordinary"}
+            ):
+                raise StateConflict("ordinary unknown result binding conflicts")
+            intent.status = "unknown"
+            intent.error_code = error_code
+            intent.version += 1
+            intent.updated_at = now
+            order.status = "unknown"
+            order.version += 1
+            order.updated_at = now
+            session.flush()
+            session.expunge(order)
+            session.expunge(intent)
+            return PreparedOrdinaryOrder(order=order, intent=intent)
+
+    def mark_ordinary_create_dispatch_failed(
+        self,
+        intent_id: int,
+        managed_order_id: int,
+        *,
+        expected_intent_version: int,
+        expected_order_version: int,
+        error_code: str,
+    ) -> PreparedOrdinaryOrder:
+        """Atomically record a definite pre-acceptance create rejection."""
+
+        intent_id = _positive_int("intent_id", intent_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        expected_intent_version = _expected_version(expected_intent_version)
+        expected_order_version = _expected_version(expected_order_version)
+        error_code = _bounded_text("error_code", error_code, maximum=120)
+        now = self._now()
+        with self._transaction() as session:
+            intent = session.get(ExecutionIntent, intent_id)
+            order = session.get(ManagedOrder, managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound("execution intent or managed order was not found")
+            _require_intent_order_link(intent, order)
+            if (
+                intent.kind != "create_ordinary"
+                or intent.status != "dispatching"
+                or intent.version != expected_intent_version
+                or order.status != "prepared"
+                or order.version != expected_order_version
+            ):
+                raise StateConflict("ordinary create failure binding conflicts")
+            intent.status = "failed"
+            intent.error_code = error_code
+            intent.version += 1
+            intent.updated_at = now
+            order.status = "failed"
+            order.version += 1
+            order.updated_at = now
+            session.flush()
+            session.expunge(order)
+            session.expunge(intent)
+            return PreparedOrdinaryOrder(order=order, intent=intent)
+
+    def transition_managed_order(
+        self,
+        managed_order_id: int,
+        status: str,
+        *,
+        expected_version: int,
+    ) -> ManagedOrder:
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        expected_version = _expected_version(expected_version)
+        if status not in _ORDER_TRANSITIONS:
+            raise RepositoryValidationError("managed order status is unsupported")
+        if status in {"filled", "canceled"}:
+            raise StateConflict(
+                "terminal managed order states require a specialized repository path"
+            )
+        now = self._now()
+        with self._transaction() as session:
+            order = session.get(ManagedOrder, managed_order_id)
+            if order is None:
+                raise RepositoryNotFound("managed order was not found")
+            _specialized_create_intent_for_order(
+                session,
+                order,
+                required=order.kind == "price_triggered",
+            )
+            if order.version != expected_version:
+                raise StateConflict("managed order version is stale")
+            if status == order.status:
+                return self._detach(session, order)
+            if status not in _ORDER_TRANSITIONS[order.status]:
+                raise StateConflict("managed order status transition is forbidden")
+            order.status = status
+            order.version += 1
+            order.updated_at = now
+            return self._detach(session, order)
+
+    def prepare_account_action(
+        self,
+        api_connection_id: int,
+        settle: str,
+        contract: str,
+        kind: str,
+        idempotency_key: str,
+        payload: object,
+    ) -> AccountActionJournal:
+        api_connection_id = _positive_int("api_connection_id", api_connection_id)
+        settle = _settle(settle)
+        contract = _contract(contract)
+        kind = _bounded_text("kind", kind, maximum=48)
+        if kind not in _ACCOUNT_ACTION_KINDS:
+            raise RepositoryValidationError("account action kind is unsupported")
+        idempotency_key = _bounded_text(
+            "idempotency_key", idempotency_key, maximum=160
+        )
+        payload_json = _canonical_json_object("account action payload", payload)
+        now = self._now()
+        with self._transaction() as session:
+            connection = session.get(ApiConnection, api_connection_id)
+            if connection is None:
+                raise RepositoryNotFound("API connection was not found")
+            if connection.purpose != "trading" or connection.status != "valid":
+                raise StateConflict("API connection is not enabled for trading")
+            _connection_allows_contract(connection, contract)
+            identity = _account_identity(connection.account_identity)
+            existing = session.scalar(
+                select(AccountActionJournal).where(
+                    AccountActionJournal.environment == connection.environment,
+                    AccountActionJournal.account_identity == identity,
+                    AccountActionJournal.settle == settle,
+                    AccountActionJournal.idempotency_key == idempotency_key,
+                )
+            )
+            supplied = (
+                connection.environment,
+                identity,
+                settle,
+                contract,
+                kind,
+                payload_json,
+            )
+            if existing is not None:
+                persisted = (
+                    existing.environment,
+                    existing.account_identity,
+                    existing.settle,
+                    existing.contract,
+                    existing.kind,
+                    existing.payload_json,
+                )
+                if supplied != persisted:
+                    raise IdempotencyConflict("account action key content conflicts")
+                return self._detach(session, existing)
+            unresolved = session.scalar(
+                select(AccountActionJournal.id)
+                .where(
+                    AccountActionJournal.environment == connection.environment,
+                    AccountActionJournal.account_identity == identity,
+                    AccountActionJournal.settle == settle,
+                    AccountActionJournal.contract == contract,
+                    AccountActionJournal.kind == kind,
+                    AccountActionJournal.payload_json == payload_json,
+                    AccountActionJournal.status.in_(
+                        {"prepared", "dispatching", "submitted", "unknown"}
+                    ),
+                )
+                .limit(1)
+            )
+            if unresolved is not None:
+                raise StateConflict(
+                    "an equivalent account action has an unresolved outcome"
+                )
+            action = AccountActionJournal(
+                api_connection_id=api_connection_id,
+                environment=connection.environment,
+                account_identity=identity,
+                settle=settle,
+                contract=contract,
+                kind=kind,
+                idempotency_key=idempotency_key,
+                payload_json=payload_json,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(action)
+            return self._detach(session, action)
+
+    def transition_account_action(
+        self,
+        action_id: int,
+        status: str,
+        *,
+        expected_version: int,
+        gate_result_id: str | None = None,
+        error_code: str | None = None,
+    ) -> AccountActionJournal:
+        action_id = _positive_int("action_id", action_id)
+        expected_version = _expected_version(expected_version)
+        if status not in _ACTION_TRANSITIONS:
+            raise RepositoryValidationError("account action status is unsupported")
+        if gate_result_id is not None:
+            gate_result_id = _gate_order_id("gate_result_id", gate_result_id)
+        if error_code is not None:
+            error_code = _bounded_text("error_code", error_code, maximum=120)
+        now = self._now()
+        with self._transaction() as session:
+            action = session.get(AccountActionJournal, action_id)
+            if action is None:
+                raise RepositoryNotFound("account action was not found")
+            if action.version != expected_version:
+                raise StateConflict("account action version is stale")
+            if action.status == "prepared" and (
+                gate_result_id is not None or error_code is not None
+            ):
+                raise StateConflict(
+                    "prepared account action cannot accept result metadata"
+                )
+            if action.status == "prepared" and status == "dispatching":
+                raise StateConflict(
+                    "prepared account actions require begin_account_action_dispatch"
+                )
+            if status == "confirmed":
+                raise StateConflict(
+                    "account action confirmation requires validated exchange state"
+                )
+            next_gate_result_id, result_changed = _bind_optional_metadata(
+                action.gate_result_id,
+                gate_result_id,
+                "account action Gate result ID conflicts",
+            )
+            next_error_code, error_changed = _bind_optional_metadata(
+                action.error_code,
+                error_code,
+                "account action error code conflicts",
+            )
+            if status == action.status:
+                if result_changed or error_changed:
+                    action.gate_result_id = next_gate_result_id
+                    action.error_code = next_error_code
+                    action.version += 1
+                    action.updated_at = now
+                return self._detach(session, action)
+            if status not in _ACTION_TRANSITIONS[action.status]:
+                raise StateConflict("account action status transition is forbidden")
+            action.status = status
+            action.gate_result_id = next_gate_result_id
+            action.error_code = next_error_code
+            action.version += 1
+            action.updated_at = now
+            return self._detach(session, action)
+
+    def prepare_intent(
+        self,
+        run_id: int,
+        side: str,
+        kind: str,
+        idempotency_key: str,
+        payload: object,
+    ) -> ExecutionIntent:
+        run_id = _positive_int("run_id", run_id)
+        side = _side(side)
+        kind = _bounded_text("kind", kind, maximum=48)
+        if kind in _SPECIALIZED_INTENT_KINDS:
+            raise RepositoryValidationError(
+                "specialized execution intents require their atomic preparation API"
+            )
+        idempotency_key = _bounded_text(
+            "idempotency_key", idempotency_key, maximum=160
+        )
+        if idempotency_key.startswith(INTERNAL_IDEMPOTENCY_PREFIX):
+            raise RepositoryValidationError("idempotency_key uses a reserved internal prefix")
+        payload_json = _canonical_json_object("intent payload", payload)
+        now = self._now()
+        with self._transaction() as session:
+            if session.get(StrategyRun, run_id) is None:
+                raise RepositoryNotFound("strategy run was not found")
+            existing = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == idempotency_key
+                )
+            )
+            if existing is not None:
+                supplied = (run_id, side, kind, payload_json)
+                persisted = (
+                    existing.run_id,
+                    existing.side,
+                    existing.kind,
+                    existing.payload_json,
+                )
+                if supplied != persisted:
+                    raise IdempotencyConflict("idempotency key content conflicts")
+                return self._detach(session, existing)
+            intent = ExecutionIntent(
+                run_id=run_id,
+                side=side,
+                kind=kind,
+                idempotency_key=idempotency_key,
+                payload_json=payload_json,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(intent)
+            return self._detach(session, intent)
+
+    def mark_intent_submitted(
+        self, intent_id: int, gate_order_id: str
+    ) -> ExecutionIntent:
+        intent_id = _positive_int("intent_id", intent_id)
+        with self._transaction(immediate=False) as session:
+            intent = session.get(ExecutionIntent, intent_id)
+            if intent is None:
+                raise RepositoryNotFound("execution intent was not found")
+            version = intent.version
+        return self.transition_intent(
+            intent_id,
+            "submitted",
+            expected_version=version,
+            gate_order_id=gate_order_id,
+        )
+
+    def transition_intent(
+        self,
+        intent_id: int,
+        status: str,
+        *,
+        expected_version: int,
+        gate_order_id: str | None = None,
+        error_code: str | None = None,
+    ) -> ExecutionIntent:
+        intent_id = _positive_int("intent_id", intent_id)
+        expected_version = _expected_version(expected_version)
+        if status not in _INTENT_TRANSITIONS:
+            raise RepositoryValidationError("execution intent status is unsupported")
+        if gate_order_id is not None:
+            gate_order_id = _gate_order_id("gate_order_id", gate_order_id)
+        if error_code is not None:
+            error_code = _bounded_text("error_code", error_code, maximum=120)
+        now = self._now()
+        with self._transaction() as session:
+            intent = session.get(ExecutionIntent, intent_id)
+            if intent is None:
+                raise RepositoryNotFound("execution intent was not found")
+            if intent.managed_order_id is not None:
+                order = session.get(ManagedOrder, intent.managed_order_id)
+                if order is None:
+                    raise StateConflict("execution intent managed-order link is missing")
+                _require_intent_order_link(intent, order)
+                expected_order_kind = {
+                    "create_ordinary": "ordinary",
+                    "cancel_ordinary": "ordinary",
+                    "create_price_triggered": "price_triggered",
+                    "cancel_price_triggered": "price_triggered",
+                }.get(intent.kind)
+                try:
+                    payload = json.loads(intent.payload_json)
+                except (TypeError, ValueError):
+                    raise StateConflict(
+                        "specialized intent managed-order payload is invalid"
+                    ) from None
+                if (
+                    expected_order_kind is None
+                    or not isinstance(payload, dict)
+                    or payload.get("managed_order_id") != order.id
+                    or intent.run_id != order.run_id
+                    or intent.side != order.side
+                    or order.kind != expected_order_kind
+                ):
+                    raise StateConflict(
+                        "specialized intent managed-order link conflicts"
+                    )
+            if intent.version != expected_version:
+                raise StateConflict("execution intent version is stale")
+            if intent.status == "prepared" and (
+                gate_order_id is not None or error_code is not None
+            ):
+                raise StateConflict(
+                    "prepared execution intent cannot accept result metadata"
+                )
+            next_gate_order_id, order_changed = _bind_optional_metadata(
+                intent.gate_order_id,
+                gate_order_id,
+                "intent is bound to another Gate order",
+            )
+            next_error_code, error_changed = _bind_optional_metadata(
+                intent.error_code,
+                error_code,
+                "intent error code conflicts",
+            )
+            if status == intent.status:
+                if order_changed or error_changed:
+                    intent.gate_order_id = next_gate_order_id
+                    if order_changed:
+                        intent.gate_order_id_format_version = 1
+                    intent.error_code = next_error_code
+                    intent.version += 1
+                    intent.updated_at = now
+                return self._detach(session, intent)
+            if status not in _INTENT_TRANSITIONS[intent.status]:
+                raise StateConflict("execution intent status transition is forbidden")
+            intent.status = status
+            intent.gate_order_id = next_gate_order_id
+            if order_changed:
+                intent.gate_order_id_format_version = 1
+            intent.error_code = next_error_code
+            intent.version += 1
+            intent.updated_at = now
+            return self._detach(session, intent)
+
+    def record_fill(
+        self,
+        side_cycle_id: int,
+        managed_order_id: int,
+        gate_trade_id: str,
+        layer_no: int,
+        quantity: Decimal,
+        price: Decimal,
+        fee: Decimal,
+        *,
+        occurred_at: datetime,
+    ) -> ExecutionFill:
+        values = _validated_fill_values(
+            side_cycle_id,
+            managed_order_id,
+            gate_trade_id,
+            layer_no,
+            quantity,
+            price,
+            fee,
+            occurred_at,
+        )
+        now = self._now()
+        with self._transaction() as session:
+            fill = self._record_fill_in_session(session, values, now)
+            return self._detach(session, fill)
+
+    def inspect_fill_recovery(
+        self, api_connection_id: int, settle: str
+    ) -> FillRecoveryInspection:
+        api_connection_id = _positive_int("api_connection_id", api_connection_id)
+        settle = _settle(settle)
+        with self._transaction(immediate=False) as session:
+            connection = session.get(ApiConnection, api_connection_id)
+            if (
+                connection is None
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+            ):
+                raise StateConflict("fill recovery connection is invalid")
+            identity = _account_identity(connection.account_identity)
+            allowed_contracts = parse_allowed_contracts(
+                connection.allowed_contracts_json
+            )
+            namespace = execution_source_namespace(
+                connection.environment, identity, settle
+            )
+            managed_contracts = set(
+                session.scalars(
+                    select(AccountContractExecutionLease.contract).where(
+                        AccountContractExecutionLease.environment
+                        == connection.environment,
+                        AccountContractExecutionLease.account_identity == identity,
+                        AccountContractExecutionLease.settle == settle,
+                    )
+                    .order_by(AccountContractExecutionLease.contract)
+                    .limit(MAX_ACCOUNT_CONTRACT_REGISTRY_READ)
+                ).all()
+            )
+            if not managed_contracts <= set(allowed_contracts):
+                raise StateConflict(
+                    "fill recovery connection allowlist does not cover all managed contracts"
+                )
+            for managed_contract in managed_contracts:
+                self._assert_execution_scope(
+                    environment=connection.environment,
+                    contract=managed_contract,
+                )
+            common_filter = (
+                ManagedOrder.source_namespace == namespace,
+                StrategyRun.source_namespace == namespace,
+                StrategyRun.settle == settle,
+            )
+            ordinary_active_rows = session.execute(
+                select(ManagedOrder, StrategyRun)
+                .join(StrategyRun, StrategyRun.id == ManagedOrder.run_id)
+                .where(
+                    *common_filter,
+                    text(_UNRESOLVED_MANAGED_ORDER_SQL),
+                    ManagedOrder.gate_order_id.is_not(None),
+                )
+                .limit(101)
+            ).all()
+            ordinary_terminal_rows = session.execute(
+                select(ManagedOrder, StrategyRun)
+                .join(StrategyRun, StrategyRun.id == ManagedOrder.run_id)
+                .where(
+                    *common_filter,
+                    text(_TERMINAL_FILL_DEFICIT_SQL),
+                    ManagedOrder.gate_order_id.is_not(None),
+                )
+                .limit(101)
+            ).all()
+            price_active_rows = session.execute(
+                select(ManagedOrder, StrategyRun)
+                .join(StrategyRun, StrategyRun.id == ManagedOrder.run_id)
+                .where(
+                    *common_filter,
+                    text(_UNRESOLVED_MANAGED_ORDER_SQL),
+                    ManagedOrder.gate_price_order_id.is_not(None),
+                )
+                .limit(101)
+            ).all()
+            price_terminal_rows = session.execute(
+                select(ManagedOrder, StrategyRun)
+                .join(StrategyRun, StrategyRun.id == ManagedOrder.run_id)
+                .where(
+                    *common_filter,
+                    text(_TERMINAL_FILL_DEFICIT_SQL),
+                    ManagedOrder.gate_price_order_id.is_not(None),
+                )
+                .limit(101)
+            ).all()
+            ordinary_rows = (*ordinary_active_rows, *ordinary_terminal_rows)
+            price_rows = (*price_active_rows, *price_terminal_rows)
+            rows_by_id = {
+                order.id: (order, run)
+                for order, run in (*ordinary_rows, *price_rows)
+            }
+            if (
+                len(ordinary_active_rows) > 100
+                or len(ordinary_terminal_rows) > 100
+                or len(price_active_rows) > 100
+                or len(price_terminal_rows) > 100
+                or len(rows_by_id) > 100
+            ):
+                raise StateConflict(
+                    "fill recovery unresolved-order set exceeds its bounded limit"
+                )
+            rows = [rows_by_id[order_id] for order_id in sorted(rows_by_id)]
+            earliest_linked_order_at = min(
+                (
+                    order.created_at
+                    for order, _run in rows
+                    if order.gate_order_id is not None
+                ),
+                default=None,
+            )
+            intents_by_order = _prefetch_specialized_create_intents(
+                session, [order for order, _run in rows]
+            )
+            bindings: list[ManagedFillOrderBinding] = []
+            for order, run in rows:
+                self._assert_execution_scope(
+                    environment=run.environment, contract=run.contract
+                )
+                if (
+                    run.environment != connection.environment
+                    or _CLIENT_TAG_RE.fullmatch(order.client_tag) is None
+                    or order.purpose
+                    not in {
+                        "initial",
+                        "replenishment",
+                        "take_profit",
+                        "emergency_close",
+                    }
+                ):
+                    raise StateConflict("fill recovery order identity conflicts")
+                intent = _validate_specialized_create_intent_candidates(
+                    order,
+                    intents_by_order[order.id],
+                    required=True,
+                    price_stage=(
+                        "child"
+                        if order.kind == "price_triggered"
+                        and order.gate_order_id is not None
+                        else None
+                    ),
+                )
+                layer_no = order.layer_no
+                if layer_no is None:
+                    if order.purpose == "replenishment":
+                        raise StateConflict("replenishment fill layer is unresolved")
+                    layer_no = 0
+                quantity = _ordinary_quantity(order.requested_quantity)
+                sign = (
+                    -1
+                    if (order.side == "short") != order.reduce_only
+                    else 1
+                )
+                signed_size = (
+                    0
+                    if order.dynamic_full_close
+                    else int(quantity) * sign
+                )
+                bindings.append(
+                    ManagedFillOrderBinding(
+                        managed_order_id=order.id,
+                        managed_order_version=order.version,
+                        side_cycle_id=order.side_cycle_id,
+                        source_namespace=namespace,
+                        settle=settle,
+                        contract=_contract(run.contract),
+                        gate_order_id=(
+                            None
+                            if order.gate_order_id is None
+                            else _gate_order_id("gate_order_id", order.gate_order_id)
+                        ),
+                        gate_price_order_id=(
+                            None
+                            if order.gate_price_order_id is None
+                            else _gate_order_id(
+                                "gate_price_order_id", order.gate_price_order_id
+                            )
+                        ),
+                        client_tag=order.client_tag,
+                        kind=order.kind,
+                        side=_side(order.side),
+                        purpose=order.purpose,
+                        reduce_only=order.reduce_only,
+                        layer_no=layer_no,
+                        requested_quantity=_canonical_positive_decimal(
+                            "requested_quantity", order.requested_quantity
+                        ),
+                        signed_size=signed_size,
+                        status=order.status,
+                        created_at=order.created_at,
+                        create_intent_id=intent.id,
+                        create_intent_version=intent.version,
+                        create_intent_status=intent.status,
+                        create_intent_gate_order_id=_gate_order_id(
+                            "create_intent_gate_order_id", intent.gate_order_id
+                        ),
+                    )
+                )
+            watermark = session.scalar(
+                select(FillWatermark).where(
+                    FillWatermark.source_namespace == namespace,
+                    FillWatermark.settle == settle,
+                )
+            )
+            return FillRecoveryInspection(
+                source_namespace=namespace,
+                settle=settle,
+                allowed_contracts=allowed_contracts,
+                watermark=None if watermark is None else self._detach(session, watermark),
+                orders=tuple(bindings),
+                earliest_linked_order_at=earliest_linked_order_at,
+            )
+
+    def resolve_fill_order_bindings(
+        self,
+        api_connection_id: int,
+        settle: str,
+        gate_order_ids: list[str],
+    ) -> tuple[ManagedFillOrderBinding, ...]:
+        api_connection_id = _positive_int("api_connection_id", api_connection_id)
+        settle = _settle(settle)
+        if type(gate_order_ids) is not list or len(gate_order_ids) > 10_000:
+            raise RepositoryValidationError("gate_order_ids must be a bounded list")
+        canonical_ids = tuple(
+            _gate_order_id("gate_order_id", value) for value in gate_order_ids
+        )
+        if len(canonical_ids) != len(set(canonical_ids)):
+            raise RepositoryValidationError("gate_order_ids contains duplicates")
+        if not canonical_ids:
+            return ()
+        with self._transaction(immediate=False) as session:
+            connection = session.get(ApiConnection, api_connection_id)
+            if (
+                connection is None
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+            ):
+                raise StateConflict("fill recovery connection is invalid")
+            identity = _account_identity(connection.account_identity)
+            allowed_contracts = parse_allowed_contracts(
+                connection.allowed_contracts_json
+            )
+            namespace = execution_source_namespace(
+                connection.environment, identity, settle
+            )
+            rows = list(
+                session.execute(
+                    select(ManagedOrder, StrategyRun)
+                    .join(StrategyRun, StrategyRun.id == ManagedOrder.run_id)
+                    .where(
+                        ManagedOrder.source_namespace == namespace,
+                        ManagedOrder.gate_order_id.in_(canonical_ids),
+                        StrategyRun.source_namespace == namespace,
+                        StrategyRun.settle == settle,
+                        StrategyRun.contract.in_(allowed_contracts),
+                    )
+                    .order_by(ManagedOrder.id)
+                    .limit(len(canonical_ids) + 1)
+                ).all()
+            )
+            if len(rows) > len(canonical_ids):
+                raise StateConflict("fill order identity is not unique")
+            intents_by_order = _prefetch_specialized_create_intents(
+                session, [order for order, _run in rows]
+            )
+            bindings: list[ManagedFillOrderBinding] = []
+            for order, run in rows:
+                self._assert_execution_scope(
+                    environment=run.environment, contract=run.contract
+                )
+                if run.environment != connection.environment:
+                    raise StateConflict("fill recovery order identity conflicts")
+                intent = _validate_specialized_create_intent_candidates(
+                    order,
+                    intents_by_order[order.id],
+                    required=True,
+                    price_stage="child" if order.kind == "price_triggered" else None,
+                )
+                if order.kind == "price_triggered":
+                    if (
+                        order.gate_price_order_id is None
+                        or intent.status != "confirmed"
+                        or intent.gate_order_id != order.gate_price_order_id
+                    ):
+                        raise StateConflict(
+                            "price fill parent-to-child provenance conflicts"
+                        )
+                layer_no = order.layer_no
+                if layer_no is None:
+                    if order.purpose == "replenishment":
+                        raise StateConflict("replenishment fill layer is unresolved")
+                    layer_no = 0
+                bindings.append(
+                    ManagedFillOrderBinding(
+                        managed_order_id=order.id,
+                        managed_order_version=order.version,
+                        side_cycle_id=order.side_cycle_id,
+                        source_namespace=namespace,
+                        settle=settle,
+                        contract=_contract(run.contract),
+                        gate_order_id=_gate_order_id(
+                            "gate_order_id", order.gate_order_id
+                        ),
+                        gate_price_order_id=(
+                            None
+                            if order.gate_price_order_id is None
+                            else _gate_order_id(
+                                "gate_price_order_id", order.gate_price_order_id
+                            )
+                        ),
+                        client_tag=order.client_tag,
+                        kind=order.kind,
+                        side=_side(order.side),
+                        purpose=order.purpose,
+                        reduce_only=order.reduce_only,
+                        layer_no=layer_no,
+                        requested_quantity=_canonical_positive_decimal(
+                            "requested_quantity", order.requested_quantity
+                        ),
+                        signed_size=(
+                            0
+                            if order.dynamic_full_close
+                            else int(_ordinary_quantity(order.requested_quantity))
+                            * (
+                                -1
+                                if (order.side == "short") != order.reduce_only
+                                else 1
+                            )
+                        ),
+                        status=order.status,
+                        created_at=order.created_at,
+                        create_intent_id=intent.id,
+                        create_intent_version=intent.version,
+                        create_intent_status=intent.status,
+                        create_intent_gate_order_id=_gate_order_id(
+                            "create_intent_gate_order_id", intent.gate_order_id
+                        ),
+                    )
+                )
+            return tuple(bindings)
+
+    def _prepare_fill_batch_context(
+        self,
+        session: Session,
+        namespace: str,
+        validated: list[
+            tuple[int, int, str, int, Decimal, Decimal, Decimal, datetime]
+        ],
+    ) -> _FillBatchContext:
+        order_ids = sorted({values[1] for values in validated})
+        trade_ids = sorted({values[2] for values in validated}, key=int)
+        orders_by_id: dict[int, ManagedOrder] = {}
+        for offset in range(0, len(order_ids), SQLITE_IN_CHUNK):
+            for order in session.scalars(
+                select(ManagedOrder).where(
+                    ManagedOrder.id.in_(
+                        order_ids[offset : offset + SQLITE_IN_CHUNK]
+                    )
+                )
+            ).all():
+                orders_by_id[order.id] = order
+        if set(orders_by_id) != set(order_ids):
+            raise RepositoryNotFound("managed order was not found")
+        if any(
+            order.source_namespace != namespace for order in orders_by_id.values()
+        ):
+            raise FillConflict("fill belongs to another execution source")
+
+        cycle_ids = sorted({order.side_cycle_id for order in orders_by_id.values()})
+        cycles_by_id: dict[int, SideCycle] = {}
+        for offset in range(0, len(cycle_ids), SQLITE_IN_CHUNK):
+            for cycle in session.scalars(
+                select(SideCycle).where(
+                    SideCycle.id.in_(
+                        cycle_ids[offset : offset + SQLITE_IN_CHUNK]
+                    )
+                )
+            ).all():
+                cycles_by_id[cycle.id] = cycle
+        if set(cycles_by_id) != set(cycle_ids):
+            raise RepositoryNotFound("side cycle was not found")
+
+        existing_by_trade_id: dict[str, ExecutionFill] = {}
+        for offset in range(0, len(trade_ids), SQLITE_IN_CHUNK):
+            existing = session.scalars(
+                select(ExecutionFill).where(
+                    ExecutionFill.source_namespace == namespace,
+                    ExecutionFill.gate_trade_id.in_(
+                        trade_ids[offset : offset + SQLITE_IN_CHUNK]
+                    ),
+                )
+            ).all()
+            existing_by_trade_id.update(
+                {fill.gate_trade_id: fill for fill in existing}
+            )
+
+        batches_by_order: dict[int, VirtualBatch] = {}
+        for offset in range(0, len(order_ids), SQLITE_IN_CHUNK):
+            batches = session.scalars(
+                select(VirtualBatch).where(
+                    VirtualBatch.source_order_id.in_(
+                        order_ids[offset : offset + SQLITE_IN_CHUNK]
+                    )
+                )
+            ).all()
+            batches_by_order.update(
+                {batch.source_order_id: batch for batch in batches}
+            )
+
+        new_order_ids = sorted(
+            {
+                values[1]
+                for values in validated
+                if values[2] not in existing_by_trade_id
+            }
+        )
+        remaining_history_budget = MAX_BATCH_PRIOR_FILL_ROWS
+        history_counts: Counter[int] = Counter()
+        for offset in range(0, len(new_order_ids), SQLITE_IN_CHUNK):
+            prior_order_ids = list(
+                session.scalars(
+                    select(ExecutionFill.managed_order_id)
+                    .where(
+                        ExecutionFill.managed_order_id.in_(
+                            new_order_ids[offset : offset + SQLITE_IN_CHUNK]
+                        )
+                    )
+                    .order_by(
+                        ExecutionFill.managed_order_id,
+                        ExecutionFill.id,
+                    )
+                    .limit(remaining_history_budget + 1)
+                ).all()
+            )
+            history_counts.update(prior_order_ids)
+            if any(
+                history_count >= MAX_FILLS_PER_ORDER
+                for history_count in history_counts.values()
+            ):
+                raise FillConflict(
+                    "managed order fill history reached its safety limit; pause for manual recovery"
+                )
+            if len(prior_order_ids) > remaining_history_budget:
+                raise FillConflict(
+                    "batch fill history reached its safety limit; pause for manual recovery"
+                )
+            remaining_history_budget -= len(prior_order_ids)
+        prior_by_order: dict[int, list[ExecutionFill]] = {
+            order_id: [] for order_id in new_order_ids
+        }
+        for offset in range(0, len(new_order_ids), SQLITE_IN_CHUNK):
+            prior_fills = session.scalars(
+                select(ExecutionFill)
+                .where(
+                    ExecutionFill.managed_order_id.in_(
+                        new_order_ids[offset : offset + SQLITE_IN_CHUNK]
+                    )
+                )
+                .order_by(ExecutionFill.managed_order_id, ExecutionFill.id)
+            ).all()
+            for fill in prior_fills:
+                prior_by_order[fill.managed_order_id].append(fill)
+        aggregates_by_order: dict[int, _FillOrderAggregate] = {}
+        for order_id, prior_fills in prior_by_order.items():
+            if len(prior_fills) >= MAX_FILLS_PER_ORDER:
+                raise FillConflict(
+                    "managed order fill history reached its safety limit; pause for manual recovery"
+                )
+            prior_quantity = sum(
+                (Fraction(fill.quantity) for fill in prior_fills), Fraction(0)
+            )
+            if prior_quantity != Fraction(orders_by_id[order_id].filled_quantity):
+                raise StateConflict(
+                    "managed order fill total disagrees with persisted fills"
+                )
+            aggregates_by_order[order_id] = _FillOrderAggregate(
+                fill_count=len(prior_fills),
+                quantity=prior_quantity,
+                weighted_value=sum(
+                    (
+                        Fraction(fill.quantity) * Fraction(fill.price)
+                        for fill in prior_fills
+                    ),
+                    Fraction(0),
+                ),
+            )
+
+        intents_by_order = _prefetch_specialized_create_intents(
+            session, list(orders_by_id.values())
+        )
+        batch_cycle_ids = sorted(
+            {
+                orders_by_id[order_id].side_cycle_id
+                for order_id in new_order_ids
+                if not orders_by_id[order_id].reduce_only
+            }
+        )
+        cycle_batches: dict[int, list[VirtualBatch]] = {
+            cycle_id: [] for cycle_id in batch_cycle_ids
+        }
+        for offset in range(0, len(batch_cycle_ids), SQLITE_IN_CHUNK):
+            batches = session.scalars(
+                select(VirtualBatch).where(
+                    VirtualBatch.side_cycle_id.in_(
+                        batch_cycle_ids[offset : offset + SQLITE_IN_CHUNK]
+                    )
+                )
+            ).all()
+            for batch in batches:
+                cycle_batches[batch.side_cycle_id].append(batch)
+                batches_by_order[batch.source_order_id] = batch
+        return _FillBatchContext(
+            orders_by_id=orders_by_id,
+            cycles_by_id=cycles_by_id,
+            intents_by_order=intents_by_order,
+            existing_by_trade_id=existing_by_trade_id,
+            batches_by_order=batches_by_order,
+            cycle_batches=cycle_batches,
+            aggregates_by_order=aggregates_by_order,
+            resequence_cycle_ids=set(),
+        )
+
+    def _record_fill_in_session(
+        self,
+        session: Session,
+        values: tuple[int, int, str, int, Decimal, Decimal, Decimal, datetime],
+        now: datetime,
+        batch_context: _FillBatchContext | None = None,
+    ) -> ExecutionFill:
+        (
+            side_cycle_id,
+            managed_order_id,
+            trade_id,
+            layer_no,
+            quantity,
+            price,
+            fee,
+            occurred_at,
+        ) = values
+        cycle = (
+            session.get(SideCycle, side_cycle_id)
+            if batch_context is None
+            else batch_context.cycles_by_id.get(side_cycle_id)
+        )
+        order = (
+            session.get(ManagedOrder, managed_order_id)
+            if batch_context is None
+            else batch_context.orders_by_id.get(managed_order_id)
+        )
+        if cycle is None or order is None:
+            raise RepositoryNotFound("side cycle or managed order was not found")
+        if (
+            order.side_cycle_id != cycle.id
+            or order.run_id != cycle.run_id
+            or order.side != cycle.side
+        ):
+            raise StateConflict("managed order does not belong to the side cycle")
+        if order.kind == "price_triggered":
+            try:
+                create_intent = (
+                    _specialized_create_intent_for_order(
+                        session, order, required=True, price_stage="child"
+                    )
+                    if batch_context is None
+                    else _validate_specialized_create_intent_candidates(
+                        order,
+                        batch_context.intents_by_order[order.id],
+                        required=True,
+                        price_stage="child",
+                    )
+                )
+            except StateConflict as error:
+                raise FillConflict(
+                    "price-triggered child fill create provenance conflicts"
+                ) from error
+            if (
+                order.gate_price_order_id is None
+                or order.gate_order_id is None
+                or order.status
+                not in {"submitted", "open", "partially_filled", "filled", "canceled"}
+                or create_intent.status != "confirmed"
+                or create_intent.gate_order_id != order.gate_price_order_id
+            ):
+                raise FillConflict(
+                    "price-triggered fill requires confirmed parent-to-child provenance"
+                )
+        if order.dynamic_full_close and order.terminal_fill_quantity is None:
+            raise FillConflict(
+                "dynamic full-close fills require an exchange-confirmed terminal cap"
+            )
+        expects_reduce_only = order.purpose in {"take_profit", "emergency_close"}
+        if order.reduce_only != expects_reduce_only:
+            raise StateConflict("managed order purpose conflicts with reduce-only state")
+        if order.layer_no is None:
+            if order.purpose == "initial" and layer_no != 0:
+                raise FillConflict("initial fills must use layer zero")
+            if order.purpose == "replenishment" and layer_no == 0:
+                raise FillConflict("replenishment fills must use layers 1 through 30")
+            order.layer_no = layer_no
+        elif order.layer_no != layer_no:
+            raise FillConflict("fill layer conflicts with the managed order")
+
+        existing = (
+            session.scalar(
+                select(ExecutionFill).where(
+                    ExecutionFill.source_namespace == order.source_namespace,
+                    ExecutionFill.gate_trade_id == trade_id,
+                )
+            )
+            if batch_context is None
+            else batch_context.existing_by_trade_id.get(trade_id)
+        )
+        if existing is not None:
+            batch = (
+                session.scalar(
+                    select(VirtualBatch).where(
+                        VirtualBatch.source_order_id == existing.managed_order_id
+                    )
+                )
+                if batch_context is None
+                else batch_context.batches_by_order.get(existing.managed_order_id)
+            )
+            existing_layer = batch.layer_no if batch is not None else order.layer_no
+            supplied = (
+                managed_order_id,
+                quantity,
+                price,
+                fee,
+                layer_no,
+                occurred_at,
+            )
+            persisted = (
+                existing.managed_order_id,
+                existing.quantity,
+                existing.price,
+                existing.fee,
+                existing_layer,
+                existing.occurred_at,
+            )
+            if supplied != persisted:
+                raise FillConflict("Gate trade ID content conflicts")
+            return existing
+
+        if (
+            order.status in {"filled", "canceled"}
+            and order.terminal_fill_quantity is None
+        ):
+            raise FillConflict("terminal order is missing terminal fill quantity")
+
+        previous_quantity = order.filled_quantity
+        total_quantity = _exact_sum("filled quantity", previous_quantity, quantity)
+        fill_limit = (
+            order.terminal_fill_quantity
+            if order.terminal_fill_quantity is not None
+            else order.requested_quantity
+        )
+        if total_quantity > fill_limit:
+            if order.terminal_fill_quantity is not None:
+                raise FillConflict("fill exceeds terminal fill quantity")
+            raise FillConflict("fill exceeds requested quantity")
+        if batch_context is None:
+            prior_fills = list(
+                session.scalars(
+                    select(ExecutionFill)
+                    .where(ExecutionFill.managed_order_id == managed_order_id)
+                    .order_by(ExecutionFill.id)
+                    .limit(MAX_FILLS_PER_ORDER)
+                ).all()
+            )
+            if len(prior_fills) >= MAX_FILLS_PER_ORDER:
+                raise FillConflict(
+                    "managed order fill history reached its safety limit; pause for manual recovery"
+                )
+            prior_quantity = sum(
+                (Fraction(item.quantity) for item in prior_fills), Fraction(0)
+            )
+            if prior_quantity != Fraction(previous_quantity):
+                raise StateConflict(
+                    "managed order fill total disagrees with persisted fills"
+                )
+            weighted_value = sum(
+                (
+                    Fraction(item.quantity) * Fraction(item.price)
+                    for item in prior_fills
+                ),
+                Fraction(quantity) * Fraction(price),
+            )
+        else:
+            aggregate = batch_context.aggregates_by_order[managed_order_id]
+            if aggregate.fill_count >= MAX_FILLS_PER_ORDER:
+                raise FillConflict(
+                    "managed order fill history reached its safety limit; pause for manual recovery"
+                )
+            if aggregate.quantity != Fraction(previous_quantity):
+                raise StateConflict(
+                    "managed order fill total disagrees with persisted fills"
+                )
+            weighted_value = (
+                aggregate.weighted_value
+                + Fraction(quantity) * Fraction(price)
+            )
+        average_price = _rounded_average(weighted_value / Fraction(total_quantity))
+        target_status = (
+            "filled" if total_quantity == order.requested_quantity else "partially_filled"
+        )
+        preserve_terminal_status = order.status in {"filled", "canceled"}
+        if order.status == "failed" or (
+            not preserve_terminal_status
+            and target_status != order.status
+            and target_status not in _ORDER_TRANSITIONS[order.status]
+        ):
+            raise StateConflict("fill cannot bypass the managed order state machine")
+        fill = ExecutionFill(
+            managed_order_id=managed_order_id,
+            source_namespace=order.source_namespace,
+            gate_trade_id=trade_id,
+            quantity=quantity,
+            price=price,
+            fee=fee,
+            occurred_at=occurred_at,
+            created_at=now,
+        )
+        session.add(fill)
+        if batch_context is not None:
+            batch_context.existing_by_trade_id[trade_id] = fill
+            aggregate.fill_count += 1
+            aggregate.quantity = Fraction(total_quantity)
+            aggregate.weighted_value = weighted_value
+        order.filled_quantity = total_quantity
+        order.average_fill_price = average_price
+        if not preserve_terminal_status:
+            order.status = target_status
+            if target_status == "filled":
+                order.terminal_fill_quantity = _terminal_fill_quantity(
+                    order, "filled", order.requested_quantity
+                )
+        order.version += 1
+        order.updated_at = now
+
+        if not order.reduce_only:
+            batch = (
+                session.scalar(
+                    select(VirtualBatch).where(
+                        VirtualBatch.source_order_id == managed_order_id
+                    )
+                )
+                if batch_context is None
+                else batch_context.batches_by_order.get(managed_order_id)
+            )
+            needs_resequence = False
+            if batch is None:
+                if batch_context is None:
+                    existing_batch_count, maximum_sequence = session.execute(
+                        select(
+                            func.count(VirtualBatch.id),
+                            func.max(VirtualBatch.sequence_no),
+                        ).where(VirtualBatch.side_cycle_id == side_cycle_id)
+                    ).one()
+                else:
+                    cycle_batches = batch_context.cycle_batches[side_cycle_id]
+                    existing_batch_count = len(cycle_batches)
+                    maximum_sequence = max(
+                        (item.sequence_no for item in cycle_batches), default=0
+                    )
+                if existing_batch_count >= MAX_ACTIVE_BATCHES:
+                    raise FillConflict("side cycle reached its virtual batch safety limit")
+                sequence_no = (maximum_sequence or 0) + 1
+                if sequence_no > MAX_INT64:
+                    raise StateConflict("virtual batch sequence space is exhausted")
+                batch = VirtualBatch(
+                    side_cycle_id=side_cycle_id,
+                    sequence_no=sequence_no,
+                    layer_no=layer_no,
+                    source_order_id=managed_order_id,
+                    original_quantity=quantity,
+                    remaining_quantity=quantity,
+                    average_price=price,
+                    opened_at=occurred_at,
+                )
+                session.add(batch)
+                if batch_context is not None:
+                    batch_context.batches_by_order[managed_order_id] = batch
+                    batch_context.cycle_batches[side_cycle_id].append(batch)
+                needs_resequence = True
+            else:
+                batch.original_quantity = _exact_sum(
+                    "batch original quantity", batch.original_quantity, quantity
+                )
+                batch.remaining_quantity = _exact_sum(
+                    "batch remaining quantity", batch.remaining_quantity, quantity
+                )
+                batch.average_price = average_price
+                if occurred_at < batch.opened_at:
+                    batch.opened_at = occurred_at
+                    needs_resequence = True
+            if needs_resequence:
+                if batch_context is None:
+                    session.flush()
+                    self._resequence_batches(session, side_cycle_id)
+                else:
+                    batch_context.resequence_cycle_ids.add(side_cycle_id)
+        return fill
+
+    def ingest_fill_batch(
+        self,
+        source_namespace: str,
+        settle: str,
+        fills: list[dict[str, object]],
+        *,
+        complete_through: datetime,
+        overlap_window_version: int,
+        truncated: bool = False,
+        authorities: dict[int, ManagedFillOrderBinding] | None = None,
+    ) -> tuple[tuple[ExecutionFill, ...], FillWatermark]:
+        namespace = _source_namespace(source_namespace)
+        settle = _settle(settle)
+        complete_through = _aware_utc_datetime(
+            "complete_through", complete_through
+        )
+        overlap_window_version = _positive_int(
+            "overlap_window_version", overlap_window_version
+        )
+        if type(truncated) is not bool:
+            raise RepositoryValidationError("truncated must be a boolean")
+        if truncated:
+            raise StateConflict("truncated fill batches cannot advance a watermark")
+        if type(fills) is not list or len(fills) > 10_000:
+            raise RepositoryValidationError("fills must be a bounded list")
+        if authorities is not None and (
+            type(authorities) is not dict
+            or any(
+                type(managed_order_id) is not int
+                or not isinstance(authority, ManagedFillOrderBinding)
+                or authority.managed_order_id != managed_order_id
+                for managed_order_id, authority in authorities.items()
+            )
+        ):
+            raise RepositoryValidationError("fill authorities are invalid")
+        required_keys = {
+            "side_cycle_id",
+            "managed_order_id",
+            "gate_trade_id",
+            "layer_no",
+            "quantity",
+            "price",
+            "fee",
+            "occurred_at",
+        }
+        validated: list[
+            tuple[int, int, str, int, Decimal, Decimal, Decimal, datetime]
+        ] = []
+        seen_trade_ids: set[str] = set()
+        for item in fills:
+            if type(item) is not dict or set(item) != required_keys:
+                raise RepositoryValidationError("fill batch item shape is invalid")
+            values = _validated_fill_values(
+                item["side_cycle_id"],
+                item["managed_order_id"],
+                item["gate_trade_id"],
+                item["layer_no"],
+                item["quantity"],
+                item["price"],
+                item["fee"],
+                item["occurred_at"],
+            )
+            if values[2] in seen_trade_ids:
+                raise RepositoryValidationError("fill batch repeats a Gate trade ID")
+            seen_trade_ids.add(values[2])
+            validated.append(values)
+        if any(values[7] > complete_through for values in validated):
+            raise StateConflict("fill occurred after complete_through")
+        batch_last_gate_trade_id = max(
+            (values[2] for values in validated), key=int, default=None
+        )
+
+        now = self._now()
+        with self._transaction() as session:
+            if authorities is not None:
+                expected_order_ids = {values[1] for values in validated}
+                authority_order_ids = set(authorities)
+                if not expected_order_ids <= authority_order_ids:
+                    raise StateConflict("fill authority coverage is incomplete")
+                rows: list[tuple[ManagedOrder, StrategyRun]] = []
+                ordered_ids = sorted(authority_order_ids)
+                for offset in range(0, len(ordered_ids), SQLITE_IN_CHUNK):
+                    rows.extend(
+                        session.execute(
+                            select(ManagedOrder, StrategyRun)
+                            .join(
+                                StrategyRun,
+                                StrategyRun.id == ManagedOrder.run_id,
+                            )
+                            .where(
+                                ManagedOrder.id.in_(
+                                    ordered_ids[
+                                        offset : offset + SQLITE_IN_CHUNK
+                                    ]
+                                )
+                            )
+                        ).all()
+                    )
+                orders_by_id = {order.id: (order, run) for order, run in rows}
+                if set(orders_by_id) != authority_order_ids:
+                    raise StateConflict("fill ingest authority order is missing")
+                intents_by_order = _prefetch_specialized_create_intents(
+                    session, [order for order, _run in rows]
+                )
+                for managed_order_id, authority in authorities.items():
+                    order, run = orders_by_id[managed_order_id]
+                    intent = _validate_specialized_create_intent_candidates(
+                        order,
+                        intents_by_order[managed_order_id],
+                        required=True,
+                        price_stage=(
+                            "child"
+                            if order.kind == "price_triggered"
+                            and order.gate_order_id is not None
+                            else None
+                        ),
+                    )
+                    layer_no = order.layer_no
+                    if layer_no is None:
+                        layer_no = 0
+                    quantity = _ordinary_quantity(order.requested_quantity)
+                    signed_size = (
+                        0
+                        if order.dynamic_full_close
+                        else int(quantity)
+                        * (
+                            -1
+                            if (order.side == "short") != order.reduce_only
+                            else 1
+                        )
+                    )
+                    current = (
+                        order.version,
+                        order.side_cycle_id,
+                        order.source_namespace,
+                        _settle(run.settle),
+                        _contract(run.contract),
+                        order.gate_order_id,
+                        order.gate_price_order_id,
+                        order.client_tag,
+                        order.kind,
+                        order.side,
+                        order.purpose,
+                        order.reduce_only,
+                        layer_no,
+                        quantity,
+                        signed_size,
+                        order.status,
+                        intent.id,
+                        intent.version,
+                        intent.status,
+                        intent.gate_order_id,
+                    )
+                    expected = (
+                        authority.managed_order_version,
+                        authority.side_cycle_id,
+                        authority.source_namespace,
+                        authority.settle,
+                        authority.contract,
+                        authority.gate_order_id,
+                        authority.gate_price_order_id,
+                        authority.client_tag,
+                        authority.kind,
+                        authority.side,
+                        authority.purpose,
+                        authority.reduce_only,
+                        authority.layer_no,
+                        authority.requested_quantity,
+                        authority.signed_size,
+                        authority.status,
+                        authority.create_intent_id,
+                        authority.create_intent_version,
+                        authority.create_intent_status,
+                        authority.create_intent_gate_order_id,
+                    )
+                    if current != expected or order.source_namespace != namespace:
+                        raise StateConflict("stale fill ingest authority binding")
+            batch_context = self._prepare_fill_batch_context(
+                session, namespace, validated
+            )
+            accepted = [
+                self._record_fill_in_session(
+                    session, values, now, batch_context=batch_context
+                )
+                for values in validated
+            ]
+            if batch_context.resequence_cycle_ids:
+                session.flush()
+                for side_cycle_id in sorted(
+                    batch_context.resequence_cycle_ids
+                ):
+                    self._resequence_preloaded_batches(
+                        session,
+                        batch_context.cycle_batches[side_cycle_id],
+                    )
+
+            watermark = session.scalar(
+                select(FillWatermark).where(
+                    FillWatermark.source_namespace == namespace,
+                    FillWatermark.settle == settle,
+                )
+            )
+            if watermark is None:
+                watermark = FillWatermark(
+                    source_namespace=namespace,
+                    settle=settle,
+                    last_gate_time=complete_through,
+                    last_gate_trade_id=batch_last_gate_trade_id,
+                    overlap_window_version=overlap_window_version,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(watermark)
+            else:
+                if complete_through < watermark.last_gate_time:
+                    raise StateConflict("fill watermark cannot move backwards")
+                if overlap_window_version < watermark.overlap_window_version:
+                    raise StateConflict("fill overlap window version cannot move backwards")
+                next_gate_trade_id = watermark.last_gate_trade_id
+                if batch_last_gate_trade_id is not None and (
+                    next_gate_trade_id is None
+                    or int(batch_last_gate_trade_id) > int(next_gate_trade_id)
+                ):
+                    next_gate_trade_id = batch_last_gate_trade_id
+                if (
+                    complete_through != watermark.last_gate_time
+                    or next_gate_trade_id != watermark.last_gate_trade_id
+                    or overlap_window_version != watermark.overlap_window_version
+                ):
+                    watermark.last_gate_time = complete_through
+                    watermark.last_gate_trade_id = next_gate_trade_id
+                    watermark.overlap_window_version = overlap_window_version
+                    watermark.version += 1
+                    watermark.updated_at = now
+            session.flush()
+            for fill in accepted:
+                session.expunge(fill)
+            session.expunge(watermark)
+            return tuple(accepted), watermark
+
+    @staticmethod
+    def _resequence_preloaded_batches(
+        session: Session, batches: list[VirtualBatch]
+    ) -> None:
+        if len(batches) > MAX_ACTIVE_BATCHES:
+            raise StateConflict("side cycle exceeds the virtual batch safety limit")
+        ordered = sorted(
+            batches,
+            key=lambda item: (
+                item.opened_at,
+                item.source_order_id,
+                0 if item.id is None else item.id,
+            ),
+        )
+        if all(
+            item.sequence_no == index for index, item in enumerate(ordered, 1)
+        ):
+            return
+        maximum_sequence = max(
+            (item.sequence_no for item in batches), default=0
+        )
+        temporary_start = maximum_sequence + 1
+        if temporary_start + len(ordered) - 1 > MAX_INT64:
+            raise StateConflict("virtual batch sequence space is exhausted")
+        for offset, item in enumerate(ordered):
+            item.sequence_no = temporary_start + offset
+        session.flush()
+        for sequence_no, item in enumerate(ordered, 1):
+            item.sequence_no = sequence_no
+        session.flush()
+
+    @staticmethod
+    def _resequence_batches(session: Session, side_cycle_id: int) -> None:
+        batches = list(
+            session.scalars(
+                select(VirtualBatch).where(
+                    VirtualBatch.side_cycle_id == side_cycle_id
+                )
+            ).all()
+        )
+        if len(batches) > MAX_ACTIVE_BATCHES:
+            raise StateConflict("side cycle exceeds the virtual batch safety limit")
+        ordered = sorted(
+            batches,
+            key=lambda item: (item.opened_at, item.source_order_id, item.id),
+        )
+        if all(item.sequence_no == index for index, item in enumerate(ordered, 1)):
+            return
+        maximum_sequence = max((item.sequence_no for item in batches), default=0)
+        temporary_start = maximum_sequence + 1
+        if temporary_start + len(ordered) - 1 > MAX_INT64:
+            raise StateConflict("virtual batch sequence space is exhausted")
+        for offset, item in enumerate(ordered):
+            item.sequence_no = temporary_start + offset
+        session.flush()
+        for sequence_no, item in enumerate(ordered, 1):
+            item.sequence_no = sequence_no
+        session.flush()
+
+    def batch_for_order(self, managed_order_id: int) -> VirtualBatch:
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        with self._transaction(immediate=False) as session:
+            batch = session.scalar(
+                select(VirtualBatch).where(
+                    VirtualBatch.source_order_id == managed_order_id
+                )
+            )
+            if batch is None:
+                raise RepositoryNotFound("virtual batch was not found")
+            return self._detach(session, batch)
+
+    def allocate_executable_batch_exit(
+        self,
+        side_cycle_id: int,
+        managed_order_id: int,
+        filled_quantity: Decimal,
+        *,
+        size_step: Decimal,
+    ) -> ExecutableExitAllocation:
+        """Allocate one proven standalone or aggregate take-profit fill once."""
+
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        filled_quantity = _canonical_positive_decimal(
+            "filled_quantity", filled_quantity
+        )
+        size_step = _canonical_positive_decimal("size_step", size_step)
+        now = self._now()
+        with self._transaction() as session:
+            cycle = session.get(SideCycle, side_cycle_id)
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id == side_cycle_id
+                )
+            )
+            order = session.get(ManagedOrder, managed_order_id)
+            if cycle is None or runtime is None or order is None:
+                raise RepositoryNotFound(
+                    "executable exit cycle, runtime, or order was not found"
+                )
+            create_intents = list(
+                session.scalars(
+                    select(ExecutionIntent).where(
+                        ExecutionIntent.managed_order_id == order.id,
+                        ExecutionIntent.kind.in_(
+                            ("create_price_triggered", "create_ordinary")
+                        ),
+                    )
+                ).all()
+            )
+            common_conflict = (
+                order.side_cycle_id != cycle.id
+                or order.run_id != cycle.run_id
+                or order.side != cycle.side
+                or order.purpose != "take_profit"
+                or not order.reduce_only
+                or order.status != "filled"
+                or order.gate_order_id is None
+                or order.terminal_fill_quantity != order.requested_quantity
+                or filled_quantity != order.filled_quantity
+                or filled_quantity != order.requested_quantity
+                or len(create_intents) != 1
+            )
+            intent = create_intents[0] if len(create_intents) == 1 else None
+            price_evidence = (
+                intent is not None
+                and order.kind == "price_triggered"
+                and order.gate_price_order_id is not None
+                and intent.kind == "create_price_triggered"
+                and intent.status == "confirmed"
+                and intent.gate_order_id == order.gate_price_order_id
+            )
+            ordinary_evidence = (
+                intent is not None
+                and order.kind == "ordinary"
+                and order.gate_price_order_id is None
+                and intent.kind == "create_ordinary"
+                and intent.status == "confirmed"
+                and intent.gate_order_id == order.gate_order_id
+            )
+            if common_conflict or not (price_evidence or ordinary_evidence):
+                raise AllocationConflict(
+                    "executable aggregate exit evidence conflicts"
+                )
+            receipt_key = (
+                f"repo-grid-exit:{order.source_namespace}:{managed_order_id}"
+            )
+            receipt = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == receipt_key
+                )
+            )
+            batches = list(
+                session.scalars(
+                    select(VirtualBatch)
+                    .where(VirtualBatch.side_cycle_id == side_cycle_id)
+                    .order_by(VirtualBatch.sequence_no)
+                ).all()
+            )
+            if receipt is not None:
+                try:
+                    payload = json.loads(receipt.payload_json)
+                except (TypeError, ValueError):
+                    raise AllocationConflict(
+                        "executable aggregate exit receipt is invalid"
+                    ) from None
+                if (
+                    receipt.run_id != order.run_id
+                    or receipt.side != order.side
+                    or receipt.kind != "allocate_executable_batch_exit"
+                    or receipt.status != "confirmed"
+                    or payload.get("managed_order_id") != order.id
+                    or payload.get("side_cycle_id") != cycle.id
+                    or payload.get("filled_quantity") != str(filled_quantity)
+                    or payload.get("size_step") != str(size_step)
+                    or payload.get("mode") not in {"single_batch", "aggregate"}
+                ):
+                    raise AllocationConflict(
+                        "executable aggregate exit receipt conflicts"
+                    )
+                session.expunge(cycle)
+                session.expunge(runtime)
+                detached = self._detach_many(session, batches)
+                return ExecutableExitAllocation(cycle, runtime, detached)
+
+            views = tuple(
+                VirtualBatchView(
+                    id=batch.id,
+                    sequence_no=batch.sequence_no,
+                    original_quantity=batch.original_quantity,
+                    remaining_quantity=batch.remaining_quantity,
+                    average_price=batch.average_price,
+                )
+                for batch in batches
+            )
+            by_id = {item.id: item for item in batches}
+            active = sorted(
+                (item for item in batches if item.remaining_quantity > ZERO),
+                key=lambda item: item.sequence_no,
+            )
+            carry_before = runtime.base_exit_entitlement_carry
+            if carry_before != ZERO:
+                raise AllocationConflict("retired base exit carry is not zero")
+            if active and (
+                runtime.rolling_base_batch_id != active[0].id
+                or runtime.rolling_base_reference_quantity is None
+            ):
+                raise AllocationConflict(
+                    "rolling base binding conflicts with active batches"
+                )
+            if len(active) == 1:
+                sole = active[0]
+                if order.layer_no != sole.layer_no:
+                    raise AllocationConflict(
+                        "take-profit order conflicts with current take-profit mode"
+                    )
+                if order.requested_quantity != sole.remaining_quantity:
+                    raise AllocationConflict(
+                        "take-profit order does not match sole remaining batch"
+                    )
+                sole.remaining_quantity = ZERO
+                next_carry = ZERO
+                receipt_evidence = {
+                    "mode": "single_batch",
+                    "batch_id": sole.id,
+                    "quantity": str(order.requested_quantity),
+                    "average_price": str(sole.average_price),
+                    "carry_before": str(carry_before),
+                    "carry_after": str(next_carry),
+                }
+            elif len(active) >= 2:
+                if order.layer_no != active[-1].layer_no:
+                    raise AllocationConflict(
+                        "take-profit order conflicts with current take-profit mode"
+                    )
+                try:
+                    aggregate = plan_rounded_aggregate_exit(
+                        views,
+                        tail_layer=order.layer_no,
+                        rolling_base_batch_id=runtime.rolling_base_batch_id,
+                        base_reference_quantity=(
+                            runtime.rolling_base_reference_quantity
+                        ),
+                        size_step=size_step,
+                    )
+                except (TypeError, ValueError) as error:
+                    raise AllocationConflict(
+                        "executable aggregate exit cannot be authorized"
+                    ) from error
+                next_carry = ZERO
+                if aggregate.actual_quantity != order.requested_quantity:
+                    raise AllocationConflict(
+                        "take-profit order does not match executable aggregate"
+                    )
+                tail = by_id.get(aggregate.tail_batch_id)
+                if tail is None or tail.id == aggregate.rolling_base_batch_id:
+                    raise AllocationConflict(
+                        "executable aggregate requires distinct base and tail"
+                    )
+                if aggregate.tail_quantity != tail.remaining_quantity:
+                    raise AllocationConflict(
+                        "executable aggregate exceeds remaining batch quantity"
+                    )
+                for batch_id, quantity in aggregate.base_allocations:
+                    allocated_batch = by_id.get(batch_id)
+                    if (
+                        allocated_batch is None
+                        or allocated_batch.id == tail.id
+                        or quantity > allocated_batch.remaining_quantity
+                    ):
+                        raise AllocationConflict(
+                            "executable aggregate allocation exceeds real batches"
+                        )
+                    allocated_batch.remaining_quantity -= quantity
+                tail.remaining_quantity -= aggregate.tail_quantity
+                receipt_evidence = {
+                    "mode": "aggregate",
+                    "tail_layer": aggregate.tail_layer,
+                    "rolling_base_batch_id": aggregate.rolling_base_batch_id,
+                    "tail_batch_id": tail.id,
+                    "tail_average_price": str(tail.average_price),
+                    "base_reference_quantity": str(
+                        aggregate.base_reference_quantity
+                    ),
+                    "raw_base_quantity": str(aggregate.raw_base_quantity),
+                    "planned_base_quantity": str(
+                        aggregate.planned_base_quantity
+                    ),
+                    "virtual_quantity": str(aggregate.virtual_quantity),
+                    "virtual_average_price": str(
+                        aggregate.virtual_average_price
+                    ),
+                    "actual_base_quantity": str(
+                        aggregate.actual_base_quantity
+                    ),
+                    "base_allocations": [
+                        {
+                            "batch_id": batch_id,
+                            "quantity": str(quantity),
+                            "average_price": str(by_id[batch_id].average_price),
+                        }
+                        for batch_id, quantity in aggregate.base_allocations
+                    ],
+                    "tail_quantity": str(aggregate.tail_quantity),
+                    "actual_quantity": str(aggregate.actual_quantity),
+                    "carry_before": str(carry_before),
+                    "carry_after": str(next_carry),
+                }
+            else:
+                raise AllocationConflict("take-profit exit has no remaining batch")
+            remaining_batches = sorted(
+                (item for item in batches if item.remaining_quantity > ZERO),
+                key=lambda item: item.sequence_no,
+            )
+            run = session.get(StrategyRun, cycle.run_id)
+            if run is None:
+                raise AllocationConflict("strategy run is missing during aggregate exit")
+            try:
+                snapshot = json.loads(run.config_snapshot_json)
+                configured_tiers = tiers_from_snapshot(snapshot)
+            except (TypeError, ValueError):
+                raise AllocationConflict(
+                    "strategy snapshot is invalid during aggregate exit"
+                ) from None
+            runtime.base_exit_entitlement_carry = next_carry
+            if remaining_batches:
+                if not any(
+                    item.id == runtime.rolling_base_batch_id
+                    for item in remaining_batches
+                ):
+                    promoted = remaining_batches[0]
+                    runtime.rolling_base_batch_id = promoted.id
+                    runtime.rolling_base_reference_quantity = (
+                        promoted.remaining_quantity
+                    )
+            else:
+                runtime.rolling_base_batch_id = None
+                runtime.rolling_base_reference_quantity = None
+            runtime.replenishment_armed = False
+            runtime.replenishment_target_price = None
+            runtime.active_tier_snapshot = None
+            runtime.take_profit_target_price = None
+            runtime.last_market_at = None
+            runtime.version += 1
+            runtime.updated_at = now
+            if remaining_batches:
+                newest_remaining = remaining_batches[-1]
+                cycle.last_fill_price = newest_remaining.average_price
+                cycle.next_layer = min(newest_remaining.layer_no + 1, 31)
+                cycle.status = "running"
+                next_views = tuple(
+                    VirtualBatchView(
+                        id=item.id,
+                        sequence_no=item.sequence_no,
+                        original_quantity=item.original_quantity,
+                        remaining_quantity=item.remaining_quantity,
+                        average_price=item.average_price,
+                    )
+                    for item in remaining_batches
+                )
+                if len(remaining_batches) == 1:
+                    monitoring_price = next_views[0].average_price
+                else:
+                    monitoring = plan_rounded_aggregate_exit(
+                        next_views,
+                        tail_layer=newest_remaining.layer_no,
+                        rolling_base_batch_id=runtime.rolling_base_batch_id,
+                        base_reference_quantity=(
+                            runtime.rolling_base_reference_quantity
+                        ),
+                        size_step=size_step,
+                    )
+                    monitoring_price = monitoring.virtual_average_price
+                side = Side(order.side)
+                handoff = advance_take_profit(
+                    None,
+                    profit_rate(
+                        side,
+                        monitoring_price,
+                        order.average_fill_price,
+                    ),
+                    configured_tiers,
+                )
+                cycle.peak_profit_rate = handoff.peak_rate
+                cycle.active_tier = handoff.active_tier
+                runtime.active_tier_snapshot = handoff.active_tier
+                runtime.take_profit_target_price = (
+                    None
+                    if handoff.trigger_rate is None
+                    else round_trigger_price(
+                        trigger_price(
+                            side,
+                            monitoring_price,
+                            handoff.trigger_rate,
+                        ),
+                        Decimal("0.000000000000000001"),
+                        rule="lte" if side is Side.LONG else "gte",
+                    )
+                )
+                runtime.last_market_at = max(
+                    session.scalars(
+                        select(ExecutionFill.occurred_at).where(
+                            ExecutionFill.managed_order_id == order.id
+                        )
+                    ).all(),
+                    default=order.updated_at,
+                )
+            else:
+                cycle.last_fill_price = None
+                cycle.next_layer = 1
+                cycle.status = (
+                    "running" if snapshot.get("cycle_mode") == "cycle" else "complete"
+                )
+            cycle.armed = False
+            cycle.extremum_price = None
+            if not remaining_batches:
+                cycle.peak_profit_rate = ZERO
+                cycle.active_tier = None
+            cycle.version += 1
+            cycle.updated_at = now
+            payload_json = _canonical_json_object(
+                "executable aggregate exit receipt",
+                {
+                    "version": 3,
+                    "side_cycle_id": cycle.id,
+                    "managed_order_id": order.id,
+                    "filled_quantity": str(filled_quantity),
+                    "size_step": str(size_step),
+                    **receipt_evidence,
+                },
+            )
+            session.add(
+                ExecutionIntent(
+                    run_id=order.run_id,
+                    side=order.side,
+                    kind="allocate_executable_batch_exit",
+                    idempotency_key=receipt_key,
+                    payload_json=payload_json,
+                    status="confirmed",
+                    gate_order_id=order.gate_order_id,
+                    gate_order_id_format_version=1,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.flush()
+            session.expunge(cycle)
+            session.expunge(runtime)
+            detached = self._detach_many(session, batches)
+            return ExecutableExitAllocation(cycle, runtime, detached)
+
+    def allocate_emergency_close(
+        self,
+        side_cycle_id: int,
+        managed_order_id: int,
+    ) -> UpdatedCycleTrackers:
+        """Apply one exact full-side emergency close once."""
+
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        now = self._now()
+        with self._transaction() as session:
+            cycle = session.get(SideCycle, side_cycle_id)
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id == side_cycle_id
+                )
+            )
+            order = session.get(ManagedOrder, managed_order_id)
+            if cycle is None or runtime is None or order is None:
+                raise RepositoryNotFound("emergency close state was not found")
+            create_intent = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.managed_order_id == order.id,
+                    ExecutionIntent.kind == "create_ordinary",
+                )
+            )
+            if (
+                order.side_cycle_id != cycle.id
+                or order.run_id != cycle.run_id
+                or order.side != cycle.side
+                or order.kind != "ordinary"
+                or order.purpose != "emergency_close"
+                or not order.reduce_only
+                or order.status != "filled"
+                or order.gate_order_id is None
+                or order.terminal_fill_quantity != order.requested_quantity
+                or order.filled_quantity != order.requested_quantity
+                or create_intent is None
+                or create_intent.status != "confirmed"
+                or create_intent.gate_order_id != order.gate_order_id
+            ):
+                raise AllocationConflict("emergency close evidence conflicts")
+            receipt_key = f"repo-emergency-close:{order.source_namespace}:{order.id}"
+            existing = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == receipt_key
+                )
+            )
+            batches = list(
+                session.scalars(
+                    select(VirtualBatch)
+                    .where(VirtualBatch.side_cycle_id == cycle.id)
+                    .order_by(VirtualBatch.sequence_no)
+                ).all()
+            )
+            expected_payload = _canonical_json_object(
+                "emergency close receipt",
+                {
+                    "managed_order_id": order.id,
+                    "side_cycle_id": cycle.id,
+                    "filled_quantity": str(order.filled_quantity),
+                    "gate_order_id": order.gate_order_id,
+                },
+            )
+            if existing is not None:
+                if (
+                    existing.run_id != order.run_id
+                    or existing.side != order.side
+                    or existing.kind != "allocate_emergency_close"
+                    or existing.status != "confirmed"
+                    or existing.payload_json != expected_payload
+                ):
+                    raise AllocationConflict("emergency close receipt conflicts")
+                session.expunge(cycle)
+                session.expunge(runtime)
+                return UpdatedCycleTrackers(cycle=cycle, runtime=runtime)
+            remaining = sum(
+                (item.remaining_quantity for item in batches), Decimal("0")
+            )
+            if remaining != order.filled_quantity:
+                raise AllocationConflict(
+                    "emergency close does not equal the remaining side ledger"
+                )
+            for item in batches:
+                item.remaining_quantity = ZERO
+            cycle.status = "complete"
+            cycle.next_layer = 1
+            cycle.last_fill_price = None
+            cycle.armed = False
+            cycle.extremum_price = None
+            cycle.peak_profit_rate = ZERO
+            cycle.active_tier = None
+            cycle.version += 1
+            cycle.updated_at = now
+            runtime.replenishment_armed = False
+            runtime.replenishment_target_price = None
+            runtime.active_tier_snapshot = None
+            runtime.take_profit_target_price = None
+            runtime.base_exit_entitlement_carry = ZERO
+            runtime.rolling_base_batch_id = None
+            runtime.rolling_base_reference_quantity = None
+            runtime.last_market_at = None
+            runtime.version += 1
+            runtime.updated_at = now
+            session.add(
+                ExecutionIntent(
+                    run_id=order.run_id,
+                    side=order.side,
+                    kind="allocate_emergency_close",
+                    idempotency_key=receipt_key,
+                    payload_json=expected_payload,
+                    status="confirmed",
+                    gate_order_id=order.gate_order_id,
+                    gate_order_id_format_version=1,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.flush()
+            session.expunge(cycle)
+            session.expunge(runtime)
+            return UpdatedCycleTrackers(cycle=cycle, runtime=runtime)
+
+    def complete_flat_strategy_run(self, run_id: int) -> StrategyRun:
+        run_id = _positive_int("run_id", run_id)
+        now = self._now()
+        with self._transaction() as session:
+            run = session.get(StrategyRun, run_id)
+            if run is None:
+                raise RepositoryNotFound("strategy run was not found")
+            if run.status == "stopped" and run.desired_state == "stopped":
+                return self._detach(session, run)
+            cycles = list(
+                session.scalars(
+                    select(SideCycle).where(SideCycle.run_id == run.id)
+                ).all()
+            )
+            remaining = session.scalar(
+                select(func.count(VirtualBatch.id))
+                .join(SideCycle, SideCycle.id == VirtualBatch.side_cycle_id)
+                .where(
+                    SideCycle.run_id == run.id,
+                    VirtualBatch.remaining_quantity > ZERO,
+                )
+            )
+            unresolved = session.scalar(
+                select(func.count(ManagedOrder.id)).where(
+                    ManagedOrder.run_id == run.id,
+                    ManagedOrder.status.in_(
+                        (
+                            "prepared",
+                            "submitted",
+                            "open",
+                            "partially_filled",
+                            "cancel_pending",
+                            "unknown",
+                        )
+                    ),
+                )
+            )
+            if (
+                len(cycles) != 2
+                or {item.side for item in cycles} != {"long", "short"}
+                or remaining != 0
+                or unresolved != 0
+            ):
+                raise StateConflict("strategy run is not durably flat")
+            for cycle in cycles:
+                if cycle.status != "complete":
+                    cycle.status = "complete"
+                    cycle.version += 1
+                    cycle.updated_at = now
+            run.status = "stopped"
+            run.desired_state = "stopped"
+            run.stopped_at = now
+            run.last_error_code = None
+            run.version += 1
+            run.updated_at = now
+            return self._detach(session, run)
+
+    def reconcile_externally_flat_run(
+        self, run_id: int, *, evidence: dict[str, object]
+    ) -> StrategyRun:
+        """Administrative recovery after independently verified external closes."""
+
+        run_id = _positive_int("run_id", run_id)
+        evidence_json = _canonical_json_object("external flat evidence", evidence)
+        now = self._now()
+        with self._transaction() as session:
+            run = session.get(StrategyRun, run_id)
+            if run is None:
+                raise RepositoryNotFound("strategy run was not found")
+            fingerprint = f"strategy.external_flat:{run.id}"
+            existing = session.scalar(
+                select(AuditLog).where(
+                    AuditLog.event_type == fingerprint,
+                    AuditLog.resource_type == "strategy_run",
+                    AuditLog.resource_id == str(run.id),
+                )
+            )
+            if existing is not None:
+                if existing.redacted_detail != evidence_json:
+                    raise StateConflict("external flat evidence conflicts")
+                return self._detach(session, run)
+            unresolved = session.scalar(
+                select(func.count(ManagedOrder.id)).where(
+                    ManagedOrder.run_id == run.id,
+                    ManagedOrder.status.in_(
+                        (
+                            "prepared",
+                            "submitted",
+                            "open",
+                            "partially_filled",
+                            "cancel_pending",
+                            "unknown",
+                        )
+                    ),
+                )
+            )
+            if unresolved != 0:
+                raise StateConflict("external flat run still has unresolved managed orders")
+            cycles = list(
+                session.scalars(
+                    select(SideCycle).where(SideCycle.run_id == run.id)
+                ).all()
+            )
+            for cycle in cycles:
+                for batch in session.scalars(
+                    select(VirtualBatch).where(
+                        VirtualBatch.side_cycle_id == cycle.id
+                    )
+                ).all():
+                    batch.remaining_quantity = ZERO
+                runtime = session.scalar(
+                    select(ExecutionCycleRuntime).where(
+                        ExecutionCycleRuntime.side_cycle_id == cycle.id
+                    )
+                )
+                cycle.status = "complete"
+                cycle.next_layer = 1
+                cycle.last_fill_price = None
+                cycle.armed = False
+                cycle.extremum_price = None
+                cycle.peak_profit_rate = ZERO
+                cycle.active_tier = None
+                cycle.version += 1
+                cycle.updated_at = now
+                if runtime is not None:
+                    runtime.replenishment_armed = False
+                    runtime.replenishment_target_price = None
+                    runtime.active_tier_snapshot = None
+                    runtime.take_profit_target_price = None
+                    runtime.base_exit_entitlement_carry = ZERO
+                    runtime.rolling_base_batch_id = None
+                    runtime.rolling_base_reference_quantity = None
+                    runtime.last_market_at = None
+                    runtime.version += 1
+                    runtime.updated_at = now
+            run.status = "stopped"
+            run.desired_state = "stopped"
+            run.stopped_at = now
+            run.last_error_code = "externally_flat_reconciled"
+            run.version += 1
+            run.updated_at = now
+            strategy = session.get(StrategyConfig, run.strategy_id)
+            if strategy is None:
+                raise StateConflict("external flat strategy is missing")
+            strategy.status = "validated"
+            session.add(
+                AuditLog(
+                    event_type=fingerprint,
+                    result="success",
+                    resource_type="strategy_run",
+                    resource_id=str(run.id),
+                    redacted_detail=evidence_json,
+                    created_at=now,
+                )
+            )
+            return self._detach(session, run)
+
+    def allocate_batch_exit(
+        self,
+        side_cycle_id: int,
+        managed_order_id: int,
+        filled_quantity: Decimal,
+    ) -> tuple[VirtualBatch, ...]:
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        filled_quantity = _canonical_positive_decimal("filled_quantity", filled_quantity)
+        now = self._now()
+        with self._transaction() as session:
+            cycle = session.get(SideCycle, side_cycle_id)
+            order = session.get(ManagedOrder, managed_order_id)
+            if cycle is None or order is None:
+                raise RepositoryNotFound("side cycle or managed order was not found")
+            if (
+                order.side_cycle_id != cycle.id
+                or order.run_id != cycle.run_id
+                or order.side != cycle.side
+            ):
+                raise StateConflict("managed order does not belong to the side cycle")
+            if order.purpose != "take_profit" or not order.reduce_only:
+                raise AllocationConflict("batch exits require a reduce-only take-profit order")
+            if filled_quantity > order.requested_quantity:
+                raise AllocationConflict("exit fill exceeds the managed order quantity")
+            if filled_quantity != order.filled_quantity:
+                raise AllocationConflict(
+                    "exit allocation must equal the order's persisted actual fill"
+                )
+
+            receipt_key = f"repo-exit:{order.source_namespace}:{managed_order_id}"
+            receipt = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == receipt_key
+                )
+            )
+            batches = list(
+                session.scalars(
+                    select(VirtualBatch)
+                    .where(VirtualBatch.side_cycle_id == side_cycle_id)
+                    .order_by(VirtualBatch.sequence_no)
+                ).all()
+            )
+            by_id = {batch.id: batch for batch in batches}
+            if receipt is None:
+                views = tuple(
+                    VirtualBatchView(
+                        id=batch.id,
+                        sequence_no=batch.sequence_no,
+                        original_quantity=batch.original_quantity,
+                        remaining_quantity=batch.remaining_quantity,
+                        average_price=batch.average_price,
+                    )
+                    for batch in batches
+                )
+                try:
+                    aggregate = select_aggregate_slice(views, BASE_SHARE)
+                except (TypeError, ValueError) as error:
+                    raise AllocationConflict("batch exit cannot be authorized") from error
+                if order.requested_quantity != aggregate.quantity:
+                    raise AllocationConflict(
+                        "take-profit order quantity does not match the current aggregate"
+                    )
+                base_batch = by_id[aggregate.base_batch_id]
+                tail_batch = by_id[aggregate.tail_batch_id]
+                receipt_values: dict[str, object] = {
+                    "version": 1,
+                    "side_cycle_id": side_cycle_id,
+                    "managed_order_id": managed_order_id,
+                    "base_batch_id": base_batch.id,
+                    "tail_batch_id": tail_batch.id,
+                    "base_authorized_quantity": aggregate.base_quantity,
+                    "tail_authorized_quantity": aggregate.tail_quantity,
+                    "requested_quantity": aggregate.quantity,
+                    "allocated_quantity": ZERO,
+                    "base_original_quantity": base_batch.original_quantity,
+                    "tail_original_quantity": tail_batch.original_quantity,
+                    "base_remaining_before": base_batch.remaining_quantity,
+                    "tail_remaining_before": tail_batch.remaining_quantity,
+                    "base_average_price": base_batch.average_price,
+                    "tail_average_price": tail_batch.average_price,
+                }
+                receipt = ExecutionIntent(
+                    run_id=order.run_id,
+                    side=order.side,
+                    kind="allocate_batch_exit",
+                    idempotency_key=receipt_key,
+                    payload_json=_exit_receipt_json(receipt_values),
+                    status="confirmed",
+                    gate_order_id=order.gate_order_id,
+                    gate_order_id_format_version=(
+                        order.gate_order_id_format_version
+                        if order.gate_order_id is not None
+                        else None
+                    ),
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(receipt)
+            else:
+                persisted_identity = (
+                    receipt.run_id,
+                    receipt.side,
+                    receipt.kind,
+                    receipt.status,
+                )
+                expected_identity = (
+                    order.run_id,
+                    order.side,
+                    "allocate_batch_exit",
+                    "confirmed",
+                )
+                if persisted_identity != expected_identity:
+                    raise AllocationConflict(
+                        "batch exit allocation conflicts with its receipt"
+                    )
+                receipt_values = _parse_exit_receipt(receipt.payload_json)
+                if (
+                    receipt_values["side_cycle_id"] != side_cycle_id
+                    or receipt_values["managed_order_id"] != managed_order_id
+                    or receipt_values["requested_quantity"]
+                    != _canonical_positive_decimal(
+                        "requested_quantity", order.requested_quantity
+                    )
+                ):
+                    raise AllocationConflict(
+                        "batch exit allocation conflicts with its receipt"
+                    )
+
+            previous_allocated = receipt_values["allocated_quantity"]
+            if filled_quantity < previous_allocated:
+                raise AllocationConflict("cumulative exit allocation cannot decrease")
+            base_batch = by_id.get(receipt_values["base_batch_id"])
+            tail_batch = by_id.get(receipt_values["tail_batch_id"])
+            if base_batch is None or tail_batch is None:
+                raise AllocationConflict("the original authorized slice has changed")
+
+            previous_base, previous_tail = _authorized_allocations(
+                receipt_values, previous_allocated
+            )
+            expected_by_batch: dict[int, Fraction] = {}
+            for role, batch, allocated in (
+                ("base", base_batch, previous_base),
+                ("tail", tail_batch, previous_tail),
+            ):
+                original = receipt_values[f"{role}_original_quantity"]
+                average = receipt_values[f"{role}_average_price"]
+                before = receipt_values[f"{role}_remaining_before"]
+                if batch.original_quantity != original or batch.average_price != average:
+                    raise AllocationConflict("the original authorized slice has changed")
+                expected_by_batch[batch.id] = expected_by_batch.get(
+                    batch.id, Fraction(before)
+                ) - Fraction(allocated)
+            for batch_id, expected in expected_by_batch.items():
+                if expected < 0 or Fraction(by_id[batch_id].remaining_quantity) != expected:
+                    raise AllocationConflict("the original authorized slice has changed")
+
+            if filled_quantity == previous_allocated:
+                return self._detach_many(session, batches)
+
+            target_base, target_tail = _authorized_allocations(
+                receipt_values, filled_quantity
+            )
+            target_by_batch: dict[int, Fraction] = {}
+            for role, batch, allocated in (
+                ("base", base_batch, target_base),
+                ("tail", tail_batch, target_tail),
+            ):
+                before = receipt_values[f"{role}_remaining_before"]
+                target_by_batch[batch.id] = target_by_batch.get(
+                    batch.id, Fraction(before)
+                ) - Fraction(allocated)
+            for batch_id, target in target_by_batch.items():
+                if target < 0:
+                    raise AllocationConflict(
+                        "cumulative exit exceeds the original authorized slice"
+                    )
+                by_id[batch_id].remaining_quantity = _terminating_decimal(target)
+
+            receipt_values["allocated_quantity"] = filled_quantity
+            receipt.payload_json = _exit_receipt_json(receipt_values)
+            receipt.updated_at = now
+            return self._detach_many(session, batches)
+
+    def acquire_execution_lease(
+        self,
+        environment: str,
+        account_identity: str,
+        settle: str,
+        contract: str,
+        holder_id: str,
+        ttl_seconds: int,
+    ) -> bool:
+        environment = _environment(environment)
+        account_identity = _account_identity(account_identity)
+        settle = _settle(settle)
+        contract = _contract(contract)
+        holder_id = _bounded_text("holder_id", holder_id, maximum=120)
+        if _HOLDER_ID_RE.fullmatch(holder_id) is None:
+            raise RepositoryValidationError("holder_id is not canonical")
+        ttl_seconds = self._lease_ttl(ttl_seconds)
+        source_namespace = execution_source_namespace(
+            environment, account_identity, settle
+        )
+        with self._transaction() as session:
+            now, expires = self._lease_times(ttl_seconds)
+            protected_run = session.scalar(
+                select(StrategyRun.id)
+                .where(
+                    StrategyRun.environment == environment,
+                    StrategyRun.source_namespace == source_namespace,
+                    StrategyRun.settle == settle,
+                    StrategyRun.contract == contract,
+                    StrategyRun.status.in_(_PROTECTED_RUN_STATUSES),
+                )
+                .limit(1)
+            )
+            if protected_run is not None:
+                return False
+            lease = session.scalar(
+                select(AccountContractExecutionLease).where(
+                    AccountContractExecutionLease.environment == environment,
+                    AccountContractExecutionLease.account_identity == account_identity,
+                    AccountContractExecutionLease.settle == settle,
+                    AccountContractExecutionLease.contract == contract,
+                )
+            )
+            if lease is None:
+                session.add(
+                    AccountContractExecutionLease(
+                        environment=environment,
+                        account_identity=account_identity,
+                        settle=settle,
+                        contract=contract,
+                        holder_id=holder_id,
+                        heartbeat_at=now,
+                        expires_at=expires,
+                    )
+                )
+                return True
+            if lease.holder_id == holder_id or lease.expires_at <= now:
+                lease.holder_id = holder_id
+                lease.heartbeat_at = now
+                lease.expires_at = expires
+                lease.version += 1
+                return True
+            return False
+
+    def release_execution_lease(
+        self,
+        environment: str,
+        account_identity: str,
+        settle: str,
+        contract: str,
+        holder_id: str,
+    ) -> bool:
+        """Expire one held execution lease while preserving its registry row."""
+
+        environment = _environment(environment)
+        account_identity = _account_identity(account_identity)
+        settle = _settle(settle)
+        contract = _contract(contract)
+        holder_id = _bounded_text("holder_id", holder_id, maximum=120)
+        if _HOLDER_ID_RE.fullmatch(holder_id) is None:
+            raise RepositoryValidationError("holder_id is not canonical")
+        source_namespace = execution_source_namespace(
+            environment, account_identity, settle
+        )
+        with self._transaction() as session:
+            now = self._now()
+            protected_run = session.scalar(
+                select(StrategyRun.id)
+                .where(
+                    StrategyRun.environment == environment,
+                    StrategyRun.source_namespace == source_namespace,
+                    StrategyRun.settle == settle,
+                    StrategyRun.contract == contract,
+                    StrategyRun.status.in_(_PROTECTED_RUN_STATUSES),
+                )
+                .limit(1)
+            )
+            if protected_run is not None:
+                return False
+            lease = session.scalar(
+                select(AccountContractExecutionLease).where(
+                    AccountContractExecutionLease.environment == environment,
+                    AccountContractExecutionLease.account_identity == account_identity,
+                    AccountContractExecutionLease.settle == settle,
+                    AccountContractExecutionLease.contract == contract,
+                )
+            )
+            if lease is None or lease.holder_id != holder_id:
+                return False
+            lease.heartbeat_at = now - timedelta(microseconds=1)
+            lease.expires_at = now
+            lease.version += 1
+            return True
+
+    def renew_execution_lease(
+        self,
+        environment: str,
+        account_identity: str,
+        settle: str,
+        contract: str,
+        holder_id: str,
+        ttl_seconds: int,
+    ) -> bool:
+        """Renew only the persisted exact holder, including during recovery."""
+
+        environment = _environment(environment)
+        account_identity = _account_identity(account_identity)
+        settle = _settle(settle)
+        contract = _contract(contract)
+        holder_id = _bounded_text("holder_id", holder_id, maximum=120)
+        if _HOLDER_ID_RE.fullmatch(holder_id) is None:
+            raise RepositoryValidationError("holder_id is not canonical")
+        ttl_seconds = self._lease_ttl(ttl_seconds)
+        self._assert_execution_scope(environment=environment, contract=contract)
+        with self._transaction() as session:
+            now, expires = self._lease_times(ttl_seconds)
+            lease = session.scalar(
+                select(AccountContractExecutionLease).where(
+                    AccountContractExecutionLease.environment == environment,
+                    AccountContractExecutionLease.account_identity == account_identity,
+                    AccountContractExecutionLease.settle == settle,
+                    AccountContractExecutionLease.contract == contract,
+                )
+            )
+            if lease is None or lease.holder_id != holder_id:
+                return False
+            lease.heartbeat_at = now
+            lease.expires_at = expires
+            lease.version += 1
+            return True
+
+    def begin_account_action_dispatch(
+        self,
+        action_id: int,
+        holder_id: str,
+        *,
+        expected_version: int,
+    ) -> AccountActionDispatchPermit:
+        """Durably enter dispatching and mint the only permit for this process flow."""
+
+        action_id = _positive_int("action_id", action_id)
+        expected_version = _expected_version(expected_version)
+        holder_id = _bounded_text("holder_id", holder_id, maximum=120)
+        if _HOLDER_ID_RE.fullmatch(holder_id) is None:
+            raise RepositoryValidationError("holder_id is not canonical")
+        with self._transaction() as session:
+            now = self._now()
+            action = session.get(AccountActionJournal, action_id)
+            if action is None:
+                raise RepositoryNotFound("account action was not found")
+            if action.version != expected_version or action.status != "prepared":
+                raise StateConflict("account action must be fresh and prepared")
+            unresolved_sibling = session.scalar(
+                select(AccountActionJournal.id)
+                .where(
+                    AccountActionJournal.id != action.id,
+                    AccountActionJournal.environment == action.environment,
+                    AccountActionJournal.account_identity
+                    == action.account_identity,
+                    AccountActionJournal.settle == action.settle,
+                    AccountActionJournal.contract == action.contract,
+                    AccountActionJournal.kind == action.kind,
+                    AccountActionJournal.payload_json == action.payload_json,
+                    AccountActionJournal.status.in_(
+                        {"prepared", "dispatching", "submitted", "unknown"}
+                    ),
+                )
+                .limit(1)
+            )
+            if unresolved_sibling is not None:
+                raise StateConflict(
+                    "an equivalent account action has an unresolved outcome"
+                )
+            connection = session.get(ApiConnection, action.api_connection_id)
+            if connection is None:
+                raise RepositoryNotFound("API connection was not found")
+            self._assert_execution_scope(
+                environment=connection.environment, contract=action.contract
+            )
+            if (
+                connection.purpose != "trading"
+                or connection.status != "valid"
+                or connection.account_identity is None
+            ):
+                raise StateConflict("API connection is not enabled for trading")
+            identity = _account_identity(connection.account_identity)
+            if (
+                action.environment != connection.environment
+                or action.account_identity != identity
+                or action.settle != "usdt"
+            ):
+                raise StateConflict("account action execution identity conflicts")
+            _connection_allows_contract(connection, action.contract)
+            source_namespace = execution_source_namespace(
+                connection.environment, identity, action.settle
+            )
+            protected_run = session.scalar(
+                select(StrategyRun.id)
+                .where(
+                    StrategyRun.environment == connection.environment,
+                    StrategyRun.source_namespace == source_namespace,
+                    StrategyRun.settle == action.settle,
+                    StrategyRun.contract == action.contract,
+                    StrategyRun.status.in_(_PROTECTED_RUN_STATUSES),
+                )
+                .limit(1)
+            )
+            if protected_run is not None:
+                raise StateConflict("account contract already has a protected run")
+            lease = session.scalar(
+                select(AccountContractExecutionLease).where(
+                    AccountContractExecutionLease.environment == connection.environment,
+                    AccountContractExecutionLease.account_identity == identity,
+                    AccountContractExecutionLease.settle == action.settle,
+                    AccountContractExecutionLease.contract == action.contract,
+                )
+            )
+            if (
+                lease is None
+                or lease.holder_id != holder_id
+                or lease.expires_at <= now
+            ):
+                raise StateConflict("account contract execution lease is not held")
+            action.status = "dispatching"
+            action.version += 1
+            action.updated_at = now
+            state = _DispatchCapabilityState(
+                action_id=action.id,
+                action_version=action.version,
+                api_connection_id=action.api_connection_id,
+                environment=action.environment,
+                account_identity=action.account_identity,
+                settle=action.settle,
+                contract=action.contract,
+                kind=action.kind,
+                payload_json=action.payload_json,
+                holder_id=holder_id,
+                lease_version=lease.version,
+            )
+        permit = AccountActionDispatchPermit(
+            _CAPABILITY_CONSTRUCTOR_TOKEN, object()
+        )
+        with self._capability_lock:
+            self._dispatch_permits[permit] = state
+        return permit
+
+    def _load_testnet_trading_connection(self, api_connection_id: int) -> ApiConnection:
+        """Internal factory input; callers must not expose encrypted fields."""
+
+        return self._load_trading_connection(api_connection_id, environment="testnet")
+
+    def _load_trading_connection(
+        self, api_connection_id: int, *, environment: str
+    ) -> ApiConnection:
+        """Internal controlled-factory input for one exact execution environment."""
+
+        api_connection_id = _positive_int("api_connection_id", api_connection_id)
+        environment = _environment(environment)
+        with self._transaction(immediate=False) as session:
+            connection = session.get(ApiConnection, api_connection_id)
+            if connection is None:
+                raise RepositoryNotFound("API connection was not found")
+            if (
+                connection.environment != environment
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+                or connection.account_identity is None
+            ):
+                raise StateConflict(
+                    "API connection is not enabled for the execution environment"
+                )
+            _account_identity(connection.account_identity)
+            allowed = parse_allowed_contracts(connection.allowed_contracts_json)
+            if not allowed:
+                raise StateConflict("API connection contract allowlist is empty")
+            return self._detach(session, connection)
+
+    @staticmethod
+    def _assert_dispatch_state_matches(
+        state: _DispatchCapabilityState,
+        *,
+        expected_kind: str,
+        expected_payload_json: str,
+        expected_api_connection_id: int,
+        expected_account_identity: str,
+        expected_contract: str,
+    ) -> None:
+        if (
+            state.kind != expected_kind
+            or state.payload_json != expected_payload_json
+            or state.api_connection_id != expected_api_connection_id
+            or state.account_identity != expected_account_identity
+            or state.contract != expected_contract
+        ):
+            raise StateConflict("dispatch capability binding conflicts")
+
+    def consume_account_action_dispatch(
+        self,
+        permit: AccountActionDispatchPermit,
+        *,
+        expected_kind: str,
+        expected_payload: object,
+        expected_api_connection_id: int,
+        expected_account_identity: str,
+        expected_contract: str,
+        lease_ttl_seconds: int,
+    ) -> ConsumedAccountActionDispatch:
+        """Consume a fresh-flow permit and atomically recheck/extend its lease."""
+
+        if not isinstance(permit, AccountActionDispatchPermit):
+            raise StateConflict("dispatch permit is invalid")
+        expected_kind = _bounded_text("expected_kind", expected_kind, maximum=48)
+        expected_payload_json = _canonical_json_object(
+            "expected account action payload", expected_payload
+        )
+        expected_api_connection_id = _positive_int(
+            "expected_api_connection_id", expected_api_connection_id
+        )
+        expected_account_identity = _account_identity(expected_account_identity)
+        expected_contract = _contract(expected_contract)
+        lease_ttl_seconds = self._lease_ttl(lease_ttl_seconds)
+        with self._capability_lock:
+            state = self._dispatch_permits.pop(permit, None)
+        if state is None:
+            raise StateConflict("dispatch permit is unavailable or already consumed")
+        self._assert_dispatch_state_matches(
+            state,
+            expected_kind=expected_kind,
+            expected_payload_json=expected_payload_json,
+            expected_api_connection_id=expected_api_connection_id,
+            expected_account_identity=expected_account_identity,
+            expected_contract=expected_contract,
+        )
+        with self._transaction() as session:
+            now = self._now()
+            action = session.get(AccountActionJournal, state.action_id)
+            connection = session.get(ApiConnection, state.api_connection_id)
+            if action is None or connection is None:
+                raise RepositoryNotFound("account action or API connection was not found")
+            if (
+                action.version != state.action_version
+                or action.status != "dispatching"
+                or action.api_connection_id != state.api_connection_id
+                or action.environment != state.environment
+                or action.account_identity != state.account_identity
+                or action.settle != state.settle
+                or action.contract != state.contract
+                or action.kind != state.kind
+                or action.payload_json != state.payload_json
+            ):
+                raise StateConflict("dispatching account action changed before Gate I/O")
+            if (
+                connection.environment != state.environment
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+                or connection.account_identity != state.account_identity
+            ):
+                raise StateConflict("API connection dispatch binding conflicts")
+            self._assert_execution_scope(
+                environment=state.environment, contract=state.contract
+            )
+            _connection_allows_contract(connection, state.contract)
+            source_namespace = execution_source_namespace(
+                state.environment, state.account_identity, state.settle
+            )
+            protected_run = session.scalar(
+                select(StrategyRun.id)
+                .where(
+                    StrategyRun.environment == state.environment,
+                    StrategyRun.source_namespace == source_namespace,
+                    StrategyRun.settle == state.settle,
+                    StrategyRun.contract == state.contract,
+                    StrategyRun.status.in_(_PROTECTED_RUN_STATUSES),
+                )
+                .limit(1)
+            )
+            if protected_run is not None:
+                raise StateConflict("account contract already has a protected run")
+            lease = session.scalar(
+                select(AccountContractExecutionLease).where(
+                    AccountContractExecutionLease.environment == state.environment,
+                    AccountContractExecutionLease.account_identity
+                    == state.account_identity,
+                    AccountContractExecutionLease.settle == state.settle,
+                    AccountContractExecutionLease.contract == state.contract,
+                )
+            )
+            if (
+                lease is None
+                or lease.holder_id != state.holder_id
+                or lease.version != state.lease_version
+                or lease.expires_at <= now
+            ):
+                raise StateConflict(
+                    "account contract execution lease version or holder changed"
+                )
+            _now, desired_expiry = self._lease_times(lease_ttl_seconds)
+            lease.heartbeat_at = now
+            if lease.expires_at < desired_expiry:
+                lease.expires_at = desired_expiry
+            lease.version += 1
+        consumed = ConsumedAccountActionDispatch(
+            _CAPABILITY_CONSTRUCTOR_TOKEN, object()
+        )
+        with self._capability_lock:
+            self._consumed_dispatches[consumed] = state
+        return consumed
+
+    def inspect_account_action_dispatch_permit(
+        self,
+        permit: AccountActionDispatchPermit,
+        *,
+        expected_kind: str,
+        expected_payload: object,
+        expected_api_connection_id: int,
+        expected_account_identity: str,
+    ) -> AccountActionDispatchBinding:
+        """Read an in-process permit binding without creating or consuming authority."""
+
+        if not isinstance(permit, AccountActionDispatchPermit):
+            raise StateConflict("dispatch permit is invalid")
+        expected_payload_json = _canonical_json_object(
+            "expected account action payload", expected_payload
+        )
+        with self._capability_lock:
+            state = self._dispatch_permits.get(permit)
+        if state is None:
+            raise StateConflict("dispatch permit is unavailable or already consumed")
+        self._assert_dispatch_state_matches(
+            state,
+            expected_kind=_bounded_text(
+                "expected_kind", expected_kind, maximum=48
+            ),
+            expected_payload_json=expected_payload_json,
+            expected_api_connection_id=_positive_int(
+                "expected_api_connection_id", expected_api_connection_id
+            ),
+            expected_account_identity=_account_identity(expected_account_identity),
+            expected_contract=state.contract,
+        )
+        return AccountActionDispatchBinding(
+            action_id=state.action_id,
+            action_version=state.action_version,
+            api_connection_id=state.api_connection_id,
+            environment=state.environment,
+            account_identity=state.account_identity,
+            settle=state.settle,
+            contract=state.contract,
+            kind=state.kind,
+            holder_id=state.holder_id,
+        )
+
+    def inspect_account_action_for_reconcile(
+        self,
+        action_id: int,
+        *,
+        expected_kind: str,
+        expected_payload: object,
+        expected_api_connection_id: int,
+        expected_account_identity: str,
+    ) -> AccountActionReconcileBinding:
+        """Return a durable query-only binding; this grants no POST authority."""
+
+        action_id = _positive_int("action_id", action_id)
+        expected_kind = _bounded_text("expected_kind", expected_kind, maximum=48)
+        expected_payload_json = _canonical_json_object(
+            "expected account action payload", expected_payload
+        )
+        expected_api_connection_id = _positive_int(
+            "expected_api_connection_id", expected_api_connection_id
+        )
+        expected_account_identity = _account_identity(expected_account_identity)
+        with self._transaction(immediate=False) as session:
+            action = session.get(AccountActionJournal, action_id)
+            connection = session.get(ApiConnection, expected_api_connection_id)
+            if action is None or connection is None:
+                raise RepositoryNotFound("account action or API connection was not found")
+            if action.status not in {"dispatching", "submitted", "unknown"}:
+                raise StateConflict("account action is not eligible for reconciliation")
+            if (
+                action.api_connection_id != expected_api_connection_id
+                or action.account_identity != expected_account_identity
+                or action.kind != expected_kind
+                or action.payload_json != expected_payload_json
+            ):
+                raise StateConflict("reconcile action binding conflicts")
+            if (
+                connection.id != action.api_connection_id
+                or connection.environment != action.environment
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+                or connection.account_identity != action.account_identity
+            ):
+                raise StateConflict("reconcile connection binding conflicts")
+            _connection_allows_contract(connection, action.contract)
+            self._assert_execution_scope(
+                environment=action.environment, contract=action.contract
+            )
+            return AccountActionReconcileBinding(
+                action_id=action.id,
+                action_version=action.version,
+                api_connection_id=action.api_connection_id,
+                environment=action.environment,
+                account_identity=action.account_identity,
+                settle=action.settle,
+                contract=action.contract,
+                kind=action.kind,
+            )
+
+    def inspect_account_action_reconcile_route(
+        self,
+        action_id: int,
+        *,
+        expected_kind: str,
+        expected_payload: object,
+        expected_api_connection_id: int,
+        expected_account_identity: str,
+    ) -> AccountActionReconcileRoute:
+        """Strictly inspect active or confirmed account reconciliation state."""
+
+        action_id = _positive_int("action_id", action_id)
+        expected_kind = _bounded_text("expected_kind", expected_kind, maximum=48)
+        expected_payload_json = _canonical_json_object(
+            "expected account action payload", expected_payload
+        )
+        connection_id = _positive_int(
+            "expected_api_connection_id", expected_api_connection_id
+        )
+        identity = _account_identity(expected_account_identity)
+        with self._transaction(immediate=False) as session:
+            action = session.get(AccountActionJournal, action_id)
+            connection = session.get(ApiConnection, connection_id)
+            if action is None or connection is None:
+                raise RepositoryNotFound("account action or API connection was not found")
+            if action.status not in {
+                "dispatching",
+                "submitted",
+                "unknown",
+                "confirmed",
+            }:
+                raise StateConflict("account action is not eligible for reconciliation")
+            if (
+                action.api_connection_id != connection_id
+                or action.account_identity != identity
+                or action.kind != expected_kind
+                or action.payload_json != expected_payload_json
+                or connection.environment != action.environment
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+                or connection.account_identity != action.account_identity
+            ):
+                raise StateConflict("account reconcile route conflicts")
+            _connection_allows_contract(connection, action.contract)
+            self._assert_execution_scope(
+                environment=action.environment, contract=action.contract
+            )
+            return AccountActionReconcileRoute(
+                action_id=action.id, status=action.status, kind=action.kind
+            )
+
+    def confirm_reconciled_account_action(
+        self,
+        action_id: int,
+        *,
+        attestation: object,
+        expected_kind: str,
+        expected_payload: object,
+        expected_api_connection_id: int,
+        expected_account_identity: str,
+        expected_contract: str,
+    ) -> AccountActionJournal:
+        """Confirm only an exact, query-only Gate reconciliation result."""
+
+        from app.services.gate_trading_client import (
+            ValidatedGateReconcileAttestation,
+        )
+
+        if not isinstance(attestation, ValidatedGateReconcileAttestation):
+            raise StateConflict("validated Gate reconcile attestation is required")
+        issued = attestation._claim_for_repository(repository=self)
+        action_id = _positive_int("action_id", action_id)
+        expected_kind = _bounded_text("expected_kind", expected_kind, maximum=48)
+        expected_payload_json = _canonical_json_object(
+            "expected account action payload", expected_payload
+        )
+        expected_api_connection_id = _positive_int(
+            "expected_api_connection_id", expected_api_connection_id
+        )
+        expected_account_identity = _account_identity(expected_account_identity)
+        expected_contract = _contract(expected_contract)
+        if (
+            action_id != issued.action_id
+            or expected_kind != issued.kind
+            or expected_payload_json != issued.payload_json
+            or expected_api_connection_id != issued.api_connection_id
+            or expected_account_identity != issued.account_identity
+            or expected_contract != issued.contract
+        ):
+            raise StateConflict("validated Gate reconcile attestation binding conflicts")
+        with self._transaction() as session:
+            action = session.get(AccountActionJournal, action_id)
+            connection = session.get(ApiConnection, expected_api_connection_id)
+            if action is None or connection is None:
+                raise RepositoryNotFound("account action or API connection was not found")
+            if action.status not in {"dispatching", "submitted", "unknown"}:
+                raise StateConflict("account action is not eligible for reconciliation")
+            if (
+                action.version != issued.action_version
+                or action.api_connection_id != expected_api_connection_id
+                or action.account_identity != expected_account_identity
+                or action.contract != expected_contract
+                or action.kind != expected_kind
+                or action.payload_json != expected_payload_json
+            ):
+                raise StateConflict("reconcile action binding conflicts")
+            if (
+                connection.environment != action.environment
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+                or connection.account_identity != action.account_identity
+            ):
+                raise StateConflict("reconcile connection binding conflicts")
+            _connection_allows_contract(connection, action.contract)
+            self._assert_execution_scope(
+                environment=action.environment, contract=action.contract
+            )
+            action.status = "confirmed"
+            action.error_code = None
+            action.version += 1
+            action.updated_at = self._now()
+            return self._detach(session, action)
+
+    def mark_account_action_reconcile_unknown(
+        self, binding: AccountActionReconcileBinding
+    ) -> AccountActionJournal:
+        """Persist a query mismatch without granting another POST authority."""
+
+        if not isinstance(binding, AccountActionReconcileBinding):
+            raise RepositoryValidationError("account reconcile binding is invalid")
+        with self._transaction() as session:
+            action = session.get(AccountActionJournal, binding.action_id)
+            if action is None:
+                raise RepositoryNotFound("account action was not found")
+            if action.status == "unknown":
+                if (
+                    action.version != binding.action_version
+                    or action.api_connection_id != binding.api_connection_id
+                    or action.environment != binding.environment
+                    or action.account_identity != binding.account_identity
+                    or action.settle != binding.settle
+                    or action.contract != binding.contract
+                    or action.kind != binding.kind
+                ):
+                    raise StateConflict("account reconcile mismatch binding conflicts")
+                return self._detach(session, action)
+            if (
+                action.version != binding.action_version
+                or action.status not in {"dispatching", "submitted"}
+                or action.api_connection_id != binding.api_connection_id
+                or action.environment != binding.environment
+                or action.account_identity != binding.account_identity
+                or action.settle != binding.settle
+                or action.contract != binding.contract
+                or action.kind != binding.kind
+            ):
+                raise StateConflict("account reconcile mismatch binding conflicts")
+            action.status = "unknown"
+            action.error_code = "gate_reconcile_mismatch"
+            action.version += 1
+            action.updated_at = self._now()
+            return self._detach(session, action)
+
+    def claim_consumed_account_dispatch(
+        self,
+        capability: ConsumedAccountActionDispatch,
+        *,
+        expected_kind: str,
+        expected_payload: object,
+        expected_api_connection_id: int,
+        expected_account_identity: str,
+        expected_contract: str,
+    ) -> None:
+        """Atomically claim the consumed capability immediately before one POST."""
+
+        if not isinstance(capability, ConsumedAccountActionDispatch):
+            raise StateConflict("consumed dispatch capability is invalid")
+        expected_payload_json = _canonical_json_object(
+            "expected account action payload", expected_payload
+        )
+        with self._capability_lock:
+            state = self._consumed_dispatches.pop(capability, None)
+            if state is None:
+                raise StateConflict("consumed dispatch capability is unavailable")
+        self._assert_dispatch_state_matches(
+            state,
+            expected_kind=_bounded_text(
+                "expected_kind", expected_kind, maximum=48
+            ),
+            expected_payload_json=expected_payload_json,
+            expected_api_connection_id=_positive_int(
+                "expected_api_connection_id", expected_api_connection_id
+            ),
+            expected_account_identity=_account_identity(expected_account_identity),
+            expected_contract=_contract(expected_contract),
+        )
+
+    def _complete_validated_preflight(
+        self,
+        permit: AccountActionDispatchPermit,
+        *,
+        attestation: object,
+        expected_payload: object,
+        expected_api_connection_id: int,
+        expected_account_identity: str,
+        expected_contract: str,
+        lease_ttl_seconds: int,
+    ) -> ValidatedPreflightProof:
+        """Internal Gate-preflight completion after a fully validated snapshot."""
+
+        from app.services.gate_trading_client import (
+            ValidatedGateStartupSnapshotAttestation,
+        )
+
+        if not isinstance(attestation, ValidatedGateStartupSnapshotAttestation):
+            raise StateConflict("validated Gate snapshot attestation is required")
+        issued = attestation._claim_for_repository(repository=self)
+        expected_payload_json = _canonical_json_object(
+            "expected preflight payload", expected_payload
+        )
+        expected_api_connection_id = _positive_int(
+            "expected_api_connection_id", expected_api_connection_id
+        )
+        expected_account_identity = _account_identity(expected_account_identity)
+        expected_contract = _contract(expected_contract)
+        target_leverage = json.loads(expected_payload_json).get("target_leverage")
+        if (
+            permit is not issued.permit
+            or expected_api_connection_id != issued.api_connection_id
+            or expected_account_identity != issued.account_identity
+            or expected_contract != issued.contract
+            or target_leverage != issued.target_leverage
+        ):
+            raise StateConflict("validated Gate snapshot attestation binding conflicts")
+        binding = self.inspect_account_action_dispatch_permit(
+            permit,
+            expected_kind="preflight",
+            expected_payload=expected_payload,
+            expected_api_connection_id=expected_api_connection_id,
+            expected_account_identity=expected_account_identity,
+        )
+        if (
+            binding.action_id != issued.action_id
+            or binding.action_version != issued.action_version
+            or binding.api_connection_id != issued.api_connection_id
+            or binding.account_identity != issued.account_identity
+            or binding.contract != issued.contract
+        ):
+            raise StateConflict("validated Gate snapshot attestation binding conflicts")
+
+        consumed = self.consume_account_action_dispatch(
+            permit,
+            expected_kind="preflight",
+            expected_payload=expected_payload,
+            expected_api_connection_id=expected_api_connection_id,
+            expected_account_identity=expected_account_identity,
+            expected_contract=expected_contract,
+            lease_ttl_seconds=lease_ttl_seconds,
+        )
+        with self._capability_lock:
+            state = self._consumed_dispatches.pop(consumed, None)
+        if state is None:
+            raise StateConflict("validated preflight capability is unavailable")
+        with self._transaction() as session:
+            now = self._now()
+            action = session.get(AccountActionJournal, state.action_id)
+            if action is None:
+                raise RepositoryNotFound("preflight action was not found")
+            if (
+                action.version != state.action_version
+                or action.status != "dispatching"
+                or action.kind != "preflight"
+                or action.payload_json != state.payload_json
+            ):
+                raise StateConflict("preflight action changed after validation")
+            source_namespace = execution_source_namespace(
+                state.environment, state.account_identity, state.settle
+            )
+            protected_run = session.scalar(
+                select(StrategyRun.id)
+                .where(
+                    StrategyRun.environment == state.environment,
+                    StrategyRun.source_namespace == source_namespace,
+                    StrategyRun.settle == state.settle,
+                    StrategyRun.contract == state.contract,
+                    StrategyRun.status.in_(_PROTECTED_RUN_STATUSES),
+                )
+                .limit(1)
+            )
+            if protected_run is not None:
+                raise StateConflict("account contract already has a protected run")
+            lease = session.scalar(
+                select(AccountContractExecutionLease).where(
+                    AccountContractExecutionLease.environment == state.environment,
+                    AccountContractExecutionLease.account_identity
+                    == state.account_identity,
+                    AccountContractExecutionLease.settle == state.settle,
+                    AccountContractExecutionLease.contract == state.contract,
+                )
+            )
+            if (
+                lease is None
+                or lease.holder_id != state.holder_id
+                or lease.version != state.lease_version + 1
+                or lease.expires_at <= now
+            ):
+                raise StateConflict(
+                    "account contract execution lease changed after validation"
+                )
+            action.status = "confirmed"
+            action.version += 1
+            action.updated_at = now
+            proof_state = _DispatchCapabilityState(
+                action_id=state.action_id,
+                action_version=action.version,
+                api_connection_id=state.api_connection_id,
+                environment=state.environment,
+                account_identity=state.account_identity,
+                settle=state.settle,
+                contract=state.contract,
+                kind=state.kind,
+                payload_json=state.payload_json,
+                holder_id=state.holder_id,
+                lease_version=lease.version,
+            )
+        proof = ValidatedPreflightProof(_CAPABILITY_CONSTRUCTOR_TOKEN, object())
+        with self._capability_lock:
+            self._preflight_proofs[proof] = proof_state
+        return proof
+
+    def create_run_after_preflight(
+        self,
+        strategy_id: int,
+        api_connection_id: int,
+        preflight_action_id: int,
+        holder_id: str,
+        config_snapshot: object,
+        *,
+        proof: ValidatedPreflightProof,
+    ) -> StrategyRun:
+        strategy_id = _positive_int("strategy_id", strategy_id)
+        api_connection_id = _positive_int("api_connection_id", api_connection_id)
+        preflight_action_id = _positive_int(
+            "preflight_action_id", preflight_action_id
+        )
+        holder_id = _bounded_text("holder_id", holder_id, maximum=120)
+        if _HOLDER_ID_RE.fullmatch(holder_id) is None:
+            raise RepositoryValidationError("holder_id is not canonical")
+        if not isinstance(proof, ValidatedPreflightProof):
+            raise StateConflict("validated preflight proof is required")
+        snapshot_json = _canonical_json_object("config_snapshot", config_snapshot)
+        with self._capability_lock:
+            proof_state = self._preflight_proofs.pop(proof, None)
+        if proof_state is None:
+            raise StateConflict("validated preflight proof is unavailable or consumed")
+        if (
+            proof_state.action_id != preflight_action_id
+            or proof_state.api_connection_id != api_connection_id
+            or proof_state.holder_id != holder_id
+            or proof_state.kind != "preflight"
+        ):
+            raise StateConflict("validated preflight proof binding conflicts")
+        with self._transaction() as session:
+            now = self._now()
+            strategy = session.get(StrategyConfig, strategy_id)
+            connection = session.get(ApiConnection, api_connection_id)
+            action = session.get(AccountActionJournal, preflight_action_id)
+            if strategy is None or connection is None or action is None:
+                raise RepositoryNotFound(
+                    "strategy, API connection, or preflight action was not found"
+                )
+            if strategy.api_connection_id != connection.id:
+                raise StateConflict("strategy does not belong to the API connection")
+            if (
+                connection.purpose != "trading"
+                or connection.status != "valid"
+                or connection.account_identity is None
+            ):
+                raise StateConflict("API connection is not enabled for trading")
+            identity = _account_identity(connection.account_identity)
+            settle = _settle(strategy.settle)
+            contract = _contract(strategy.symbol)
+            source_namespace = execution_source_namespace(
+                connection.environment, identity, settle
+            )
+            _connection_allows_contract(connection, contract)
+            if (
+                action.api_connection_id != connection.id
+                or action.environment != connection.environment
+                or action.account_identity != identity
+                or action.settle != settle
+                or action.contract != contract
+                or action.kind != "preflight"
+                or action.status != "confirmed"
+                or action.version != proof_state.action_version
+                or proof_state.environment != action.environment
+                or proof_state.account_identity != action.account_identity
+                or proof_state.settle != action.settle
+                or proof_state.contract != action.contract
+                or proof_state.payload_json != action.payload_json
+            ):
+                raise StateConflict("preflight action does not authorize this run")
+            try:
+                preflight_payload = json.loads(action.payload_json)
+                snapshot_payload = json.loads(snapshot_json)
+                proof_leverage = _canonical_integer_leverage(
+                    "preflight target leverage",
+                    preflight_payload.get("target_leverage"),
+                )
+                strategy_leverage = _canonical_integer_leverage(
+                    "strategy leverage", strategy.leverage
+                )
+                snapshot_leverage = _canonical_integer_leverage(
+                    "config snapshot leverage", snapshot_payload.get("leverage")
+                )
+            except (AttributeError, RepositoryValidationError, ValueError, TypeError):
+                raise StateConflict(
+                    "preflight, strategy, or config snapshot execution fields are invalid"
+                ) from None
+            if (
+                proof_leverage != strategy_leverage
+                or snapshot_leverage != proof_leverage
+                or snapshot_payload.get("settle") != settle
+                or snapshot_payload.get("symbol") != contract
+            ):
+                raise StateConflict(
+                    "preflight target conflicts with strategy or config snapshot"
+                )
+            lease = session.scalar(
+                select(AccountContractExecutionLease).where(
+                    AccountContractExecutionLease.environment == connection.environment,
+                    AccountContractExecutionLease.account_identity == identity,
+                    AccountContractExecutionLease.settle == settle,
+                    AccountContractExecutionLease.contract == contract,
+                )
+            )
+            if (
+                lease is None
+                or lease.holder_id != holder_id
+                or lease.version != proof_state.lease_version
+                or lease.expires_at <= now
+            ):
+                raise StateConflict("account contract execution lease is not held")
+            protected_run = session.scalar(
+                select(StrategyRun.id)
+                .where(
+                    StrategyRun.environment == connection.environment,
+                    StrategyRun.source_namespace == source_namespace,
+                    StrategyRun.settle == settle,
+                    StrategyRun.contract == contract,
+                    StrategyRun.status.in_(_PROTECTED_RUN_STATUSES),
+                )
+                .limit(1)
+            )
+            if protected_run is not None:
+                raise StateConflict("account contract already has a protected run")
+            run = StrategyRun(
+                strategy_id=strategy.id,
+                api_connection_id=connection.id,
+                environment=connection.environment,
+                source_namespace=source_namespace,
+                settle=settle,
+                contract=contract,
+                config_snapshot_json=snapshot_json,
+                started_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(run)
+            return self._detach(session, run)
+
+    @staticmethod
+    def _lease_identity(name: object, holder_id: object) -> tuple[str, str]:
+        name = _bounded_text("lease name", name, maximum=80)
+        holder_id = _bounded_text("holder_id", holder_id, maximum=120)
+        if _LEASE_NAME_RE.fullmatch(name) is None:
+            raise RepositoryValidationError("lease name is not canonical")
+        if _HOLDER_ID_RE.fullmatch(holder_id) is None:
+            raise RepositoryValidationError("holder_id is not canonical")
+        return name, holder_id
+
+    @staticmethod
+    def _lease_ttl(ttl_seconds: object) -> int:
+        if (
+            type(ttl_seconds) is not int
+            or ttl_seconds <= 0
+            or ttl_seconds > MAX_LEASE_TTL_SECONDS
+        ):
+            raise RepositoryValidationError(
+                f"ttl_seconds must be an integer from 1 to {MAX_LEASE_TTL_SECONDS}"
+            )
+        return ttl_seconds
+
+    def _lease_times(self, ttl_seconds: int) -> tuple[datetime, datetime]:
+        now = self._now()
+        try:
+            expires = now + timedelta(seconds=ttl_seconds)
+        except OverflowError as error:
+            raise RepositoryValidationError("lease expiry is outside datetime range") from error
+        return now, expires
+
+    def acquire_lease(self, name: str, holder_id: str, ttl_seconds: int) -> bool:
+        name, holder_id = self._lease_identity(name, holder_id)
+        ttl_seconds = self._lease_ttl(ttl_seconds)
+        with self._transaction() as session:
+            now, expires = self._lease_times(ttl_seconds)
+            lease = session.get(WorkerLease, name)
+            if lease is None:
+                session.add(
+                    WorkerLease(
+                        name=name,
+                        holder_id=holder_id,
+                        heartbeat_at=now,
+                        expires_at=expires,
+                    )
+                )
+                return True
+            if lease.holder_id == holder_id or lease.expires_at <= now:
+                lease.holder_id = holder_id
+                lease.heartbeat_at = now
+                lease.expires_at = expires
+                return True
+            return False
+
+    def renew_lease(self, name: str, holder_id: str, ttl_seconds: int) -> bool:
+        name, holder_id = self._lease_identity(name, holder_id)
+        ttl_seconds = self._lease_ttl(ttl_seconds)
+        with self._transaction() as session:
+            now, expires = self._lease_times(ttl_seconds)
+            lease = session.get(WorkerLease, name)
+            if (
+                lease is None
+                or lease.holder_id != holder_id
+                or lease.expires_at <= now
+            ):
+                return False
+            lease.heartbeat_at = now
+            lease.expires_at = expires
+            return True
+
+    def release_lease(self, name: str, holder_id: str) -> bool:
+        name, holder_id = self._lease_identity(name, holder_id)
+        with self._transaction() as session:
+            lease = session.get(WorkerLease, name)
+            if lease is None or lease.holder_id != holder_id:
+                return False
+            session.delete(lease)
+            return True
+
+
+def _install_intent_dispatch_protocol():
+    """Install one-shot order-intent capabilities with closure-held registries."""
+
+    @dataclass(frozen=True, slots=True)
+    class CapabilityState:
+        repository: ExecutionRepository
+        binding: IntentDispatchBinding
+        lease_version: int
+        validated_at: datetime | None
+
+    permits: WeakKeyDictionary[object, CapabilityState] = WeakKeyDictionary()
+    consumed: WeakKeyDictionary[object, CapabilityState] = WeakKeyDictionary()
+    capability_lock = threading.Lock()
+
+    class IntentPermit:
+        __slots__ = ("__weakref__",)
+
+        def __new__(cls):
+            raise TypeError("IntentDispatchPermit cannot be constructed directly")
+
+    class ConsumedIntent:
+        __slots__ = ("__weakref__",)
+
+        def __new__(cls):
+            raise TypeError("ConsumedIntentDispatch cannot be constructed directly")
+
+    def expected_create_payload(
+        run: StrategyRun, order: ManagedOrder, payload: dict[str, object]
+    ) -> str:
+        operation = payload.get("operation")
+        sign = _ordinary_operation(
+            operation,
+            side=order.side,
+            purpose=order.purpose,
+            reduce_only=order.reduce_only,
+        )
+        quantity = _ordinary_quantity(order.requested_quantity)
+        expected_payload: dict[str, object] = {
+            "client_tag": order.client_tag,
+            "contract": _contract(run.contract),
+            "managed_order_id": order.id,
+            "operation": operation,
+            "order_kind": "ordinary",
+            "purpose": order.purpose,
+            "quantity": str(quantity),
+            "reduce_only": order.reduce_only,
+            "settle": _settle(run.settle),
+            "side": order.side,
+            "signed_size": str(int(quantity) * sign),
+            "source_namespace": _source_namespace(run.source_namespace),
+        }
+        slip_ratio = payload.get("market_order_slip_ratio")
+        if slip_ratio is not None:
+            if not isinstance(slip_ratio, str):
+                raise RepositoryValidationError(
+                    "market_order_slip_ratio is invalid"
+                )
+            try:
+                slip_ratio = _canonical_positive_decimal(
+                    "market_order_slip_ratio", Decimal(slip_ratio)
+                )
+            except (ArithmeticError, RepositoryValidationError, ValueError):
+                raise RepositoryValidationError(
+                    "market_order_slip_ratio is invalid"
+                ) from None
+            if slip_ratio > Decimal("0.05"):
+                raise RepositoryValidationError(
+                    "market_order_slip_ratio exceeds the smoke safety bound"
+                )
+            expected_payload["market_order_slip_ratio"] = format(slip_ratio, "f")
+        return _canonical_json_object(
+            "intent payload",
+            expected_payload,
+        )
+
+    def expected_cancel_payload(run: StrategyRun, order: ManagedOrder) -> str:
+        operation = {
+            ("long", False): "long_open",
+            ("short", False): "short_open",
+            ("long", True): "long_close",
+            ("short", True): "short_close",
+        }[(order.side, order.reduce_only)]
+        sign = _ordinary_operation(
+            operation,
+            side=order.side,
+            purpose=order.purpose,
+            reduce_only=order.reduce_only,
+        )
+        quantity = _ordinary_quantity(order.requested_quantity)
+        return _canonical_json_object(
+            "intent payload",
+            {
+                "client_tag": order.client_tag,
+                "contract": _contract(run.contract),
+                "gate_order_id": _gate_order_id(
+                    "gate_order_id", order.gate_order_id
+                ),
+                "managed_order_id": order.id,
+                "operation": "cancel",
+                "order_kind": "ordinary",
+                "purpose": order.purpose,
+                "quantity": str(quantity),
+                "reduce_only": order.reduce_only,
+                "settle": _settle(run.settle),
+                "side": order.side,
+                "signed_size": str(int(quantity) * sign),
+                "source_namespace": _source_namespace(run.source_namespace),
+            },
+        )
+
+    def expected_price_create_payload(
+        run: StrategyRun,
+        order: ManagedOrder,
+        payload: dict[str, object],
+    ) -> str:
+        operation = payload.get("operation")
+        sign, rule = _price_operation(
+            operation,
+            side=order.side,
+            purpose=order.purpose,
+            reduce_only=order.reduce_only,
+        )
+        quantity = _ordinary_quantity(order.requested_quantity)
+        trigger_price = _canonical_positive_decimal(
+            "trigger_price", order.trigger_price
+        )
+        expiration = _price_expiration(payload.get("expiration"))
+        max_trade_age = _max_trade_age(payload.get("max_trade_age_seconds"))
+        full_close = payload.get("full_close")
+        if type(full_close) is not bool or (full_close and not order.reduce_only):
+            raise RepositoryValidationError("price full_close binding conflicts")
+        signed_size = 0 if full_close else int(quantity) * sign
+        auto_size = (
+            ("close_long" if order.side == "long" else "close_short")
+            if full_close
+            else None
+        )
+        order_type = None
+        if order.reduce_only:
+            order_type = (
+                f"close-{order.side}-position"
+                if full_close
+                else f"plan-close-{order.side}-position"
+            )
+        trigger_text = payload.get("trigger_price")
+        if (
+            not isinstance(trigger_text, str)
+            or trigger_text
+            != _plain_positive_decimal_text("trigger_price", order.trigger_price)
+        ):
+            raise RepositoryValidationError("price create trigger price conflicts")
+        return _canonical_json_object(
+            "intent payload",
+            {
+                "auto_size": auto_size,
+                "client_tag": order.client_tag,
+                "contract": _contract(run.contract),
+                "expiration": expiration,
+                "full_close": full_close,
+                "initial_price": "0",
+                "managed_order_id": order.id,
+                "max_trade_age_seconds": max_trade_age,
+                "operation": operation,
+                "order_kind": "price_triggered",
+                "order_type": order_type,
+                "price_type": 0,
+                "purpose": order.purpose,
+                "quantity": str(quantity),
+                "reduce_only": order.reduce_only,
+                "rule": rule,
+                "settle": _settle(run.settle),
+                "side": order.side,
+                "signed_size": str(signed_size),
+                "source_namespace": _source_namespace(run.source_namespace),
+                "strategy_type": 0,
+                "tif": "ioc",
+                "trigger_price": _plain_positive_decimal_text(
+                    "trigger_price", trigger_price
+                ),
+            },
+        )
+
+    def expected_price_cancel_payload(
+        run: StrategyRun,
+        order: ManagedOrder,
+        payload: dict[str, object],
+    ) -> str:
+        operation = (
+            f"{order.side}_take_profit"
+            if order.reduce_only
+            else f"{order.side}_replenishment"
+        )
+        sign, rule = _price_operation(
+            operation,
+            side=order.side,
+            purpose=order.purpose,
+            reduce_only=order.reduce_only,
+        )
+        quantity = _ordinary_quantity(order.requested_quantity)
+        full_close = payload.get("full_close")
+        if type(full_close) is not bool or (full_close and not order.reduce_only):
+            raise RepositoryValidationError("price cancel full_close is invalid")
+        signed_size = 0 if full_close else int(quantity) * sign
+        auto_size = (
+            ("close_long" if order.side == "long" else "close_short")
+            if full_close
+            else None
+        )
+        order_type = None
+        if order.reduce_only:
+            order_type = (
+                f"close-{order.side}-position"
+                if full_close
+                else f"plan-close-{order.side}-position"
+            )
+        trigger_text = payload.get("trigger_price")
+        if (
+            not isinstance(trigger_text, str)
+            or trigger_text
+            != _plain_positive_decimal_text("trigger_price", order.trigger_price)
+        ):
+            raise RepositoryValidationError("price cancel trigger price conflicts")
+        return _canonical_json_object(
+            "intent payload",
+            {
+                "client_tag": order.client_tag,
+                "contract": _contract(run.contract),
+                "auto_size": auto_size,
+                "expiration": _price_expiration(payload.get("expiration")),
+                "full_close": full_close,
+                "gate_price_order_id": _gate_order_id(
+                    "gate_price_order_id", order.gate_price_order_id
+                ),
+                "managed_order_id": order.id,
+                "operation": "cancel",
+                "order_kind": "price_triggered",
+                "order_type": order_type,
+                "price_type": 0,
+                "purpose": order.purpose,
+                "reduce_only": order.reduce_only,
+                "rule": rule,
+                "settle": _settle(run.settle),
+                "side": order.side,
+                "signed_size": str(signed_size),
+                "source_namespace": _source_namespace(run.source_namespace),
+                "strategy_type": 0,
+                "tif": "ioc",
+                "trigger_price": trigger_text,
+            },
+        )
+
+    def load_binding(
+        repository: ExecutionRepository,
+        session: Session,
+        intent: ExecutionIntent,
+        order: ManagedOrder,
+        holder_id: str,
+        *,
+        validation_now: datetime | None = None,
+    ) -> tuple[IntentDispatchBinding, int]:
+        run = session.get(StrategyRun, intent.run_id)
+        connection = None if run is None else session.get(ApiConnection, run.api_connection_id)
+        if run is None or connection is None:
+            raise RepositoryNotFound("strategy run or API connection was not found")
+        kind_to_order_kind = {
+            "create_ordinary": "ordinary",
+            "cancel_ordinary": "ordinary",
+            "create_price_triggered": "price_triggered",
+            "cancel_price_triggered": "price_triggered",
+        }
+        if (
+            intent.kind not in kind_to_order_kind
+            or intent.managed_order_id != order.id
+            or order.kind != kind_to_order_kind[intent.kind]
+            or order.run_id != run.id
+            or intent.side != order.side
+            or run.status not in _PROTECTED_RUN_STATUSES
+        ):
+            raise StateConflict("order dispatch managed-order binding conflicts")
+        if intent.kind == "create_price_triggered" and order.dynamic_full_close:
+            raise StateConflict(
+                "dynamic full-close price create has no dispatch authority"
+            )
+        try:
+            payload = json.loads(intent.payload_json)
+            if (
+                intent.kind == "create_price_triggered"
+                and payload.get("full_close") is True
+            ):
+                raise RepositoryValidationError(
+                    "dynamic full-close price create has no dispatch authority"
+                )
+            operation = payload.get("operation")
+            if intent.kind == "create_ordinary":
+                expected_payload_json = expected_create_payload(run, order, payload)
+            elif intent.kind == "cancel_ordinary":
+                expected_payload_json = expected_cancel_payload(run, order)
+            elif intent.kind == "create_price_triggered":
+                expected_payload_json = expected_price_create_payload(run, order, payload)
+            else:
+                expected_payload_json = expected_price_cancel_payload(run, order, payload)
+        except (AttributeError, RepositoryValidationError, TypeError, ValueError):
+            raise StateConflict("order intent payload is invalid") from None
+        if intent.payload_json != expected_payload_json:
+            raise StateConflict("order intent payload conflicts")
+        identity = _account_identity(connection.account_identity)
+        settle = _settle(run.settle)
+        contract = _contract(run.contract)
+        namespace = execution_source_namespace(run.environment, identity, settle)
+        repository._assert_execution_scope(
+            environment=run.environment, contract=contract
+        )
+        if (
+            connection.environment != run.environment
+            or connection.purpose != "trading"
+            or connection.status != "valid"
+            or order.source_namespace != namespace
+            or run.source_namespace != namespace
+        ):
+            raise StateConflict("order execution identity conflicts")
+        _connection_allows_contract(connection, contract)
+        lease = session.scalar(
+            select(AccountContractExecutionLease).where(
+                AccountContractExecutionLease.environment == run.environment,
+                AccountContractExecutionLease.account_identity == identity,
+                AccountContractExecutionLease.settle == settle,
+                AccountContractExecutionLease.contract == contract,
+            )
+        )
+        if validation_now is None:
+            validation_now = repository._now()
+        if (
+            not isinstance(validation_now, datetime)
+            or validation_now.tzinfo is None
+        ):
+            raise RepositoryValidationError("dispatch validation time is invalid")
+        if (
+            lease is None
+            or lease.holder_id != holder_id
+            or lease.expires_at <= validation_now
+        ):
+            raise StateConflict("account contract execution lease is not held")
+        return (
+            IntentDispatchBinding(
+                intent_id=intent.id,
+                intent_version=intent.version,
+                managed_order_id=order.id,
+                managed_order_version=order.version,
+                run_id=run.id,
+                run_version=run.version,
+                api_connection_id=connection.id,
+                environment=run.environment,
+                account_identity=identity,
+                source_namespace=namespace,
+                settle=settle,
+                contract=contract,
+                side=order.side,
+                kind=intent.kind,
+                payload_json=intent.payload_json,
+                client_tag=order.client_tag,
+                operation=operation,
+                holder_id=holder_id,
+            ),
+            lease.version,
+        )
+
+    def begin(
+        repository: ExecutionRepository,
+        intent_id: int,
+        managed_order_id: int,
+        holder_id: str,
+        *,
+        expected_intent_version: int,
+        expected_order_version: int,
+    ) -> IntentPermit:
+        intent_id = _positive_int("intent_id", intent_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        expected_intent_version = _expected_version(expected_intent_version)
+        expected_order_version = _expected_version(expected_order_version)
+        holder_id = _bounded_text("holder_id", holder_id, maximum=120)
+        if _HOLDER_ID_RE.fullmatch(holder_id) is None:
+            raise RepositoryValidationError("holder_id is not canonical")
+        with repository._transaction() as session:
+            intent = session.get(ExecutionIntent, intent_id)
+            order = session.get(ManagedOrder, managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound("execution intent or managed order was not found")
+            allowed_order_statuses = (
+                {"prepared"}
+                if intent.kind in {"create_ordinary", "create_price_triggered"}
+                else {"submitted", "open", "partially_filled"}
+            )
+            if (
+                intent.status != "prepared"
+                or intent.version != expected_intent_version
+                or order.status not in allowed_order_statuses
+                or order.version != expected_order_version
+            ):
+                raise StateConflict("intent and managed order must be fresh and prepared")
+            binding, lease_version = load_binding(
+                repository, session, intent, order, holder_id
+            )
+            if intent.kind == "create_price_triggered":
+                # Price creates first receive a preflight-only permit.  GET and
+                # trigger validation happen while durable state stays prepared.
+                next_intent_version = intent.version + 1
+                next_order_version = order.version
+            else:
+                intent.status = "dispatching"
+                intent.version += 1
+                intent.updated_at = repository._now()
+                if intent.kind in {"cancel_ordinary", "cancel_price_triggered"}:
+                    order.status = "cancel_pending"
+                    order.version += 1
+                    order.updated_at = repository._now()
+                next_intent_version = intent.version
+                next_order_version = order.version
+            binding = IntentDispatchBinding(
+                **{
+                    **binding.__dict__,
+                    "intent_version": next_intent_version,
+                    "managed_order_version": next_order_version,
+                }
+            )
+        permit = object.__new__(IntentPermit)
+        with capability_lock:
+            permits[permit] = CapabilityState(
+                repository, binding, lease_version, None
+            )
+        return permit
+
+    def inspect(
+        repository: ExecutionRepository, permit: IntentPermit
+    ) -> IntentDispatchBinding:
+        if not isinstance(permit, IntentPermit):
+            raise StateConflict("intent dispatch permit is invalid")
+        with capability_lock:
+            state = permits.get(permit)
+        if state is None or state.repository is not repository:
+            raise StateConflict("intent dispatch permit is unavailable")
+        return state.binding
+
+    def consume(
+        repository: ExecutionRepository,
+        permit: IntentPermit,
+        *,
+        expected_binding: IntentDispatchBinding,
+        lease_ttl_seconds: int,
+    ) -> ConsumedIntent:
+        if not isinstance(permit, IntentPermit):
+            raise StateConflict("intent dispatch permit is invalid")
+        lease_ttl_seconds = repository._lease_ttl(lease_ttl_seconds)
+        with capability_lock:
+            state = permits.pop(permit, None)
+        if state is None or state.repository is not repository or state.binding != expected_binding:
+            raise StateConflict("intent dispatch permit binding conflicts")
+        with repository._transaction() as session:
+            intent = session.get(ExecutionIntent, state.binding.intent_id)
+            order = session.get(ManagedOrder, state.binding.managed_order_id)
+            run = session.get(StrategyRun, state.binding.run_id)
+            connection = session.get(ApiConnection, state.binding.api_connection_id)
+            if intent is None or order is None or run is None or connection is None:
+                raise RepositoryNotFound("intent dispatch records were not found")
+            price_create_preflight = state.binding.kind == "create_price_triggered"
+            expected_intent_status = (
+                "prepared" if price_create_preflight else "dispatching"
+            )
+            expected_intent_version = (
+                state.binding.intent_version - 1
+                if price_create_preflight
+                else state.binding.intent_version
+            )
+            if (
+                intent.status != expected_intent_status
+                or intent.version != expected_intent_version
+                or intent.managed_order_id != order.id
+                or order.version != state.binding.managed_order_version
+                or order.status
+                != (
+                    "prepared"
+                    if state.binding.kind in {"create_ordinary", "create_price_triggered"}
+                    else "cancel_pending"
+                )
+                or run.version != state.binding.run_version
+                or run.status not in _PROTECTED_RUN_STATUSES
+                or connection.environment != state.binding.environment
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+                or connection.account_identity != state.binding.account_identity
+            ):
+                raise StateConflict("dispatching intent changed before Gate I/O")
+            current_binding, lease_version = load_binding(
+                repository, session, intent, order, state.binding.holder_id
+            )
+            if price_create_preflight:
+                current_binding = IntentDispatchBinding(
+                    **{
+                        **current_binding.__dict__,
+                        "intent_version": current_binding.intent_version + 1,
+                    }
+                )
+            if current_binding != state.binding or lease_version != state.lease_version:
+                raise StateConflict("intent dispatch or lease binding changed")
+            now = repository._now()
+            if price_create_preflight:
+                intent.status = "dispatching"
+                intent.version += 1
+                intent.updated_at = now
+            lease = session.scalar(
+                select(AccountContractExecutionLease).where(
+                    AccountContractExecutionLease.environment == state.binding.environment,
+                    AccountContractExecutionLease.account_identity == state.binding.account_identity,
+                    AccountContractExecutionLease.settle == state.binding.settle,
+                    AccountContractExecutionLease.contract == state.binding.contract,
+                )
+            )
+            desired_expiry = now + timedelta(seconds=lease_ttl_seconds)
+            lease.heartbeat_at = now
+            if lease.expires_at < desired_expiry:
+                lease.expires_at = desired_expiry
+            lease.version += 1
+            renewed_lease_version = lease.version
+        capability = object.__new__(ConsumedIntent)
+        with capability_lock:
+            consumed[capability] = CapabilityState(
+                repository, state.binding, renewed_lease_version, now
+            )
+        return capability
+
+    def claim(
+        repository: ExecutionRepository,
+        capability: ConsumedIntent,
+        *,
+        expected_binding: IntentDispatchBinding,
+    ) -> None:
+        if not isinstance(capability, ConsumedIntent):
+            raise StateConflict("consumed intent dispatch capability is invalid")
+        with capability_lock:
+            state = consumed.pop(capability, None)
+        if state is None or state.repository is not repository or state.binding != expected_binding:
+            raise StateConflict("consumed intent dispatch binding conflicts")
+        if state.binding.kind == "create_price_triggered":
+            raise StateConflict(
+                "price create requires deadline-bound claim authority"
+            )
+        with repository._transaction() as session:
+            intent = session.get(ExecutionIntent, state.binding.intent_id)
+            order = session.get(ManagedOrder, state.binding.managed_order_id)
+            run = session.get(StrategyRun, state.binding.run_id)
+            connection = session.get(ApiConnection, state.binding.api_connection_id)
+            if intent is None or order is None or run is None or connection is None:
+                raise RepositoryNotFound("intent dispatch records were not found")
+            if (
+                intent.status != "dispatching"
+                or intent.version != state.binding.intent_version
+                or intent.kind != state.binding.kind
+                or intent.managed_order_id != state.binding.managed_order_id
+                or intent.run_id != state.binding.run_id
+                or intent.side != state.binding.side
+                or order.id != state.binding.managed_order_id
+                or order.version != state.binding.managed_order_version
+                or order.status
+                != (
+                    "prepared"
+                    if state.binding.kind in {"create_ordinary", "create_price_triggered"}
+                    else "cancel_pending"
+                )
+                or order.run_id != state.binding.run_id
+                or order.side != state.binding.side
+                or order.source_namespace != state.binding.source_namespace
+                or order.kind
+                != (
+                    "ordinary"
+                    if state.binding.kind in {"create_ordinary", "cancel_ordinary"}
+                    else "price_triggered"
+                )
+                or order.client_tag != state.binding.client_tag
+                or run.version != state.binding.run_version
+                or run.status not in _PROTECTED_RUN_STATUSES
+                or run.api_connection_id != state.binding.api_connection_id
+                or run.environment != state.binding.environment
+                or run.settle != state.binding.settle
+                or run.contract != state.binding.contract
+                or run.source_namespace != state.binding.source_namespace
+                or connection.environment != state.binding.environment
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+                or connection.account_identity != state.binding.account_identity
+            ):
+                raise StateConflict("dispatching intent changed before Gate I/O")
+            current_binding, lease_version = load_binding(
+                repository, session, intent, order, state.binding.holder_id
+            )
+            if current_binding != state.binding or lease_version != state.lease_version:
+                raise StateConflict("intent dispatch or renewed lease binding changed")
+
+    def claim_price_create(
+        repository: ExecutionRepository,
+        capability: ConsumedIntent,
+        *,
+        expected_binding: IntentDispatchBinding,
+        latest_occurred_at: datetime,
+        max_trade_age_seconds: int,
+    ) -> bool:
+        """Claim a price POST only while the latest-trade deadline is current."""
+
+        if not isinstance(capability, ConsumedIntent):
+            raise StateConflict("consumed intent dispatch capability is invalid")
+        if (
+            not isinstance(latest_occurred_at, datetime)
+            or latest_occurred_at.tzinfo is None
+            or type(max_trade_age_seconds) is not int
+            or not 1 <= max_trade_age_seconds <= 300
+        ):
+            raise RepositoryValidationError(
+                "price create claim freshness binding is invalid"
+            )
+        with capability_lock:
+            state = consumed.pop(capability, None)
+        if (
+            state is None
+            or state.repository is not repository
+            or state.binding != expected_binding
+            or state.binding.kind != "create_price_triggered"
+            or state.validated_at is None
+        ):
+            raise StateConflict("price create claim binding conflicts")
+        try:
+            with repository._transaction() as session:
+                intent = session.get(ExecutionIntent, state.binding.intent_id)
+                order = session.get(ManagedOrder, state.binding.managed_order_id)
+                run = session.get(StrategyRun, state.binding.run_id)
+                connection = session.get(ApiConnection, state.binding.api_connection_id)
+                if (
+                    intent is None
+                    or order is None
+                    or run is None
+                    or connection is None
+                ):
+                    raise RepositoryNotFound(
+                        "price create claim records were not found"
+                    )
+                if (
+                    intent.status != "dispatching"
+                    or intent.version != state.binding.intent_version
+                    or intent.kind != "create_price_triggered"
+                    or intent.managed_order_id != state.binding.managed_order_id
+                    or intent.run_id != state.binding.run_id
+                    or intent.side != state.binding.side
+                    or order.id != state.binding.managed_order_id
+                    or order.version != state.binding.managed_order_version
+                    or order.status != "prepared"
+                    or order.run_id != state.binding.run_id
+                    or order.side != state.binding.side
+                    or order.source_namespace != state.binding.source_namespace
+                    or order.kind != "price_triggered"
+                    or order.client_tag != state.binding.client_tag
+                    or order.gate_price_order_id is not None
+                    or order.gate_order_id is not None
+                    or run.version != state.binding.run_version
+                    or run.status not in _PROTECTED_RUN_STATUSES
+                    or run.api_connection_id != state.binding.api_connection_id
+                    or run.environment != state.binding.environment
+                    or run.settle != state.binding.settle
+                    or run.contract != state.binding.contract
+                    or run.source_namespace != state.binding.source_namespace
+                    or connection.environment != state.binding.environment
+                    or connection.purpose != "trading"
+                    or connection.status != "valid"
+                    or connection.account_identity != state.binding.account_identity
+                ):
+                    raise StateConflict(
+                        "price create intent changed before final claim"
+                    )
+                claim_now = repository._now().astimezone(timezone.utc)
+                current_binding, lease_version = load_binding(
+                    repository,
+                    session,
+                    intent,
+                    order,
+                    state.binding.holder_id,
+                    validation_now=claim_now,
+                )
+                if (
+                    current_binding != state.binding
+                    or lease_version != state.lease_version
+                ):
+                    raise StateConflict(
+                        "price create or lease changed before final claim"
+                    )
+                occurred = latest_occurred_at.astimezone(timezone.utc)
+                deadline = occurred + timedelta(seconds=max_trade_age_seconds)
+                if not occurred <= claim_now <= deadline:
+                    intent.status = "prepared"
+                    intent.version += 1
+                    intent.updated_at = claim_now
+                    return False
+                return True
+        except Exception:
+            # No authority was claimed and the transaction rolled back.  Put
+            # the one-shot capability back so the coordinator can abort using
+            # the consume-time attestation without consulting a broken clock.
+            with capability_lock:
+                consumed[capability] = state
+            raise
+
+    def abort_price_create(
+        repository: ExecutionRepository,
+        capability: ConsumedIntent,
+        *,
+        expected_binding: IntentDispatchBinding,
+    ) -> None:
+        """Consume an unclaimed price-create capability and safely re-arm it."""
+
+        if not isinstance(capability, ConsumedIntent):
+            raise StateConflict("consumed intent dispatch capability is invalid")
+        with capability_lock:
+            state = consumed.pop(capability, None)
+        if (
+            state is None
+            or state.repository is not repository
+            or state.binding != expected_binding
+            or state.binding.kind != "create_price_triggered"
+            or state.validated_at is None
+        ):
+            raise StateConflict("price create abort binding conflicts")
+        with repository._transaction() as session:
+            intent = session.get(ExecutionIntent, state.binding.intent_id)
+            order = session.get(ManagedOrder, state.binding.managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound("price create dispatch records were not found")
+            if (
+                intent.managed_order_id != order.id
+                or intent.kind != "create_price_triggered"
+                or intent.status != "dispatching"
+                or intent.version != state.binding.intent_version
+                or order.kind != "price_triggered"
+                or order.status != "prepared"
+                or order.version != state.binding.managed_order_version
+                or order.gate_price_order_id is not None
+                or order.gate_order_id is not None
+            ):
+                raise StateConflict("price create abort durable binding conflicts")
+            current_binding, lease_version = load_binding(
+                repository,
+                session,
+                intent,
+                order,
+                state.binding.holder_id,
+                validation_now=state.validated_at,
+            )
+            if (
+                current_binding != state.binding
+                or lease_version != state.lease_version
+            ):
+                raise StateConflict("price create abort lease binding conflicts")
+            intent.status = "prepared"
+            intent.version += 1
+            intent.updated_at = state.validated_at
+
+    ExecutionRepository.begin_intent_dispatch = begin
+    ExecutionRepository.inspect_intent_dispatch = inspect
+    ExecutionRepository.consume_intent_dispatch = consume
+    ExecutionRepository.claim_consumed_intent_dispatch = claim
+    ExecutionRepository.claim_price_create_dispatch = claim_price_create
+    ExecutionRepository.abort_price_create_dispatch = abort_price_create
+    return IntentPermit, ConsumedIntent
+
+
+IntentDispatchPermit, ConsumedIntentDispatch = _install_intent_dispatch_protocol()
+del _install_intent_dispatch_protocol
+
+
+__all__ = [
+    "AllocationConflict",
+    "AccountActionReconcileRoute",
+    "ExecutionRepository",
+    "ExecutionRepositoryError",
+    "FillConflict",
+    "FillRecoveryInspection",
+    "IdempotencyConflict",
+    "IntentDispatchBinding",
+    "IntentDispatchPermit",
+    "ManagedFillOrderBinding",
+    "OrderReconcileRoute",
+    "ConsumedIntentDispatch",
+    "PreparedOrdinaryOrder",
+    "PreparedPriceOrder",
+    "PriceOrderReconcileBinding",
+    "RepositoryNotFound",
+    "RepositoryValidationError",
+    "StateConflict",
+]

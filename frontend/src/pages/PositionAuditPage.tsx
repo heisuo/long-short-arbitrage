@@ -1,0 +1,224 @@
+import { Database, ListChecks, RefreshCw, Scale, ServerCog } from 'lucide-react'
+import { FormEvent, useEffect, useState } from 'react'
+
+import { apiRequest } from '../api/client'
+import { StatusBadge } from '../components/StatusBadge'
+
+
+type Consistency = 'matched' | 'mismatch' | 'unavailable'
+type GateSide = {
+  size: string
+  entry_price: string | null
+  mark_price: string | null
+  margin: string | null
+  unrealized_pnl: string | null
+  liquidation_price: string | null
+  leverage: string | null
+}
+type LocalSide = { size: string; average_price: string | null }
+type PositionAudit = {
+  id: number
+  run_id: number
+  strategy_id: number
+  environment: 'testnet' | 'live'
+  settle: string
+  contract: string
+  observed_at: string
+  reason: string
+  consistency_status: Consistency
+  safe_error_code: string | null
+  gate: { long: GateSide; short: GateSide } | null
+  local: { long: LocalSide; short: LocalSide }
+  open_ordinary_orders: number
+  open_condition_orders: number
+}
+type HistoryResponse = { items: PositionAudit[]; next_cursor: string | null }
+type Layer = { batch_id: number; sequence_no: number; layer_no: number; role: 'base' | 'tail' | 'base_tail' | 'middle'; original_quantity: string; remaining_quantity: string; average_price: string; opened_at: string }
+type LayerRun = { strategy_id: number; strategy_name: string; run_id: number; contract: string; run_status: string; updated_at: string; sides: Array<{ side: 'long' | 'short'; total_remaining: string; layers: Layer[] }> }
+
+const statusPresentation: Record<Consistency, { label: string; tone: 'success' | 'warning' | 'danger' }> = {
+  matched: { label: '一致', tone: 'success' },
+  mismatch: { label: '不一致', tone: 'warning' },
+  unavailable: { label: '无法读取', tone: 'danger' },
+}
+
+const reasonLabels: Record<string, string> = {
+  startup_reconcile: '启动恢复核对',
+  initial_fill: '首单成交入账',
+  replenishment_fill: '补仓成交入账',
+  take_profit_fill: '聚合止盈入账',
+  order_reconciled: '订单状态对账',
+  cycle_started: '单边循环开始',
+  cycle_stopped: '单边循环停止',
+  cycle_reset: '单边循环重置',
+  position_mismatch: '仓位数量不一致',
+  execution_error: '执行器异常前检查',
+}
+
+const displayTime = (value: string) => new Date(value).toLocaleString('zh-CN', { hour12: false })
+
+function GateRows({ item }: { item: PositionAudit }) {
+  if (!item.gate) {
+    return <div className="audit-unavailable"><ServerCog size={19} /><span>本次事件无法确认 Gate 仓位</span>{item.safe_error_code && <code>{item.safe_error_code}</code>}</div>
+  }
+  return <div className="audit-side-list">
+    {(['long', 'short'] as const).map((side) => {
+      const position = item.gate?.[side]
+      return <div className="audit-side-row" key={side}>
+        <strong>{side === 'long' ? '多仓' : '空仓'}</strong>
+        <span>{position?.size ?? '—'} 张</span>
+        <small>均价 {position?.entry_price ?? '—'} · 标记 {position?.mark_price ?? '—'}</small>
+        <small>浮盈亏 {position?.unrealized_pnl ?? '—'} U · {position?.leverage ?? '—'}x</small>
+      </div>
+    })}
+  </div>
+}
+
+function LocalRows({ item }: { item: PositionAudit }) {
+  return <div className="audit-side-list">
+    {(['long', 'short'] as const).map((side) => <div className="audit-side-row" key={side}>
+      <strong>{side === 'long' ? '多仓' : '空仓'}</strong>
+      <span>{item.local[side].size} 张</span>
+      <small>批次加权均价 {item.local[side].average_price ?? '—'}</small>
+      <small>普通委托 {item.open_ordinary_orders} · 条件委托 {item.open_condition_orders}</small>
+    </div>)}
+  </div>
+}
+
+function LatestCard({ item }: { item: PositionAudit }) {
+  const status = statusPresentation[item.consistency_status]
+  return <article className={`panel position-audit-card position-audit-card--${item.consistency_status}`}>
+    <header className="position-audit-card__head">
+      <div><span className="eyebrow">运行 #{item.run_id}</span><h2>{item.contract}</h2></div>
+      <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+    </header>
+    <div className="position-audit-card__time"><span>最后仓位事件</span><time>{displayTime(item.observed_at)}</time><b>{reasonLabels[item.reason] ?? item.reason}</b></div>
+    <div className="position-audit-compare">
+      <section><h3><Database size={16} />交易所实际仓位</h3><GateRows item={item} /></section>
+      <section><h3><Scale size={16} />本地批次账本</h3><LocalRows item={item} /></section>
+    </div>
+  </article>
+}
+
+export function PositionAuditPage() {
+  const [latest, setLatest] = useState<PositionAudit[]>([])
+  const [layers, setLayers] = useState<LayerRun[]>([])
+  const [history, setHistory] = useState<PositionAudit[]>([])
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const [contract, setContract] = useState('')
+  const [consistency, setConsistency] = useState('')
+  const [appliedContract, setAppliedContract] = useState('')
+  const [appliedConsistency, setAppliedConsistency] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [error, setError] = useState('')
+
+  const historyPath = (cursor: string | null, contractFilter = appliedContract, statusFilter = appliedConsistency) => {
+    const params = new URLSearchParams({ limit: '50' })
+    if (contractFilter) params.set('contract', contractFilter)
+    if (statusFilter) params.set('consistency_status', statusFilter)
+    if (cursor) params.set('cursor', cursor)
+    return `/position-audit/history?${params}`
+  }
+
+  async function refresh(contractFilter = appliedContract, statusFilter = appliedConsistency) {
+    setLoading(true)
+    setError('')
+    try {
+      const [latestRows, layerRows, timeline] = await Promise.all([
+        apiRequest<PositionAudit[]>('/position-audit/latest'),
+        apiRequest<LayerRun[]>('/position-audit/layers'),
+        apiRequest<HistoryResponse>(historyPath(null, contractFilter, statusFilter)),
+      ])
+      setLatest(latestRows)
+      setLayers(layerRows)
+      setHistory(timeline.items)
+      setNextCursor(timeline.next_cursor)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '仓位审计读取失败')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void refresh('', '')
+    let cancelled = false
+    const timer = window.setInterval(async () => {
+      try {
+        const [latestRows, layerRows] = await Promise.all([
+          apiRequest<PositionAudit[]>('/position-audit/latest'),
+          apiRequest<LayerRun[]>('/position-audit/layers'),
+        ])
+        if (!cancelled) { setLatest(latestRows); setLayers(layerRows) }
+      } catch { /* Preserve the last proven snapshot; manual refresh shows errors. */ }
+    }, 2_000)
+    return () => { cancelled = true; window.clearInterval(timer) }
+  }, [])
+
+  async function applyFilters(event: FormEvent) {
+    event.preventDefault()
+    const normalizedContract = contract.trim().toUpperCase()
+    setContract(normalizedContract)
+    setAppliedContract(normalizedContract)
+    setAppliedConsistency(consistency)
+    await refresh(normalizedContract, consistency)
+  }
+
+  async function loadMore() {
+    if (!nextCursor) return
+    setLoadingMore(true)
+    setError('')
+    try {
+      const page = await apiRequest<HistoryResponse>(historyPath(nextCursor))
+      setHistory((items) => [...items, ...page.items])
+      setNextCursor(page.next_cursor)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '更多仓位记录读取失败')
+    } finally {
+      setLoadingMore(false)
+    }
+  }
+
+  return <main className="page position-audit-page">
+    <div className="page-heading">
+      <div><span className="eyebrow">POSITION AUDIT</span><h1>仓位审计</h1><p>按业务事件保存 Gate 双向实际仓位与本地批次账本，方便复盘和核对。</p></div>
+      <button className="button button--secondary" onClick={() => void refresh()} disabled={loading}><RefreshCw size={16} className={loading ? 'spin' : ''} />刷新记录</button>
+    </div>
+    <div className="security-banner position-audit-mode"><ListChecks size={19} /><div><strong>逐层仓位实时展示，事件历史继续永久留痕。</strong><p>上方逐层账本每 2 秒读取一次；下方时间线只记录成交、恢复、循环切换和异常等业务事件。</p></div></div>
+    {error && <div className="form-error page-error" role="alert">{error}</div>}
+
+    <section className="layer-audit-grid" aria-label="实时逐层仓位">
+      {layers.map((run) => <article className="panel layer-audit-card" key={run.run_id}><div className="panel__heading"><div><span className="eyebrow">运行 #{run.run_id}</span><h2>{run.contract}</h2><p>{run.strategy_name}</p></div><StatusBadge tone="success">实时账本</StatusBadge></div>{run.sides.map((side) => <section className="layer-side" key={side.side}><h3>{side.side === 'long' ? '多仓' : '空仓'} <small>剩余 {side.total_remaining} 张</small></h3><div className="data-table-wrap"><table className="data-table layer-table"><thead><tr><th>批次</th><th>层级</th><th>角色</th><th>原始</th><th>剩余</th><th>均价</th></tr></thead><tbody>{side.layers.map((layer) => <tr key={layer.batch_id}><td>#{layer.sequence_no}</td><td>{layer.layer_no === 0 ? '首单' : `第 ${layer.layer_no} 层`}</td><td>{({ base: '滚动首单', tail: '当前尾单', base_tail: '首尾同仓', middle: '中间层' } as const)[layer.role]}</td><td>{layer.original_quantity}</td><td>{layer.remaining_quantity}</td><td>{layer.average_price}</td></tr>)}</tbody></table></div></section>)}</article>)}
+      {layers.length === 0 && <div className="empty-state panel"><div className="empty-state__icon"><Database /></div><h3>当前没有运行中的策略仓位</h3><p>策略启动并完成多空首单后，这里会实时展示每一层。</p></div>}
+    </section>
+
+    <section className="position-audit-latest" aria-label="运行中合约最新仓位">
+      {latest.map((item) => <LatestCard key={`${item.run_id}:${item.contract}`} item={item} />)}
+    </section>
+
+    <section className="panel position-audit-history">
+      <div className="panel__heading"><div><span className="eyebrow">EVENT TIMELINE</span><h2>仓位事件时间线</h2></div><StatusBadge tone="neutral">{history.length} 条已加载</StatusBadge></div>
+      <form className="position-audit-filters" onSubmit={applyFilters}>
+        <label>合约筛选<input aria-label="合约筛选" value={contract} placeholder="例如 SOXL_USDT" onChange={(event) => setContract(event.target.value)} /></label>
+        <label>一致性筛选<select aria-label="一致性筛选" value={consistency} onChange={(event) => setConsistency(event.target.value)}><option value="">全部状态</option><option value="matched">一致</option><option value="mismatch">不一致</option><option value="unavailable">无法读取</option></select></label>
+        <button className="button button--primary" type="submit" disabled={loading}>应用筛选</button>
+      </form>
+      <div className="position-audit-timeline">
+        {history.map((item) => {
+          const status = statusPresentation[item.consistency_status]
+          return <article className="position-audit-event" key={item.id}>
+            <time>{displayTime(item.observed_at)}</time>
+            <div><strong>{item.contract}</strong><small>运行 #{item.run_id} · {reasonLabels[item.reason] ?? item.reason}</small></div>
+            <div className="position-audit-event__quantities"><span>Gate {item.gate ? `多 ${item.gate.long.size} / 空 ${item.gate.short.size}` : '未确认'}</span><span>本地 多 {item.local.long.size} / 空 {item.local.short.size}</span></div>
+            <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+            <code>{item.safe_error_code ?? '—'}</code>
+          </article>
+        })}
+      </div>
+      {loading && <div className="loading-row">正在读取仓位事件…</div>}
+      {!loading && latest.length === 0 && history.length === 0 && <div className="empty-state"><div className="empty-state__icon"><ListChecks /></div><h3>还没有仓位事件</h3><p>开仓、成交、撤单、恢复或异常发生后，这里会追加记录。</p></div>}
+      {nextCursor && <div className="position-audit-more"><button className="button button--secondary" onClick={() => void loadMore()} disabled={loadingMore}>{loadingMore ? '正在加载…' : '加载更多'}</button></div>}
+    </section>
+  </main>
+}

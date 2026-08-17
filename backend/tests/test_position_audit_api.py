@@ -1,0 +1,281 @@
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+from app.models import (
+    ApiConnection,
+    ManagedOrder,
+    PositionAuditSnapshot,
+    SideCycle,
+    StrategyConfig,
+    StrategyRun,
+    VirtualBatch,
+)
+
+
+PASSWORD = "local-admin-password-2026"
+NOW = datetime(2026, 8, 11, 5, 0, tzinfo=timezone.utc)
+
+
+def _seed(database):
+    with database.session() as session:
+        connection = ApiConnection(
+            name="audit-api-live",
+            environment="live",
+            purpose="trading",
+            account_identity="b" * 64,
+            allowed_contracts_json='["SOXL_USDT","BTC_USDT"]',
+            api_key_masked="MASK••••KEY",
+            api_key_encrypted="encrypted-key",
+            api_secret_encrypted="encrypted-secret",
+            status="valid",
+        )
+        strategy = StrategyConfig(
+            name="audit-api-strategy",
+            connection=connection,
+            symbol="SOXL_USDT",
+        )
+        session.add(strategy)
+        session.flush()
+        active = StrategyRun(
+            strategy_id=strategy.id,
+            api_connection_id=connection.id,
+            environment="live",
+            source_namespace="gate.live.audit-api.usdt",
+            settle="usdt",
+            contract="SOXL_USDT",
+            config_snapshot_json="{}",
+            status="running",
+            desired_state="running",
+            started_at=NOW,
+        )
+        stopped = StrategyRun(
+            strategy_id=strategy.id,
+            api_connection_id=connection.id,
+            environment="live",
+            source_namespace="gate.live.audit-api-old.usdt",
+            settle="usdt",
+            contract="BTC_USDT",
+            config_snapshot_json="{}",
+            status="stopped",
+            desired_state="stopped",
+            started_at=NOW - timedelta(days=1),
+            stopped_at=NOW - timedelta(hours=1),
+        )
+        session.add_all((active, stopped))
+        session.flush()
+
+        def snapshot(run, *, index, at, status="matched"):
+            available = status != "unavailable"
+            return PositionAuditSnapshot(
+                run_id=run.id,
+                strategy_id=strategy.id,
+                api_connection_id=connection.id,
+                environment="live",
+                settle="usdt",
+                contract=run.contract,
+                observed_at=at,
+                reason="startup_reconcile" if index == 1 else "order_reconciled",
+                consistency_status=status,
+                safe_error_code=("GATE_READ_FAILED" if not available else None),
+                event_fingerprint=f"{index:064x}",
+                gate_long_size=Decimal(str(index)) if available else None,
+                gate_long_entry_price=Decimal("100") if available else None,
+                gate_long_mark_price=Decimal("101") if available else None,
+                gate_long_margin=Decimal("5") if available else None,
+                gate_long_unrealized_pnl=Decimal("1") if available else None,
+                gate_long_liquidation_price=Decimal("60") if available else None,
+                gate_long_leverage=Decimal("20") if available else None,
+                gate_short_size=Decimal(str(index)) if available else None,
+                gate_short_entry_price=Decimal("102") if available else None,
+                gate_short_mark_price=Decimal("101") if available else None,
+                gate_short_margin=Decimal("5") if available else None,
+                gate_short_unrealized_pnl=Decimal("1") if available else None,
+                gate_short_liquidation_price=Decimal("160") if available else None,
+                gate_short_leverage=Decimal("20") if available else None,
+                local_long_size=Decimal(str(index)),
+                local_long_average_price=Decimal("100"),
+                local_short_size=Decimal(str(index)),
+                local_short_average_price=Decimal("102"),
+                open_ordinary_orders=0,
+                open_condition_orders=1,
+                created_at=at,
+            )
+
+        session.add_all(
+            (
+                snapshot(active, index=1, at=NOW - timedelta(minutes=2)),
+                snapshot(active, index=2, at=NOW - timedelta(minutes=1)),
+                snapshot(active, index=3, at=NOW - timedelta(minutes=1), status="unavailable"),
+                snapshot(stopped, index=4, at=NOW),
+            )
+        )
+        session.commit()
+        return active.id, stopped.id
+
+
+def test_position_audit_routes_require_authentication(client):
+    assert client.get("/api/position-audit/latest").status_code == 401
+    assert client.get("/api/position-audit/history").status_code == 401
+
+
+def test_layers_return_only_current_open_batches(test_context):
+    client, database, _settings = test_context
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    active_id, _stopped_id = _seed(database)
+    with database.session() as session:
+        run = session.get(StrategyRun, active_id)
+        cycles = {}
+        for side in ("long", "short"):
+            cycle = SideCycle(
+                run_id=run.id,
+                side=side,
+                cycle_no=1,
+                status="running",
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(cycle)
+            session.flush()
+            cycles[side] = cycle
+
+        rows = (
+            (101, cycles["long"], 1, 0, "7", "0", "132"),
+            (102, cycles["long"], 2, 1, "7", "3", "129"),
+            (103, cycles["long"], 3, 2, "7", "7", "126"),
+            (104, cycles["short"], 1, 0, "7", "0", "134"),
+        )
+        for order_id, cycle, sequence, layer, original, remaining, price in rows:
+            order = ManagedOrder(
+                id=order_id,
+                run_id=run.id,
+                side_cycle_id=cycle.id,
+                side=cycle.side,
+                source_namespace=run.source_namespace,
+                purpose="initial" if layer == 0 else "replenishment",
+                kind="ordinary",
+                client_tag=f"t-audit-layer-{order_id}",
+                gate_order_id=str(9000 + order_id),
+                status="filled",
+                requested_quantity=Decimal(original),
+                filled_quantity=Decimal(original),
+                terminal_fill_quantity=Decimal(original),
+                average_fill_price=Decimal(price),
+                reduce_only=False,
+                layer_no=layer,
+                attempt_no=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(order)
+            session.flush()
+            session.add(
+                VirtualBatch(
+                    side_cycle_id=cycle.id,
+                    sequence_no=sequence,
+                    layer_no=layer,
+                    source_order_id=order.id,
+                    original_quantity=Decimal(original),
+                    remaining_quantity=Decimal(remaining),
+                    average_price=Decimal(price),
+                    opened_at=NOW,
+                )
+            )
+        session.commit()
+
+    response = client.get("/api/position-audit/layers")
+
+    assert response.status_code == 200
+    assert len(response.json()) == 1
+    long_side = next(
+        side for side in response.json()[0]["sides"] if side["side"] == "long"
+    )
+    short_side = next(
+        side for side in response.json()[0]["sides"] if side["side"] == "short"
+    )
+    assert [layer["remaining_quantity"] for layer in long_side["layers"]] == [
+        "3",
+        "7",
+    ]
+    assert [layer["role"] for layer in long_side["layers"]] == ["base", "tail"]
+    assert long_side["total_remaining"] == "10"
+    assert short_side["layers"] == []
+    assert short_side["total_remaining"] == "0"
+
+
+def test_latest_returns_only_latest_snapshot_for_each_active_run_contract(test_context):
+    client, database, _settings = test_context
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    active_id, _stopped_id = _seed(database)
+
+    response = client.get("/api/position-audit/latest")
+
+    assert response.status_code == 200
+    assert len(response.json()) == 1
+    item = response.json()[0]
+    assert item["run_id"] == active_id
+    assert item["contract"] == "SOXL_USDT"
+    assert item["consistency_status"] == "unavailable"
+    assert item["gate"] is None
+    assert item["local"]["long"]["size"] == "3"
+    assert item["safe_error_code"] == "GATE_READ_FAILED"
+    rendered = response.text.lower()
+    assert "event_fingerprint" not in rendered
+    assert "encrypted" not in rendered
+    assert "account_identity" not in rendered
+
+
+def test_history_uses_stable_cursor_and_filters(test_context):
+    client, database, _settings = test_context
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    active_id, stopped_id = _seed(database)
+
+    first = client.get(
+        "/api/position-audit/history",
+        params={"contract": "SOXL_USDT", "run_id": active_id, "limit": 2},
+    )
+    assert first.status_code == 200
+    first_payload = first.json()
+    assert [item["id"] for item in first_payload["items"]] == [3, 2]
+    assert first_payload["next_cursor"]
+
+    second = client.get(
+        "/api/position-audit/history",
+        params={
+            "contract": "SOXL_USDT",
+            "run_id": active_id,
+            "limit": 2,
+            "cursor": first_payload["next_cursor"],
+        },
+    )
+    assert second.status_code == 200
+    assert [item["id"] for item in second.json()["items"]] == [1]
+    assert second.json()["next_cursor"] is None
+
+    unavailable = client.get(
+        "/api/position-audit/history",
+        params={"consistency_status": "unavailable"},
+    )
+    assert [item["id"] for item in unavailable.json()["items"]] == [3]
+
+    stopped = client.get(
+        "/api/position-audit/history", params={"run_id": stopped_id}
+    )
+    assert [item["id"] for item in stopped.json()["items"]] == [4]
+
+
+def test_history_rejects_invalid_filters_and_cursor(test_context):
+    client, _database, _settings = test_context
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+
+    assert client.get(
+        "/api/position-audit/history", params={"contract": "bad contract"}
+    ).status_code == 422
+    assert client.get(
+        "/api/position-audit/history", params={"consistency_status": "unknown"}
+    ).status_code == 422
+    assert client.get(
+        "/api/position-audit/history", params={"cursor": "not-a-valid-cursor"}
+    ).status_code == 422
+    assert client.get(
+        "/api/position-audit/history", params={"limit": 101}
+    ).status_code == 422

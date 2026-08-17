@@ -1,0 +1,90 @@
+services:
+  api:
+    build:
+      context: ./backend
+    image: gate-quant-console-backend:local
+    environment:
+      APP_MASTER_KEY: ${APP_MASTER_KEY:?APP_MASTER_KEY must be set in .env}
+      DATABASE_URL: sqlite:////data/gate_quant.db
+      SESSION_SECURE: ${SESSION_SECURE:-false}
+      GATE_TIMEOUT_SECONDS: ${GATE_TIMEOUT_SECONDS:-10}
+      NOTIFICATION_DISPATCH_ENABLED: ${NOTIFICATION_DISPATCH_ENABLED:-true}
+      NOTIFICATION_DISPATCH_INTERVAL_SECONDS: ${NOTIFICATION_DISPATCH_INTERVAL_SECONDS:-1}
+      PUSHPLUS_TIMEOUT_SECONDS: ${PUSHPLUS_TIMEOUT_SECONDS:-10}
+      EXECUTION_WORKER_ENABLED: ${EXECUTION_WORKER_ENABLED:-false}
+      EXECUTION_MODE: ${EXECUTION_MODE:-observer}
+      LIVE_TRADING_ACK: ${LIVE_TRADING_ACK:-}
+      LIVE_ALLOWED_CONTRACTS: ${LIVE_ALLOWED_CONTRACTS:-}
+      LIVE_MAX_LEVERAGE: ${LIVE_MAX_LEVERAGE:-0}
+      LIVE_MAX_BASE_MARGIN_USDT: ${LIVE_MAX_BASE_MARGIN_USDT:-0}
+      LIVE_MAX_ORDER_CONTRACTS: ${LIVE_MAX_ORDER_CONTRACTS:-0}
+      LIVE_MAX_STRATEGY_MARGIN_USDT: ${LIVE_MAX_STRATEGY_MARGIN_USDT:-0}
+      LIVE_STRATEGY_ID: ${LIVE_STRATEGY_ID:-0}
+      LIVE_POLL_INTERVAL_SECONDS: ${LIVE_POLL_INTERVAL_SECONDS:-2}
+      EXECUTION_WORKER_LEASE_TTL_SECONDS: ${EXECUTION_WORKER_LEASE_TTL_SECONDS:-10}
+      EXECUTION_WORKER_RENEW_INTERVAL_SECONDS: ${EXECUTION_WORKER_RENEW_INTERVAL_SECONDS:-3}
+      EXECUTION_WORKER_STALE_SECONDS: ${EXECUTION_WORKER_STALE_SECONDS:-5}
+      EXECUTION_WORKER_ACK_TIMEOUT_SECONDS: ${EXECUTION_WORKER_ACK_TIMEOUT_SECONDS:-5}
+      EXECUTION_WORKER_PING_INTERVAL_SECONDS: ${EXECUTION_WORKER_PING_INTERVAL_SECONDS:-10}
+      EXECUTION_WORKER_RECOVERY_POLL_SECONDS: ${EXECUTION_WORKER_RECOVERY_POLL_SECONDS:-5}
+    volumes:
+      - gate_quant_data:/data
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/live')"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ./backend
+    image: gate-quant-console-backend:local
+    command: python -m app.worker
+    environment:
+      APP_MASTER_KEY: ${APP_MASTER_KEY:?APP_MASTER_KEY must be set in .env}
+      DATABASE_URL: sqlite:////data/gate_quant.db
+      GATE_TIMEOUT_SECONDS: ${GATE_TIMEOUT_SECONDS:-10}
+      EXECUTION_WORKER_ENABLED: ${EXECUTION_WORKER_ENABLED:-false}
+      EXECUTION_MODE: ${EXECUTION_MODE:-observer}
+      LIVE_TRADING_ACK: ${LIVE_TRADING_ACK:-}
+      LIVE_ALLOWED_CONTRACTS: ${LIVE_ALLOWED_CONTRACTS:-}
+      LIVE_MAX_LEVERAGE: ${LIVE_MAX_LEVERAGE:-0}
+      LIVE_MAX_BASE_MARGIN_USDT: ${LIVE_MAX_BASE_MARGIN_USDT:-0}
+      LIVE_MAX_ORDER_CONTRACTS: ${LIVE_MAX_ORDER_CONTRACTS:-0}
+      LIVE_MAX_STRATEGY_MARGIN_USDT: ${LIVE_MAX_STRATEGY_MARGIN_USDT:-0}
+      LIVE_STRATEGY_ID: ${LIVE_STRATEGY_ID:-0}
+      LIVE_POLL_INTERVAL_SECONDS: ${LIVE_POLL_INTERVAL_SECONDS:-2}
+      EXECUTION_WORKER_LEASE_TTL_SECONDS: ${EXECUTION_WORKER_LEASE_TTL_SECONDS:-10}
+      EXECUTION_WORKER_RENEW_INTERVAL_SECONDS: ${EXECUTION_WORKER_RENEW_INTERVAL_SECONDS:-3}
+      EXECUTION_WORKER_STALE_SECONDS: ${EXECUTION_WORKER_STALE_SECONDS:-5}
+      EXECUTION_WORKER_ACK_TIMEOUT_SECONDS: ${EXECUTION_WORKER_ACK_TIMEOUT_SECONDS:-5}
+      EXECUTION_WORKER_PING_INTERVAL_SECONDS: ${EXECUTION_WORKER_PING_INTERVAL_SECONDS:-10}
+      EXECUTION_WORKER_RECOVERY_POLL_SECONDS: ${EXECUTION_WORKER_RECOVERY_POLL_SECONDS:-5}
+    volumes:
+      - gate_quant_data:/data
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: "on-failure:5"
+
+  web:
+    build:
+      context: ./frontend
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${APP_HOST:-127.0.0.1}:${APP_PORT:-8080}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  gate_quant_data:

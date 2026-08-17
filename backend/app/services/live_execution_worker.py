@@ -1,0 +1,1410 @@
+"""Single-owner live Gate strategy loop with durable recovery boundaries."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_CEILING
+import json
+import secrets
+from typing import Callable
+
+from sqlalchemy import select
+
+from app.core.config import Settings
+from app.core.database import Database
+from app.core.security import SecretBox
+from app.domain.execution.pricing import contracts_for_margin
+from app.domain.execution.types import Side
+from app.models import (
+    ApiConnection,
+    ExecutionIntent,
+    ManagedOrder,
+    ReplenishmentRuleModel,
+    SideCycle,
+    StrategyConfig,
+    StrategyRun,
+    TakeProfitTierModel,
+    VirtualBatch,
+)
+from app.services.dual_initial_open import DualInitialOpenCoordinator
+from app.services.execution_actions import ExecutionActionExecutor
+from app.services.execution_authority import ExecutionAuthority
+from app.services.execution_engine import ExecutionEngine
+from app.services.execution_projection import ExecutionProjectionLoader
+from app.services.execution_repository import ExecutionRepository, StateConflict
+from app.services.gate_trading_client import (
+    GateFillRecovery,
+    GateOrdinaryOrderCoordinator,
+    GatePriceOrderCoordinator,
+    GatePreflightBlocked,
+    GateTradingPreflight,
+    build_gate_trading_client,
+)
+from app.services.notifications import NotificationEvent, enqueue_notification
+from app.services.order_reconciler import (
+    CancelRequest,
+    FillRecoveryRequest,
+    OrderReconciler,
+    OrdinaryCreateRequest,
+    PriceCreateRequest,
+)
+from app.services.worker_runtime import WorkerRuntimeRepository
+from app.services.position_audit import AuditedGateSide, PositionAuditService
+
+
+_GLOBAL_LEASE = "execution-observer"
+_PROTECTED = ("starting", "running", "paused", "reconciling", "error")
+
+
+class LiveExecutionError(RuntimeError):
+    pass
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _compact_decimal(value: Decimal) -> str:
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise ValueError("notification decimal is invalid")
+    rendered = format(value, "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return rendered or "0"
+
+
+def _bootstrap_action_prefix(strategy_id: int, nonce: str) -> str:
+    """Return a fresh, bounded namespace for one startup attempt."""
+
+    if (
+        type(strategy_id) is not int
+        or strategy_id < 1
+        or not isinstance(nonce, str)
+        or len(nonce) != 24
+        or any(character not in "0123456789abcdef" for character in nonce)
+    ):
+        raise ValueError("bootstrap action identity is invalid")
+    return f"live:{strategy_id}:bootstrap:{nonce}"
+
+
+def _maximum_planned_order_contracts(
+    base_quantity: Decimal,
+    maximum_multiple: Decimal,
+    base_share: Decimal,
+) -> Decimal:
+    """Bound the largest tail plus executable rolling-base close order."""
+
+    if any(
+        not isinstance(value, Decimal) or not value.is_finite() or value <= 0
+        for value in (base_quantity, maximum_multiple, base_share)
+    ):
+        raise ValueError("planned order inputs must be positive finite Decimals")
+    tail = base_quantity * maximum_multiple
+    if tail != tail.to_integral_value():
+        raise ValueError("planned tail quantity must be integral")
+    base_part = (tail * base_share).to_integral_value(rounding=ROUND_CEILING)
+    return tail + base_part
+
+
+def _opening_contract_quantity(
+    base_quantity: Decimal, opening_double_enabled: bool
+) -> Decimal:
+    if (
+        not isinstance(base_quantity, Decimal)
+        or not base_quantity.is_finite()
+        or base_quantity <= 0
+        or base_quantity != base_quantity.to_integral_value()
+        or type(opening_double_enabled) is not bool
+    ):
+        raise ValueError("opening quantity inputs are invalid")
+    return base_quantity * (2 if opening_double_enabled else 1)
+
+
+def _runtime_error_code(value: object) -> str:
+    rendered = "".join(
+        character if character.isalnum() or character in "_.:-" else "_"
+        for character in str(value).upper()
+    )[:120]
+    if not rendered or not rendered[0].isalpha():
+        rendered = f"E_{rendered}"[:120]
+    return rendered
+
+
+class LiveExecutionNotificationSink:
+    def __init__(self, database: Database) -> None:
+        self._database = database
+
+    def error(
+        self,
+        code: str,
+        *,
+        strategy_id: int,
+        run_id: int | None,
+    ) -> None:
+        if type(strategy_id) is not int or strategy_id < 1:
+            raise ValueError("notification strategy identity is invalid")
+        if run_id is not None and (type(run_id) is not int or run_id < 1):
+            raise ValueError("notification run identity is invalid")
+        safe_code = "".join(
+            character if character.isalnum() or character in "_.-" else "_"
+            for character in str(code).lower()
+        )[:100] or "unknown"
+        with self._database.session() as session:
+            strategy = session.get(StrategyConfig, strategy_id)
+            if strategy is None:
+                raise LiveExecutionError("notification_strategy_missing")
+            if run_id is not None:
+                run = session.get(StrategyRun, run_id)
+                if run is None or run.strategy_id != strategy.id:
+                    raise LiveExecutionError("notification_run_identity_mismatch")
+                environment = run.environment
+                symbol = run.contract
+                incident_scope = f"run-{run.id}"
+                run_context = f"运行编号：{run.id}"
+            else:
+                environment = "live"
+                symbol = strategy.symbol
+                incident_scope = "startup"
+                run_context = "运行阶段：启动阶段"
+            enqueue_notification(
+                session,
+                NotificationEvent(
+                    category="transaction",
+                    notification_type="execution_error",
+                    environment=environment,
+                    event_code=f"live_execution_{safe_code}",
+                    headline="执行器已停写",
+                    incident_scope=incident_scope,
+                    summary=f"错误码：{safe_code}；Gate 实盘量化执行器已停写",
+                    action=(
+                        f"{run_context}；请检查网页运行状态、Gate 持仓和委托；"
+                        "系统不会盲目重发未知订单"
+                    ),
+                    strategy_id=strategy.id,
+                    strategy_name=strategy.name,
+                    symbol=symbol,
+                    evictable=False,
+                ),
+                now=_utc_now(),
+            )
+            session.commit()
+
+
+class LiveStrategyWorker:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        database: Database,
+        authority: ExecutionAuthority,
+        holder_id: str | None = None,
+        sleep: Callable[[float], object] = asyncio.sleep,
+    ) -> None:
+        if settings.execution_mode != "live" or not settings.execution_worker_enabled:
+            raise ValueError("live execution worker is not enabled")
+        self._settings = settings
+        self._strategy_id = settings.live_strategy_id
+        self._database = database
+        self._authority = authority
+        self._holder = holder_id or f"live-strategy-{self._strategy_id}"
+        self._sleep = sleep
+        self._repository = ExecutionRepository(
+            database, execution_authority=authority
+        )
+        self._runtime = WorkerRuntimeRepository(database)
+        self._notifications = LiveExecutionNotificationSink(database)
+        self._box = SecretBox(settings.app_master_key)
+        self._client = build_gate_trading_client(
+            self._repository,
+            self._box,
+            self._connection_id(),
+            execution_authority=authority,
+        )
+        self._price = GatePriceOrderCoordinator(self._client, self._repository)
+        self._ordinary = GateOrdinaryOrderCoordinator(
+            self._client, self._repository
+        )
+        self._preflight = GateTradingPreflight(self._client, self._repository)
+        self._fill_recovery = GateFillRecovery(self._client, self._repository)
+        self._reconciler = OrderReconciler(
+            repository=self._repository,
+            ordinary=self._ordinary,
+            price=self._price,
+            preflight=self._preflight,
+            fill_recovery=self._fill_recovery,
+        )
+        self._engine = ExecutionEngine(max_market_age=timedelta(seconds=300))
+        self._projection = ExecutionProjectionLoader(database)
+        self._audit = PositionAuditService(database)
+        self._actions = ExecutionActionExecutor(
+            database,
+            self._repository,
+            self._reconciler,
+            execution_authority=authority,
+            audit_event=self._record_position_event,
+            entry_fill_recovery=self._recover_completed_entry_fill,
+        )
+
+    def _connection_id(self) -> int:
+        with self._database.session() as session:
+            strategy = session.get(StrategyConfig, self._settings.live_strategy_id)
+            if strategy is None:
+                raise LiveExecutionError("strategy_not_found")
+            return strategy.api_connection_id
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def run(self, stop: asyncio.Event) -> None:
+        if not self._repository.acquire_lease(
+            _GLOBAL_LEASE,
+            self._holder,
+            self._settings.execution_worker_lease_ttl_seconds,
+        ):
+            raise LiveExecutionError("global_worker_lease_unavailable")
+        self._runtime.claim_holder(self._holder)
+        phase = "starting"
+        failed = False
+        run = None
+        lease_lost = asyncio.Event()
+        renewal_task = asyncio.create_task(
+            self._renew_global_lease_in_background(stop, lease_lost)
+        )
+        try:
+            while not stop.is_set():
+                if lease_lost.is_set():
+                    raise LiveExecutionError("global_worker_lease_lost")
+                strategy_status = self._strategy_status()
+                if strategy_status in {"draft", "validated", "disabled", "error"}:
+                    self._renew_global_lease()
+                    if phase != "paused":
+                        self._runtime.transition(self._holder, "paused")
+                        phase = "paused"
+                    self._runtime.heartbeat(self._holder)
+                else:
+                    if strategy_status not in {
+                        "start_requested",
+                        "running",
+                        "close_requested",
+                    }:
+                        raise LiveExecutionError("strategy_control_state_invalid")
+                    if run is None:
+                        self._runtime.transition(self._holder, "reconciling")
+                        phase = "reconciling"
+                        run = await self._load_or_bootstrap_run()
+                        startup_at = _utc_now()
+                        await self._record_position_event(
+                            run.id,
+                            reason="startup_reconcile",
+                            event_key=(
+                                f"startup:run-{run.id}:"
+                                f"{int(startup_at.timestamp() * 1_000_000)}"
+                            ),
+                        )
+                        if strategy_status == "start_requested":
+                            self._set_strategy_status("running")
+                            strategy_status = "running"
+                    self._renew_leases(run)
+                    if strategy_status == "close_requested":
+                        await self._close_run(run)
+                        self._set_strategy_status("validated")
+                        run = None
+                        self._runtime.transition(self._holder, "paused")
+                        phase = "paused"
+                    else:
+                        if phase != "observing":
+                            self._runtime.transition(
+                                self._holder,
+                                "observing",
+                                active_runs=1,
+                                active_contracts=1,
+                                rest_failures=0,
+                                last_rest_success_at=_utc_now(),
+                            )
+                            phase = "observing"
+                        await self._step(run)
+                if lease_lost.is_set():
+                    raise LiveExecutionError("global_worker_lease_lost")
+                self._runtime.heartbeat(self._holder)
+                await self._wait_for_poll(stop, lease_lost)
+        except Exception as error:
+            failed = True
+            code = error.args[0] if error.args else type(error).__name__
+            safe_code = _runtime_error_code(code)
+            if run is not None:
+                try:
+                    error_at = _utc_now()
+                    await self._record_position_event_before_error(
+                        run.id,
+                        event_key=(
+                            f"error:run-{run.id}:"
+                            f"{int(error_at.timestamp() * 1_000_000)}"
+                        ),
+                        safe_error_code=safe_code,
+                    )
+                except Exception:
+                    pass
+            try:
+                self._runtime.transition(
+                    self._holder, "error", error_code=safe_code
+                )
+            except Exception:
+                pass
+            try:
+                self._notifications.error(
+                    str(code),
+                    strategy_id=self._strategy_id,
+                    run_id=None if run is None else run.id,
+                )
+            except Exception:
+                pass
+            try:
+                self._set_strategy_status("error")
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                renewal_task.cancel()
+                try:
+                    await renewal_task
+                except asyncio.CancelledError:
+                    pass
+            finally:
+                try:
+                    self._repository.release_lease(_GLOBAL_LEASE, self._holder)
+                finally:
+                    if not failed:
+                        try:
+                            self._runtime.release_holder(self._holder)
+                        except Exception:
+                            pass
+
+    async def _renew_global_lease_in_background(
+        self,
+        stop: asyncio.Event,
+        lease_lost: asyncio.Event,
+    ) -> None:
+        while not stop.is_set() and not lease_lost.is_set():
+            try:
+                await asyncio.wait_for(
+                    stop.wait(),
+                    timeout=(
+                        self._settings.execution_worker_renew_interval_seconds
+                    ),
+                )
+            except asyncio.TimeoutError:
+                pass
+            if stop.is_set() or lease_lost.is_set():
+                return
+            try:
+                self._renew_global_lease()
+            except Exception:
+                lease_lost.set()
+                return
+
+    async def _wait_for_poll(
+        self,
+        stop: asyncio.Event,
+        lease_lost: asyncio.Event,
+    ) -> None:
+        stop_task = asyncio.create_task(stop.wait())
+        lease_task = asyncio.create_task(lease_lost.wait())
+        _done, pending = await asyncio.wait(
+            {stop_task, lease_task},
+            timeout=self._settings.live_poll_interval_seconds,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    def _strategy_records(self):
+        with self._database.session() as session:
+            strategy = session.get(StrategyConfig, self._strategy_id)
+            if strategy is None:
+                raise LiveExecutionError("strategy_not_found")
+            connection = session.get(ApiConnection, strategy.api_connection_id)
+            rules = list(
+                session.scalars(
+                    select(ReplenishmentRuleModel)
+                    .where(ReplenishmentRuleModel.strategy_id == strategy.id)
+                    .order_by(ReplenishmentRuleModel.layer_no)
+                ).all()
+            )
+            tiers = list(
+                session.scalars(
+                    select(TakeProfitTierModel)
+                    .where(TakeProfitTierModel.strategy_id == strategy.id)
+                    .order_by(TakeProfitTierModel.tier_no)
+                ).all()
+            )
+            session.expunge(strategy)
+            if connection is not None:
+                session.expunge(connection)
+            for item in (*rules, *tiers):
+                session.expunge(item)
+        if connection is None:
+            raise LiveExecutionError("strategy_connection_missing")
+        if (
+            connection.environment != "live"
+            or connection.purpose != "trading"
+            or connection.status != "valid"
+            or strategy.status
+            not in {"validated", "start_requested", "running", "close_requested"}
+            or strategy.settle != "usdt"
+            or strategy.direction != "both"
+            or strategy.first_order_share != Decimal("0.10")
+            or strategy.cycle_mode not in {"single", "cycle"}
+            or len(rules) != 30
+            or len(tiers) != 4
+            or any(item.quantity_multiple != Decimal("1") for item in rules)
+        ):
+            raise LiveExecutionError("strategy_configuration_conflicts")
+        return strategy, connection, rules, tiers
+
+    def _strategy_status(self) -> str:
+        with self._database.session() as session:
+            strategy = session.get(StrategyConfig, self._strategy_id)
+            if strategy is None:
+                raise LiveExecutionError("strategy_not_found")
+            return strategy.status
+
+    def _set_strategy_status(self, status: str) -> None:
+        if status not in {"validated", "running", "error"}:
+            raise ValueError("strategy status transition is invalid")
+        with self._database.immediate_session() as session:
+            strategy = session.get(StrategyConfig, self._strategy_id)
+            if strategy is None:
+                raise LiveExecutionError("strategy_not_found")
+            strategy.status = status
+
+    def _renew_global_lease(self) -> None:
+        if not self._repository.renew_lease(
+            _GLOBAL_LEASE,
+            self._holder,
+            self._settings.execution_worker_lease_ttl_seconds,
+        ):
+            raise LiveExecutionError("global_worker_lease_lost")
+
+    @staticmethod
+    def _snapshot(strategy, rules, tiers) -> dict[str, object]:
+        return {
+            "symbol": strategy.symbol,
+            "settle": strategy.settle,
+            "leverage": str(strategy.leverage),
+            "base_margin_usdt": str(strategy.base_margin_usdt),
+            "opening_double_enabled": strategy.opening_double_enabled,
+            "cycle_mode": strategy.cycle_mode,
+            "first_order_share": str(strategy.first_order_share),
+            "max_layers": strategy.max_layers,
+            "replenishment_rules": [
+                {
+                    "layer_no": item.layer_no,
+                    "quantity_multiple": str(item.quantity_multiple),
+                    "price_gap_rate": str(item.price_gap_rate),
+                    "callback_rate": str(item.callback_rate),
+                }
+                for item in rules[: strategy.max_layers]
+            ],
+            "take_profit_tiers": [
+                {
+                    "tier_no": item.tier_no,
+                    "activation_profit_rate": str(item.activation_profit_rate),
+                    "peak_drawdown_rate": str(item.peak_drawdown_rate),
+                }
+                for item in tiers
+            ],
+        }
+
+    async def _load_or_bootstrap_run(self) -> StrategyRun:
+        strategy, connection, rules, tiers = self._strategy_records()
+        self._authority.assert_strategy(
+            environment="live",
+            contract=strategy.symbol,
+            leverage=strategy.leverage,
+            base_margin_usdt=strategy.base_margin_usdt,
+        )
+        with self._database.session() as session:
+            runs = list(
+                session.scalars(
+                    select(StrategyRun)
+                    .where(
+                        StrategyRun.strategy_id == strategy.id,
+                        StrategyRun.status.in_(_PROTECTED),
+                    )
+                    .order_by(StrategyRun.id.desc())
+                    .limit(2)
+                ).all()
+            )
+            for item in runs:
+                session.expunge(item)
+        if len(runs) > 1:
+            raise LiveExecutionError("multiple_protected_runs")
+        if runs:
+            run = runs[0]
+            if run.status not in {"starting", "running"}:
+                raise LiveExecutionError(f"run_not_resumable_{run.status}")
+            if not self._repository.renew_execution_lease(
+                connection.environment,
+                connection.account_identity,
+                "usdt",
+                strategy.symbol,
+                self._holder,
+                60,
+            ):
+                raise LiveExecutionError("execution_lease_resume_failed")
+            if run.status == "starting":
+                return await self._bootstrap_initial_pair(
+                    run, strategy, connection
+                )
+            return run
+
+        if not self._repository.acquire_execution_lease(
+            connection.environment,
+            connection.account_identity,
+            "usdt",
+            strategy.symbol,
+            self._holder,
+            60,
+        ):
+            raise LiveExecutionError("execution_lease_unavailable")
+        snapshot = await self._client.snapshot("usdt", strategy.symbol)
+        GateTradingPreflight._assert_empty_supported_snapshot(
+            snapshot, require_dual=False
+        )
+        prefix = _bootstrap_action_prefix(strategy.id, secrets.token_hex(12))
+        if snapshot.account.position_mode == "single":
+            snapshot = await self._account_action(
+                connection.id,
+                strategy.symbol,
+                "set_position_mode",
+                {"position_mode": "dual"},
+                f"{prefix}:mode",
+            )
+        try:
+            GateTradingPreflight.validate_startup_snapshot(
+                snapshot, target_leverage=strategy.leverage
+            )
+        except GatePreflightBlocked:
+            snapshot = await self._account_action(
+                connection.id,
+                strategy.symbol,
+                "set_leverage",
+                {
+                    "leverage": "0",
+                    "cross_leverage_limit": str(int(strategy.leverage)),
+                },
+                f"{prefix}:leverage",
+                leverage=strategy.leverage,
+            )
+        action = self._repository.prepare_account_action(
+            connection.id,
+            "usdt",
+            strategy.symbol,
+            "preflight",
+            f"{prefix}:preflight",
+            {"target_leverage": str(int(strategy.leverage))},
+        )
+        permit = self._repository.begin_account_action_dispatch(
+            action.id,
+            self._holder,
+            expected_version=action.version,
+        )
+        proof = await self._preflight.inspect_startup(
+            permit, target_leverage=strategy.leverage
+        )
+        run = self._repository.create_run_after_preflight(
+            strategy.id,
+            connection.id,
+            action.id,
+            self._holder,
+            self._snapshot(strategy, rules, tiers),
+            proof=proof,
+        )
+        return await self._bootstrap_initial_pair(run, strategy, connection)
+
+    async def _account_action(
+        self,
+        connection_id,
+        contract,
+        kind,
+        payload,
+        key,
+        leverage=None,
+    ):
+        action = self._repository.prepare_account_action(
+            connection_id, "usdt", contract, kind, key, payload
+        )
+        permit = self._repository.begin_account_action_dispatch(
+            action.id, self._holder, expected_version=action.version
+        )
+        if kind == "set_position_mode":
+            return await self._preflight.ensure_dual_mode(permit)
+        return await self._preflight.ensure_dual_cross_leverage(
+            permit, target_leverage=leverage
+        )
+
+    async def _bootstrap_initial_pair(self, run, strategy, connection):
+        with self._database.session() as session:
+            cycles = list(
+                session.scalars(
+                    select(SideCycle).where(SideCycle.run_id == run.id)
+                ).all()
+            )
+        if not cycles:
+            cycles = [
+                self._repository.create_side_cycle(run.id, "long", 1),
+                self._repository.create_side_cycle(run.id, "short", 1),
+            ]
+        if len(cycles) != 2 or {item.side for item in cycles} != {"long", "short"}:
+            raise LiveExecutionError("initial_cycle_pair_conflicts")
+        by_side = {item.side: item for item in cycles}
+        self._repository.ensure_run_runtime(run.id)
+        for cycle in cycles:
+            self._repository.ensure_cycle_runtime(cycle.id)
+        contract = await self._client.get_contract("usdt", strategy.symbol)
+        latest = await self._client.get_latest_trade("usdt", strategy.symbol)
+        if (
+            contract.quanto_multiplier is None
+            or contract.order_size_min is None
+            or contract.order_price_round is None
+            or contract.enable_decimal
+        ):
+            raise LiveExecutionError("contract_rules_incomplete")
+        quantity = contracts_for_margin(
+            strategy.base_margin_usdt,
+            strategy.leverage,
+            latest.price,
+            contract.quanto_multiplier,
+            Decimal("1"),
+            contract.order_size_min,
+            None,
+        )
+        quantity = _opening_contract_quantity(
+            quantity, strategy.opening_double_enabled
+        )
+        maximum_margin = self._maximum_margin(strategy.id)
+        maximum_order = _maximum_planned_order_contracts(
+            quantity,
+            max(item.quantity_multiple for item in self._strategy_records()[2]),
+            Decimal("0.50"),
+        )
+        self._authority.assert_order(
+            environment="live",
+            contract=strategy.symbol,
+            order_contracts=maximum_order,
+            projected_margin_usdt=maximum_margin,
+        )
+        request = lambda side: OrdinaryCreateRequest(
+            run_id=run.id,
+            side_cycle_id=by_side[side].id,
+            expected_run_version=run.version,
+            operation=f"{side}_open",
+            purpose="initial",
+            client_tag=f"t-r{run.id}-{side[0]}-initial",
+            requested_quantity=quantity,
+            reduce_only=False,
+            idempotency_key=f"run:{run.id}:{side}:initial",
+            holder_id=self._holder,
+            layer_no=0,
+            market_order_slip_ratio=Decimal("0.01"),
+        )
+        coordinator = DualInitialOpenCoordinator(
+            self._reconciler, self._positions
+        )
+        result = await coordinator.open(
+            request("long"),
+            request("short"),
+            FillRecoveryRequest("usdt", strategy.symbol),
+        )
+        if result.status != "running":
+            raise LiveExecutionError(result.code)
+        with self._database.session() as session:
+            initial_orders = list(
+                session.scalars(
+                    select(ManagedOrder).where(
+                        ManagedOrder.run_id == run.id,
+                        ManagedOrder.purpose == "initial",
+                    )
+                ).all()
+            )
+        if len(initial_orders) != 2:
+            raise LiveExecutionError("initial_order_pair_conflicts")
+        for order in initial_orders:
+            self._repository.apply_entry_order_completion(
+                order.side_cycle_id, order.id
+            )
+            recorded = await self._record_position_event(
+                run.id,
+                reason="initial_fill",
+                event_key=f"order:{order.id}:ledger:initial",
+            )
+            if recorded:
+                self._notify_position_change(order.id)
+        with self._database.session() as session:
+            current_run = session.get(StrategyRun, run.id)
+            current_cycles = {
+                item.side: item
+                for item in session.scalars(
+                    select(SideCycle).where(SideCycle.run_id == run.id)
+                ).all()
+            }
+        activated, _cycles = self._repository.activate_strategy_run(
+            run.id,
+            current_cycles["long"].id,
+            current_cycles["short"].id,
+            expected_run_version=current_run.version,
+            expected_cycle_versions={
+                side: current_cycles[side].version for side in ("long", "short")
+            },
+        )
+        return activated
+
+    def _maximum_margin(self, strategy_id: int) -> Decimal:
+        strategy, _connection, rules, _tiers = self._strategy_records()
+        if strategy.id != strategy_id:
+            raise LiveExecutionError("strategy_identity_changed")
+        initial = Decimal("2") if strategy.opening_double_enabled else Decimal("1")
+        units = initial + sum(
+            (item.quantity_multiple for item in rules[: strategy.max_layers]),
+            Decimal("0"),
+        )
+        return strategy.base_margin_usdt * Decimal("2") * units
+
+    async def _positions(self):
+        strategy, _connection, _rules, _tiers = self._strategy_records()
+        positions = await self._client.list_positions("usdt")
+        result = {Side.LONG: Decimal("0"), Side.SHORT: Decimal("0")}
+        for item in positions:
+            if item.contract != strategy.symbol:
+                continue
+            if item.mode == "dual_long":
+                result[Side.LONG] = abs(item.size)
+            elif item.mode == "dual_short":
+                result[Side.SHORT] = abs(item.size)
+            elif item.size != 0:
+                raise LiveExecutionError("unexpected_position_mode")
+        return result
+
+    async def _audited_gate_sides(
+        self, run_id: int
+    ) -> tuple[AuditedGateSide, AuditedGateSide]:
+        with self._database.session() as session:
+            run = session.get(StrategyRun, run_id)
+            if run is None:
+                raise LiveExecutionError("audit_run_missing")
+            contract = run.contract
+        positions = await self._client.list_positions("usdt")
+        selected = {
+            item.mode: item
+            for item in positions
+            if item.contract == contract and item.mode in {"dual_long", "dual_short"}
+        }
+        if set(selected) != {"dual_long", "dual_short"}:
+            raise LiveExecutionError("audit_position_pair_unproven")
+
+        def side(mode: str, name: str) -> AuditedGateSide:
+            item = selected[mode]
+            return AuditedGateSide(
+                side=name,
+                size=abs(item.size),
+                entry_price=item.entry_price,
+                mark_price=item.mark_price,
+                margin=item.margin,
+                unrealized_pnl=item.unrealized_pnl,
+                liquidation_price=item.liquidation_price,
+                leverage=item.lever,
+            )
+
+        return side("dual_long", "long"), side("dual_short", "short")
+
+    async def _record_position_event(
+        self, run_id: int, reason: str, event_key: str
+    ) -> bool:
+        if self._audit.event_exists(run_id, reason=reason, event_key=event_key):
+            return False
+        gate_sides = await self._audited_gate_sides(run_id)
+        self._audit.record_event(
+            run_id,
+            reason=reason,
+            event_key=event_key,
+            gate_sides=gate_sides,
+        )
+        return True
+
+    def _notify_position_change(self, managed_order_id: int) -> None:
+        with self._database.session() as session:
+            order = session.get(ManagedOrder, managed_order_id)
+            if order is None:
+                raise LiveExecutionError("position_notification_order_missing")
+            run = session.get(StrategyRun, order.run_id)
+            strategy = session.get(StrategyConfig, run.strategy_id) if run else None
+            if run is None or strategy is None:
+                raise LiveExecutionError("position_notification_identity_missing")
+            purpose = {
+                "initial": "首单",
+                "replenishment": "补仓",
+                "take_profit": "聚合止盈",
+                "emergency_close": "一键平仓",
+            }.get(order.purpose)
+            if purpose is None:
+                return
+            if order.purpose == "take_profit" and order.layer_no == 0:
+                purpose = "首仓止盈"
+            direction = "多仓" if order.side == "long" else "空仓"
+            quantity = _compact_decimal(order.filled_quantity)
+            average_fill_price = _compact_decimal(order.average_fill_price)
+            enqueue_notification(
+                session,
+                NotificationEvent(
+                    category="transaction",
+                    notification_type="position_change",
+                    environment=run.environment,
+                    event_code=f"position_change_order_{order.id}",
+                    headline=f"{direction}{purpose}",
+                    summary=f"{purpose}成交：{quantity} 张，均价 {average_fill_price}",
+                    action=(
+                        f"运行编号 {run.id}；托管订单 {order.id}；"
+                        "仓位账本已更新，可在仓位记录与逐层审计中核对"
+                    ),
+                    strategy_id=strategy.id,
+                    strategy_name=strategy.name,
+                    symbol=run.contract,
+                    side=order.side,
+                    evictable=False,
+                ),
+                now=_utc_now(),
+            )
+            session.commit()
+
+    async def _record_position_event_before_error(
+        self,
+        run_id: int,
+        *,
+        event_key: str,
+        safe_error_code: str,
+    ) -> None:
+        if self._audit.event_exists(
+            run_id, reason="execution_error", event_key=event_key
+        ):
+            return
+        try:
+            gate_sides = await self._audited_gate_sides(run_id)
+        except Exception:
+            self._audit.record_event(
+                run_id,
+                reason="execution_error",
+                event_key=event_key,
+                gate_sides=None,
+                safe_error_code=safe_error_code,
+            )
+            return
+        self._audit.record_event(
+            run_id,
+            reason="execution_error",
+            event_key=event_key,
+            gate_sides=gate_sides,
+        )
+
+    def _renew_leases(self, run: StrategyRun) -> None:
+        with self._database.session() as session:
+            connection = session.get(ApiConnection, run.api_connection_id)
+        if not self._repository.renew_lease(
+            _GLOBAL_LEASE,
+            self._holder,
+            self._settings.execution_worker_lease_ttl_seconds,
+        ):
+            raise LiveExecutionError("global_worker_lease_lost")
+        if not self._repository.renew_execution_lease(
+            run.environment,
+            connection.account_identity,
+            "usdt",
+            run.contract,
+            self._holder,
+            60,
+        ):
+            raise LiveExecutionError("execution_lease_lost")
+
+    async def _step(self, run: StrategyRun) -> None:
+        await self._resume_prepared_orders(run.id)
+        await self._reconcile_price_orders(run)
+        await self._process_completed_orders(run.id)
+        await self._assert_position_ledger_match(run.id)
+        latest = await self._client.get_latest_trade("usdt", run.contract)
+        contract = await self._client.get_contract("usdt", run.contract)
+        loaded = self._projection.load(
+            run.id, latest=latest, contract=contract, now=_utc_now()
+        )
+        decision = self._engine.decide(loaded.state)
+        await self._actions.execute(loaded, decision, holder_id=self._holder)
+
+    async def _cancel_active_price_orders(
+        self,
+        run_id: int,
+        *,
+        side: str | None = None,
+        purpose: str | None = None,
+    ) -> None:
+        with self._database.session() as session:
+            query = select(ManagedOrder).where(
+                ManagedOrder.run_id == run_id,
+                ManagedOrder.kind == "price_triggered",
+                ManagedOrder.status.in_(
+                    ("prepared", "submitted", "open", "partially_filled", "unknown")
+                ),
+            )
+            if side is not None:
+                query = query.where(ManagedOrder.side == side)
+            if purpose is not None:
+                query = query.where(ManagedOrder.purpose == purpose)
+            orders = list(session.scalars(query.order_by(ManagedOrder.id)).all())
+        for order in orders:
+            if order.gate_price_order_id is None:
+                raise LiveExecutionError("unsubmitted_price_order_blocks_close")
+            result = await self._reconciler.submit_cancel(
+                CancelRequest(
+                    run_id=run_id,
+                    managed_order_id=order.id,
+                    order_kind="price_triggered",
+                    idempotency_key=f"run:{run_id}:close-cancel:{order.id}",
+                    holder_id=self._holder,
+                )
+            )
+            if result.status != "completed":
+                raise LiveExecutionError(f"close_cancel_{result.code}")
+
+    async def _close_run(self, run: StrategyRun) -> None:
+        await self._reconcile_price_orders(run)
+        await self._process_completed_orders(run.id)
+        await self._cancel_active_price_orders(run.id)
+        await self._reconcile_price_orders(run)
+        await self._process_completed_orders(run.id)
+        await self._assert_position_ledger_match(run.id)
+        positions = await self._positions()
+        with self._database.session() as session:
+            cycles = {
+                item.side: item
+                for item in session.scalars(
+                    select(SideCycle).where(SideCycle.run_id == run.id)
+                ).all()
+            }
+        requests = []
+        for side in ("long", "short"):
+            quantity = positions[Side(side)]
+            if quantity == 0:
+                continue
+            if quantity != quantity.to_integral_value():
+                raise LiveExecutionError("close_quantity_not_integral")
+            requests.append(
+                OrdinaryCreateRequest(
+                    run_id=run.id,
+                    side_cycle_id=cycles[side].id,
+                    expected_run_version=run.version,
+                    operation=f"{side}_close",
+                    purpose="emergency_close",
+                    client_tag=f"t-r{run.id}-{side[0]}-close",
+                    requested_quantity=quantity,
+                    reduce_only=True,
+                    idempotency_key=f"run:{run.id}:{side}:one-click-close",
+                    holder_id=self._holder,
+                    layer_no=None,
+                    attempt_no=1,
+                    market_order_slip_ratio=Decimal("0.01"),
+                )
+            )
+        if requests:
+            results = await asyncio.gather(
+                *(self._reconciler.submit_ordinary_create(item) for item in requests)
+            )
+            if any(item.status != "completed" for item in results):
+                raise LiveExecutionError("one_click_close_order_unconfirmed")
+            recovered = await self._reconciler.recover_fills(
+                FillRecoveryRequest("usdt", run.contract)
+            )
+            if recovered.status != "completed":
+                raise LiveExecutionError("one_click_close_fill_unconfirmed")
+            await self._process_completed_orders(run.id)
+        for attempt in range(20):
+            final = await self._positions()
+            if final[Side.LONG] == 0 and final[Side.SHORT] == 0:
+                break
+            if attempt == 19:
+                raise LiveExecutionError("one_click_close_position_remains")
+            await self._sleep(0.25)
+        self._repository.complete_flat_strategy_run(run.id)
+        with self._database.session() as session:
+            connection = session.get(ApiConnection, run.api_connection_id)
+            if connection is None:
+                raise LiveExecutionError("strategy_connection_missing")
+            account_identity = connection.account_identity
+        if not self._repository.release_execution_lease(
+            run.environment,
+            account_identity,
+            "usdt",
+            run.contract,
+            self._holder,
+        ):
+            raise LiveExecutionError("execution_lease_release_failed")
+        await self._record_position_event(
+            run.id,
+            reason="cycle_stopped",
+            event_key=f"run:{run.id}:one-click-close:complete",
+        )
+
+    async def _resume_prepared_orders(self, run_id: int) -> None:
+        with self._database.session() as session:
+            run = session.get(StrategyRun, run_id)
+            if run is None:
+                raise LiveExecutionError("strategy_run_missing")
+            run_version = run.version
+            rows = list(
+                session.execute(
+                    select(ExecutionIntent, ManagedOrder)
+                    .join(ManagedOrder, ExecutionIntent.managed_order_id == ManagedOrder.id)
+                    .where(
+                        ExecutionIntent.run_id == run_id,
+                        ExecutionIntent.status == "prepared",
+                        ExecutionIntent.kind.in_(
+                            ("create_price_triggered", "cancel_price_triggered")
+                        ),
+                    )
+                    .order_by(ExecutionIntent.id)
+                ).all()
+            )
+        for intent, order in rows:
+            if intent.kind == "cancel_price_triggered":
+                result = await self._reconciler.submit_cancel(
+                    CancelRequest(
+                        run_id=run_id,
+                        managed_order_id=order.id,
+                        order_kind="price_triggered",
+                        idempotency_key=intent.idempotency_key,
+                        holder_id=self._holder,
+                    )
+                )
+            else:
+                payload = json.loads(intent.payload_json)
+                result = await self._reconciler.submit_price_create(
+                    PriceCreateRequest(
+                        run_id=run_id,
+                        side_cycle_id=order.side_cycle_id,
+                        expected_run_version=run_version,
+                        operation=payload["operation"],
+                        purpose=order.purpose,
+                        client_tag=order.client_tag,
+                        requested_quantity=order.requested_quantity,
+                        trigger_price=order.trigger_price,
+                        expiration=payload["expiration"],
+                        max_trade_age_seconds=payload["max_trade_age_seconds"],
+                        full_close=False,
+                        idempotency_key=intent.idempotency_key,
+                        holder_id=self._holder,
+                        layer_no=order.layer_no,
+                        attempt_no=order.attempt_no,
+                    )
+                )
+            if result.status != "completed":
+                raise LiveExecutionError(f"resume_{result.code}")
+            if result.intent_id is None:
+                raise LiveExecutionError("resume_intent_missing")
+            await self._record_position_event(
+                run_id,
+                reason="order_reconciled",
+                event_key=f"intent:{result.intent_id}:{result.operation}:{result.code}",
+            )
+
+    async def _reconcile_price_orders(self, run: StrategyRun) -> None:
+        with self._database.session() as session:
+            cancel_rows = list(
+                session.execute(
+                    select(ExecutionIntent, ManagedOrder)
+                    .join(ManagedOrder, ExecutionIntent.managed_order_id == ManagedOrder.id)
+                    .where(
+                        ExecutionIntent.run_id == run.id,
+                        ExecutionIntent.kind == "cancel_price_triggered",
+                        ExecutionIntent.status.in_(("dispatching", "submitted", "unknown")),
+                    )
+                ).all()
+            )
+        for intent, order in cancel_rows:
+            result = await self._reconciler.reconcile_order(intent.id, order.id)
+            if result.status != "completed":
+                raise LiveExecutionError(f"cancel_reconcile_{result.code}")
+            await self._record_position_event(
+                run.id,
+                reason="order_reconciled",
+                event_key=f"intent:{intent.id}:{result.operation}:{result.code}",
+            )
+
+        with self._database.session() as session:
+            create_rows = list(
+                session.execute(
+                    select(ExecutionIntent, ManagedOrder)
+                    .join(ManagedOrder, ExecutionIntent.managed_order_id == ManagedOrder.id)
+                    .where(
+                        ExecutionIntent.run_id == run.id,
+                        ExecutionIntent.kind == "create_price_triggered",
+                        ManagedOrder.gate_price_order_id.is_not(None),
+                        ManagedOrder.gate_order_id.is_(None),
+                        ManagedOrder.status.in_(("submitted", "open", "unknown")),
+                    )
+                ).all()
+            )
+        for intent, order in create_rows:
+            result = await self._reconciler.reconcile_order(intent.id, order.id)
+            if result.status != "completed":
+                raise LiveExecutionError(f"price_reconcile_{result.code}")
+            await self._record_position_event(
+                run.id,
+                reason="order_reconciled",
+                event_key=f"intent:{intent.id}:{result.operation}:{result.code}",
+            )
+
+        with self._database.session() as session:
+            triggered = list(
+                session.scalars(
+                    select(ManagedOrder).where(
+                        ManagedOrder.run_id == run.id,
+                        ManagedOrder.kind == "price_triggered",
+                        ManagedOrder.gate_order_id.is_not(None),
+                        ManagedOrder.status.in_(("submitted", "open", "partially_filled")),
+                    )
+                ).all()
+            )
+        for order in triggered:
+            quantity = int(order.requested_quantity)
+            if Decimal(quantity) != order.requested_quantity or quantity <= 0:
+                raise LiveExecutionError("price_child_quantity_invalid")
+            positive_size = (order.side == "long") != order.reduce_only
+            child = await self._client.get_price_triggered_child_order(
+                "usdt",
+                run.contract,
+                order.gate_order_id,
+                parent_order_id=order.gate_price_order_id,
+                expected_signed_size=quantity if positive_size else -quantity,
+                expected_reduce_only=order.reduce_only,
+            )
+            filled = Decimal(abs(child.signed_size) - abs(child.left))
+            status = child.lifecycle_state
+            if status not in {"open", "partially_filled", "filled", "canceled"}:
+                raise LiveExecutionError("price_child_status_unknown")
+            terminal = filled if status in {"filled", "canceled"} else None
+            updated = self._repository.apply_price_child_snapshot(
+                order.id,
+                expected_order_version=order.version,
+                gate_order_id=child.gate_id,
+                order_status=status,
+                terminal_fill_quantity=terminal,
+            )
+            await self._record_position_event(
+                run.id,
+                reason="order_reconciled",
+                event_key=(
+                    f"order:{order.id}:child:{status}:"
+                    f"{child.gate_id}:{abs(child.left)}"
+                ),
+            )
+            if terminal is not None:
+                if terminal != updated.requested_quantity:
+                    raise LiveExecutionError("price_child_partial_fill")
+                await self._ingest_exact_fills(
+                    run.api_connection_id,
+                    run.contract,
+                    child.gate_id,
+                    terminal,
+                )
+
+    async def _ingest_exact_fills(
+        self,
+        connection_id: int,
+        contract: str,
+        gate_order_id: str,
+        expected_quantity: Decimal,
+    ) -> None:
+        bindings = self._repository.resolve_fill_order_bindings(
+            connection_id, "usdt", [gate_order_id]
+        )
+        if len(bindings) != 1:
+            raise LiveExecutionError("fill_binding_unproven")
+        binding = bindings[0]
+        validated = []
+        for attempt in range(20):
+            fills = await self._client.list_order_fills(
+                "usdt", contract, gate_order_id
+            )
+            validated = [
+                self._client.validate_fill_for_order(item, binding) for item in fills
+            ]
+            quantity = sum((item["quantity"] for item in validated), Decimal("0"))
+            if quantity == expected_quantity:
+                break
+            if quantity > expected_quantity or attempt == 19:
+                raise LiveExecutionError("fill_quantity_unproven")
+            await asyncio.sleep(0.25)
+        for item in validated:
+            self._repository.record_fill(**item)
+
+    async def _recover_completed_entry_fill(self, managed_order_id: int) -> None:
+        if type(managed_order_id) is not int or managed_order_id < 1:
+            raise LiveExecutionError("entry_fill_order_identity_invalid")
+        with self._database.session() as session:
+            order = session.get(ManagedOrder, managed_order_id)
+            if order is None:
+                raise LiveExecutionError("entry_fill_order_missing")
+            run = session.get(StrategyRun, order.run_id)
+            if run is None:
+                raise LiveExecutionError("entry_fill_run_missing")
+            if (
+                order.purpose != "initial"
+                or order.kind != "ordinary"
+                or order.status != "filled"
+                or order.reduce_only
+                or order.layer_no != 0
+                or order.gate_order_id is None
+                or order.terminal_fill_quantity != order.requested_quantity
+            ):
+                raise LiveExecutionError("entry_fill_order_unproven")
+            if order.filled_quantity == order.requested_quantity:
+                return
+            connection_id = run.api_connection_id
+            contract = run.contract
+            gate_order_id = order.gate_order_id
+            expected_quantity = order.requested_quantity
+        await self._ingest_exact_fills(
+            connection_id,
+            contract,
+            gate_order_id,
+            expected_quantity,
+        )
+
+    async def _process_completed_orders(self, run_id: int) -> None:
+        with self._database.session() as session:
+            run = session.get(StrategyRun, run_id)
+            if run is None:
+                raise LiveExecutionError("completed_order_run_missing")
+            connection_id = run.api_connection_id
+            contract = run.contract
+            orders = list(
+                session.scalars(
+                    select(ManagedOrder)
+                    .where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.status == "filled",
+                    )
+                    .order_by(ManagedOrder.id)
+                ).all()
+            )
+        emergency_orders: list[ManagedOrder] = []
+        for order in orders:
+            reason = {
+                "initial": "initial_fill",
+                "replenishment": "replenishment_fill",
+                "take_profit": "take_profit_fill",
+                "emergency_close": "cycle_stopped",
+            }.get(order.purpose)
+            if reason is None:
+                continue
+            event_key = f"order:{order.id}:ledger:{order.purpose}"
+            if self._audit.event_exists(
+                run_id,
+                reason=reason,
+                event_key=event_key,
+            ):
+                continue
+            if order.purpose in {"initial", "replenishment"}:
+                if order.filled_quantity != order.requested_quantity:
+                    if (
+                        order.gate_order_id is None
+                        or order.terminal_fill_quantity != order.requested_quantity
+                    ):
+                        raise LiveExecutionError("entry_fill_recovery_unproven")
+                    await self._ingest_exact_fills(
+                        connection_id,
+                        contract,
+                        order.gate_order_id,
+                        order.requested_quantity,
+                    )
+                self._repository.apply_entry_order_completion(
+                    order.side_cycle_id, order.id
+                )
+            elif order.purpose == "take_profit":
+                self._repository.allocate_executable_batch_exit(
+                    order.side_cycle_id,
+                    order.id,
+                    order.filled_quantity,
+                    size_step=Decimal("1"),
+                )
+                await self._cancel_active_price_orders(
+                    run_id, side=order.side, purpose="replenishment"
+                )
+            elif order.purpose == "emergency_close":
+                self._repository.allocate_emergency_close(
+                    order.side_cycle_id, order.id
+                )
+                emergency_orders.append(order)
+                continue
+            else:
+                continue
+            recorded = await self._record_position_event(
+                run_id,
+                reason=reason,
+                event_key=event_key,
+            )
+            if recorded:
+                self._notify_position_change(order.id)
+        for order in emergency_orders:
+            recorded = await self._record_position_event(
+                run_id,
+                reason="cycle_stopped",
+                event_key=f"order:{order.id}:ledger:{order.purpose}",
+            )
+            if recorded:
+                self._notify_position_change(order.id)
+
+    async def _assert_position_ledger_match(self, run_id: int) -> None:
+        with self._database.session() as session:
+            cycles = {
+                item.side: item.id
+                for item in session.scalars(
+                    select(SideCycle).where(SideCycle.run_id == run_id)
+                ).all()
+            }
+            ledger = {}
+            for side in ("long", "short"):
+                ledger[side] = sum(
+                    session.scalars(
+                        select(VirtualBatch.remaining_quantity).where(
+                            VirtualBatch.side_cycle_id == cycles[side]
+                        )
+                    ).all(),
+                    Decimal("0"),
+                )
+        for attempt in range(20):
+            positions = await self._positions()
+            if (
+                positions[Side.LONG] == ledger["long"]
+                and positions[Side.SHORT] == ledger["short"]
+            ):
+                return
+            if attempt < 19:
+                await self._sleep(0.25)
+        await self._record_position_event(
+            run_id,
+            reason="position_mismatch",
+            event_key=(
+                f"mismatch:run-{run_id}:local-long-{ledger['long']}:"
+                f"local-short-{ledger['short']}:gate-long-{positions[Side.LONG]}:"
+                f"gate-short-{positions[Side.SHORT]}"
+            ),
+        )
+        raise LiveExecutionError("position_ledger_mismatch")
+
+
+__all__ = [
+    "LiveExecutionError",
+    "LiveExecutionNotificationSink",
+    "LiveStrategyWorker",
+]

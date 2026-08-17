@@ -1,0 +1,62 @@
+from sqlalchemy import inspect, select
+
+from app.core.database import Database
+from app.models import ApiConnection, Base, User
+
+
+def test_database_creates_all_approved_tables(tmp_path):
+    database = Database(f"sqlite:///{tmp_path / 'test.db'}")
+
+    database.create_all()
+
+    assert set(inspect(database.engine).get_table_names()) == {
+        "account_action_journal",
+        "account_contract_execution_leases",
+        "api_connections",
+        "audit_logs",
+        "contract_cache",
+            "execution_fills",
+            "execution_intents",
+            "execution_run_runtime",
+            "execution_cycle_runtime",
+        "fill_watermarks",
+        "managed_orders",
+        "notification_outbox",
+        "notification_settings",
+        "position_audit_snapshots",
+        "replenishment_rules",
+        "sessions",
+        "side_cycles",
+        "strategy_configs",
+        "strategy_runs",
+        "take_profit_tiers",
+        "users",
+        "virtual_batches",
+        "worker_leases",
+        "worker_runtime_status",
+    }
+
+
+def test_database_session_persists_user_and_encrypted_connection(tmp_path):
+    database = Database(f"sqlite:///{tmp_path / 'test.db'}")
+    Base.metadata.create_all(database.engine)
+
+    with database.session() as session:
+        session.add(User(password_hash="$argon2id$test"))
+        session.add(
+            ApiConnection(
+                name="Gate 只读",
+                environment="testnet",
+                api_key_masked="ABCD••••WXYZ",
+                api_key_encrypted="encrypted-key",
+                api_secret_encrypted="encrypted-secret",
+                status="valid",
+            )
+        )
+        session.commit()
+
+    with database.session() as session:
+        connection = session.scalar(select(ApiConnection))
+        assert connection is not None
+        assert connection.name == "Gate 只读"
+        assert connection.api_secret_encrypted == "encrypted-secret"
