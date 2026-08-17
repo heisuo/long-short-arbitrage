@@ -388,6 +388,67 @@ def test_position_ledger_check_tolerates_brief_gate_visibility_lag(tmp_path) -> 
     assert snapshots == []
 
 
+def test_position_ledger_check_reconciles_price_fill_that_lands_after_snapshot(
+    tmp_path,
+) -> None:
+    database, _repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        layer=0,
+        order_id=91,
+    )
+    _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["short"],
+        side="short",
+        layer=0,
+        order_id=92,
+    )
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    worker._sleep = lambda _seconds: asyncio.sleep(0)
+    worker._positions = lambda: asyncio.sleep(
+        0,
+        result={Side.LONG: Decimal("7"), Side.SHORT: Decimal("14")},
+    )
+    calls = []
+
+    async def reconcile(run):
+        calls.append(("reconcile", run.id))
+
+    async def process(completed_run_id):
+        calls.append(("process", completed_run_id))
+        _filled_entry(
+            database,
+            namespace,
+            run_id,
+            cycles["short"],
+            side="short",
+            layer=1,
+            order_id=93,
+        )
+
+    async def reject_mismatch(*_args, **_kwargs):
+        raise AssertionError("a managed fill must be reconciled before mismatch audit")
+
+    worker._reconcile_price_orders = reconcile
+    worker._process_completed_orders = process
+    worker._record_position_event = reject_mismatch
+    run = type("Run", (), {"id": run_id})()
+
+    asyncio.run(
+        worker._assert_position_ledger_match(run_id, reconcile_run=run)
+    )
+
+    assert calls == [("reconcile", run_id), ("process", run_id)]
+
+
 def test_triggered_price_child_uses_parent_bound_gate_auto_identity(tmp_path) -> None:
     database, _repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
     with database.session() as session:

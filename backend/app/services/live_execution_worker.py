@@ -932,7 +932,7 @@ class LiveStrategyWorker:
         await self._resume_prepared_orders(run.id)
         await self._reconcile_price_orders(run)
         await self._process_completed_orders(run.id)
-        await self._assert_position_ledger_match(run.id)
+        await self._assert_position_ledger_match(run.id, reconcile_run=run)
         latest = await self._client.get_latest_trade("usdt", run.contract)
         contract = await self._client.get_contract("usdt", run.contract)
         loaded = self._projection.load(
@@ -982,7 +982,7 @@ class LiveStrategyWorker:
         await self._cancel_active_price_orders(run.id)
         await self._reconcile_price_orders(run)
         await self._process_completed_orders(run.id)
-        await self._assert_position_ledger_match(run.id)
+        await self._assert_position_ledger_match(run.id, reconcile_run=run)
         positions = await self._positions()
         with self._database.session() as session:
             cycles = {
@@ -1364,31 +1364,44 @@ class LiveStrategyWorker:
             if recorded:
                 self._notify_position_change(order.id)
 
-    async def _assert_position_ledger_match(self, run_id: int) -> None:
-        with self._database.session() as session:
-            cycles = {
-                item.side: item.id
-                for item in session.scalars(
-                    select(SideCycle).where(SideCycle.run_id == run_id)
-                ).all()
-            }
-            ledger = {}
-            for side in ("long", "short"):
-                ledger[side] = sum(
-                    session.scalars(
-                        select(VirtualBatch.remaining_quantity).where(
-                            VirtualBatch.side_cycle_id == cycles[side]
-                        )
-                    ).all(),
-                    Decimal("0"),
-                )
+    async def _assert_position_ledger_match(
+        self,
+        run_id: int,
+        *,
+        reconcile_run: StrategyRun | None = None,
+    ) -> None:
+        if reconcile_run is not None and reconcile_run.id != run_id:
+            raise ValueError("reconcile run identity differs from ledger run")
         for attempt in range(20):
+            with self._database.session() as session:
+                cycles = {
+                    item.side: item.id
+                    for item in session.scalars(
+                        select(SideCycle).where(SideCycle.run_id == run_id)
+                    ).all()
+                }
+                ledger = {}
+                for side in ("long", "short"):
+                    ledger[side] = sum(
+                        session.scalars(
+                            select(VirtualBatch.remaining_quantity).where(
+                                VirtualBatch.side_cycle_id == cycles[side]
+                            )
+                        ).all(),
+                        Decimal("0"),
+                    )
             positions = await self._positions()
             if (
                 positions[Side.LONG] == ledger["long"]
                 and positions[Side.SHORT] == ledger["short"]
             ):
                 return
+            # A Gate price-triggered order can fill immediately after the step's
+            # first reconciliation.  Refresh durable orders and fills during the
+            # existing bounded visibility window before declaring a mismatch.
+            if reconcile_run is not None and attempt % 4 == 0:
+                await self._reconcile_price_orders(reconcile_run)
+                await self._process_completed_orders(run_id)
             if attempt < 19:
                 await self._sleep(0.25)
         await self._record_position_event(
