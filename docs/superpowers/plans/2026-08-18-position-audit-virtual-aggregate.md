@@ -64,8 +64,8 @@
 **Files:**
 - Deploy: backend API schema/route and frontend page bundle only; execution engine files are unchanged.
 
-- [ ] Stop the live worker and verify Gate/local SOXL quantities, active ordinary/condition orders, unknown intents, and current batch layers.
-- [ ] Create and validate a SQLite online backup plus application file backup.
-- [ ] Deploy changed backend/frontend files, rebuild API/Web, and verify the live layers API returns the expected current effective values before restarting Worker.
-- [ ] Restart Worker, observe multiple heartbeat windows, and verify Gate/local equality, no new unknown intents or execution errors, database `quick_check`, and HTTP health.
+- [x] Stop the live worker and verify Gate/local SOXL quantities, active ordinary/condition orders, unknown intents, and current batch layers.
+- [x] Create and validate a SQLite online backup plus application file backup.
+- [x] Deploy changed backend/frontend files, rebuild API/Web, and verify the live layers API returns the expected current effective values before restarting Worker.
+- [x] Restart Worker, observe multiple heartbeat windows, and verify Gate/local equality, no new unknown intents or execution errors, database `quick_check`, and HTTP health.
 - [ ] Apply equivalent commits to `/home/heisuo/project/work/long-short-arbitrage-github`, run affected tests, push `main`, and verify the remote hash.
