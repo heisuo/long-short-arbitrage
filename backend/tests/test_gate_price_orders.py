@@ -528,6 +528,7 @@ async def test_full_close_response_rejects_explicit_auto_size_order_type_mismatc
         (("trigger", "rule"), 3),
         (("trigger", "expiration"), 0),
         (("trade_id",), "01"),
+        (("create_time",), 1_787_046_303_075_290),
     ],
 )
 async def test_price_order_dto_rejects_malformed_or_conflicting_fields(
@@ -3216,6 +3217,62 @@ async def test_cancel_accepts_nonterminal_delete_echo_when_followup_is_canceled(
         await http_client.aclose()
     assert deletes == 1
     assert reads == 2
+    assert result.lifecycle_state == "canceled"
+    with price_domain[0].session() as session:
+        assert session.get(ManagedOrder, created.order.id).status == "canceled"
+        assert session.get(ExecutionIntent, cancel.id).status == "confirmed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete_create_time", [None, 1_787_046_303_075_290])
+async def test_cancel_ignores_noncanonical_delete_echo_create_time(
+    price_domain, delete_create_time
+):
+    prepared = _prepare(price_domain)
+    created = _bind_parent_open(price_domain, prepared, "715")
+    cancel = price_domain[1].prepare_price_order_cancel(
+        created.order.run_id,
+        created.order.id,
+        idempotency_key="cancel-price-715",
+    )
+    permit = price_domain[1].begin_intent_dispatch(
+        cancel.id,
+        created.order.id,
+        "price-worker",
+        expected_intent_version=cancel.version,
+        expected_order_version=created.order.version,
+    )
+    requests = []
+
+    def handler(request):
+        requests.append((request.method, request.url.path))
+        if request.url.path.endswith("/spot/time"):
+            return httpx.Response(200, json={"server_time": int(time.time() * 1000)})
+        payload = _price_response(
+            parent_id=715,
+            status="finished",
+            finish_as="cancelled",
+        )
+        if request.method == "DELETE":
+            if delete_create_time is None:
+                payload.pop("create_time")
+            else:
+                payload["create_time"] = delete_create_time
+        return httpx.Response(200, json=payload)
+
+    client, http_client = _client(price_domain, handler)
+    try:
+        result = await GatePriceOrderCoordinator(
+            client, price_domain[1]
+        ).cancel_price_order(permit)
+    finally:
+        await http_client.aclose()
+
+    assert sum(method == "DELETE" for method, _path in requests) == 1
+    assert sum(
+        method == "GET" and path.endswith("/price_orders/715")
+        for method, path in requests
+    ) == 1
     assert result.lifecycle_state == "canceled"
     with price_domain[0].session() as session:
         assert session.get(ManagedOrder, created.order.id).status == "canceled"

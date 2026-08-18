@@ -269,7 +269,7 @@ class GatePriceTriggeredOrder:
     finish_as: str
     trade_id: str | None
     order_type: str | None
-    created_at: datetime
+    created_at: datetime | None
     lifecycle_state: Literal["open", "triggered", "canceled", "failed", "unknown"]
     discrepancy: str | None = None
 
@@ -1376,7 +1376,11 @@ class GateTradingClient:
             ),
             name="price cancel",
         )
-        parsed = self._parse_price_order(response, expected_contract=contract)
+        parsed = self._parse_price_order(
+            response,
+            expected_contract=contract,
+            parse_created_at=False,
+        )
         if parsed.parent_id != parent_id:
             raise GateTradingProtocolError("Gate price cancel parent ID conflicts")
         try:
@@ -1743,7 +1747,7 @@ class GateTradingClient:
 
     @staticmethod
     def _parse_price_order(
-        item: dict[str, Any], *, expected_contract: str
+        item: dict[str, Any], *, expected_contract: str, parse_created_at: bool = True
     ) -> GatePriceTriggeredOrder:
         try:
             parent_id = parse_gate_int64_id(item.get("id"), field="price order id")
@@ -1760,14 +1764,18 @@ class GateTradingClient:
             raise GateTradingProtocolError("Gate price order identity is invalid") from error
         if contract != expected_contract:
             raise GateTradingProtocolError("Gate price order contract conflicts")
-        try:
-            created_at = _timestamp_datetime(
-                _positive_timestamp(item.get("create_time"))
-            )
-        except GateTradingProtocolError:
-            raise GateTradingProtocolError(
-                "Gate price order create time is invalid"
-            ) from None
+        create_time = item.get("create_time")
+        if not parse_created_at:
+            created_at = None
+        else:
+            try:
+                created_at = _timestamp_datetime(
+                    _positive_timestamp(create_time)
+                )
+            except GateTradingProtocolError:
+                raise GateTradingProtocolError(
+                    "Gate price order create time is invalid"
+                ) from None
         signed_size = initial.get("size")
         price = initial.get("price")
         tif = initial.get("tif")
@@ -2896,6 +2904,10 @@ class GatePriceOrderCoordinator:
                 "Gate price recovery parent identity conflicts"
             )
         self._assert_order_matches_binding(observed, binding)
+        if observed.created_at is None:
+            raise GateTradingProtocolError(
+                "Gate price order create time is missing for recovery"
+            )
         lower_bound = self._utc(binding.created_at) - timedelta(seconds=2)
         upper_bound = self._utc(binding.unknown_at) + timedelta(seconds=2)
         if not lower_bound <= observed.created_at <= upper_bound:
