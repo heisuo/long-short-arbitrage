@@ -38,4 +38,4 @@
 - [x] Run `git diff --check`, inspect the exact diff, mark implementation tasks complete, and commit.
 - [x] Back up the current frontend file, deploy it, rebuild/recreate Web only, and verify the bundle contains the new formatter behavior and HTTP readiness is 200.
 - [x] Verify Gate/local SOXL quantities remain equal, Worker remains observing without error or restart, unknown intents remain zero, and no new execution-error notification appears.
-- [ ] Apply equivalent commits to the GitHub staging repository, push `main`, and verify the remote hash.
+- [x] Apply equivalent commits to the GitHub staging repository, push `main`, and verify the remote hash.
