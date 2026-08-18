@@ -62,8 +62,8 @@ const layers = [{
     total_remaining: '21',
     layers: [
       { batch_id: 1, sequence_no: 1, layer_no: 0, role: 'base', original_quantity: '7', remaining_quantity: '7', average_price: '132', virtual_aggregate_average_price: null, virtual_aggregate_base_quantity: null, opened_at: '2026-08-11T04:00:00Z' },
-      { batch_id: 2, sequence_no: 2, layer_no: 1, role: 'middle', original_quantity: '7', remaining_quantity: '7', average_price: '129', virtual_aggregate_average_price: '130', virtual_aggregate_base_quantity: '4', opened_at: '2026-08-11T04:30:00Z' },
-      { batch_id: 3, sequence_no: 3, layer_no: 2, role: 'tail', original_quantity: '7', remaining_quantity: '7', average_price: '126', virtual_aggregate_average_price: '127.0909090909090909090909091', virtual_aggregate_base_quantity: '4', opened_at: '2026-08-11T04:45:00Z' },
+      { batch_id: 2, sequence_no: 2, layer_no: 1, role: 'middle', original_quantity: '7', remaining_quantity: '7', average_price: '129', virtual_aggregate_average_price: '9.995', virtual_aggregate_base_quantity: '1', opened_at: '2026-08-11T04:30:00Z' },
+      { batch_id: 3, sequence_no: 3, layer_no: 2, role: 'tail', original_quantity: '7', remaining_quantity: '7', average_price: '126', virtual_aggregate_average_price: '127.096', virtual_aggregate_base_quantity: '4', opened_at: '2026-08-11T04:45:00Z' },
     ],
   }, {
     side: 'short',
@@ -110,7 +110,8 @@ test('position audit shows latest Gate/local comparison and event timeline', asy
   expect(screen.getByText('中间层')).toBeInTheDocument()
   expect(screen.getAllByText('当前尾单').length).toBe(2)
   expect(screen.getAllByText('虚拟聚合均价').length).toBeGreaterThan(0)
-  expect(screen.getByText('127.0909090909090909090909091（聚合首单4张）')).toBeInTheDocument()
+  expect(screen.getByText('127.10（聚合首单4张）')).toBeInTheDocument()
+  expect(screen.getByText('10.00（聚合首单1张）')).toBeInTheDocument()
   const baseRow = screen.getAllByText('滚动首单')[0].closest('tr')
   expect(baseRow).not.toBeNull()
   expect(within(baseRow as HTMLTableRowElement).getByText('—')).toBeInTheDocument()

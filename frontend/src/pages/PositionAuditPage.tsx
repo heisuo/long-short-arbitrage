@@ -47,10 +47,21 @@ type Layer = {
 }
 type LayerRun = { strategy_id: number; strategy_name: string; run_id: number; contract: string; run_status: string; updated_at: string; sides: Array<{ side: 'long' | 'short'; total_remaining: string; layers: Layer[] }> }
 
+function roundDecimalToTwo(value: string) {
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(value)
+  if (!match) return null
+  const fraction = (match[2] ?? '').padEnd(3, '0')
+  let cents = BigInt(match[1]) * 100n + BigInt(fraction.slice(0, 2))
+  if (fraction[2] >= '5') cents += 1n
+  return `${cents / 100n}.${(cents % 100n).toString().padStart(2, '0')}`
+}
+
 function virtualAggregateText(layer: Layer) {
   if (layer.role === 'base' || layer.role === 'base_tail') return '—'
   if (!layer.virtual_aggregate_average_price || !layer.virtual_aggregate_base_quantity) return '不可计算'
-  return `${layer.virtual_aggregate_average_price}（聚合首单${layer.virtual_aggregate_base_quantity}张）`
+  const averagePrice = roundDecimalToTwo(layer.virtual_aggregate_average_price)
+  if (averagePrice === null) return '不可计算'
+  return `${averagePrice}（聚合首单${layer.virtual_aggregate_base_quantity}张）`
 }
 
 const statusPresentation: Record<Consistency, { label: string; tone: 'success' | 'warning' | 'danger' }> = {
