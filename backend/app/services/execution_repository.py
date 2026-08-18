@@ -28,6 +28,7 @@ from app.core.database import Database
 from app.domain.execution.ledger import (
     BASE_SHARE,
     MAX_ACTIVE_BATCHES,
+    effective_aggregate_tail_layer,
     plan_rounded_aggregate_exit,
     select_aggregate_slice,
 )
@@ -2761,19 +2762,42 @@ class ExecutionRepository:
                     .order_by(ManagedOrder.attempt_no.desc(), ManagedOrder.id.desc())
                     .limit(1)
                 )
+                expected_layer = cycle.next_layer
+                if purpose == "take_profit":
+                    active_batches = session.scalars(
+                        select(VirtualBatch)
+                        .where(
+                            VirtualBatch.side_cycle_id == cycle.id,
+                            VirtualBatch.remaining_quantity > ZERO,
+                        )
+                        .order_by(VirtualBatch.sequence_no)
+                    ).all()
+                    if len(active_batches) == 1:
+                        expected_layer = 0
+                    elif len(active_batches) >= 2:
+                        active_views = tuple(
+                            VirtualBatchView(
+                                id=item.id,
+                                sequence_no=item.sequence_no,
+                                original_quantity=item.original_quantity,
+                                remaining_quantity=item.remaining_quantity,
+                                average_price=item.average_price,
+                            )
+                            for item in active_batches
+                        )
+                        expected_layer = effective_aggregate_tail_layer(active_views)
+                    else:
+                        # Compatibility for repository-level preparation tests;
+                        # the live engine never emits take profit without a batch.
+                        expected_layer = cycle.next_layer - 1
+                if layer_no is not None and layer_no != expected_layer:
+                    raise StateConflict(
+                        "price-order layer conflicts with strategy progress"
+                    )
                 if latest_slot is None:
                     if latest_stream is not None and latest_stream.status != "filled":
                         raise StateConflict(
                             "a canceled price-order layer can only replace the same layer"
-                        )
-                    expected_layer = (
-                        cycle.next_layer
-                        if purpose == "replenishment"
-                        else cycle.next_layer - 1
-                    )
-                    if layer_no is not None and layer_no != expected_layer:
-                        raise StateConflict(
-                            "price-order layer conflicts with strategy progress"
                         )
                     if attempt_no != 1:
                         raise StateConflict(
@@ -6285,7 +6309,7 @@ class ExecutionRepository:
                 )
             if len(active) == 1:
                 sole = active[0]
-                if order.layer_no != sole.layer_no:
+                if order.layer_no != 0:
                     raise AllocationConflict(
                         "take-profit order conflicts with current take-profit mode"
                     )
@@ -6304,14 +6328,20 @@ class ExecutionRepository:
                     "carry_after": str(next_carry),
                 }
             elif len(active) >= 2:
-                if order.layer_no != active[-1].layer_no:
+                try:
+                    effective_tail_layer = effective_aggregate_tail_layer(views)
+                except (TypeError, ValueError) as error:
+                    raise AllocationConflict(
+                        "executable aggregate exit cannot be authorized"
+                    ) from error
+                if order.layer_no != effective_tail_layer:
                     raise AllocationConflict(
                         "take-profit order conflicts with current take-profit mode"
                     )
                 try:
                     aggregate = plan_rounded_aggregate_exit(
                         views,
-                        tail_layer=order.layer_no,
+                        tail_layer=effective_tail_layer,
                         rolling_base_batch_id=runtime.rolling_base_batch_id,
                         base_reference_quantity=(
                             runtime.rolling_base_reference_quantity
@@ -6436,9 +6466,10 @@ class ExecutionRepository:
                 if len(remaining_batches) == 1:
                     monitoring_price = next_views[0].average_price
                 else:
+                    effective_tail_layer = effective_aggregate_tail_layer(next_views)
                     monitoring = plan_rounded_aggregate_exit(
                         next_views,
-                        tail_layer=newest_remaining.layer_no,
+                        tail_layer=effective_tail_layer,
                         rolling_base_batch_id=runtime.rolling_base_batch_id,
                         base_reference_quantity=(
                             runtime.rolling_base_reference_quantity

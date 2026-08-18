@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from app.domain.execution.ledger import (
     ZERO,
+    effective_aggregate_tail_layer,
     plan_rounded_aggregate_exit,
 )
 from app.domain.execution.pricing import (
@@ -163,9 +164,9 @@ class ExecutionEngine:
                 monitoring_price = active_batches[0].average_price
                 exit_quantity = active_batches[0].remaining_quantity
                 next_carry = None
-                exit_layer = side_state.next_layer - 1
+                exit_layer = 0
             else:
-                exit_layer = side_state.next_layer - 1
+                exit_layer = effective_aggregate_tail_layer(active_batches)
                 aggregate = plan_rounded_aggregate_exit(
                     active_batches,
                     tail_layer=exit_layer,

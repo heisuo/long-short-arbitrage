@@ -729,7 +729,7 @@ def _filled_ordinary_take_profit(
             source_namespace=namespace,
             purpose="take_profit",
             kind="ordinary",
-            client_tag=f"t-runtime-{side[0]}-manual-tp",
+            client_tag=f"t-runtime-{side[0]}-manual-tp-{order_id}",
             gate_order_id=gate_order_id,
             status="filled",
             requested_quantity=quantity,
@@ -1631,6 +1631,30 @@ def test_aggregate_exit_promotes_post_deduction_next_oldest_as_fixed_base(tmp_pa
         "101.8260869565217391304347826"
     )
 
+    promoted_take_profit_id = _filled_ordinary_take_profit(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        order_id=535,
+        quantity=Decimal("7"),
+        layer_no=0,
+    )
+    closed = repository.allocate_executable_batch_exit(
+        cycles["long"],
+        promoted_take_profit_id,
+        Decimal("7"),
+        size_step=Decimal("1"),
+    )
+
+    assert [item.remaining_quantity for item in closed.batches] == [
+        Decimal("0"),
+        Decimal("0"),
+        Decimal("0"),
+    ]
+    assert closed.runtime.rolling_base_batch_id is None
+
 
 def test_standalone_take_profit_exit_closes_the_sole_batch_once_in_cycle_mode(
     tmp_path,
@@ -1893,6 +1917,68 @@ def test_executable_exit_hands_off_to_next_tail_from_exit_fill_price(tmp_path):
     assert result.cycle.peak_profit_rate > Decimal("4")
     assert result.runtime.active_tier_snapshot == 4
     assert result.runtime.take_profit_target_price is not None
+
+
+def test_promoted_aggregate_handoff_rebases_remaining_layers_at_fill_price(tmp_path):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    entry_ids = []
+    for layer, order_id in ((0, 631), (1, 632), (2, 633), (3, 634)):
+        entry_id = _filled_entry(
+            database,
+            namespace,
+            run_id,
+            cycles["long"],
+            side="long",
+            layer=layer,
+            order_id=order_id,
+        )
+        repository.apply_entry_order_completion(cycles["long"], entry_id)
+        entry_ids.append(entry_id)
+    with database.session() as session:
+        initial = session.scalar(
+            select(VirtualBatch).where(VirtualBatch.source_order_id == entry_ids[0])
+        )
+        promoted = session.scalar(
+            select(VirtualBatch).where(VirtualBatch.source_order_id == entry_ids[1])
+        )
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == cycles["long"]
+            )
+        )
+        initial.remaining_quantity = Decimal("0")
+        runtime.rolling_base_batch_id = promoted.id
+        runtime.rolling_base_reference_quantity = Decimal("7")
+        session.commit()
+    order_id = _filled_ordinary_take_profit(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        order_id=635,
+        layer_no=2,
+        quantity=Decimal("9"),
+        average_fill_price=Decimal("105"),
+    )
+
+    result = repository.allocate_executable_batch_exit(
+        cycles["long"], order_id, Decimal("9"), size_step=Decimal("1")
+    )
+
+    assert [item.remaining_quantity for item in result.batches] == [
+        Decimal("0"),
+        Decimal("5"),
+        Decimal("7"),
+        Decimal("0"),
+    ]
+    assert result.cycle.next_layer == 3
+    assert result.cycle.active_tier == 2
+    assert result.cycle.peak_profit_rate == Decimal("3.30948121")
+    assert result.runtime.active_tier_snapshot == 2
+    assert result.runtime.take_profit_target_price == Decimal(
+        "104.663636357729090909"
+    )
 
 
 def test_external_flat_reconciliation_closes_only_the_local_ledger_with_evidence(

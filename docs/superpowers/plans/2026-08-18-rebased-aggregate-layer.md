@@ -16,9 +16,9 @@
 - Modify: `backend/tests/test_execution_engine_paths.py`
 - Modify: `backend/tests/test_execution_live_runtime.py`
 
-- [ ] Add an engine test with active historical layers 1 and 2 represented by two active batch views, `next_layer=3`, and a seven-contract promoted base. Assert the aggregate uses effective `N=1`, plans four base contracts, and exits tail plus four.
-- [ ] Add a repository handoff test where the old base is exhausted, the promoted base retains its post-deduction reference quantity, and the next aggregate receipt uses the active-batch relative layer.
-- [ ] Run the two focused tests and verify they fail because current code uses the historical tail layer.
+- [x] Add an engine test with active historical layers 1 and 2 represented by two active batch views, `next_layer=3`, and a seven-contract promoted base. Assert the aggregate uses effective `N=1`, plans four base contracts, and exits tail plus four.
+- [x] Add a repository handoff test where the old base is exhausted, the promoted base retains its post-deduction reference quantity, and the next aggregate receipt uses the active-batch relative layer.
+- [x] Run the two focused tests and verify they fail because current code uses the historical tail layer.
 
 ### Task 2: Introduce one effective aggregate layer helper
 
@@ -26,9 +26,9 @@
 - Modify: `backend/app/domain/execution/ledger.py`
 - Modify: `backend/tests/test_virtual_ledger.py`
 
-- [ ] Add `effective_aggregate_tail_layer(batches)` that validates batches, counts active batches, requires at least two, and returns `active_count - 1` within 1..30.
-- [ ] Add pure tests for historical offsets, holes, zero-remaining batches, one-batch rejection, and 31-batch maximum.
-- [ ] Run `pytest -q backend/tests/test_virtual_ledger.py` and verify all ledger tests pass.
+- [x] Add `effective_aggregate_tail_layer(batches)` that validates batches, counts active batches, requires at least two, and returns `active_count - 1` within 1..30.
+- [x] Add pure tests for historical offsets, holes, zero-remaining batches, one-batch rejection, and 31-batch maximum.
+- [x] Run `pytest -q backend/tests/test_virtual_ledger.py` and verify all ledger tests pass.
 
 ### Task 3: Use the effective layer everywhere aggregate state is calculated
 
@@ -38,10 +38,10 @@
 - Test: `backend/tests/test_execution_engine_paths.py`
 - Test: `backend/tests/test_execution_live_runtime.py`
 
-- [ ] In the engine, compute the aggregate `N` from active batches and use it both in `plan_rounded_aggregate_exit` and the take-profit action layer; leave replenishment `next_layer` unchanged.
-- [ ] In executable exit allocation, recompute and require the same effective `N` instead of trusting historical tail layer.
-- [ ] In post-exit handoff, recompute effective `N` from remaining batches; keep `cycle.next_layer = newest historical layer + 1`.
-- [ ] Run the focused engine/runtime tests and verify the rebased quantities, virtual averages, receipts, and handoff state pass.
+- [x] In the engine, compute the aggregate `N` from active batches and use it both in `plan_rounded_aggregate_exit` and the take-profit action layer; leave replenishment `next_layer` unchanged.
+- [x] In executable exit allocation, recompute and require the same effective `N` instead of trusting historical tail layer.
+- [x] In post-exit handoff, recompute effective `N` from remaining batches; keep `cycle.next_layer = newest historical layer + 1`.
+- [x] Run the focused engine/runtime tests and verify the rebased quantities, virtual averages, receipts, and handoff state pass.
 
 ### Task 4: Verify, deploy, and synchronize
 

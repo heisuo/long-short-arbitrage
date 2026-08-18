@@ -52,6 +52,53 @@ def batch(
     )
 
 
+@pytest.mark.parametrize(
+    ("batches", "expected"),
+    [
+        (
+            (batch(10, 10, "7", "7", "100"), batch(20, 20, "8", "8", "90")),
+            1,
+        ),
+        (
+            (
+                batch(10, 10, "7", "7", "100"),
+                batch(20, 20, "8", "8", "90"),
+                batch(30, 30, "21", "21", "80"),
+            ),
+            2,
+        ),
+        (
+            (
+                batch(10, 10, "7", "0", "100"),
+                batch(20, 20, "8", "8", "90"),
+                batch(30, 30, "21", "21", "80"),
+            ),
+            1,
+        ),
+    ],
+)
+def test_effective_aggregate_tail_layer_uses_current_active_order(
+    batches: tuple[VirtualBatchView, ...], expected: int
+) -> None:
+    assert ledger_module.effective_aggregate_tail_layer(batches) == expected
+
+
+def test_effective_aggregate_tail_layer_requires_at_least_two_active_batches() -> None:
+    with pytest.raises(ValueError, match="at least two active batches"):
+        ledger_module.effective_aggregate_tail_layer(
+            (batch(10, 10, "7", "7", "100"),)
+        )
+
+
+def test_effective_aggregate_tail_layer_allows_thirty_one_active_batches() -> None:
+    batches = tuple(
+        batch(index, index * 10, "1", "1", str(100 - index))
+        for index in range(1, 32)
+    )
+
+    assert ledger_module.effective_aggregate_tail_layer(batches) == 30
+
+
 def test_rounded_aggregate_plan_uses_half_up_and_minimum_one_contract() -> None:
     rounded = plan_rounded_aggregate_exit(
         (batch(1, 1, "8", "8", "100"), batch(2, 2, "21", "21", "90")),

@@ -141,6 +141,59 @@ def test_layer_two_aggregate_uses_one_quarter_of_rolling_base_plus_tail() -> Non
     assert action.entitlement_carry_after_fill == D("0")
 
 
+def test_promoted_base_rebases_historical_layer_two_tail_to_layer_one() -> None:
+    long = SideExecutionState(
+        side=Side.LONG,
+        next_layer=3,
+        last_fill_price=D("90"),
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("7"),
+        batches=(
+            batch(1, 1, "7", "7", "100"),
+            batch(2, 2, "8", "8", "90"),
+        ),
+        take_profit_tracker=TakeProfitTracker(),
+    )
+    state = empty_state("96").with_sides(
+        long, SideExecutionState(side=Side.SHORT, opening_pending=True)
+    )
+
+    decision = ExecutionEngine().decide(state)
+    action = decision.actions[0]
+
+    assert isinstance(action, CreatePriceOrderAction)
+    assert action.purpose == "take_profit"
+    assert action.layer_no == 1
+    assert action.quantity == D("12")
+
+
+def test_multiple_promotions_rebase_share_by_current_active_batch_count() -> None:
+    long = SideExecutionState(
+        side=Side.LONG,
+        next_layer=6,
+        last_fill_price=D("80"),
+        rolling_base_batch_id=10,
+        rolling_base_reference_quantity=D("7"),
+        batches=(
+            batch(10, 10, "7", "7", "100"),
+            batch(11, 11, "8", "8", "90"),
+            batch(12, 12, "21", "21", "80"),
+        ),
+        take_profit_tracker=TakeProfitTracker(),
+    )
+    state = empty_state("90").with_sides(
+        long, SideExecutionState(side=Side.SHORT, opening_pending=True)
+    )
+
+    decision = ExecutionEngine().decide(state)
+    action = decision.actions[0]
+
+    assert isinstance(action, CreatePriceOrderAction)
+    assert action.purpose == "take_profit"
+    assert action.layer_no == 2
+    assert action.quantity == D("23")
+
+
 def test_standalone_take_profit_ignores_base_entitlement_carry() -> None:
     long = SideExecutionState(
         side=Side.LONG,
@@ -162,6 +215,29 @@ def test_standalone_take_profit_ignores_base_entitlement_carry() -> None:
     assert action.quantity == D("4")
     assert action.layer_no == 0
     assert action.entitlement_carry_after_fill is None
+
+
+def test_promoted_standalone_base_uses_effective_layer_zero() -> None:
+    long = SideExecutionState(
+        side=Side.LONG,
+        next_layer=6,
+        last_fill_price=D("100"),
+        rolling_base_batch_id=4,
+        rolling_base_reference_quantity=D("7"),
+        batches=(batch(4, 4, "7", "7", "100"),),
+        take_profit_tracker=TakeProfitTracker(),
+    )
+    state = empty_state("102").with_sides(
+        long, SideExecutionState(side=Side.SHORT, opening_pending=True)
+    )
+
+    decision = ExecutionEngine().decide(state)
+    action = decision.actions[0]
+
+    assert isinstance(action, CreatePriceOrderAction)
+    assert action.purpose == "take_profit"
+    assert action.layer_no == 0
+    assert action.quantity == D("7")
 
 
 def test_aggregate_monitoring_uses_rounded_virtual_plan_and_real_available_exit() -> None:

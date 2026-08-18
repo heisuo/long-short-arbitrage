@@ -2388,6 +2388,85 @@ def test_new_take_profit_slot_uses_current_tail_layer(price_domain):
     assert prepared.order.layer_no == 1
 
 
+def test_new_take_profit_slot_rebases_promoted_active_batches(price_domain):
+    database, _repository, _secret_box, namespace, (
+        _connection_id,
+        run_id,
+        cycles,
+    ) = price_domain
+    with database.session() as session:
+        cycle = session.get(SideCycle, cycles["long"])
+        cycle.next_layer = 3
+        for order_id, layer, quantity, price in (
+            (8101, 1, Decimal("7"), Decimal("101")),
+            (8102, 2, Decimal("8"), Decimal("102")),
+        ):
+            order = ManagedOrder(
+                id=order_id,
+                run_id=run_id,
+                side_cycle_id=cycle.id,
+                side="long",
+                source_namespace=namespace,
+                purpose="replenishment",
+                kind="price_triggered",
+                client_tag=f"t-promoted-entry-{layer}",
+                gate_order_id=str(9100 + layer),
+                gate_price_order_id=str(9200 + layer),
+                status="filled",
+                requested_quantity=quantity,
+                filled_quantity=quantity,
+                terminal_fill_quantity=quantity,
+                average_fill_price=price,
+                reduce_only=False,
+                layer_no=layer,
+                attempt_no=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(order)
+            session.flush()
+            session.add(
+                VirtualBatch(
+                    side_cycle_id=cycle.id,
+                    sequence_no=layer,
+                    layer_no=layer,
+                    source_order_id=order.id,
+                    original_quantity=quantity,
+                    remaining_quantity=quantity,
+                    average_price=price,
+                    opened_at=NOW,
+                )
+            )
+        session.commit()
+
+    with pytest.raises(StateConflict, match="layer conflicts with strategy progress"):
+        _prepare(
+            price_domain,
+            operation="long_take_profit",
+            side="long",
+            purpose="take_profit",
+            trigger=Decimal("103"),
+            quantity=Decimal("10"),
+            layer_no=2,
+            tag="t-promoted-tp-historical-2",
+            key="promoted-tp-historical-2",
+        )
+
+    prepared = _prepare(
+        price_domain,
+        operation="long_take_profit",
+        side="long",
+        purpose="take_profit",
+        trigger=Decimal("103"),
+        quantity=Decimal("12"),
+        layer_no=1,
+        tag="t-promoted-tp-effective-1",
+        key="promoted-tp-effective-1",
+    )
+
+    assert prepared.order.layer_no == 1
+
+
 @pytest.mark.parametrize(
     ("operation", "purpose", "layer_no"),
     [

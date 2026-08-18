@@ -260,6 +260,16 @@ def _active_by_sequence(
     return active
 
 
+def effective_aggregate_tail_layer(
+    batches: tuple[VirtualBatchView, ...] | list[VirtualBatchView],
+) -> int:
+    """Return the tail layer after rebasing the current oldest batch to layer zero."""
+    active = _active_by_sequence(_validated_batches(batches))
+    if len(active) < 2:
+        raise ValueError("aggregate exit requires at least two active batches")
+    return len(active) - 1
+
+
 def _validated_share(share: Decimal) -> Decimal:
     try:
         result = validated_execution_decimal("share", share)
