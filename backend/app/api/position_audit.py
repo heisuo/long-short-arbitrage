@@ -9,7 +9,10 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_session, get_db_session
+from app.domain.execution.ledger import plan_rounded_aggregate_exit
+from app.domain.execution.types import VirtualBatchView
 from app.models import (
+    ExecutionCycleRuntime,
     PositionAuditSnapshot,
     SideCycle,
     StrategyConfig,
@@ -189,6 +192,44 @@ def current_position_layers(
                     .order_by(VirtualBatch.sequence_no)
                 ).all()
             )
+            runtime = db.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id == cycle.id
+                )
+            )
+            views = tuple(
+                VirtualBatchView(
+                    id=item.id,
+                    sequence_no=item.sequence_no,
+                    original_quantity=item.original_quantity,
+                    remaining_quantity=item.remaining_quantity,
+                    average_price=item.average_price,
+                )
+                for item in batches
+            )
+            virtual_aggregates: dict[int, tuple[str | None, str | None]] = {}
+            if (
+                runtime is not None
+                and runtime.rolling_base_batch_id is not None
+                and runtime.rolling_base_reference_quantity is not None
+            ):
+                for index in range(1, len(views)):
+                    try:
+                        aggregate = plan_rounded_aggregate_exit(
+                            views[: index + 1],
+                            tail_layer=index,
+                            rolling_base_batch_id=runtime.rolling_base_batch_id,
+                            base_reference_quantity=(
+                                runtime.rolling_base_reference_quantity
+                            ),
+                            size_step=Decimal("1"),
+                        )
+                    except (TypeError, ValueError):
+                        continue
+                    virtual_aggregates[views[index].id] = (
+                        _plain(aggregate.virtual_average_price),
+                        _plain(aggregate.planned_base_quantity),
+                    )
             base_id = batches[0].id if batches else None
             tail_id = batches[-1].id if batches else None
             layers = []
@@ -201,6 +242,9 @@ def current_position_layers(
                     role = "tail"
                 else:
                     role = "middle"
+                virtual_average, virtual_base = virtual_aggregates.get(
+                    item.id, (None, None)
+                )
                 layers.append(
                     PositionLayerResponse(
                         batch_id=item.id,
@@ -210,6 +254,8 @@ def current_position_layers(
                         original_quantity=_plain(item.original_quantity),
                         remaining_quantity=_plain(item.remaining_quantity),
                         average_price=_plain(item.average_price),
+                        virtual_aggregate_average_price=virtual_average,
+                        virtual_aggregate_base_quantity=virtual_base,
                         opened_at=item.opened_at,
                     )
                 )

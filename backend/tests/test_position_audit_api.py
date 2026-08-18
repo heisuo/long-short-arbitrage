@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from app.models import (
     ApiConnection,
+    ExecutionCycleRuntime,
     ManagedOrder,
     PositionAuditSnapshot,
     SideCycle,
@@ -142,8 +143,10 @@ def test_layers_return_only_current_open_batches(test_context):
             (101, cycles["long"], 1, 0, "7", "0", "132"),
             (102, cycles["long"], 2, 1, "7", "3", "129"),
             (103, cycles["long"], 3, 2, "7", "7", "126"),
-            (104, cycles["short"], 1, 0, "7", "0", "134"),
+            (104, cycles["short"], 1, 1, "7", "6", "134"),
+            (105, cycles["short"], 2, 2, "8", "8", "137"),
         )
+        batches = {}
         for order_id, cycle, sequence, layer, original, remaining, price in rows:
             order = ManagedOrder(
                 id=order_id,
@@ -168,18 +171,28 @@ def test_layers_return_only_current_open_batches(test_context):
             )
             session.add(order)
             session.flush()
-            session.add(
-                VirtualBatch(
-                    side_cycle_id=cycle.id,
-                    sequence_no=sequence,
-                    layer_no=layer,
-                    source_order_id=order.id,
-                    original_quantity=Decimal(original),
-                    remaining_quantity=Decimal(remaining),
-                    average_price=Decimal(price),
-                    opened_at=NOW,
-                )
+            batch = VirtualBatch(
+                side_cycle_id=cycle.id,
+                sequence_no=sequence,
+                layer_no=layer,
+                source_order_id=order.id,
+                original_quantity=Decimal(original),
+                remaining_quantity=Decimal(remaining),
+                average_price=Decimal(price),
+                opened_at=NOW,
             )
+            session.add(batch)
+            batches[(cycle.side, sequence)] = batch
+        session.flush()
+        session.add(
+            ExecutionCycleRuntime(
+                side_cycle_id=cycles["long"].id,
+                rolling_base_batch_id=batches[("long", 2)].id,
+                rolling_base_reference_quantity=Decimal("7"),
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
         session.commit()
 
     response = client.get("/api/position-audit/layers")
@@ -197,9 +210,23 @@ def test_layers_return_only_current_open_batches(test_context):
         "7",
     ]
     assert [layer["role"] for layer in long_side["layers"]] == ["base", "tail"]
+    assert long_side["layers"][0]["virtual_aggregate_average_price"] is None
+    assert long_side["layers"][0]["virtual_aggregate_base_quantity"] is None
+    assert long_side["layers"][1]["virtual_aggregate_average_price"] == (
+        "127.0909090909090909090909091"
+    )
+    assert long_side["layers"][1]["virtual_aggregate_base_quantity"] == "4"
     assert long_side["total_remaining"] == "10"
-    assert short_side["layers"] == []
-    assert short_side["total_remaining"] == "0"
+    assert [layer["remaining_quantity"] for layer in short_side["layers"]] == [
+        "6",
+        "8",
+    ]
+    assert all(
+        layer["virtual_aggregate_average_price"] is None
+        and layer["virtual_aggregate_base_quantity"] is None
+        for layer in short_side["layers"]
+    )
+    assert short_side["total_remaining"] == "14"
 
 
 def test_latest_returns_only_latest_snapshot_for_each_active_run_contract(test_context):

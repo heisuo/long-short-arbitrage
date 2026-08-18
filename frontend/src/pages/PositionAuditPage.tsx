@@ -33,8 +33,25 @@ type PositionAudit = {
   open_condition_orders: number
 }
 type HistoryResponse = { items: PositionAudit[]; next_cursor: string | null }
-type Layer = { batch_id: number; sequence_no: number; layer_no: number; role: 'base' | 'tail' | 'base_tail' | 'middle'; original_quantity: string; remaining_quantity: string; average_price: string; opened_at: string }
+type Layer = {
+  batch_id: number
+  sequence_no: number
+  layer_no: number
+  role: 'base' | 'tail' | 'base_tail' | 'middle'
+  original_quantity: string
+  remaining_quantity: string
+  average_price: string
+  virtual_aggregate_average_price: string | null
+  virtual_aggregate_base_quantity: string | null
+  opened_at: string
+}
 type LayerRun = { strategy_id: number; strategy_name: string; run_id: number; contract: string; run_status: string; updated_at: string; sides: Array<{ side: 'long' | 'short'; total_remaining: string; layers: Layer[] }> }
+
+function virtualAggregateText(layer: Layer) {
+  if (layer.role === 'base' || layer.role === 'base_tail') return '—'
+  if (!layer.virtual_aggregate_average_price || !layer.virtual_aggregate_base_quantity) return '不可计算'
+  return `${layer.virtual_aggregate_average_price}（聚合首单${layer.virtual_aggregate_base_quantity}张）`
+}
 
 const statusPresentation: Record<Consistency, { label: string; tone: 'success' | 'warning' | 'danger' }> = {
   matched: { label: '一致', tone: 'success' },
@@ -189,7 +206,7 @@ export function PositionAuditPage() {
     {error && <div className="form-error page-error" role="alert">{error}</div>}
 
     <section className="layer-audit-grid" aria-label="实时逐层仓位">
-      {layers.map((run) => <article className="panel layer-audit-card" key={run.run_id}><div className="panel__heading"><div><span className="eyebrow">运行 #{run.run_id}</span><h2>{run.contract}</h2><p>{run.strategy_name}</p></div><StatusBadge tone="success">实时账本</StatusBadge></div>{run.sides.map((side) => <section className="layer-side" key={side.side}><h3>{side.side === 'long' ? '多仓' : '空仓'} <small>剩余 {side.total_remaining} 张</small></h3><div className="data-table-wrap"><table className="data-table layer-table"><thead><tr><th>批次</th><th>层级</th><th>角色</th><th>原始</th><th>剩余</th><th>均价</th></tr></thead><tbody>{side.layers.map((layer) => <tr key={layer.batch_id}><td>#{layer.sequence_no}</td><td>{layer.layer_no === 0 ? '首单' : `第 ${layer.layer_no} 层`}</td><td>{({ base: '滚动首单', tail: '当前尾单', base_tail: '首尾同仓', middle: '中间层' } as const)[layer.role]}</td><td>{layer.original_quantity}</td><td>{layer.remaining_quantity}</td><td>{layer.average_price}</td></tr>)}</tbody></table></div></section>)}</article>)}
+      {layers.map((run) => <article className="panel layer-audit-card" key={run.run_id}><div className="panel__heading"><div><span className="eyebrow">运行 #{run.run_id}</span><h2>{run.contract}</h2><p>{run.strategy_name}</p></div><StatusBadge tone="success">实时账本</StatusBadge></div>{run.sides.map((side) => <section className="layer-side" key={side.side}><h3>{side.side === 'long' ? '多仓' : '空仓'} <small>剩余 {side.total_remaining} 张</small></h3><div className="data-table-wrap"><table className="data-table layer-table"><thead><tr><th>批次</th><th>层级</th><th>角色</th><th>原始</th><th>剩余</th><th>均价</th><th>虚拟聚合均价</th></tr></thead><tbody>{side.layers.map((layer) => <tr key={layer.batch_id}><td>#{layer.sequence_no}</td><td>{layer.layer_no === 0 ? '首单' : `第 ${layer.layer_no} 层`}</td><td>{({ base: '滚动首单', tail: '当前尾单', base_tail: '首尾同仓', middle: '中间层' } as const)[layer.role]}</td><td>{layer.original_quantity}</td><td>{layer.remaining_quantity}</td><td>{layer.average_price}</td><td>{virtualAggregateText(layer)}</td></tr>)}</tbody></table></div></section>)}</article>)}
       {layers.length === 0 && <div className="empty-state panel"><div className="empty-state__icon"><Database /></div><h3>当前没有运行中的策略仓位</h3><p>策略启动并完成多空首单后，这里会实时展示每一层。</p></div>}
     </section>
 

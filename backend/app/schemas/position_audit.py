@@ -59,6 +59,8 @@ class PositionLayerResponse(BaseModel):
     original_quantity: str
     remaining_quantity: str
     average_price: str
+    virtual_aggregate_average_price: str | None
+    virtual_aggregate_base_quantity: str | None
     opened_at: datetime
 
 

@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 
@@ -61,9 +61,16 @@ const layers = [{
     side: 'long',
     total_remaining: '21',
     layers: [
-      { batch_id: 1, sequence_no: 1, layer_no: 0, role: 'base', original_quantity: '7', remaining_quantity: '7', average_price: '132', opened_at: '2026-08-11T04:00:00Z' },
-      { batch_id: 2, sequence_no: 2, layer_no: 1, role: 'middle', original_quantity: '7', remaining_quantity: '7', average_price: '129', opened_at: '2026-08-11T04:30:00Z' },
-      { batch_id: 3, sequence_no: 3, layer_no: 2, role: 'tail', original_quantity: '7', remaining_quantity: '7', average_price: '126', opened_at: '2026-08-11T04:45:00Z' },
+      { batch_id: 1, sequence_no: 1, layer_no: 0, role: 'base', original_quantity: '7', remaining_quantity: '7', average_price: '132', virtual_aggregate_average_price: null, virtual_aggregate_base_quantity: null, opened_at: '2026-08-11T04:00:00Z' },
+      { batch_id: 2, sequence_no: 2, layer_no: 1, role: 'middle', original_quantity: '7', remaining_quantity: '7', average_price: '129', virtual_aggregate_average_price: '130', virtual_aggregate_base_quantity: '4', opened_at: '2026-08-11T04:30:00Z' },
+      { batch_id: 3, sequence_no: 3, layer_no: 2, role: 'tail', original_quantity: '7', remaining_quantity: '7', average_price: '126', virtual_aggregate_average_price: '127.0909090909090909090909091', virtual_aggregate_base_quantity: '4', opened_at: '2026-08-11T04:45:00Z' },
+    ],
+  }, {
+    side: 'short',
+    total_remaining: '14',
+    layers: [
+      { batch_id: 4, sequence_no: 1, layer_no: 1, role: 'base', original_quantity: '7', remaining_quantity: '6', average_price: '134', virtual_aggregate_average_price: null, virtual_aggregate_base_quantity: null, opened_at: '2026-08-11T04:00:00Z' },
+      { batch_id: 5, sequence_no: 2, layer_no: 2, role: 'tail', original_quantity: '8', remaining_quantity: '8', average_price: '137', virtual_aggregate_average_price: null, virtual_aggregate_base_quantity: null, opened_at: '2026-08-11T04:45:00Z' },
     ],
   }],
 }]
@@ -99,9 +106,17 @@ test('position audit shows latest Gate/local comparison and event timeline', asy
   expect(screen.getAllByText('无法读取').length).toBeGreaterThan(1)
   expect(screen.getByText('GATE_READ_FAILED')).toBeInTheDocument()
   expect(screen.getByText('逐层仓位实时展示，事件历史继续永久留痕。')).toBeInTheDocument()
-  expect(screen.getByText('滚动首单')).toBeInTheDocument()
+  expect(screen.getAllByText('滚动首单').length).toBe(2)
   expect(screen.getByText('中间层')).toBeInTheDocument()
-  expect(screen.getByText('当前尾单')).toBeInTheDocument()
+  expect(screen.getAllByText('当前尾单').length).toBe(2)
+  expect(screen.getAllByText('虚拟聚合均价').length).toBeGreaterThan(0)
+  expect(screen.getByText('127.0909090909090909090909091（聚合首单4张）')).toBeInTheDocument()
+  const baseRow = screen.getAllByText('滚动首单')[0].closest('tr')
+  expect(baseRow).not.toBeNull()
+  expect(within(baseRow as HTMLTableRowElement).getByText('—')).toBeInTheDocument()
+  const invalidTailRow = screen.getAllByText('当前尾单')[1].closest('tr')
+  expect(invalidTailRow).not.toBeNull()
+  expect(within(invalidTailRow as HTMLTableRowElement).getByText('不可计算')).toBeInTheDocument()
   expect(screen.queryByText('已平')).not.toBeInTheDocument()
 })
 
