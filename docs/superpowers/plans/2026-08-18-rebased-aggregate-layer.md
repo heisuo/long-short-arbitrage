@@ -48,8 +48,8 @@
 **Files:**
 - Modify on server: the changed backend domain/service files.
 
-- [ ] Run price/order, engine, virtual-ledger, runtime, and full backend suites; run compileall and diff-check.
-- [ ] Commit the implementation, stop the worker, verify Gate/local positions and open orders, and back up the live database/application state.
-- [ ] Deploy and rebuild API/worker, restart strategy 1 without modifying existing batches, and observe multiple worker lease windows.
-- [ ] Verify current effective layers, desired/open orders, Gate/local quantities, unknown intents, notifications, and database health.
-- [ ] Apply the equivalent source/test changes to the isolated GitHub checkout, test, commit, and push `main`.
+- [x] Run price/order, engine, virtual-ledger, runtime, and full backend suites; run compileall and diff-check.
+- [x] Commit the implementation, stop the worker, verify Gate/local positions and open orders, and back up the live database/application state.
+- [x] Deploy and rebuild API/worker, restart strategy 1 without modifying existing batches, and observe multiple worker lease windows.
+- [x] Verify current effective layers, desired/open orders, Gate/local quantities, unknown intents, notifications, and database health.
+- [x] Apply the equivalent source/test changes to the isolated GitHub checkout, test, commit, and push `main`.
