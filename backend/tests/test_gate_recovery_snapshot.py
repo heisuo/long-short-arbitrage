@@ -663,6 +663,7 @@ def _price_open_payload(**overrides):
     payload = {
         "id": 999,
         "id_string": "999",
+        "create_time": int(TO_TIME.timestamp()),
         "initial": {
             "contract": "BTC_USDT",
             "size": 1,
@@ -1341,6 +1342,7 @@ async def test_recovery_checks_all_contract_active_identity_and_reports_conflict
                 json=[{
                     "id": 999,
                     "id_string": "999",
+                    "create_time": int(TO_TIME.timestamp()),
                     "initial": {
                         "contract": "BTC_USDT",
                         "size": 1,

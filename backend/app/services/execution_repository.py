@@ -347,6 +347,26 @@ class PriceOrderReconcileBinding:
 
 
 @dataclass(frozen=True)
+class UnknownPriceParentRecoveryBinding:
+    intent_id: int
+    intent_version: int
+    managed_order_id: int
+    managed_order_version: int
+    run_id: int
+    api_connection_id: int
+    environment: str
+    account_identity: str
+    source_namespace: str
+    settle: str
+    contract: str
+    side: str
+    payload_json: str
+    client_tag: str
+    created_at: datetime
+    unknown_at: datetime
+
+
+@dataclass(frozen=True)
 class OrderReconcileRoute:
     intent_id: int
     managed_order_id: int
@@ -4266,6 +4286,156 @@ class ExecutionRepository:
                 operation=payload.get("operation"),
                 holder_id="",
             )
+
+    def inspect_unknown_price_parent_recovery(
+        self, intent_id: int, managed_order_id: int
+    ) -> UnknownPriceParentRecoveryBinding:
+        """Bind a query-only recovery to one exact unknown price create."""
+
+        intent_id = _positive_int("intent_id", intent_id)
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        with self._transaction(immediate=False) as session:
+            intent = session.get(ExecutionIntent, intent_id)
+            order = session.get(ManagedOrder, managed_order_id)
+            run = None if intent is None else session.get(StrategyRun, intent.run_id)
+            connection = (
+                None if run is None else session.get(ApiConnection, run.api_connection_id)
+            )
+            if intent is None or order is None or run is None or connection is None:
+                raise RepositoryNotFound("unknown price create records were not found")
+            _require_intent_order_link(intent, order)
+            create_intent = _specialized_create_intent_for_order(
+                session, order, required=True
+            )
+            identity = _account_identity(connection.account_identity)
+            settle = _settle(run.settle)
+            contract = _contract(run.contract)
+            namespace = execution_source_namespace(run.environment, identity, settle)
+            _connection_allows_contract(connection, contract)
+            self._assert_execution_scope(
+                environment=run.environment, contract=contract
+            )
+            if (
+                create_intent is None
+                or create_intent.id != intent.id
+                or intent.kind != "create_price_triggered"
+                or intent.status != "unknown"
+                or intent.error_code
+                not in {"gate_price_create_unknown", "gate_price_create_protocol_unknown"}
+                or intent.gate_order_id is not None
+                or order.kind != "price_triggered"
+                or order.status != "unknown"
+                or order.run_id != run.id
+                or order.side != intent.side
+                or order.gate_price_order_id is not None
+                or order.gate_order_id is not None
+                or _price_cancel_intents_for_order(session, order)
+                or run.status not in _PROTECTED_RUN_STATUSES
+                or connection.environment != run.environment
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+                or run.source_namespace != namespace
+                or order.source_namespace != namespace
+                or intent.payload_json
+                != _expected_specialized_intent_payload(run, order, intent)
+            ):
+                raise StateConflict("unknown price create recovery binding conflicts")
+            if intent.created_at is None or intent.updated_at is None:
+                raise StateConflict("unknown price create timestamps are missing")
+            return UnknownPriceParentRecoveryBinding(
+                intent_id=intent.id,
+                intent_version=intent.version,
+                managed_order_id=order.id,
+                managed_order_version=order.version,
+                run_id=run.id,
+                api_connection_id=connection.id,
+                environment=run.environment,
+                account_identity=identity,
+                source_namespace=namespace,
+                settle=settle,
+                contract=contract,
+                side=order.side,
+                payload_json=intent.payload_json,
+                client_tag=order.client_tag,
+                created_at=intent.created_at,
+                unknown_at=intent.updated_at,
+            )
+
+    def complete_unknown_price_parent_recovery(
+        self,
+        binding: UnknownPriceParentRecoveryBinding,
+        *,
+        gate_price_order_id: str,
+    ) -> PreparedPriceOrder:
+        """Atomically bind a separately verified explicit Gate parent ID."""
+
+        gate_price_order_id = _gate_order_id(
+            "gate_price_order_id", gate_price_order_id
+        )
+        now = self._now()
+        with self._transaction() as session:
+            intent = session.get(ExecutionIntent, binding.intent_id)
+            order = session.get(ManagedOrder, binding.managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound("unknown price create records were not found")
+            _require_intent_order_link(intent, order)
+            if (
+                intent.kind == "create_price_triggered"
+                and intent.status == "submitted"
+                and intent.error_code is None
+                and intent.version == binding.intent_version + 1
+                and intent.gate_order_id == gate_price_order_id
+                and order.kind == "price_triggered"
+                and order.status == "submitted"
+                and order.version == binding.managed_order_version + 1
+                and order.gate_price_order_id == gate_price_order_id
+                and order.gate_order_id is None
+            ):
+                return PreparedPriceOrder(
+                    order=self._detach(session, order),
+                    intent=self._detach(session, intent),
+                )
+            if (
+                intent.kind != "create_price_triggered"
+                or intent.status != "unknown"
+                or intent.error_code
+                not in {"gate_price_create_unknown", "gate_price_create_protocol_unknown"}
+                or intent.version != binding.intent_version
+                or intent.payload_json != binding.payload_json
+                or intent.gate_order_id is not None
+                or order.kind != "price_triggered"
+                or order.status != "unknown"
+                or order.version != binding.managed_order_version
+                or order.run_id != binding.run_id
+                or order.side != binding.side
+                or order.source_namespace != binding.source_namespace
+                or order.gate_price_order_id is not None
+                or order.gate_order_id is not None
+            ):
+                raise StateConflict("unknown price parent result binding conflicts")
+            conflicting_order = session.scalar(
+                select(ManagedOrder).where(
+                    ManagedOrder.source_namespace == binding.source_namespace,
+                    ManagedOrder.gate_price_order_id == gate_price_order_id,
+                    ManagedOrder.id != order.id,
+                )
+            )
+            if conflicting_order is not None:
+                raise IdempotencyConflict("price-order parent ID is already bound")
+            order.gate_price_order_id = gate_price_order_id
+            order.status = "submitted"
+            order.version += 1
+            order.updated_at = now
+            intent.gate_order_id = gate_price_order_id
+            intent.gate_order_id_format_version = 1
+            intent.status = "submitted"
+            intent.error_code = None
+            intent.version += 1
+            intent.updated_at = now
+            session.flush()
+            session.expunge(order)
+            session.expunge(intent)
+            return PreparedPriceOrder(order=order, intent=intent)
 
     def complete_ordinary_create_recovery(
         self,
@@ -8686,6 +8856,7 @@ __all__ = [
     "PreparedOrdinaryOrder",
     "PreparedPriceOrder",
     "PriceOrderReconcileBinding",
+    "UnknownPriceParentRecoveryBinding",
     "RepositoryNotFound",
     "RepositoryValidationError",
     "StateConflict",

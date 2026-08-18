@@ -42,6 +42,7 @@ from app.services.execution_repository import (
     ManagedFillOrderBinding,
     RepositoryValidationError,
     StateConflict,
+    UnknownPriceParentRecoveryBinding,
     ValidatedPreflightProof,
 )
 
@@ -268,6 +269,7 @@ class GatePriceTriggeredOrder:
     finish_as: str
     trade_id: str | None
     order_type: str | None
+    created_at: datetime
     lifecycle_state: Literal["open", "triggered", "canceled", "failed", "unknown"]
     discrepancy: str | None = None
 
@@ -1758,6 +1760,14 @@ class GateTradingClient:
             raise GateTradingProtocolError("Gate price order identity is invalid") from error
         if contract != expected_contract:
             raise GateTradingProtocolError("Gate price order contract conflicts")
+        try:
+            created_at = _timestamp_datetime(
+                _positive_timestamp(item.get("create_time"))
+            )
+        except GateTradingProtocolError:
+            raise GateTradingProtocolError(
+                "Gate price order create time is invalid"
+            ) from None
         signed_size = initial.get("size")
         price = initial.get("price")
         tif = initial.get("tif")
@@ -1896,6 +1906,7 @@ class GateTradingClient:
             finish_as=finish_as,
             trade_id=trade_id,
             order_type=order_type,
+            created_at=created_at,
             lifecycle_state=lifecycle,
             discrepancy=discrepancy,
         )
@@ -2826,7 +2837,8 @@ class GatePriceOrderCoordinator:
 
     @staticmethod
     def _assert_order_matches_binding(
-        order: GatePriceTriggeredOrder, binding: IntentDispatchBinding
+        order: GatePriceTriggeredOrder,
+        binding: IntentDispatchBinding | UnknownPriceParentRecoveryBinding,
     ) -> None:
         try:
             payload = json.loads(binding.payload_json)
@@ -2855,6 +2867,45 @@ class GatePriceOrderCoordinator:
             raise GateTradingProtocolError(
                 "Gate price order conflicts with the durable create intent"
             )
+
+    @staticmethod
+    def _utc(value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    async def recover_unknown_price_parent(
+        self,
+        intent_id: int,
+        managed_order_id: int,
+        gate_price_order_id: str,
+    ) -> GatePriceTriggeredOrder:
+        """Recover one unknown create by an operator-supplied exact parent ID."""
+
+        parent_id = parse_gate_int64_id(
+            gate_price_order_id, field="price order id"
+        )
+        binding = self._repository.inspect_unknown_price_parent_recovery(
+            intent_id, managed_order_id
+        )
+        observed = await self._client.get_price_order(
+            binding.settle, binding.contract, parent_id
+        )
+        if observed.parent_id != parent_id:
+            raise GateTradingProtocolError(
+                "Gate price recovery parent identity conflicts"
+            )
+        self._assert_order_matches_binding(observed, binding)
+        lower_bound = self._utc(binding.created_at) - timedelta(seconds=2)
+        upper_bound = self._utc(binding.unknown_at) + timedelta(seconds=2)
+        if not lower_bound <= observed.created_at <= upper_bound:
+            raise GateTradingProtocolError(
+                "Gate price order create time is outside the recovery window"
+            )
+        self._repository.complete_unknown_price_parent_recovery(
+            binding, gate_price_order_id=parent_id
+        )
+        return observed
 
     async def _confirm_created_price_order(
         self, binding: IntentDispatchBinding, parent_id: str

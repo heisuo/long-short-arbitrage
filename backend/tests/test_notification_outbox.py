@@ -541,6 +541,39 @@ def test_delivery_retry_uses_bounded_backoff_and_third_failure_is_terminal(tmp_p
         assert stored.error_code == "retry_exhausted"
 
 
+def test_mandatory_execution_error_enters_slow_retry_after_fast_attempts(tmp_path):
+    database = _database(tmp_path)
+    with database.session() as session:
+        event = enqueue_notification(session, _execution_error(), now=NOW)
+        event.status = "dispatching"
+        event.claim_token = "claim-1"
+        session.commit()
+        event_id = event.id
+
+    for attempt in range(1, 4):
+        clock = NOW + timedelta(minutes=attempt)
+        with database.session() as session:
+            stored = apply_delivery_result(
+                session,
+                event_id,
+                f"claim-{attempt}",
+                PushPlusSendResult(False, True, error_code="transport_error"),
+                now=clock,
+            )
+            session.commit()
+            if attempt < 3:
+                stored.status = "dispatching"
+                stored.claim_token = f"claim-{attempt + 1}"
+                session.commit()
+
+    with database.session() as session:
+        stored = session.get(NotificationOutbox, event_id)
+        assert stored.status == "retry"
+        assert stored.attempt_count == 0
+        assert stored.next_attempt_at == NOW + timedelta(minutes=8)
+        assert stored.error_code == "extended_retry"
+
+
 def test_delivery_result_rejects_stale_claim_and_nonretryable_is_terminal(tmp_path):
     database = _database(tmp_path)
     with database.session() as session:

@@ -181,6 +181,7 @@ def _price_response(
     trade_id: object = 0,
     auto_size: object | None = None,
     order_type: object | None = None,
+    create_time: object = int(NOW.timestamp()),
 ):
     initial = {
         "contract": "BTC_USDT",
@@ -206,6 +207,7 @@ def _price_response(
         "status": status,
         "finish_as": finish_as,
         "reason": "",
+        "create_time": create_time,
     }
     if order_type is not None:
         payload["order_type"] = order_type
@@ -1587,6 +1589,131 @@ async def test_create_timeout_remains_unknown_and_never_scans_price_order_lists(
                 expected_intent_version=intent.version,
                 expected_order_version=order.version,
             )
+
+
+def _unknown_price_create(price_domain):
+    prepared = _prepare(price_domain)
+    permit = _permit(price_domain, prepared)
+    repository = price_domain[1]
+    dispatch = repository.inspect_intent_dispatch(permit)
+    capability = repository.consume_intent_dispatch(
+        permit,
+        expected_binding=dispatch,
+        lease_ttl_seconds=30,
+    )
+    assert repository.claim_price_create_dispatch(
+        capability,
+        expected_binding=dispatch,
+        latest_occurred_at=NOW,
+        max_trade_age_seconds=5,
+    )
+    return repository.mark_price_dispatch_unknown(
+        dispatch,
+        error_code="gate_price_create_unknown",
+    )
+
+
+def test_unknown_price_parent_recovery_atomically_binds_explicit_parent(
+    price_domain,
+):
+    unknown = _unknown_price_create(price_domain)
+    repository = price_domain[1]
+
+    binding = repository.inspect_unknown_price_parent_recovery(
+        unknown.intent.id,
+        unknown.order.id,
+    )
+    recovered = repository.complete_unknown_price_parent_recovery(
+        binding,
+        gate_price_order_id="2089594125333565440",
+    )
+
+    assert recovered.intent.status == "submitted"
+    assert recovered.intent.error_code is None
+    assert recovered.intent.gate_order_id == "2089594125333565440"
+    assert recovered.order.status == "submitted"
+    assert recovered.order.gate_price_order_id == "2089594125333565440"
+    assert recovered.order.gate_order_id is None
+    replay = repository.complete_unknown_price_parent_recovery(
+        binding,
+        gate_price_order_id="2089594125333565440",
+    )
+    assert replay.intent.version == recovered.intent.version
+    assert replay.order.version == recovered.order.version
+
+
+@pytest.mark.asyncio
+async def test_unknown_price_parent_recovery_queries_exact_id_and_verifies_time(
+    price_domain,
+):
+    unknown = _unknown_price_create(price_domain)
+    paths = []
+
+    def handler(request):
+        paths.append((request.method, request.url.path))
+        return httpx.Response(
+            200,
+            json=_price_response(parent_id=2089594125333565440),
+        )
+
+    client, http_client = _client(price_domain, handler)
+    try:
+        recovered = await GatePriceOrderCoordinator(
+            client, price_domain[1]
+        ).recover_unknown_price_parent(
+            unknown.intent.id,
+            unknown.order.id,
+            "2089594125333565440",
+        )
+    finally:
+        await http_client.aclose()
+
+    assert recovered.parent_id == "2089594125333565440"
+    assert paths == [
+        ("GET", "/api/v4/futures/usdt/price_orders/2089594125333565440")
+    ]
+    with price_domain[0].session() as session:
+        intent = session.get(ExecutionIntent, unknown.intent.id)
+        order = session.get(ManagedOrder, unknown.order.id)
+        assert intent.status == "submitted"
+        assert order.status == "submitted"
+        assert order.gate_price_order_id == "2089594125333565440"
+
+
+@pytest.mark.asyncio
+async def test_unknown_price_parent_recovery_rejects_order_outside_create_window(
+    price_domain,
+):
+    unknown = _unknown_price_create(price_domain)
+
+    client, http_client = _client(
+        price_domain,
+        lambda _request: httpx.Response(
+            200,
+            json=_price_response(
+                parent_id=2089594125333565440,
+                create_time=int((NOW - timedelta(minutes=1)).timestamp()),
+            ),
+        ),
+    )
+    try:
+        with pytest.raises(GateTradingProtocolError, match="create time"):
+            await GatePriceOrderCoordinator(
+                client, price_domain[1]
+            ).recover_unknown_price_parent(
+                unknown.intent.id,
+                unknown.order.id,
+                "2089594125333565440",
+            )
+    finally:
+        await http_client.aclose()
+
+    with price_domain[0].session() as session:
+        intent = session.get(ExecutionIntent, unknown.intent.id)
+        order = session.get(ManagedOrder, unknown.order.id)
+        assert intent.status == "unknown"
+        assert order.status == "unknown"
+        assert order.gate_price_order_id is None
 
 
 @pytest.mark.asyncio

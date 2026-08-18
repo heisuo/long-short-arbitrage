@@ -445,6 +445,7 @@ async def test_execute_smoke_runs_minimum_open_price_cancel_and_reduce_only_clea
         return {
             "id": 3001,
             "id_string": "3001",
+            "create_time": int(NOW.timestamp()),
             "initial": {
                 "contract": "BTC_USDT",
                 "size": -1,

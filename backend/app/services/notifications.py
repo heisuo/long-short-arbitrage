@@ -323,7 +323,7 @@ def apply_delivery_result(
     *,
     now: datetime | None = None,
 ) -> NotificationOutbox:
-    """Apply one claimed network result with a three-attempt terminal bound."""
+    """Apply one claimed result; critical execution errors keep a slow retry."""
 
     if type(event_id) is not int or event_id <= 0:
         raise ValueError("notification event identity is invalid")
@@ -358,11 +358,19 @@ def apply_delivery_result(
         stored.pushplus_message_id = result.message_id
         stored.error_code = None
         request_status = "accepted"
-    elif result.retryable and stored.attempt_count < 3:
-        delay_seconds = (10, 30)[stored.attempt_count - 1]
+    elif result.retryable and (
+        stored.attempt_count < 3
+        or is_mandatory_execution_error(stored.event_code)
+    ):
         stored.status = "retry"
-        stored.next_attempt_at = completed_at + timedelta(seconds=delay_seconds)
-        stored.error_code = result.error_code or "retryable_failure"
+        if stored.attempt_count < 3:
+            delay_seconds = (10, 30)[stored.attempt_count - 1]
+            stored.next_attempt_at = completed_at + timedelta(seconds=delay_seconds)
+            stored.error_code = result.error_code or "retryable_failure"
+        else:
+            stored.attempt_count = 0
+            stored.next_attempt_at = completed_at + timedelta(minutes=5)
+            stored.error_code = "extended_retry"
         request_status = "retry"
     else:
         stored.status = "failed"
