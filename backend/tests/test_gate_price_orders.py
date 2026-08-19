@@ -40,7 +40,9 @@ from app.services.gate_client import GateApiError, GateClockError, GateOutcomeUn
 from app.services.gate_trading_client import (
     GateLatestTrade,
     GatePreSendValidationError,
+    GatePriceTriggerCrossed,
     GatePriceOrderCoordinator,
+    GateTradingClient,
     GateTradingProtocolError,
     build_gate_trading_client,
 )
@@ -892,14 +894,40 @@ async def test_create_rejects_equal_or_reverse_latest_trade_without_post(
     client, http_client = _client(price_domain, handler)
     coordinator = GatePriceOrderCoordinator(client, price_domain[1])
     try:
-        with pytest.raises((StateConflict, GateTradingProtocolError), match="latest|trigger|stale"):
+        with pytest.raises(GatePriceTriggerCrossed, match="strictly beyond"):
             await coordinator.create_price_order(permit)
     finally:
         await http_client.aclose()
     assert methods == ["GET"]
     with price_domain[0].session() as session:
-        assert session.get(ManagedOrder, prepared.order.id).status == "prepared"
-        assert session.get(ExecutionIntent, prepared.intent.id).status == "prepared"
+        order = session.get(ManagedOrder, prepared.order.id)
+        intent = session.get(ExecutionIntent, prepared.intent.id)
+        assert order.status == "canceled"
+        assert order.terminal_fill_quantity == Decimal("0")
+        assert order.gate_price_order_id is None
+        assert intent.status == "failed"
+        assert intent.error_code == "price_trigger_crossed_before_send"
+
+
+def test_stale_price_preflight_is_not_a_crossed_trigger_subtype(price_domain):
+    prepared = _prepare(price_domain)
+    permit = _permit(price_domain, prepared)
+    binding = price_domain[1].inspect_intent_dispatch(permit)
+    latest = GateLatestTrade(
+        trade_id="91",
+        contract="BTC_USDT",
+        price=Decimal("100"),
+        occurred_at=NOW - timedelta(seconds=6),
+    )
+
+    with pytest.raises(GatePreSendValidationError, match="stale") as caught:
+        GateTradingClient._validate_price_create_latest(
+            binding,
+            latest,
+            now=NOW,
+        )
+
+    assert not isinstance(caught.value, GatePriceTriggerCrossed)
 
 
 @pytest.mark.asyncio
@@ -1202,6 +1230,64 @@ def test_price_preflight_abort_rejects_changed_lease_binding(price_domain):
     with price_domain[0].session() as session:
         assert session.get(ExecutionIntent, prepared.intent.id).status == "dispatching"
         assert session.get(ManagedOrder, prepared.order.id).status == "prepared"
+
+
+def test_crossed_price_create_preflight_is_locally_canceled_once(price_domain):
+    prepared = _prepare(price_domain, layer_no=1)
+    permit = _permit(price_domain, prepared)
+    binding = price_domain[1].inspect_intent_dispatch(permit)
+
+    result = price_domain[1].cancel_crossed_price_create_before_send(
+        permit,
+        expected_binding=binding,
+    )
+
+    assert result.order.status == "canceled"
+    assert result.order.terminal_fill_quantity == Decimal("0")
+    assert result.order.gate_price_order_id is None
+    assert result.order.gate_order_id is None
+    assert result.intent.status == "failed"
+    assert result.intent.error_code == "price_trigger_crossed_before_send"
+    assert result.intent.gate_order_id is None
+    route = price_domain[1].inspect_order_reconcile_route(
+        prepared.intent.id,
+        prepared.order.id,
+    )
+    assert route.intent_error_code == "price_trigger_crossed_before_send"
+
+    with pytest.raises(StateConflict, match="permit|binding|unavailable"):
+        price_domain[1].cancel_crossed_price_create_before_send(
+            permit,
+            expected_binding=binding,
+        )
+
+
+def test_crossed_price_create_allows_only_the_exact_next_attempt(price_domain):
+    prepared = _prepare(price_domain, layer_no=1)
+    permit = _permit(price_domain, prepared)
+    binding = price_domain[1].inspect_intent_dispatch(permit)
+    price_domain[1].cancel_crossed_price_create_before_send(
+        permit,
+        expected_binding=binding,
+    )
+
+    replacement = _prepare(
+        price_domain,
+        layer_no=1,
+        attempt=2,
+        tag="t-crossed-price-next-2",
+        key="crossed-price-next-2",
+    )
+    assert replacement.order.attempt_no == 2
+
+    with pytest.raises(StateConflict, match="attempt|predecessor|slot"):
+        _prepare(
+            price_domain,
+            layer_no=1,
+            attempt=4,
+            tag="t-crossed-price-next-4",
+            key="crossed-price-next-4",
+        )
 
 
 @pytest.mark.asyncio

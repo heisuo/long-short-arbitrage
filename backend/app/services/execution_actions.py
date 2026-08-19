@@ -8,7 +8,7 @@ from decimal import Decimal
 from sqlalchemy import select
 
 from app.core.database import Database
-from app.models import ManagedOrder
+from app.models import ExecutionIntent, ManagedOrder
 from app.services.execution_engine import (
     CancelPriceOrderAction,
     CreateOrdinaryAction,
@@ -16,7 +16,10 @@ from app.services.execution_engine import (
     ExecutionDecision,
 )
 from app.services.execution_projection import LoadedExecutionProjection
-from app.services.execution_repository import ExecutionRepository
+from app.services.execution_repository import (
+    ExecutionRepository,
+    PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR,
+)
 from app.services.order_reconciler import (
     CancelRequest,
     FillRecoveryRequest,
@@ -190,6 +193,62 @@ class ExecutionActionExecutor:
                         attempt_no=attempt,
                     )
                 )
+                if (
+                    result.status == "completed"
+                    and result.code == PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR
+                ):
+                    crossed_layer, crossed_attempt = self._load_crossed_price_order(
+                        loaded,
+                        action,
+                        cycle_id=cycle_id,
+                        expected_attempt=attempt,
+                        intent_id=result.intent_id,
+                        managed_order_id=result.managed_order_id,
+                    )
+                    if self._audit_event is not None:
+                        await self._audit_event(
+                            loaded.state.run_id,
+                            "order_reconciled",
+                            (
+                                f"intent:{result.intent_id}:"
+                                f"{result.operation}:{result.code}"
+                            ),
+                        )
+                    result = await self._reconciler.submit_ordinary_create(
+                        OrdinaryCreateRequest(
+                            run_id=loaded.state.run_id,
+                            side_cycle_id=cycle_id,
+                            expected_run_version=loaded.run_version,
+                            operation=(
+                                f"{action.side.value}_close"
+                                if action.reduce_only
+                                else f"{action.side.value}_open"
+                            ),
+                            purpose=action.purpose,
+                            client_tag=(
+                                f"t-r{loaded.state.run_id}-{side_code}-x-"
+                                f"{crossed_layer}-{crossed_attempt}"
+                            ),
+                            requested_quantity=action.quantity,
+                            reduce_only=action.reduce_only,
+                            idempotency_key=(
+                                f"run:{loaded.state.run_id}:crossed-price:"
+                                f"{result.managed_order_id}:ordinary"
+                            ),
+                            holder_id=holder_id,
+                            layer_no=crossed_layer,
+                            attempt_no=crossed_attempt,
+                            market_order_slip_ratio=Decimal("0.01"),
+                        )
+                    )
+                    if result.status == "completed":
+                        recovered = await self._reconciler.recover_fills(
+                            FillRecoveryRequest("usdt", loaded.state.contract)
+                        )
+                        if recovered.status != "completed":
+                            raise ExecutionActionError(
+                                f"{recovered.operation}:{recovered.code}"
+                            )
             elif not isinstance(action, CreateOrdinaryAction):
                 raise ExecutionActionError("execution decision action is unsupported")
             if result.status != "completed":
@@ -254,6 +313,52 @@ class ExecutionActionExecutor:
                 .limit(1)
             )
             return 1 if previous is None else previous.attempt_no + 1
+
+    def _load_crossed_price_order(
+        self,
+        loaded: LoadedExecutionProjection,
+        action: CreatePriceOrderAction,
+        *,
+        cycle_id: int,
+        expected_attempt: int,
+        intent_id: int | None,
+        managed_order_id: int | None,
+    ) -> tuple[int, int]:
+        if intent_id is None or managed_order_id is None:
+            raise ExecutionActionError("crossed price order identity is missing")
+        with self._database.session() as session:
+            order = session.get(ManagedOrder, managed_order_id)
+            intent = session.get(ExecutionIntent, intent_id)
+            if order is None or intent is None:
+                raise ExecutionActionError("crossed price order state is missing")
+            if (
+                intent.managed_order_id != order.id
+                or intent.run_id != loaded.state.run_id
+                or intent.side != action.side.value
+                or intent.kind != "create_price_triggered"
+                or intent.status != "failed"
+                or intent.error_code != PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR
+                or intent.gate_order_id is not None
+                or order.run_id != loaded.state.run_id
+                or order.side_cycle_id != cycle_id
+                or order.side != action.side.value
+                or order.kind != "price_triggered"
+                or order.purpose != action.purpose
+                or order.status != "canceled"
+                or order.gate_order_id is not None
+                or order.gate_price_order_id is not None
+                or order.requested_quantity != action.quantity
+                or order.filled_quantity != Decimal("0")
+                or order.terminal_fill_quantity != Decimal("0")
+                or order.reduce_only != action.reduce_only
+                or order.trigger_price != action.trigger_price
+                or order.layer_no != action.layer_no
+                or order.attempt_no != expected_attempt
+            ):
+                raise ExecutionActionError("crossed price order state conflicts")
+            if order.layer_no is None:
+                raise ExecutionActionError("crossed price order layer is missing")
+            return order.layer_no, order.attempt_no
 
     def _next_ordinary_attempt(self, run_id: int, cycle_id: int) -> int:
         with self._database.session() as session:

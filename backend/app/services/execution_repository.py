@@ -123,6 +123,7 @@ _PRICE_OPERATIONS = {
     "long_take_profit": ("long", "take_profit", True, -1, 2),
     "short_take_profit": ("short", "take_profit", True, 1, 1),
 }
+PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR = "price_trigger_crossed_before_send"
 _SPECIALIZED_INTENT_KINDS = frozenset(
     {
         "create_ordinary",
@@ -374,6 +375,7 @@ class OrderReconcileRoute:
     managed_order_version: int
     kind: str
     intent_status: str
+    intent_error_code: str | None
     order_status: str
     gate_order_id: str | None
     gate_price_order_id: str | None
@@ -947,6 +949,16 @@ def _validate_order_reconcile_lifecycle(
             valid = parent is not None and child is not None and intent.gate_order_id == parent
         elif pair == ("failed", "failed"):
             valid = child is None and intent.gate_order_id == parent
+        elif pair == ("failed", "canceled"):
+            valid = (
+                parent is None
+                and child is None
+                and intent.gate_order_id is None
+                and intent.error_code
+                == PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR
+                and order.filled_quantity == ZERO
+                and order.terminal_fill_quantity == ZERO
+            )
         else:
             valid = False
         if not valid:
@@ -1083,11 +1095,28 @@ def _validate_specialized_create_intent_candidates(
         or intent.status != "confirmed"
     ):
         raise StateConflict("price child create intent provenance is incomplete")
-    if price_stage == "replacement" and (
-        order.kind != "price_triggered"
-        or order.gate_price_order_id is None
-    ):
-        raise StateConflict("price replacement create intent provenance is incomplete")
+    if price_stage == "replacement":
+        locally_crossed = (
+            order.kind == "price_triggered"
+            and order.status == "canceled"
+            and order.gate_price_order_id is None
+            and order.gate_order_id is None
+            and order.filled_quantity == ZERO
+            and order.terminal_fill_quantity == ZERO
+            and intent.status == "failed"
+            and intent.error_code == PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR
+            and intent.gate_order_id is None
+        )
+        if (
+            order.kind != "price_triggered"
+            or (
+                order.gate_price_order_id is None
+                and not locally_crossed
+            )
+        ):
+            raise StateConflict(
+                "price replacement create intent provenance is incomplete"
+            )
     return intent
 
 
@@ -2807,6 +2836,16 @@ class ExecutionRepository:
                     cancel_intents = _price_cancel_intents_for_order(
                         session, latest_slot
                     )
+                    create_intent = (
+                        _specialized_create_intent_for_order(
+                            session,
+                            latest_slot,
+                            required=True,
+                            price_stage="replacement",
+                        )
+                        if latest_slot.gate_price_order_id is None
+                        else None
+                    )
                     canceled_predecessor = (
                         latest_slot.status == "canceled"
                         and latest_slot.gate_price_order_id is not None
@@ -2815,6 +2854,18 @@ class ExecutionRepository:
                         and latest_slot.filled_quantity == ZERO
                         and len(cancel_intents) == 1
                         and cancel_intents[0].status == "confirmed"
+                    )
+                    crossed_predecessor = (
+                        latest_slot.status == "canceled"
+                        and latest_slot.gate_price_order_id is None
+                        and latest_slot.gate_order_id is None
+                        and latest_slot.terminal_fill_quantity == ZERO
+                        and latest_slot.filled_quantity == ZERO
+                        and not cancel_intents
+                        and create_intent is not None
+                        and create_intent.status == "failed"
+                        and create_intent.error_code
+                        == PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR
                     )
                     filled_take_profit_predecessor = (
                         purpose == "take_profit"
@@ -2857,6 +2908,7 @@ class ExecutionRepository:
                     )
                     if not (
                         canceled_predecessor
+                        or crossed_predecessor
                         or filled_take_profit_predecessor
                         or depleted_replenishment_predecessor
                     ):
@@ -4073,6 +4125,7 @@ class ExecutionRepository:
                 managed_order_version=order.version,
                 kind=intent.kind,
                 intent_status=intent.status,
+                intent_error_code=intent.error_code,
                 order_status=order.status,
                 gate_order_id=order.gate_order_id,
                 gate_price_order_id=order.gate_price_order_id,
@@ -8858,12 +8911,92 @@ def _install_intent_dispatch_protocol():
             intent.version += 1
             intent.updated_at = state.validated_at
 
+    def cancel_crossed_price_create_before_send(
+        repository: ExecutionRepository,
+        permit: IntentPermit,
+        *,
+        expected_binding: IntentDispatchBinding,
+    ) -> PreparedPriceOrder:
+        """Terminalize one proven-unsent trigger whose condition already crossed."""
+
+        if not isinstance(permit, IntentPermit):
+            raise StateConflict("intent dispatch permit is invalid")
+        with capability_lock:
+            state = permits.pop(permit, None)
+        if (
+            state is None
+            or state.repository is not repository
+            or state.binding != expected_binding
+            or state.binding.kind != "create_price_triggered"
+        ):
+            raise StateConflict("crossed price create permit binding conflicts")
+        with repository._transaction() as session:
+            intent = session.get(ExecutionIntent, state.binding.intent_id)
+            order = session.get(ManagedOrder, state.binding.managed_order_id)
+            if intent is None or order is None:
+                raise RepositoryNotFound(
+                    "crossed price create records were not found"
+                )
+            if (
+                intent.status != "prepared"
+                or intent.version != state.binding.intent_version - 1
+                or intent.kind != "create_price_triggered"
+                or intent.managed_order_id != order.id
+                or order.status != "prepared"
+                or order.version != state.binding.managed_order_version
+                or order.kind != "price_triggered"
+                or order.gate_price_order_id is not None
+                or order.gate_order_id is not None
+                or order.filled_quantity != ZERO
+                or order.terminal_fill_quantity is not None
+            ):
+                raise StateConflict(
+                    "crossed price create durable binding conflicts"
+                )
+            current_binding, lease_version = load_binding(
+                repository,
+                session,
+                intent,
+                order,
+                state.binding.holder_id,
+            )
+            current_binding = IntentDispatchBinding(
+                **{
+                    **current_binding.__dict__,
+                    "intent_version": current_binding.intent_version + 1,
+                }
+            )
+            if (
+                current_binding != state.binding
+                or lease_version != state.lease_version
+            ):
+                raise StateConflict(
+                    "crossed price create lease binding conflicts"
+                )
+            now = repository._now()
+            order.status = "canceled"
+            order.terminal_fill_quantity = ZERO
+            order.version += 1
+            order.updated_at = now
+            intent.status = "failed"
+            intent.error_code = PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR
+            intent.version += 1
+            intent.updated_at = now
+            session.flush()
+            return PreparedPriceOrder(
+                order=repository._detach(session, order),
+                intent=repository._detach(session, intent),
+            )
+
     ExecutionRepository.begin_intent_dispatch = begin
     ExecutionRepository.inspect_intent_dispatch = inspect
     ExecutionRepository.consume_intent_dispatch = consume
     ExecutionRepository.claim_consumed_intent_dispatch = claim
     ExecutionRepository.claim_price_create_dispatch = claim_price_create
     ExecutionRepository.abort_price_create_dispatch = abort_price_create
+    ExecutionRepository.cancel_crossed_price_create_before_send = (
+        cancel_crossed_price_create_before_send
+    )
     return IntentPermit, ConsumedIntent
 
 
@@ -8883,6 +9016,7 @@ __all__ = [
     "IntentDispatchPermit",
     "ManagedFillOrderBinding",
     "OrderReconcileRoute",
+    "PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR",
     "ConsumedIntentDispatch",
     "PreparedOrdinaryOrder",
     "PreparedPriceOrder",

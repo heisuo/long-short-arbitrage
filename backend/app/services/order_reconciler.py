@@ -13,6 +13,7 @@ from typing import Literal
 
 from app.services.execution_repository import (
     ExecutionRepositoryError,
+    PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR,
     RepositoryValidationError,
     StateConflict,
 )
@@ -21,6 +22,7 @@ from app.services.gate_trading_client import (
     GateClockError,
     GatePaginationTruncated,
     GatePreSendValidationError,
+    GatePriceTriggerCrossed,
     GateTradingProtocolError,
 )
 
@@ -231,6 +233,28 @@ class OrderReconciler:
                 "gate_create_rejected",
                 locals(),
             )
+        except GatePriceTriggerCrossed:
+            prepared = locals().get("prepared")
+            if prepared is None:
+                return self._result_from_prepared(
+                    "manual_recovery",
+                    "create_price_triggered",
+                    "local_validation_failed",
+                    locals(),
+                )
+            try:
+                route = self._repository.inspect_order_reconcile_route(
+                    prepared.intent.id,
+                    prepared.order.id,
+                )
+            except (ExecutionRepositoryError, ValueError, AttributeError):
+                return self._result_from_prepared(
+                    "manual_recovery",
+                    "create_price_triggered",
+                    "reconcile_conflict",
+                    locals(),
+                )
+            return self._project_durable_route(route)
         except (GateClockError, GatePreSendValidationError):
             return self._result_from_prepared(
                 "pause_required",
@@ -616,6 +640,20 @@ class OrderReconciler:
         return f"order_{route.order_status}"
 
     def _project_durable_route(self, route) -> CoordinationResult:
+        if (
+            route.kind == "create_price_triggered"
+            and route.intent_status == "failed"
+            and getattr(route, "intent_error_code", None)
+            == PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR
+            and route.order_status == "canceled"
+            and route.gate_order_id is None
+            and route.gate_price_order_id is None
+        ):
+            return self._route_result(
+                route,
+                "completed",
+                PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR,
+            )
         if route.intent_status == "failed" or route.order_status == "failed":
             return self._route_result(
                 route, "manual_recovery", "durable_execution_failed"

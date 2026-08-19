@@ -1177,6 +1177,206 @@ def test_action_executor_submits_exact_trigger_and_persists_projection(tmp_path)
         assert runtime.replenishment_target_price == Decimal("98.49")
 
 
+@pytest.mark.parametrize(
+    (
+        "action_side",
+        "purpose",
+        "trigger_price",
+        "trigger_rule",
+        "reduce_only",
+        "layer_no",
+        "expected_operation",
+    ),
+    (
+        (
+            Side.LONG,
+            "take_profit",
+            Decimal("101.50"),
+            "lte",
+            True,
+            1,
+            "long_close",
+        ),
+        (
+            Side.SHORT,
+            "replenishment",
+            Decimal("102.50"),
+            "lte",
+            False,
+            2,
+            "short_open",
+        ),
+    ),
+)
+def test_action_executor_falls_back_to_ordinary_order_when_trigger_crosses_before_send(
+    tmp_path,
+    action_side,
+    purpose,
+    trigger_price,
+    trigger_rule,
+    reduce_only,
+    layer_no,
+    expected_operation,
+):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        run = session.get(StrategyRun, run_id)
+        long_cycle = session.get(SideCycle, cycles["long"])
+        short_cycle = session.get(SideCycle, cycles["short"])
+    repository.activate_strategy_run(
+        run_id,
+        cycles["long"],
+        cycles["short"],
+        expected_run_version=run.version,
+        expected_cycle_versions={
+            "long": long_cycle.version,
+            "short": short_cycle.version,
+        },
+    )
+    long_initial = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        layer=0,
+        order_id=361,
+    )
+    short_initial = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["short"],
+        side="short",
+        layer=0,
+        order_id=362,
+    )
+    repository.apply_entry_order_completion(cycles["long"], long_initial)
+    repository.apply_entry_order_completion(cycles["short"], short_initial)
+    loaded = ExecutionProjectionLoader(database).load(
+        run_id,
+        latest=GateLatestTrade("1", "SOXL_USDT", Decimal("102"), NOW),
+        contract=GateFuturesContract(
+            "SOXL_USDT",
+            "trading",
+            False,
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            market_order_slip_ratio=Decimal("0.05"),
+            order_price_round=Decimal("0.01"),
+        ),
+        now=NOW,
+    )
+    decision = ExecutionDecision(
+        actions=(
+            CreatePriceOrderAction(
+                action_side,
+                Decimal("7"),
+                purpose,
+                trigger_price,
+                trigger_rule,
+                reduce_only,
+                layer_no,
+            ),
+        ),
+        projections=(),
+    )
+
+    class FakeReconciler:
+        price_requests = []
+        ordinary_requests = []
+        fill_requests = []
+
+        async def submit_price_create(self, request):
+            self.price_requests.append(request)
+            with database.session() as session:
+                session.add(
+                    ManagedOrder(
+                        id=401,
+                        run_id=request.run_id,
+                        side_cycle_id=request.side_cycle_id,
+                        side=action_side.value,
+                        source_namespace=namespace,
+                        purpose=request.purpose,
+                        kind="price_triggered",
+                        client_tag=request.client_tag,
+                        status="canceled",
+                        requested_quantity=request.requested_quantity,
+                        filled_quantity=Decimal("0"),
+                        terminal_fill_quantity=Decimal("0"),
+                        trigger_price=request.trigger_price,
+                        reduce_only=reduce_only,
+                        layer_no=request.layer_no,
+                        attempt_no=request.attempt_no,
+                        created_at=NOW,
+                        updated_at=NOW,
+                    )
+                )
+                session.flush()
+                session.add(
+                    ExecutionIntent(
+                        id=101,
+                        run_id=request.run_id,
+                        managed_order_id=401,
+                        side=action_side.value,
+                        kind="create_price_triggered",
+                        idempotency_key=request.idempotency_key,
+                        payload_json="{}",
+                        status="failed",
+                        error_code="price_trigger_crossed_before_send",
+                        created_at=NOW,
+                        updated_at=NOW,
+                    )
+                )
+                session.commit()
+            return CoordinationResult(
+                "completed",
+                "create_price_triggered",
+                "price_trigger_crossed_before_send",
+                intent_id=101,
+                managed_order_id=401,
+            )
+
+        async def submit_ordinary_create(self, request):
+            self.ordinary_requests.append(request)
+            return CoordinationResult(
+                "completed",
+                "create_ordinary",
+                "order_filled",
+                intent_id=102,
+                managed_order_id=402,
+                gate_order_id="9902",
+            )
+
+        async def recover_fills(self, request):
+            self.fill_requests.append(request)
+            return CoordinationResult("completed", "recover_fills", "fills_recovered")
+
+    fake = FakeReconciler()
+    asyncio.run(
+        ExecutionActionExecutor(database, repository, fake).execute(
+            loaded, decision, holder_id="live-worker-test"
+        )
+    )
+
+    assert len(fake.price_requests) == 1
+    assert len(fake.ordinary_requests) == 1
+    request = fake.ordinary_requests[0]
+    assert request.operation == expected_operation
+    assert request.purpose == purpose
+    assert request.requested_quantity == Decimal("7")
+    assert request.reduce_only is reduce_only
+    assert request.layer_no == layer_no
+    assert request.attempt_no == 1
+    side_code = "l" if action_side is Side.LONG else "s"
+    assert request.client_tag == f"t-r{run_id}-{side_code}-x-{layer_no}-1"
+    assert request.idempotency_key == f"run:{run_id}:crossed-price:401:ordinary"
+    assert request.market_order_slip_ratio == Decimal("0.01")
+    assert len(fake.fill_requests) == 1
+    assert fake.fill_requests[0].settle == "usdt"
+    assert fake.fill_requests[0].contract == "SOXL_USDT"
+
+
 def test_action_executor_reopens_only_the_flat_cycle_side(tmp_path):
     database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
     with database.session() as session:

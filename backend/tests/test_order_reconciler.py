@@ -6,6 +6,10 @@ from decimal import Decimal
 import pytest
 
 from app.services.gate_client import GateClockError
+from app.services.gate_trading_client import (
+    GatePreSendValidationError,
+    GatePriceTriggerCrossed,
+)
 from app.services.order_reconciler import (
     CancelRequest,
     CoordinationResult,
@@ -79,6 +83,26 @@ class _Price:
         return _Record(
             parent_id="7000000000000001", lifecycle_state="open", trade_id=None
         )
+
+
+class _CrossedPrice(_Price):
+    def __init__(self, repository, crossed_route):
+        super().__init__()
+        self.repository = repository
+        self.crossed_route = crossed_route
+
+    async def create_price_order(self, permit):
+        self.created.append(permit)
+        self.repository.route = self.crossed_route
+        raise GatePriceTriggerCrossed(
+            "price trigger is not strictly beyond the latest trade"
+        )
+
+
+class _StalePrice(_Price):
+    async def create_price_order(self, permit):
+        self.created.append(permit)
+        raise GatePreSendValidationError("Gate latest trade is stale")
 
 
 class _UpdatingPrice(_Price):
@@ -348,6 +372,81 @@ async def test_submit_ordinary_projects_terminal_result_from_durable_route():
     assert result.code == "order_filled"
     assert result.gate_order_id == "9007199254740993"
     assert [call[0] for call in repository.calls][-1] == "route"
+
+
+@pytest.mark.asyncio
+async def test_submit_price_projects_crossed_before_send_as_completed():
+    crossed_route = _Record(
+        intent_id=11,
+        managed_order_id=22,
+        kind="create_price_triggered",
+        intent_status="failed",
+        intent_error_code="price_trigger_crossed_before_send",
+        order_status="canceled",
+        gate_order_id=None,
+        gate_price_order_id=None,
+        replacement_allowed=False,
+    )
+    repository = _Repository(
+        _prepared(kind="price_triggered"),
+        route=crossed_route,
+    )
+    price = _CrossedPrice(repository, crossed_route)
+    service = _service(repository, price=price)
+
+    result = await service.submit_price_create(
+        PriceCreateRequest(
+            run_id=1,
+            side_cycle_id=2,
+            expected_run_version=1,
+            operation="short_take_profit",
+            purpose="take_profit",
+            client_tag="t-crossed-before-send",
+            requested_quantity=Decimal("30"),
+            trigger_price=Decimal("123.3"),
+            expiration=3600,
+            max_trade_age_seconds=5,
+            full_close=False,
+            idempotency_key="crossed-before-send",
+            holder_id="worker-1",
+            layer_no=1,
+            attempt_no=32,
+        )
+    )
+
+    assert result.status == "completed"
+    assert result.code == "price_trigger_crossed_before_send"
+    assert result.intent_id == 11
+    assert result.managed_order_id == 22
+    assert price.created == ["permit"]
+
+
+@pytest.mark.asyncio
+async def test_submit_price_keeps_stale_preflight_as_pause_required():
+    repository = _Repository(_prepared(kind="price_triggered"))
+    service = _service(repository, price=_StalePrice())
+
+    result = await service.submit_price_create(
+        PriceCreateRequest(
+            run_id=1,
+            side_cycle_id=2,
+            expected_run_version=1,
+            operation="long_replenishment",
+            purpose="replenishment",
+            client_tag="t-stale-before-send",
+            requested_quantity=Decimal("2"),
+            trigger_price=Decimal("101"),
+            expiration=3600,
+            max_trade_age_seconds=5,
+            full_close=False,
+            idempotency_key="stale-before-send",
+            holder_id="worker-1",
+            layer_no=1,
+        )
+    )
+
+    assert result.status == "pause_required"
+    assert result.code == "price_preflight_blocked"
 
 
 @pytest.mark.asyncio

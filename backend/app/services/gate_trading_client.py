@@ -69,6 +69,10 @@ class GatePreSendValidationError(GateTradingProtocolError):
     """Local/latest-trade validation proved that no Gate write may be sent."""
 
 
+class GatePriceTriggerCrossed(GatePreSendValidationError):
+    """The latest Gate trade already satisfies the planned trigger."""
+
+
 class _PriceCreateFinalClaimError(RuntimeError):
     """Preserve a local final-claim failure across the transport boundary."""
 
@@ -1247,7 +1251,7 @@ class GateTradingClient:
         if (rule == 1 and trigger_price <= latest.price) or (
             rule == 2 and trigger_price >= latest.price
         ):
-            raise GatePreSendValidationError(
+            raise GatePriceTriggerCrossed(
                 "price trigger is not strictly beyond the latest trade"
             )
         if full_close:
@@ -1332,7 +1336,7 @@ class GateTradingClient:
         if (rule == 1 and trigger_price <= latest.price) or (
             rule == 2 and trigger_price >= latest.price
         ):
-            raise GatePreSendValidationError(
+            raise GatePriceTriggerCrossed(
                 "price trigger is not strictly beyond the latest trade"
             )
 
@@ -2952,9 +2956,16 @@ class GatePriceOrderCoordinator:
         latest = await self._client.get_latest_trade(
             binding.settle, binding.contract
         )
-        self._client._validate_price_create_latest(
-            binding, latest, now=self._repository._now()
-        )
+        try:
+            self._client._validate_price_create_latest(
+                binding, latest, now=self._repository._now()
+            )
+        except GatePriceTriggerCrossed:
+            self._repository.cancel_crossed_price_create_before_send(
+                permit,
+                expected_binding=binding,
+            )
+            raise
         capability = self._repository.consume_intent_dispatch(
             permit,
             expected_binding=binding,
