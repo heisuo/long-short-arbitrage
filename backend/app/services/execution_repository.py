@@ -437,6 +437,13 @@ class _FillBatchContext:
     resequence_cycle_ids: set[int]
 
 
+def _active_virtual_batch_count(batches: list[VirtualBatch]) -> int:
+    return sum(
+        batch.remaining_quantity > Decimal("0")
+        for batch in batches
+    )
+
+
 def _bind_optional_metadata(
     persisted: str | None, supplied: str | None, conflict_message: str
 ) -> tuple[str | None, bool]:
@@ -5859,19 +5866,23 @@ class ExecutionRepository:
             needs_resequence = False
             if batch is None:
                 if batch_context is None:
-                    existing_batch_count, maximum_sequence = session.execute(
+                    existing_active_batch_count, maximum_sequence = session.execute(
                         select(
-                            func.count(VirtualBatch.id),
+                            func.count(VirtualBatch.id).filter(
+                                VirtualBatch.remaining_quantity > Decimal("0")
+                            ),
                             func.max(VirtualBatch.sequence_no),
                         ).where(VirtualBatch.side_cycle_id == side_cycle_id)
                     ).one()
                 else:
                     cycle_batches = batch_context.cycle_batches[side_cycle_id]
-                    existing_batch_count = len(cycle_batches)
+                    existing_active_batch_count = _active_virtual_batch_count(
+                        cycle_batches
+                    )
                     maximum_sequence = max(
                         (item.sequence_no for item in cycle_batches), default=0
                     )
-                if existing_batch_count >= MAX_ACTIVE_BATCHES:
+                if existing_active_batch_count >= MAX_ACTIVE_BATCHES:
                     raise FillConflict("side cycle reached its virtual batch safety limit")
                 sequence_no = (maximum_sequence or 0) + 1
                 if sequence_no > MAX_INT64:
@@ -6154,7 +6165,7 @@ class ExecutionRepository:
     def _resequence_preloaded_batches(
         session: Session, batches: list[VirtualBatch]
     ) -> None:
-        if len(batches) > MAX_ACTIVE_BATCHES:
+        if _active_virtual_batch_count(batches) > MAX_ACTIVE_BATCHES:
             raise StateConflict("side cycle exceeds the virtual batch safety limit")
         ordered = sorted(
             batches,
@@ -6190,7 +6201,7 @@ class ExecutionRepository:
                 )
             ).all()
         )
-        if len(batches) > MAX_ACTIVE_BATCHES:
+        if _active_virtual_batch_count(batches) > MAX_ACTIVE_BATCHES:
             raise StateConflict("side cycle exceeds the virtual batch safety limit")
         ordered = sorted(
             batches,

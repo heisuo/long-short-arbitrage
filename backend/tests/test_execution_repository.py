@@ -144,6 +144,54 @@ def _order(
         return order
 
 
+def _seed_virtual_batch_history(
+    database: Database,
+    run: StrategyRun,
+    cycle: SideCycle,
+    *,
+    total_count: int,
+    active_count: int,
+) -> None:
+    assert 0 <= active_count <= total_count
+    with database.session() as session:
+        for sequence_no in range(1, total_count + 1):
+            layer_no = min(sequence_no - 1, 30)
+            order = ManagedOrder(
+                run_id=run.id,
+                side_cycle_id=cycle.id,
+                side=cycle.side,
+                source_namespace=run.source_namespace,
+                purpose="initial" if sequence_no == 1 else "replenishment",
+                client_tag=f"t-history-{sequence_no:02d}",
+                status="filled",
+                requested_quantity=Decimal("1"),
+                filled_quantity=Decimal("1"),
+                terminal_fill_quantity=Decimal("1"),
+                average_fill_price=Decimal("100"),
+                reduce_only=False,
+                layer_no=layer_no,
+            )
+            session.add(order)
+            session.flush()
+            session.add(
+                VirtualBatch(
+                    side_cycle_id=cycle.id,
+                    sequence_no=sequence_no,
+                    layer_no=layer_no,
+                    source_order_id=order.id,
+                    original_quantity=Decimal("1"),
+                    remaining_quantity=(
+                        Decimal("1")
+                        if sequence_no > total_count - active_count
+                        else Decimal("0")
+                    ),
+                    average_price=Decimal("100"),
+                    opened_at=FILL_OCCURRED_AT + timedelta(seconds=sequence_no),
+                )
+            )
+        session.commit()
+
+
 def test_recovered_smoke_can_stop_only_after_exact_local_entry_exit_balance(
     database: Database,
     repository: ExecutionRepository,
@@ -1432,6 +1480,157 @@ def test_batch_sequence_is_deterministic_per_cycle(
     )
     assert repository.batch_for_order(first.id).sequence_no == 1
     assert repository.batch_for_order(second.id).sequence_no == 2
+
+
+def test_record_fill_allows_new_batch_after_depleted_history_exceeds_active_limit(
+    repository: ExecutionRepository,
+    database: Database,
+    strategy_run: StrategyRun,
+    side_cycle: SideCycle,
+) -> None:
+    _seed_virtual_batch_history(
+        database,
+        strategy_run,
+        side_cycle,
+        total_count=31,
+        active_count=3,
+    )
+    order = _order(
+        database,
+        strategy_run,
+        side_cycle,
+        client_tag="t-history-single-new",
+        quantity="1",
+        purpose="replenishment",
+        layer_no=9,
+    )
+
+    repository.record_fill(
+        side_cycle.id,
+        order.id,
+        "1001",
+        9,
+        Decimal("1"),
+        Decimal("99"),
+        Decimal("0"),
+        occurred_at=FILL_OCCURRED_AT + timedelta(seconds=32),
+    )
+
+    with database.session() as session:
+        batches = list(
+            session.scalars(
+                select(VirtualBatch)
+                .where(VirtualBatch.side_cycle_id == side_cycle.id)
+                .order_by(VirtualBatch.sequence_no)
+            ).all()
+        )
+        assert len(batches) == 32
+        assert sum(batch.remaining_quantity > 0 for batch in batches) == 4
+        assert batches[-1].source_order_id == order.id
+        assert batches[-1].sequence_no == 32
+
+
+def test_ingest_fill_batch_allows_new_batch_after_depleted_history_exceeds_active_limit(
+    repository: ExecutionRepository,
+    database: Database,
+    strategy_run: StrategyRun,
+    side_cycle: SideCycle,
+) -> None:
+    _seed_virtual_batch_history(
+        database,
+        strategy_run,
+        side_cycle,
+        total_count=31,
+        active_count=3,
+    )
+    order = _order(
+        database,
+        strategy_run,
+        side_cycle,
+        client_tag="t-history-batch-new",
+        quantity="1",
+        purpose="replenishment",
+        layer_no=9,
+    )
+    occurred_at = FILL_OCCURRED_AT + timedelta(seconds=32)
+
+    accepted, _watermark = repository.ingest_fill_batch(
+        strategy_run.source_namespace,
+        "usdt",
+        [
+            {
+                "side_cycle_id": side_cycle.id,
+                "managed_order_id": order.id,
+                "gate_trade_id": "1002",
+                "layer_no": 9,
+                "quantity": Decimal("1"),
+                "price": Decimal("99"),
+                "fee": Decimal("0"),
+                "occurred_at": occurred_at,
+            }
+        ],
+        complete_through=occurred_at,
+        overlap_window_version=1,
+    )
+
+    assert [fill.gate_trade_id for fill in accepted] == ["1002"]
+    with database.session() as session:
+        batches = list(
+            session.scalars(
+                select(VirtualBatch).where(
+                    VirtualBatch.side_cycle_id == side_cycle.id
+                )
+            ).all()
+        )
+        assert len(batches) == 32
+        assert sum(batch.remaining_quantity > 0 for batch in batches) == 4
+
+
+def test_record_fill_rejects_actual_thirty_second_active_batch_atomically(
+    repository: ExecutionRepository,
+    database: Database,
+    strategy_run: StrategyRun,
+    side_cycle: SideCycle,
+) -> None:
+    _seed_virtual_batch_history(
+        database,
+        strategy_run,
+        side_cycle,
+        total_count=31,
+        active_count=31,
+    )
+    order = _order(
+        database,
+        strategy_run,
+        side_cycle,
+        client_tag="t-active-limit-new",
+        quantity="1",
+        purpose="replenishment",
+        layer_no=9,
+    )
+
+    with pytest.raises(FillConflict, match="virtual batch safety limit"):
+        repository.record_fill(
+            side_cycle.id,
+            order.id,
+            "1003",
+            9,
+            Decimal("1"),
+            Decimal("99"),
+            Decimal("0"),
+            occurred_at=FILL_OCCURRED_AT + timedelta(seconds=32),
+        )
+
+    with database.session() as session:
+        stored = session.get(ManagedOrder, order.id)
+        assert stored.status == "open"
+        assert stored.filled_quantity == Decimal("0")
+        assert session.scalar(
+            select(ExecutionFill).where(ExecutionFill.gate_trade_id == "1003")
+        ) is None
+        assert session.scalar(
+            select(VirtualBatch).where(VirtualBatch.source_order_id == order.id)
+        ) is None
 
 
 def test_concurrent_first_fills_get_unique_batch_sequences_and_preserve_totals(
