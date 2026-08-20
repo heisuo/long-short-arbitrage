@@ -243,7 +243,7 @@ class LiveStrategyWorker:
             self._reconciler,
             execution_authority=authority,
             audit_event=self._record_position_event,
-            entry_fill_recovery=self._recover_completed_entry_fill,
+            completed_fill_recovery=self._recover_completed_order_fill,
         )
 
     def _connection_id(self) -> int:
@@ -1021,11 +1021,10 @@ class LiveStrategyWorker:
             )
             if any(item.status != "completed" for item in results):
                 raise LiveExecutionError("one_click_close_order_unconfirmed")
-            recovered = await self._reconciler.recover_fills(
-                FillRecoveryRequest("usdt", run.contract)
-            )
-            if recovered.status != "completed":
-                raise LiveExecutionError("one_click_close_fill_unconfirmed")
+            for result in results:
+                if result.managed_order_id is None:
+                    raise LiveExecutionError("one_click_close_order_identity_missing")
+                await self._recover_completed_order_fill(result.managed_order_id)
             await self._process_completed_orders(run.id)
         for attempt in range(20):
             final = await self._positions()
@@ -1247,28 +1246,34 @@ class LiveStrategyWorker:
         for item in validated:
             self._repository.record_fill(**item)
 
-    async def _recover_completed_entry_fill(self, managed_order_id: int) -> None:
+    async def _recover_completed_order_fill(self, managed_order_id: int) -> None:
         if type(managed_order_id) is not int or managed_order_id < 1:
-            raise LiveExecutionError("entry_fill_order_identity_invalid")
+            raise LiveExecutionError("completed_fill_order_identity_invalid")
         with self._database.session() as session:
             order = session.get(ManagedOrder, managed_order_id)
             if order is None:
-                raise LiveExecutionError("entry_fill_order_missing")
+                raise LiveExecutionError("completed_fill_order_missing")
             run = session.get(StrategyRun, order.run_id)
             if run is None:
-                raise LiveExecutionError("entry_fill_run_missing")
+                raise LiveExecutionError("completed_fill_run_missing")
+            expected_reduce_only = order.purpose in {
+                "take_profit",
+                "emergency_close",
+            }
             if (
-                order.purpose != "initial"
-                or order.kind != "ordinary"
+                order.purpose
+                not in {"initial", "replenishment", "take_profit", "emergency_close"}
+                or order.kind not in {"ordinary", "price_triggered"}
                 or order.status != "filled"
-                or order.reduce_only
-                or order.layer_no != 0
+                or order.reduce_only != expected_reduce_only
                 or order.gate_order_id is None
                 or order.terminal_fill_quantity != order.requested_quantity
             ):
-                raise LiveExecutionError("entry_fill_order_unproven")
+                raise LiveExecutionError("completed_fill_order_unproven")
             if order.filled_quantity == order.requested_quantity:
                 return
+            if order.filled_quantity > order.requested_quantity:
+                raise LiveExecutionError("completed_fill_quantity_conflicts")
             connection_id = run.api_connection_id
             contract = run.contract
             gate_order_id = order.gate_order_id
@@ -1285,8 +1290,6 @@ class LiveStrategyWorker:
             run = session.get(StrategyRun, run_id)
             if run is None:
                 raise LiveExecutionError("completed_order_run_missing")
-            connection_id = run.api_connection_id
-            contract = run.contract
             orders = list(
                 session.scalars(
                     select(ManagedOrder)
@@ -1314,19 +1317,15 @@ class LiveStrategyWorker:
                 event_key=event_key,
             ):
                 continue
+            if order.filled_quantity != order.requested_quantity:
+                await self._recover_completed_order_fill(order.id)
+                with self._database.session() as session:
+                    refreshed = session.get(ManagedOrder, order.id)
+                    if refreshed is None:
+                        raise LiveExecutionError("completed_fill_order_missing")
+                    session.expunge(refreshed)
+                order = refreshed
             if order.purpose in {"initial", "replenishment"}:
-                if order.filled_quantity != order.requested_quantity:
-                    if (
-                        order.gate_order_id is None
-                        or order.terminal_fill_quantity != order.requested_quantity
-                    ):
-                        raise LiveExecutionError("entry_fill_recovery_unproven")
-                    await self._ingest_exact_fills(
-                        connection_id,
-                        contract,
-                        order.gate_order_id,
-                        order.requested_quantity,
-                    )
                 self._repository.apply_entry_order_completion(
                     order.side_cycle_id, order.id
                 )

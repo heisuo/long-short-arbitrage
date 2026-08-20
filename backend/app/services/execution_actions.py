@@ -22,7 +22,6 @@ from app.services.execution_repository import (
 )
 from app.services.order_reconciler import (
     CancelRequest,
-    FillRecoveryRequest,
     OrdinaryCreateRequest,
     PriceCreateRequest,
 )
@@ -41,7 +40,7 @@ class ExecutionActionExecutor:
         *,
         execution_authority=None,
         audit_event: Callable[[int, str, str], Awaitable[None]] | None = None,
-        entry_fill_recovery: Callable[[int], Awaitable[None]] | None = None,
+        completed_fill_recovery: Callable[[int], Awaitable[None]] | None = None,
     ) -> None:
         if not isinstance(database, Database) or not isinstance(
             repository, ExecutionRepository
@@ -53,10 +52,12 @@ class ExecutionActionExecutor:
         self._execution_authority = execution_authority
         if audit_event is not None and not callable(audit_event):
             raise ValueError("audit_event must be callable")
-        if entry_fill_recovery is not None and not callable(entry_fill_recovery):
-            raise ValueError("entry_fill_recovery must be callable")
+        if completed_fill_recovery is not None and not callable(
+            completed_fill_recovery
+        ):
+            raise ValueError("completed_fill_recovery must be callable")
         self._audit_event = audit_event
-        self._entry_fill_recovery = entry_fill_recovery
+        self._completed_fill_recovery = completed_fill_recovery
 
     async def execute(
         self,
@@ -116,20 +117,15 @@ class ExecutionActionExecutor:
                     )
                 )
                 if result.status == "completed":
-                    if self._entry_fill_recovery is not None:
-                        if result.managed_order_id is None:
-                            raise ExecutionActionError(
-                                "completed entry order identity is missing"
-                            )
-                        await self._entry_fill_recovery(result.managed_order_id)
-                    else:
-                        recovered = await self._reconciler.recover_fills(
-                            FillRecoveryRequest("usdt", loaded.state.contract)
+                    if self._completed_fill_recovery is None:
+                        raise ExecutionActionError(
+                            "completed fill recovery is unavailable"
                         )
-                        if recovered.status != "completed":
-                            raise ExecutionActionError(
-                                f"{recovered.operation}:{recovered.code}"
-                            )
+                    if result.managed_order_id is None:
+                        raise ExecutionActionError(
+                            "completed entry order identity is missing"
+                        )
+                    await self._completed_fill_recovery(result.managed_order_id)
             if isinstance(action, CancelPriceOrderAction):
                 result = await self._reconciler.submit_cancel(
                     CancelRequest(
@@ -242,13 +238,17 @@ class ExecutionActionExecutor:
                         )
                     )
                     if result.status == "completed":
-                        recovered = await self._reconciler.recover_fills(
-                            FillRecoveryRequest("usdt", loaded.state.contract)
-                        )
-                        if recovered.status != "completed":
+                        if self._completed_fill_recovery is None:
                             raise ExecutionActionError(
-                                f"{recovered.operation}:{recovered.code}"
+                                "completed fill recovery is unavailable"
                             )
+                        if result.managed_order_id is None:
+                            raise ExecutionActionError(
+                                "completed fallback order identity is missing"
+                            )
+                        await self._completed_fill_recovery(
+                            result.managed_order_id
+                        )
             elif not isinstance(action, CreateOrdinaryAction):
                 raise ExecutionActionError("execution decision action is unsupported")
             if result.status != "completed":

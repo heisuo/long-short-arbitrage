@@ -1353,8 +1353,18 @@ def test_action_executor_falls_back_to_ordinary_order_when_trigger_crosses_befor
             return CoordinationResult("completed", "recover_fills", "fills_recovered")
 
     fake = FakeReconciler()
+    exact_recoveries = []
+
+    async def recover_exact_completed_order(managed_order_id):
+        exact_recoveries.append(managed_order_id)
+
     asyncio.run(
-        ExecutionActionExecutor(database, repository, fake).execute(
+        ExecutionActionExecutor(
+            database,
+            repository,
+            fake,
+            completed_fill_recovery=recover_exact_completed_order,
+        ).execute(
             loaded, decision, holder_id="live-worker-test"
         )
     )
@@ -1372,9 +1382,8 @@ def test_action_executor_falls_back_to_ordinary_order_when_trigger_crosses_befor
     assert request.client_tag == f"t-r{run_id}-{side_code}-x-{layer_no}-1"
     assert request.idempotency_key == f"run:{run_id}:crossed-price:401:ordinary"
     assert request.market_order_slip_ratio == Decimal("0.01")
-    assert len(fake.fill_requests) == 1
-    assert fake.fill_requests[0].settle == "usdt"
-    assert fake.fill_requests[0].contract == "SOXL_USDT"
+    assert exact_recoveries == [402]
+    assert fake.fill_requests == []
 
 
 def test_action_executor_reopens_only_the_flat_cycle_side(tmp_path):
@@ -1449,7 +1458,7 @@ def test_action_executor_reopens_only_the_flat_cycle_side(tmp_path):
             database,
             repository,
             fake,
-            entry_fill_recovery=recover_exact_entry,
+            completed_fill_recovery=recover_exact_entry,
         ).execute(
             loaded, decision, holder_id="live-worker-test"
         )
@@ -1556,6 +1565,99 @@ def test_completed_entry_recovers_exact_fill_before_batch_completion(tmp_path):
         assert batch.average_price == Decimal("139.08")
         assert cycle.last_fill_price == Decimal("139.08")
         assert cycle.next_layer == 1
+
+
+def test_completed_take_profit_recovers_exact_fill_before_batch_exit(tmp_path):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    initial_order_id = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["short"],
+        side="short",
+        layer=0,
+        order_id=354,
+        quantity=Decimal("29"),
+    )
+    repository.apply_entry_order_completion(cycles["short"], initial_order_id)
+    gate_order_id = "350999297077402566"
+    _filled_ordinary_take_profit(
+        database,
+        namespace,
+        run_id,
+        cycles["short"],
+        side="short",
+        order_id=355,
+        quantity=Decimal("29"),
+        layer_no=0,
+        average_fill_price=Decimal("120.57"),
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, 355)
+        order.gate_order_id = gate_order_id
+        order.client_tag = "t-r12-s-x-3-7"
+        order.filled_quantity = Decimal("0")
+        order.average_fill_price = None
+        intent = session.scalar(
+            select(ExecutionIntent).where(ExecutionIntent.managed_order_id == 355)
+        )
+        intent.gate_order_id = gate_order_id
+        session.commit()
+
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    worker._repository = repository
+    worker._audit = type(
+        "Audit",
+        (),
+        {
+            "event_exists": lambda _self, _run_id, *, reason, event_key: (
+                reason == "initial_fill" and event_key == "order:354:ledger:initial"
+            )
+        },
+    )()
+    recovered = []
+    canceled = []
+
+    async def ingest(connection_id, contract, order_id, quantity):
+        recovered.append((connection_id, contract, order_id, quantity))
+        repository.record_fill(
+            cycles["short"],
+            355,
+            "7235915",
+            0,
+            Decimal("29"),
+            Decimal("120.57"),
+            Decimal("0.01748265"),
+            occurred_at=NOW,
+        )
+
+    worker._ingest_exact_fills = ingest
+
+    async def cancel(*args, **kwargs):
+        canceled.append((args, kwargs))
+
+    async def audit(*_args, **_kwargs):
+        return False
+
+    worker._cancel_active_price_orders = cancel
+    worker._record_position_event = audit
+    worker._notify_position_change = lambda _order_id: None
+
+    asyncio.run(worker._process_completed_orders(run_id))
+
+    assert recovered == [(1, "SOXL_USDT", gate_order_id, Decimal("29"))]
+    with database.session() as session:
+        order = session.get(ManagedOrder, 355)
+        assert order.filled_quantity == Decimal("29")
+        assert order.average_fill_price == Decimal("120.57")
+        batch = session.scalar(
+            select(VirtualBatch).where(VirtualBatch.source_order_id == 354)
+        )
+        assert batch.remaining_quantity == Decimal("0")
+    assert canceled == [
+        ((run_id,), {"side": "short", "purpose": "replenishment"})
+    ]
 
 
 def test_already_audited_take_profit_does_not_cancel_current_replenishment(
