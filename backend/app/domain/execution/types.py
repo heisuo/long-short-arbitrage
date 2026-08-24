@@ -131,15 +131,21 @@ class AggregateExitPlan:
 @dataclass(frozen=True)
 class CrossAggregatePlan:
     initiator_side: Side
-    total_layer_count: int
+    target_layer_count: int
     selection_share: Decimal
     initiator_quantity: Decimal
     raw_aggregate_quantity: Decimal
     aggregate_quantity: Decimal
     net_quantity: Decimal
     initiator_reference_price: Decimal
+    opposite_reference_quantity: Decimal
     opposite_reference_price: Decimal
     virtual_price: Decimal
+
+    @property
+    def total_layer_count(self) -> int:
+        """Backward-compatible name for consumers migrated after the planner."""
+        return self.target_layer_count
 
 
 @dataclass(frozen=True)

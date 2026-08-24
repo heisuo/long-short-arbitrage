@@ -81,17 +81,18 @@ def plan_cross_aggregate(
     initiator_side: Side,
     initiator_reference_quantity: Decimal,
     initiator_reference_price: Decimal,
+    opposite_reference_quantity: Decimal,
     opposite_reference_price: Decimal,
-    total_layer_count: int,
+    target_layer_count: int,
     size_step: Decimal,
 ) -> CrossAggregatePlan:
-    """Plan one dynamic-depth cross aggregate using ``x / Q = 0.5 / N``."""
+    """Plan one cross aggregate from the target side's max-depth base."""
     if not isinstance(initiator_side, Side):
         raise TypeError("initiator_side must be a Side")
-    if type(total_layer_count) is not int:
-        raise TypeError("total_layer_count must be an integer")
-    if not 1 <= total_layer_count <= 60:
-        raise ValueError("total_layer_count must be from 1 to 60")
+    if type(target_layer_count) is not int:
+        raise TypeError("target_layer_count must be an integer")
+    if not 2 <= target_layer_count <= 31:
+        raise ValueError("target_layer_count must be from 2 to 31")
 
     reference = validated_execution_decimal(
         "initiator_reference_quantity", initiator_reference_quantity
@@ -99,15 +100,20 @@ def plan_cross_aggregate(
     initiator_price = validated_execution_decimal(
         "initiator_reference_price", initiator_reference_price
     )
+    opposite_quantity = validated_execution_decimal(
+        "opposite_reference_quantity", opposite_reference_quantity
+    )
     opposite_price = validated_execution_decimal(
         "opposite_reference_price", opposite_reference_price
     )
     step = validated_execution_decimal("size_step", size_step)
     if (Fraction(reference) / Fraction(step)).denominator != 1:
         raise ValueError("initiator_reference_quantity must be aligned to size_step")
+    if (Fraction(opposite_quantity) / Fraction(step)).denominator != 1:
+        raise ValueError("opposite_reference_quantity must be aligned to size_step")
 
-    share_fraction = Fraction(1, 2 * total_layer_count)
-    raw_fraction = Fraction(reference) * share_fraction / (1 + share_fraction)
+    share_fraction = Fraction(1, 2 * target_layer_count)
+    raw_fraction = Fraction(opposite_quantity) * share_fraction
     rounded_steps = _half_up_steps(raw_fraction, step)
     minimum_steps = _ceil_steps(ONE, step)
     aggregate = _step_quantity(
@@ -129,7 +135,7 @@ def plan_cross_aggregate(
 
     return CrossAggregatePlan(
         initiator_side=initiator_side,
-        total_layer_count=total_layer_count,
+        target_layer_count=target_layer_count,
         selection_share=_execution_fraction("selection_share", share_fraction),
         initiator_quantity=reference,
         raw_aggregate_quantity=_fraction_candidate(
@@ -138,6 +144,7 @@ def plan_cross_aggregate(
         aggregate_quantity=aggregate,
         net_quantity=net,
         initiator_reference_price=initiator_price,
+        opposite_reference_quantity=opposite_quantity,
         opposite_reference_price=opposite_price,
         virtual_price=_execution_fraction(
             "cross virtual price", signed_open_value / Fraction(net)

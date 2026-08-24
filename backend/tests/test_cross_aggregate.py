@@ -13,98 +13,79 @@ def D(value: str) -> Decimal:
     return Decimal(value)
 
 
-def test_twenty_four_contracts_at_fifty_percent_aggregates_eight():
+def test_nineteen_target_contracts_at_ten_layers_aggregates_one():
     result = plan_cross_aggregate(
-        initiator_side=Side.LONG,
-        initiator_reference_quantity=D("24"),
-        initiator_reference_price=D("300"),
-        opposite_reference_price=D("100"),
-        total_layer_count=1,
+        initiator_side=Side.SHORT,
+        initiator_reference_quantity=D("26"),
+        initiator_reference_price=D("113"),
+        opposite_reference_quantity=D("19"),
+        opposite_reference_price=D("156"),
+        target_layer_count=10,
         size_step=D("1"),
     )
 
-    assert result.selection_share == D("0.5")
-    assert result.aggregate_quantity == D("8")
-    assert result.net_quantity == D("16")
-    assert result.virtual_price == D("400")
+    assert result.selection_share == D("0.05")
+    assert result.raw_aggregate_quantity == D("0.95")
+    assert result.aggregate_quantity == D("1")
+    assert result.net_quantity == D("25")
 
 
-def test_two_opposite_layers_rounds_four_point_eight_to_five():
+def test_half_up_rounding_applies_to_aggregate_steps():
     result = plan_cross_aggregate(
         initiator_side=Side.LONG,
         initiator_reference_quantity=D("24"),
         initiator_reference_price=D("100"),
+        opposite_reference_quantity=D("12"),
         opposite_reference_price=D("90"),
-        total_layer_count=2,
+        target_layer_count=4,
         size_step=D("1"),
     )
 
-    assert result.selection_share == D("0.25")
-    assert result.raw_aggregate_quantity == D("4.8")
-    assert result.aggregate_quantity == D("5")
-    assert result.net_quantity == D("19")
+    assert result.raw_aggregate_quantity == D("1.5")
+    assert result.aggregate_quantity == D("2")
 
 
-def test_short_virtual_price_uses_signed_open_values():
+def test_minimum_one_step_applies():
     result = plan_cross_aggregate(
         initiator_side=Side.SHORT,
         initiator_reference_quantity=D("24"),
         initiator_reference_price=D("300"),
+        opposite_reference_quantity=D("1"),
         opposite_reference_price=D("100"),
-        total_layer_count=1,
+        target_layer_count=31,
         size_step=D("1"),
     )
 
-    assert result.aggregate_quantity == D("8")
-    assert result.net_quantity == D("16")
-    assert result.virtual_price == D("400")
+    assert result.aggregate_quantity == D("1")
 
 
-@pytest.mark.parametrize(
-    ("total_layer_count", "expected_quantity"),
-    [(1, "8"), (2, "5"), (5, "2"), (10, "1"), (30, "1"), (60, "1")],
-)
-def test_layer_decay_rounds_half_up_with_one_contract_minimum(
-    total_layer_count: int,
-    expected_quantity: str,
-):
+def test_source_quantity_is_independent_of_source_layer_count():
     result = plan_cross_aggregate(
         initiator_side=Side.LONG,
         initiator_reference_quantity=D("24"),
         initiator_reference_price=D("300"),
+        opposite_reference_quantity=D("19"),
         opposite_reference_price=D("100"),
-        total_layer_count=total_layer_count,
-        size_step=D("1"),
-    )
-
-    assert result.aggregate_quantity == D(expected_quantity)
-
-
-def test_plan_has_no_current_remaining_input_and_keeps_fixed_reference_quantity():
-    result = plan_cross_aggregate(
-        initiator_side=Side.LONG,
-        initiator_reference_quantity=D("24"),
-        initiator_reference_price=D("300"),
-        opposite_reference_price=D("100"),
-        total_layer_count=1,
+        target_layer_count=2,
         size_step=D("1"),
     )
 
     assert result.initiator_quantity == D("24")
-    assert result.aggregate_quantity == D("8")
+    assert result.aggregate_quantity == D("5")
 
 
-@pytest.mark.parametrize("total_layer_count", [0, 61, True])
-def test_total_layer_count_must_be_an_integer_from_one_to_sixty(
-    total_layer_count,
+@pytest.mark.parametrize("target_layer_count", [1, 32, True])
+def test_target_layer_count_must_be_an_integer_from_two_to_thirty_one(
+    target_layer_count,
 ):
     with pytest.raises((TypeError, ValueError)):
         plan_cross_aggregate(
             initiator_side=Side.LONG,
             initiator_reference_quantity=D("24"),
             initiator_reference_price=D("300"),
+            opposite_reference_quantity=D("19"),
             opposite_reference_price=D("100"),
-            total_layer_count=total_layer_count,
+            target_layer_count=target_layer_count,
             size_step=D("1"),
         )
 
@@ -114,6 +95,7 @@ def test_total_layer_count_must_be_an_integer_from_one_to_sixty(
     [
         ("initiator_reference_quantity", D("0")),
         ("initiator_reference_price", D("0")),
+        ("opposite_reference_quantity", D("0")),
         ("opposite_reference_price", D("0")),
         ("size_step", D("0")),
     ],
@@ -123,8 +105,9 @@ def test_inputs_must_be_positive_execution_decimals(field: str, value: Decimal):
         "initiator_side": Side.LONG,
         "initiator_reference_quantity": D("24"),
         "initiator_reference_price": D("300"),
+        "opposite_reference_quantity": D("19"),
         "opposite_reference_price": D("100"),
-        "total_layer_count": 1,
+        "target_layer_count": 2,
         "size_step": D("1"),
     }
     arguments[field] = value
@@ -139,8 +122,9 @@ def test_reference_quantity_must_be_aligned_to_size_step():
             initiator_side=Side.LONG,
             initiator_reference_quantity=D("24.5"),
             initiator_reference_price=D("300"),
+            opposite_reference_quantity=D("19"),
             opposite_reference_price=D("100"),
-            total_layer_count=1,
+            target_layer_count=2,
             size_step=D("1"),
         )
 
@@ -150,9 +134,23 @@ def test_nonpositive_signed_virtual_price_is_rejected():
         plan_cross_aggregate(
             initiator_side=Side.LONG,
             initiator_reference_quantity=D("24"),
-            initiator_reference_price=D("100"),
+            initiator_reference_price=D("10"),
+            opposite_reference_quantity=D("19"),
             opposite_reference_price=D("300"),
-            total_layer_count=1,
+            target_layer_count=2,
+            size_step=D("1"),
+        )
+
+
+def test_aggregate_quantity_must_leave_positive_net_quantity():
+    with pytest.raises(ValueError, match="positive net"):
+        plan_cross_aggregate(
+            initiator_side=Side.LONG,
+            initiator_reference_quantity=D("1"),
+            initiator_reference_price=D("100"),
+            opposite_reference_quantity=D("19"),
+            opposite_reference_price=D("10"),
+            target_layer_count=2,
             size_step=D("1"),
         )
 
