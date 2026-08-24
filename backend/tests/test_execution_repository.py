@@ -37,6 +37,7 @@ from app.services.execution_repository import (
     ExecutionRepositoryError,
     FillConflict,
     IdempotencyConflict,
+    IntentDispatchBinding,
     RepositoryNotFound,
     RepositoryValidationError,
     StateConflict,
@@ -755,6 +756,55 @@ def _prepare_target_take_profit(
     )
 
 
+def _advance_target_take_profit_parent(
+    repository,
+    strategy_run,
+    prepared,
+    *,
+    lifecycle_state: str,
+):
+    dispatching = repository.transition_intent(
+        prepared.intent.id,
+        "dispatching",
+        expected_version=prepared.intent.version,
+    )
+    binding = IntentDispatchBinding(
+        intent_id=dispatching.id,
+        intent_version=dispatching.version,
+        managed_order_id=prepared.order.id,
+        managed_order_version=prepared.order.version,
+        run_id=strategy_run.id,
+        run_version=strategy_run.version,
+        api_connection_id=strategy_run.api_connection_id,
+        environment=strategy_run.environment,
+        account_identity="0" * 64,
+        source_namespace=strategy_run.source_namespace,
+        settle=strategy_run.settle,
+        contract=strategy_run.contract,
+        side=prepared.order.side,
+        kind=prepared.intent.kind,
+        payload_json=prepared.intent.payload_json,
+        client_tag=prepared.order.client_tag,
+        operation="long_take_profit",
+        holder_id="target-tp-lifecycle-test",
+    )
+    submitted = repository.complete_price_create_dispatch(
+        binding,
+        gate_price_order_id="7000000000000081",
+    )
+    return repository.apply_price_order_snapshot(
+        submitted.intent.id,
+        submitted.order.id,
+        expected_intent_version=submitted.intent.version,
+        expected_order_version=submitted.order.version,
+        gate_price_order_id="7000000000000081",
+        lifecycle_state=lifecycle_state,
+        gate_order_id=(
+            "8000000000000081" if lifecycle_state == "triggered" else None
+        ),
+    )
+
+
 def test_cross_group_reserves_short_tail_and_only_long_rolling_base(
     database, repository, strategy_run, side_cycle
 ):
@@ -828,7 +878,76 @@ def test_cross_group_rejects_an_unresolved_target_base_refill_binding(
         _create_max_depth_cross_group(repository, strategy_run, fixture)
 
 
+@pytest.mark.parametrize("lifecycle_state", ("prepared", "open"))
 def test_cross_group_allows_target_take_profit_when_combined_base_reservation_fits(
+    database, repository, strategy_run, side_cycle, lifecycle_state
+):
+    fixture = _max_depth_cross_group_fixture(
+        database,
+        repository,
+        strategy_run,
+        side_cycle,
+        target_base_remaining="2",
+    )
+    prepared = _prepare_target_take_profit(
+        repository,
+        strategy_run,
+        fixture,
+        base_allocation_quantity="1",
+    )
+    if lifecycle_state == "open":
+        opened = _advance_target_take_profit_parent(
+            repository,
+            strategy_run,
+            prepared,
+            lifecycle_state="open",
+        )
+        assert opened.order.status == "open"
+        assert opened.intent.status == "submitted"
+        assert opened.order.gate_price_order_id == opened.intent.gate_order_id
+
+    group = _create_max_depth_cross_group(repository, strategy_run, fixture)
+
+    assert group.status == "planned"
+    assert group.aggregate_quantity == Decimal("1")
+
+
+@pytest.mark.parametrize("lifecycle_state", ("triggered", "unknown"))
+def test_cross_group_rejects_triggered_or_unknown_target_take_profit(
+    database,
+    repository,
+    strategy_run,
+    side_cycle,
+    lifecycle_state,
+):
+    fixture = _max_depth_cross_group_fixture(
+        database,
+        repository,
+        strategy_run,
+        side_cycle,
+        target_base_remaining="2",
+    )
+    prepared = _prepare_target_take_profit(
+        repository,
+        strategy_run,
+        fixture,
+        base_allocation_quantity="1",
+    )
+    advanced = _advance_target_take_profit_parent(
+        repository,
+        strategy_run,
+        prepared,
+        lifecycle_state=lifecycle_state,
+    )
+    assert advanced.order.status == (
+        "submitted" if lifecycle_state == "triggered" else "unknown"
+    )
+
+    with pytest.raises(StateConflict, match="triggered|unresolved|unknown"):
+        _create_max_depth_cross_group(repository, strategy_run, fixture)
+
+
+def test_cross_group_rejects_malformed_target_take_profit_allocation_payload(
     database, repository, strategy_run, side_cycle
 ):
     fixture = _max_depth_cross_group_fixture(
@@ -845,32 +964,35 @@ def test_cross_group_allows_target_take_profit_when_combined_base_reservation_fi
         base_allocation_quantity="1",
     )
     with database.session() as session:
-        order = session.get(ManagedOrder, prepared.order.id)
-        order.status = "open"
-        order.gate_price_order_id = "7000000000000081"
         intent = session.get(ExecutionIntent, prepared.intent.id)
-        intent.status = "confirmed"
-        intent.gate_order_id = order.gate_price_order_id
-        intent.gate_order_id_format_version = 1
+        payload = json.loads(intent.payload_json)
+        del payload["base_allocation_quantity"]
+        intent.payload_json = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         session.commit()
 
-    group = _create_max_depth_cross_group(repository, strategy_run, fixture)
-
-    assert group.status == "planned"
-    assert group.aggregate_quantity == Decimal("1")
+    with pytest.raises(StateConflict, match="allocation provenance"):
+        _create_max_depth_cross_group(repository, strategy_run, fixture)
 
 
 @pytest.mark.parametrize(
-    ("status", "gate_order_id"),
-    (("open", "8000000000000082"), ("unknown", None)),
+    ("order_status", "intent_status", "parent_id"),
+    (
+        ("prepared", "submitted", None),
+        ("open", "confirmed", "7000000000000083"),
+    ),
 )
-def test_cross_group_rejects_triggered_or_unknown_target_take_profit(
+def test_cross_group_rejects_impossible_target_take_profit_create_state(
     database,
     repository,
     strategy_run,
     side_cycle,
-    status,
-    gate_order_id,
+    order_status,
+    intent_status,
+    parent_id,
 ):
     fixture = _max_depth_cross_group_fixture(
         database,
@@ -887,13 +1009,15 @@ def test_cross_group_rejects_triggered_or_unknown_target_take_profit(
     )
     with database.session() as session:
         order = session.get(ManagedOrder, prepared.order.id)
-        order.status = status
-        order.gate_order_id = gate_order_id
-        if gate_order_id is not None:
-            order.gate_price_order_id = "7000000000000082"
+        intent = session.get(ExecutionIntent, prepared.intent.id)
+        order.status = order_status
+        order.gate_price_order_id = parent_id
+        intent.status = intent_status
+        intent.gate_order_id = parent_id
+        intent.gate_order_id_format_version = 1 if parent_id is not None else None
         session.commit()
 
-    with pytest.raises(StateConflict, match="triggered|unresolved"):
+    with pytest.raises(StateConflict, match="create state is unresolved"):
         _create_max_depth_cross_group(repository, strategy_run, fixture)
 
 
@@ -1067,6 +1191,110 @@ def test_replan_cancels_group_when_the_target_role_reverses(
                 )
             )
         ) == []
+
+
+@pytest.mark.parametrize("group_status", ("prepared", "active"))
+def test_replan_rejects_dispatched_group_without_parent_orders(
+    database, repository, strategy_run, side_cycle, group_status
+):
+    fixture = _max_depth_cross_group_fixture(
+        database, repository, strategy_run, side_cycle
+    )
+    group = _create_max_depth_cross_group(repository, strategy_run, fixture)
+    with database.session() as session:
+        session.get(CrossAggregateGroup, group.id).status = group_status
+        session.commit()
+    requested = repository.request_cross_aggregate_replan(
+        group.id,
+        expected_version=group.version,
+    )
+
+    with pytest.raises(StateConflict, match="parent pair"):
+        repository.apply_cross_aggregate_replan(
+            group.id,
+            expected_version=requested.version,
+            size_step=Decimal("1"),
+        )
+
+
+@pytest.mark.parametrize("group_status", ("prepared", "active"))
+def test_replan_rejects_dispatched_group_with_only_one_terminal_parent(
+    database, repository, strategy_run, side_cycle, group_status
+):
+    fixture = _max_depth_cross_group_fixture(
+        database, repository, strategy_run, side_cycle
+    )
+    group = _create_max_depth_cross_group(repository, strategy_run, fixture)
+    with database.session() as session:
+        session.get(CrossAggregateGroup, group.id).status = group_status
+        session.add(
+            ManagedOrder(
+                run_id=strategy_run.id,
+                side_cycle_id=fixture["short"].id,
+                side="short",
+                source_namespace=strategy_run.source_namespace,
+                purpose="cross_take_profit",
+                kind="price_triggered",
+                client_tag=f"t-one-parent-{group_status[0]}",
+                status="canceled",
+                requested_quantity=Decimal("4"),
+                filled_quantity=Decimal("0"),
+                terminal_fill_quantity=Decimal("0"),
+                trigger_price=Decimal("75"),
+                reduce_only=True,
+                layer_no=0,
+                cross_aggregate_group_id=group.id,
+                cross_aggregate_leg="initiator",
+            )
+        )
+        session.commit()
+    requested = repository.request_cross_aggregate_replan(
+        group.id,
+        expected_version=group.version,
+    )
+
+    with pytest.raises(StateConflict, match="parent pair"):
+        repository.apply_cross_aggregate_replan(
+            group.id,
+            expected_version=requested.version,
+            size_step=Decimal("1"),
+        )
+
+
+@pytest.mark.parametrize("group_status", ("prepared", "active"))
+def test_replan_accepts_dispatched_group_with_both_terminal_parents(
+    database, repository, strategy_run, side_cycle, group_status
+):
+    fixture = _max_depth_cross_group_fixture(
+        database, repository, strategy_run, side_cycle
+    )
+    group = _create_max_depth_cross_group(repository, strategy_run, fixture)
+    _terminalize_cross_parents(database, strategy_run, fixture, group)
+    with database.session() as session:
+        session.get(CrossAggregateGroup, group.id).status = group_status
+        session.commit()
+    _base_batch(
+        database,
+        strategy_run,
+        fixture["long"],
+        sequence_no=11,
+        quantity="2",
+        remaining="2",
+        price="111",
+    )
+    requested = repository.request_cross_aggregate_replan(
+        group.id,
+        expected_version=group.version,
+    )
+
+    replanned = repository.apply_cross_aggregate_replan(
+        group.id,
+        expected_version=requested.version,
+        size_step=Decimal("1"),
+    )
+
+    assert replanned.status == "planned"
+    assert replanned.total_layer_count == 11
 
 
 def test_cross_group_reserves_source_tail_and_only_target_base(

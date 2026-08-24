@@ -1232,7 +1232,24 @@ def _target_take_profit_base_reservation(
         order,
         required=True,
     )
-    if intent is None or intent.status not in {"prepared", "confirmed"}:
+    prepared_parent = (
+        intent is not None
+        and order.status == "prepared"
+        and intent.status == "prepared"
+        and order.gate_price_order_id is None
+        and intent.gate_order_id is None
+        and intent.error_code is None
+    )
+    open_parent = (
+        intent is not None
+        and order.status == "open"
+        and intent.status == "submitted"
+        and order.gate_price_order_id is not None
+        and intent.gate_order_id == order.gate_price_order_id
+        and intent.gate_order_id_format_version == 1
+        and intent.error_code is None
+    )
+    if not (prepared_parent or open_parent):
         raise StateConflict("target take-profit create state is unresolved")
     try:
         payload = json.loads(
@@ -2803,7 +2820,7 @@ class ExecutionRepository:
                 for item in orders
             ):
                 raise StateConflict("cross aggregate orders are not safely terminal")
-            if orders and {
+            if (group.status != "planned" or orders) and {
                 item.cross_aggregate_leg for item in orders
             } != {"initiator", "opposite"}:
                 raise StateConflict("cross aggregate parent pair is incomplete")
