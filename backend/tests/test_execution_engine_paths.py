@@ -618,15 +618,15 @@ def _active_cross_group() -> ActiveCrossAggregateGroup:
         initiator_side=Side.LONG,
         opposite_side=Side.SHORT,
         opposite_layer_count=1,
-        total_layer_count=1,
+        total_layer_count=2,
         replan_requested=False,
-        selection_share=D("0.5"),
+        selection_share=D("0.25"),
         initiator_quantity=D("24"),
-        aggregate_quantity=D("8"),
-        net_quantity=D("16"),
+        aggregate_quantity=D("2"),
+        net_quantity=D("22"),
         initiator_reference_price=D("100"),
         opposite_reference_price=D("80"),
-        virtual_price=D("110"),
+        virtual_price=D("101.818181818181818182"),
         active_tier=None,
         peak_profit_rate=D("0"),
         trigger_price=None,
@@ -634,7 +634,7 @@ def _active_cross_group() -> ActiveCrossAggregateGroup:
             CrossAggregateAllocationView(1, D("24"), D("0")),
         ),
         opposite_allocations=(
-            CrossAggregateAllocationView(2, D("8"), D("0")),
+            CrossAggregateAllocationView(2, D("2"), D("0")),
         ),
     )
 
@@ -669,8 +669,8 @@ def test_cross_group_uses_virtual_price_and_emits_two_shared_trigger_legs():
     initiator, opposite = decision.actions
     assert initiator.purpose == opposite.purpose == "cross_take_profit"
     assert initiator.quantity == D("24")
-    assert opposite.quantity == D("8")
-    assert initiator.trigger_price == opposite.trigger_price == D("111.87")
+    assert opposite.quantity == D("2")
+    assert initiator.trigger_price == opposite.trigger_price == D("111.16")
     assert initiator.trigger_rule == opposite.trigger_rule == "lte"
     assert initiator.cross_aggregate_group_id == 51
     assert initiator.cross_aggregate_leg == "initiator"
@@ -711,6 +711,39 @@ def test_cross_group_does_not_block_initiator_replenishment_maintenance():
     )
     assert replenishment.side is Side.LONG
     assert replenishment.trigger_price == D("97.49")
+
+
+def test_active_cross_group_suppresses_new_base_refill_creation():
+    group = _active_cross_group()
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(batch(1, 1, "24", "24", "100"),),
+        cross_aggregate_group=group,
+    )
+    short = SideExecutionState(
+        side=Side.SHORT,
+        rolling_base_batch_id=2,
+        rolling_base_reference_quantity=D("8"),
+        rolling_base_reference_average_price=D("80"),
+        batches=(
+            batch(2, 1, "8", "2", "80"),
+            batch(3, 2, "8", "8", "90"),
+        ),
+    )
+    state = replace(
+        empty_state("100"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, short)
+
+    decision = ExecutionEngine().decide(state)
+
+    assert not any(
+        isinstance(action, CreatePriceOrderAction)
+        and action.purpose == "base_refill"
+        for action in decision.actions
+    )
 
 
 def test_cross_group_requests_replan_when_combined_depth_changes():
@@ -868,6 +901,265 @@ def test_cross_group_creation_suppresses_ordinary_single_base_take_profit():
 
     assert decision.actions == (
         CreateCrossAggregateGroupAction(Side.LONG, Side.SHORT),
+    )
+
+
+def _max_depth_cross_sides() -> tuple[SideExecutionState, SideExecutionState]:
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("19"),
+        rolling_base_reference_average_price=D("156"),
+        batches=tuple(
+            batch(index, index, "19" if index == 1 else "1", "19" if index == 1 else "1", "156")
+            for index in range(1, 11)
+        ),
+    )
+    short = SideExecutionState(
+        side=Side.SHORT,
+        rolling_base_batch_id=20,
+        rolling_base_reference_quantity=D("26"),
+        rolling_base_reference_average_price=D("113"),
+        batches=(
+            batch(20, 1, "26", "26", "113"),
+            batch(21, 2, "26", "26", "113"),
+        ),
+    )
+    return long, short
+
+
+def _max_depth_cross_state(
+    long: SideExecutionState | None = None,
+    short: SideExecutionState | None = None,
+):
+    default_long, default_short = _max_depth_cross_sides()
+    return replace(
+        empty_state("120"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long or default_long, short or default_short)
+
+
+def test_ten_long_layers_make_short_tail_the_source_and_long_base_the_target():
+    decision = ExecutionEngine().decide(_max_depth_cross_state())
+
+    assert decision.actions == (
+        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG),
+    )
+    assert not any(
+        isinstance(action, CreatePriceOrderAction)
+        and action.side is Side.SHORT
+        and action.purpose == "take_profit"
+        for action in decision.actions
+    )
+
+
+def test_target_base_refill_parent_is_canceled_before_cross_group_creation():
+    long, short = _max_depth_cross_sides()
+    with_refill = replace(
+        long,
+        active_price_orders=(
+            ActivePriceOrder(71, "base_refill", D("156"), D("5")),
+        ),
+    )
+    state = _max_depth_cross_state(with_refill, short)
+
+    first = ExecutionEngine().decide(state)
+    second = ExecutionEngine().decide(state.with_side(long))
+
+    assert first.actions == (
+        CancelPriceOrderAction(Side.LONG, 71, "base_refill"),
+    )
+    assert second.actions == (
+        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG),
+    )
+
+
+def test_untriggered_refill_is_canceled_when_the_other_refill_is_triggered():
+    long, short = _max_depth_cross_sides()
+    state = _max_depth_cross_state(
+        replace(
+            long,
+            active_price_orders=(
+                ActivePriceOrder(
+                    74,
+                    "base_refill",
+                    D("156"),
+                    D("5"),
+                    is_triggered_child=True,
+                ),
+            ),
+        ),
+        replace(
+            short,
+            batches=(
+                batch(20, 1, "26", "2", "113"),
+                batch(21, 2, "26", "26", "113"),
+            ),
+            active_price_orders=(
+                ActivePriceOrder(75, "base_refill", D("113"), D("24")),
+            ),
+        ),
+    )
+
+    decision = ExecutionEngine().decide(state)
+
+    assert decision.actions == (
+        CancelPriceOrderAction(Side.SHORT, 75, "base_refill"),
+    )
+
+
+def test_untriggered_target_take_profit_can_coexist_with_cross_group_creation():
+    long, short = _max_depth_cross_sides()
+    state = _max_depth_cross_state(
+        replace(
+            long,
+            active_price_orders=(
+                ActivePriceOrder(73, "take_profit", D("160"), D("1")),
+            ),
+        ),
+        short,
+    )
+
+    decision = ExecutionEngine().decide(state)
+
+    assert decision.actions == (
+        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG),
+    )
+
+
+def test_source_take_profit_parent_is_canceled_before_group_creation():
+    long, short = _max_depth_cross_sides()
+    with_take_profit = replace(
+        short,
+        active_price_orders=(
+            ActivePriceOrder(72, "take_profit", D("115"), D("26")),
+        ),
+    )
+    state = _max_depth_cross_state(long, with_take_profit)
+
+    first = ExecutionEngine().decide(state)
+    second = ExecutionEngine().decide(state.with_side(short))
+
+    assert first.actions == (
+        CancelPriceOrderAction(Side.SHORT, 72, "take_profit"),
+    )
+    assert second.actions == (
+        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG),
+    )
+
+
+def test_source_triggered_take_profit_is_not_preempted():
+    long, short = _max_depth_cross_sides()
+    state = _max_depth_cross_state(
+        long,
+        replace(
+            short,
+            active_price_orders=(
+                ActivePriceOrder(
+                    72,
+                    "take_profit",
+                    D("115"),
+                    D("26"),
+                    is_triggered_child=True,
+                ),
+            ),
+        ),
+    )
+
+    decision = ExecutionEngine().decide(state)
+
+    assert not any(
+        isinstance(action, CreateCrossAggregateGroupAction)
+        for action in decision.actions
+    )
+    assert not any(
+        isinstance(action, CancelPriceOrderAction) and action.managed_order_id == 72
+        for action in decision.actions
+    )
+
+
+def test_equal_depths_keep_both_sides_on_normal_take_profit():
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("12"),
+        rolling_base_reference_average_price=D("80"),
+        batches=(
+            batch(1, 1, "12", "12", "80"),
+            batch(2, 2, "8", "8", "90"),
+        ),
+    )
+    short = SideExecutionState(
+        side=Side.SHORT,
+        rolling_base_batch_id=3,
+        rolling_base_reference_quantity=D("12"),
+        rolling_base_reference_average_price=D("120"),
+        batches=(
+            batch(3, 1, "12", "12", "120"),
+            batch(4, 2, "8", "8", "110"),
+        ),
+    )
+    state = replace(
+        empty_state("100"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, short)
+
+    decision = ExecutionEngine().decide(state)
+
+    assert {action.side for action in decision.actions if action.purpose == "take_profit"} == {
+        Side.LONG,
+        Side.SHORT,
+    }
+    assert not any(
+        isinstance(action, CreateCrossAggregateGroupAction)
+        for action in decision.actions
+    )
+
+
+def test_target_side_keeps_normal_same_side_aggregate_take_profit_while_bound():
+    long, short = _max_depth_cross_sides()
+    group = ActiveCrossAggregateGroup(
+        id=81,
+        version=1,
+        status="planned",
+        initiator_side=Side.SHORT,
+        opposite_side=Side.LONG,
+        opposite_layer_count=9,
+        total_layer_count=10,
+        replan_requested=False,
+        selection_share=D("0.05"),
+        initiator_quantity=D("26"),
+        aggregate_quantity=D("1"),
+        net_quantity=D("25"),
+        initiator_reference_price=D("113"),
+        opposite_reference_price=D("156"),
+        virtual_price=D("111.28"),
+        active_tier=None,
+        peak_profit_rate=D("0"),
+        trigger_price=None,
+        initiator_allocations=(
+            CrossAggregateAllocationView(21, D("26"), D("0")),
+        ),
+        opposite_allocations=(
+            CrossAggregateAllocationView(1, D("1"), D("0")),
+        ),
+    )
+    source = replace(short, cross_aggregate_group=group)
+    target = replace(
+        long,
+        rolling_base_reference_average_price=D("100"),
+        batches=tuple(
+            batch(index, index, "19" if index == 1 else "1", "19" if index == 1 else "1", "100" if index == 1 else "90")
+            for index in range(1, 11)
+        ),
+    )
+    state = _max_depth_cross_state(target, source).with_market(D("105"), NOW)
+
+    decision = ExecutionEngine().decide(state)
+
+    assert any(
+        isinstance(action, CreatePriceOrderAction)
+        and action.side is Side.LONG
+        and action.purpose == "take_profit"
+        for action in decision.actions
     )
 
 

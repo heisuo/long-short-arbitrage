@@ -32,6 +32,7 @@ from app.domain.execution.types import (
     Side,
     TakeProfitAllocationMode,
     TakeProfitTracker,
+    VirtualBatchView,
 )
 from app.services.execution_state import (
     ActivePriceOrder,
@@ -72,6 +73,14 @@ class CreatePriceOrderAction:
 class CreateCrossAggregateGroupAction:
     initiator_side: Side
     opposite_side: Side
+
+
+@dataclass(frozen=True)
+class CrossAggregateCandidate:
+    source: SideExecutionState
+    source_tail: VirtualBatchView
+    target: SideExecutionState
+    target_base: VirtualBatchView
 
 
 @dataclass(frozen=True)
@@ -152,10 +161,72 @@ class ExecutionEngine:
         if state.opening_double_enabled:
             initial_quantity = initial_quantity * 2
 
+        candidate = self._select_cross_aggregate_candidate(state)
+        has_cross_group = any(
+            side_state.cross_aggregate_group is not None
+            for side_state in state.sides
+        )
+        if candidate is not None or has_cross_group:
+            refill_barrier = self._base_refill_barrier(state)
+            if refill_barrier is not None:
+                refill_side, refill_order = refill_barrier
+                if not refill_order.is_triggered_child:
+                    return self._barrier_decision(
+                        state,
+                        CancelPriceOrderAction(
+                            refill_side.side,
+                            refill_order.managed_order_id,
+                            "base_refill",
+                        ),
+                    )
+                if has_cross_group:
+                    return ExecutionDecision((), self._unchanged_projections(state))
+                candidate = None
+
+        if candidate is not None:
+            source_take_profit = next(
+                (
+                    order
+                    for order in candidate.source.active_price_orders
+                    if order.purpose == "take_profit"
+                ),
+                None,
+            )
+            if source_take_profit is not None:
+                if source_take_profit.is_triggered_child:
+                    candidate = None
+                else:
+                    return self._barrier_decision(
+                        state,
+                        CancelPriceOrderAction(
+                            candidate.source.side,
+                            source_take_profit.managed_order_id,
+                            "take_profit",
+                        ),
+                    )
+            if candidate is not None:
+                target_exit_blocks_group = any(
+                    order.purpose != "take_profit" or order.is_triggered_child
+                    for order in candidate.target.active_price_orders
+                    if order.purpose in {"take_profit", "cross_take_profit"}
+                )
+                if target_exit_blocks_group:
+                    candidate = None
+
+        if candidate is not None:
+            self._plan_cross_aggregate(state, candidate)
+            return ExecutionDecision(
+                (
+                    CreateCrossAggregateGroupAction(
+                        candidate.source.side,
+                        candidate.target.side,
+                    ),
+                ),
+                self._unchanged_projections(state),
+            )
+
         actions: list[ExternalAction] = []
         projections: list[SideProjection] = []
-        group_creation_selected = False
-        newly_reserved_opposite_sides: set[Side] = set()
         for side_state in state.sides:
             if side_state.cross_aggregate_group is not None:
                 group_actions, projection = self._decide_cross_group(
@@ -166,7 +237,10 @@ class ExecutionEngine:
                     projections.append(projection)
                     continue
                 maintenance_action, maintenance = self._decide_side(
-                    state, side_state, suppress_take_profit=True
+                    state,
+                    side_state,
+                    suppress_take_profit=True,
+                    suppress_base_refill=True,
                 )
                 if maintenance_action is not None:
                     actions.append(maintenance_action)
@@ -187,7 +261,7 @@ class ExecutionEngine:
             )
             if bound_as_opposite:
                 maintenance_action, maintenance = self._decide_side(
-                    state, side_state, suppress_take_profit=True
+                    state, side_state, suppress_base_refill=True
                 )
                 if maintenance_action is not None:
                     actions.append(maintenance_action)
@@ -215,88 +289,128 @@ class ExecutionEngine:
                     )
                 continue
 
-            if side_state.side in newly_reserved_opposite_sides or any(
-                item.cross_aggregate_group is not None
-                and item.cross_aggregate_group.opposite_side is side_state.side
-                for item in state.sides
-            ):
-                projections.append(
-                    SideProjection(
-                        side_state,
-                        ReplenishmentTracker(),
-                        side_state.take_profit_tracker,
-                    )
-                )
-                continue
-
-            opposite_state = next(
-                (
-                    item
-                    for item in state.sides
-                    if item.side is not side_state.side
-                ),
-                None,
-            )
-            if (
-                state.cross_first_order_aggregate_enabled
-                and state.cross_first_order_aggregate_status == "enabled"
-                and not group_creation_selected
-                and opposite_state is not None
-                and not side_state.active_price_orders
-                and not opposite_state.active_price_orders
-                and len(active_batches) == 1
-                and len(opposite_state.active_batches()) >= 2
-                and side_state.rolling_base_batch_id == active_batches[0].id
-                and side_state.rolling_base_reference_quantity
-                == active_batches[0].remaining_quantity
-                and side_state.rolling_base_reference_average_price is not None
-                and opposite_state.rolling_base_reference_average_price is not None
-            ):
-                candidate = plan_cross_aggregate(
-                    initiator_side=side_state.side,
-                    initiator_reference_quantity=(
-                        side_state.rolling_base_reference_quantity
-                    ),
-                    initiator_reference_price=(
-                        side_state.rolling_base_reference_average_price
-                    ),
-                    opposite_reference_price=(
-                        opposite_state.rolling_base_reference_average_price
-                    ),
-                    total_layer_count=(
-                        max(len(active_batches) - 1, 0)
-                        + max(len(opposite_state.active_batches()) - 1, 0)
-                    ),
-                    size_step=state.contract_rules.size_step,
-                )
-                if sum(
-                    (
-                        item.remaining_quantity
-                        for item in opposite_state.active_batches()
-                    ),
-                    ZERO,
-                ) >= candidate.aggregate_quantity:
-                    actions.append(
-                        CreateCrossAggregateGroupAction(
-                            side_state.side, opposite_state.side
-                        )
-                    )
-                    projections.append(
-                        SideProjection(
-                            side_state,
-                            ReplenishmentTracker(),
-                            side_state.take_profit_tracker,
-                        )
-                    )
-                    group_creation_selected = True
-                    newly_reserved_opposite_sides.add(opposite_state.side)
-                    continue
-
             action, projection = self._decide_side(state, side_state)
             projections.append(projection)
             if action is not None:
                 actions.append(action)
         return ExecutionDecision(tuple(actions), tuple(projections))
+
+    @staticmethod
+    def _unchanged_projections(
+        state: ExecutionState,
+    ) -> tuple[SideProjection, ...]:
+        return tuple(
+            SideProjection(
+                side_state,
+                ReplenishmentTracker(),
+                side_state.take_profit_tracker,
+            )
+            for side_state in state.sides
+        )
+
+    def _barrier_decision(
+        self,
+        state: ExecutionState,
+        action: CancelPriceOrderAction,
+    ) -> ExecutionDecision:
+        return ExecutionDecision((action,), self._unchanged_projections(state))
+
+    @staticmethod
+    def _base_refill_barrier(
+        state: ExecutionState,
+    ) -> tuple[SideExecutionState, ActivePriceOrder] | None:
+        triggered_refill: tuple[SideExecutionState, ActivePriceOrder] | None = None
+        for side_state in state.sides:
+            refill = next(
+                (
+                    order
+                    for order in side_state.active_price_orders
+                    if order.purpose == "base_refill"
+                ),
+                None,
+            )
+            if refill is not None:
+                if not refill.is_triggered_child:
+                    return side_state, refill
+                triggered_refill = side_state, refill
+        return triggered_refill
+
+    @staticmethod
+    def _candidate_for_sides(
+        source: SideExecutionState,
+        target: SideExecutionState,
+    ) -> CrossAggregateCandidate | None:
+        source_batches = source.active_batches()
+        target_batches = target.active_batches()
+        if (
+            not source_batches
+            or len(target_batches) <= len(source_batches)
+            or not 2 <= len(target_batches) <= 31
+            or target.rolling_base_reference_quantity is None
+            or target.rolling_base_reference_average_price is None
+        ):
+            return None
+        target_base = next(
+            (
+                batch
+                for batch in target_batches
+                if batch.id == target.rolling_base_batch_id
+            ),
+            None,
+        )
+        if target_base is None:
+            return None
+        return CrossAggregateCandidate(
+            source=source,
+            source_tail=source_batches[-1],
+            target=target,
+            target_base=target_base,
+        )
+
+    @classmethod
+    def _select_cross_aggregate_candidate(
+        cls, state: ExecutionState
+    ) -> CrossAggregateCandidate | None:
+        if (
+            not state.cross_first_order_aggregate_enabled
+            or state.cross_first_order_aggregate_status != "enabled"
+            or any(
+                side_state.cross_aggregate_group is not None
+                for side_state in state.sides
+            )
+            or len(state.sides) != 2
+        ):
+            return None
+        first, second = state.sides
+        if len(first.active_batches()) == len(second.active_batches()):
+            return None
+        source, target = (
+            (first, second)
+            if len(first.active_batches()) < len(second.active_batches())
+            else (second, first)
+        )
+        return cls._candidate_for_sides(source, target)
+
+    @staticmethod
+    def _plan_cross_aggregate(
+        state: ExecutionState,
+        candidate: CrossAggregateCandidate,
+    ):
+        assert candidate.target.rolling_base_reference_quantity is not None
+        assert candidate.target.rolling_base_reference_average_price is not None
+        return plan_cross_aggregate(
+            initiator_side=candidate.source.side,
+            initiator_reference_quantity=candidate.source_tail.remaining_quantity,
+            initiator_reference_price=candidate.source_tail.average_price,
+            opposite_reference_quantity=(
+                candidate.target.rolling_base_reference_quantity
+            ),
+            opposite_reference_price=(
+                candidate.target.rolling_base_reference_average_price
+            ),
+            target_layer_count=len(candidate.target.active_batches()),
+            size_step=state.contract_rules.size_step,
+        )
 
     def _decide_cross_group(
         self, state: ExecutionState, side_state: SideExecutionState
@@ -448,8 +562,9 @@ class ExecutionEngine:
         )
         return tuple(actions), projection
 
-    @staticmethod
+    @classmethod
     def _current_cross_plan(
+        cls,
         state: ExecutionState, initiator_side: Side
     ):
         initiator = next(
@@ -459,33 +574,12 @@ class ExecutionEngine:
             (item for item in state.sides if item.side is not initiator_side),
             None,
         )
-        if (
-            initiator is None
-            or opposite is None
-            or initiator.rolling_base_reference_quantity is None
-            or initiator.rolling_base_reference_average_price is None
-            or opposite.rolling_base_reference_average_price is None
-        ):
+        if initiator is None or opposite is None:
             return None
-        total_layer_count = sum(
-            max(len(item.active_batches()) - 1, 0) for item in state.sides
-        )
-        if total_layer_count == 0:
+        candidate = cls._candidate_for_sides(initiator, opposite)
+        if candidate is None:
             return None
-        return plan_cross_aggregate(
-            initiator_side=initiator_side,
-            initiator_reference_quantity=(
-                initiator.rolling_base_reference_quantity
-            ),
-            initiator_reference_price=(
-                initiator.rolling_base_reference_average_price
-            ),
-            opposite_reference_price=(
-                opposite.rolling_base_reference_average_price
-            ),
-            total_layer_count=total_layer_count,
-            size_step=state.contract_rules.size_step,
-        )
+        return cls._plan_cross_aggregate(state, candidate)
 
     def _decide_side(
         self,
@@ -493,6 +587,7 @@ class ExecutionEngine:
         side_state: SideExecutionState,
         *,
         suppress_take_profit: bool = False,
+        suppress_base_refill: bool = False,
     ) -> tuple[ExternalAction | None, SideProjection]:
         if side_state.replenishment_armed:
             replenishment = restore_replenishment_tracker(
@@ -509,6 +604,29 @@ class ExecutionEngine:
             and state.cross_first_order_aggregate_status
             in {"enabled_waiting_cycle", "enabled"}
         )
+
+        if suppress_base_refill and (refill_order := next(
+            (
+                item
+                for item in side_state.active_price_orders
+                if item.purpose == "base_refill"
+            ),
+            None,
+        )) is not None:
+            action: ExternalAction | None = (
+                None
+                if refill_order.is_triggered_child
+                else CancelPriceOrderAction(
+                    side_state.side,
+                    refill_order.managed_order_id,
+                    "base_refill",
+                )
+            )
+            return action, SideProjection(
+                side_state,
+                replenishment,
+                side_state.take_profit_tracker,
+            )
 
         if (
             not refill_enabled
@@ -742,6 +860,7 @@ class ExecutionEngine:
 
         if (
             refill_enabled
+            and not suppress_base_refill
             and side_state.rolling_base_batch_id is not None
             and side_state.rolling_base_reference_quantity is not None
             and side_state.rolling_base_reference_average_price is not None
