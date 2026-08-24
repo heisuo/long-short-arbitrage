@@ -1329,9 +1329,10 @@ def _validate_target_take_profit_cross_capacity(
     session: Session,
     *,
     cycle: SideCycle,
-    base_allocation_quantity: Decimal,
+    allocation_mode: str | None,
+    base_allocation_quantity: Decimal | None,
 ) -> None:
-    """Keep a new target TP within its rolling base's cross reservation."""
+    """Require explicit target metadata and keep it within cross capacity."""
 
     groups = list(
         session.scalars(
@@ -1346,6 +1347,23 @@ def _validate_target_take_profit_cross_capacity(
     )
     if not groups:
         return
+    if (
+        allocation_mode not in {"aggregate", "tail_only"}
+        or base_allocation_quantity is None
+    ):
+        raise StateConflict(
+            "cross target take-profit allocation metadata is required"
+        )
+    if allocation_mode == "tail_only":
+        if base_allocation_quantity != ZERO:
+            raise StateConflict(
+                "cross target take-profit allocation metadata conflicts"
+            )
+        return
+    if base_allocation_quantity <= ZERO:
+        raise StateConflict(
+            "cross target take-profit allocation metadata conflicts"
+        )
     runtime = session.scalar(
         select(ExecutionCycleRuntime).where(
             ExecutionCycleRuntime.side_cycle_id == cycle.id
@@ -5156,14 +5174,11 @@ class ExecutionRepository:
                         raise StateConflict(
                             "price-order replacement attempt is not the exact next attempt"
                         )
-                if purpose == "take_profit" and allocation_mode == "aggregate":
-                    if base_allocation_quantity is None:
-                        raise StateConflict(
-                            "take-profit base allocation provenance conflicts"
-                        )
+                if purpose == "take_profit":
                     _validate_target_take_profit_cross_capacity(
                         session,
                         cycle=cycle,
+                        allocation_mode=allocation_mode,
                         base_allocation_quantity=base_allocation_quantity,
                     )
                 order = ManagedOrder(

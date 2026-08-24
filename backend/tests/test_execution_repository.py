@@ -734,14 +734,23 @@ def _prepare_target_take_profit(
     strategy_run,
     fixture,
     *,
-    base_allocation_quantity: str,
+    base_allocation_quantity: str | None,
     cycle_key: str = "long",
     tag_suffix: str = "",
     attempt_no: int = 1,
-    allocation_mode: str = "aggregate",
+    allocation_mode: str | None = "aggregate",
     requested_quantity: Decimal | None = None,
 ):
-    base_allocation = Decimal(base_allocation_quantity)
+    base_allocation = (
+        None
+        if base_allocation_quantity is None
+        else Decimal(base_allocation_quantity)
+    )
+    allocation_tag = (
+        "none"
+        if base_allocation_quantity is None
+        else base_allocation_quantity.replace(".", "-")
+    )
     cycle = fixture[cycle_key]
     return repository.prepare_price_order_create(
         strategy_run.id,
@@ -750,11 +759,11 @@ def _prepare_target_take_profit(
         operation=f"{cycle.side}_take_profit",
         purpose="take_profit",
         client_tag=(
-            f"t-target-tp-{base_allocation_quantity.replace('.', '-')}"
+            f"t-target-tp-{allocation_tag}"
             f"{tag_suffix}"
         ),
         requested_quantity=(
-            Decimal("2") + base_allocation
+            Decimal("2") + (base_allocation or Decimal("0"))
             if requested_quantity is None
             else requested_quantity
         ),
@@ -763,7 +772,7 @@ def _prepare_target_take_profit(
         max_trade_age_seconds=300,
         full_close=False,
         idempotency_key=(
-            f"target-tp:{base_allocation_quantity}:{cycle_key}:{tag_suffix}"
+            f"target-tp:{allocation_tag}:{cycle_key}:{tag_suffix}"
         ),
         layer_no=9 if cycle_key == "long" else 1,
         attempt_no=attempt_no,
@@ -988,6 +997,91 @@ def test_target_take_profit_create_allows_combined_cross_base_reservation_at_cap
     assert prepared.order.status == "prepared"
 
 
+@pytest.mark.parametrize("group_status", ("active", "draining"))
+def test_cross_target_take_profit_requires_explicit_allocation_metadata(
+    database, repository, strategy_run, side_cycle, group_status
+):
+    fixture = _max_depth_cross_group_fixture(
+        database,
+        repository,
+        strategy_run,
+        side_cycle,
+        target_base_remaining="2",
+    )
+    group = _create_max_depth_cross_group(repository, strategy_run, fixture)
+    if group_status == "active":
+        group = repository.transition_cross_aggregate_group(
+            group.id,
+            expected_version=group.version,
+            status="prepared",
+        )
+    repository.transition_cross_aggregate_group(
+        group.id,
+        expected_version=group.version,
+        status=group_status,
+    )
+
+    with pytest.raises(StateConflict, match="allocation.*metadata|provenance"):
+        _prepare_target_take_profit(
+            repository,
+            strategy_run,
+            fixture,
+            base_allocation_quantity=None,
+            allocation_mode=None,
+            tag_suffix=f"-no-meta-{group_status[0]}",
+        )
+
+
+@pytest.mark.parametrize(
+    ("allocation_mode", "base_allocation_quantity"),
+    (
+        ("legacy", "1"),
+        ("aggregate", None),
+        ("tail_only", "1"),
+    ),
+)
+def test_cross_target_take_profit_rejects_invalid_allocation_metadata(
+    database,
+    repository,
+    strategy_run,
+    side_cycle,
+    allocation_mode,
+    base_allocation_quantity,
+):
+    fixture = _max_depth_cross_group_fixture(
+        database,
+        repository,
+        strategy_run,
+        side_cycle,
+        target_base_remaining="2",
+    )
+    group = _create_max_depth_cross_group(repository, strategy_run, fixture)
+    group = repository.transition_cross_aggregate_group(
+        group.id,
+        expected_version=group.version,
+        status="prepared",
+    )
+    repository.transition_cross_aggregate_group(
+        group.id,
+        expected_version=group.version,
+        status="active",
+    )
+
+    with pytest.raises(
+        (RepositoryValidationError, StateConflict),
+        match="allocation|mode",
+    ):
+        _prepare_target_take_profit(
+            repository,
+            strategy_run,
+            fixture,
+            base_allocation_quantity=base_allocation_quantity,
+            allocation_mode=allocation_mode,
+            requested_quantity=Decimal("3"),
+            tag_suffix=f"-bad-{str(allocation_mode)[0]}",
+        )
+
+
 def test_target_take_profit_replace_rejects_combined_cross_base_reservation_over_capacity(
     database, repository, strategy_run, side_cycle
 ):
@@ -1141,7 +1235,8 @@ def test_cross_capacity_check_does_not_block_source_take_profit(
         repository,
         strategy_run,
         fixture,
-        base_allocation_quantity="1",
+        base_allocation_quantity=None,
+        allocation_mode=None,
         cycle_key="short",
         requested_quantity=Decimal("3"),
         tag_suffix="-source",
@@ -1189,7 +1284,8 @@ def test_cross_capacity_check_does_not_apply_without_an_active_cross_group(
         repository,
         strategy_run,
         fixture,
-        base_allocation_quantity="2",
+        base_allocation_quantity=None,
+        allocation_mode=None,
         tag_suffix="-none",
     )
 
