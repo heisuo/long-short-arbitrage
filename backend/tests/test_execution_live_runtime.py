@@ -1,7 +1,10 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 import json
+
+import app.services.live_execution_worker as live_execution_worker_module
 
 from cryptography.fernet import Fernet
 import pytest
@@ -12,7 +15,9 @@ from app.core.security import SecretBox
 from app.models import (
     ApiConnection,
     AuditLog,
+    CrossAggregateGroup,
     ExecutionCycleRuntime,
+    ExecutionFill,
     ExecutionIntent,
     ExecutionRunRuntime,
     ManagedOrder,
@@ -35,6 +40,7 @@ from app.services.execution_engine import (
 )
 from app.domain.execution.types import ReplenishmentTracker, Side, TakeProfitTracker
 from app.services.order_reconciler import CoordinationResult
+from app.services.gate_client import GateApiError
 from app.services.gate_trading_client import GateFuturesContract, GateLatestTrade
 from app.services.live_execution_worker import (
     LiveExecutionNotificationSink,
@@ -46,6 +52,24 @@ from app.services.live_execution_worker import (
 
 
 NOW = datetime(2026, 8, 11, 0, 0, tzinfo=timezone.utc)
+
+
+def test_worker_snapshot_includes_cross_first_order_option():
+    strategy = SimpleNamespace(
+        symbol="SOXL_USDT",
+        settle="usdt",
+        leverage=Decimal("20"),
+        base_margin_usdt=Decimal("1.5"),
+        opening_double_enabled=False,
+        cross_first_order_aggregate_enabled=True,
+        cycle_mode="cycle",
+        first_order_share=Decimal("0.10"),
+        max_layers=0,
+    )
+
+    snapshot = LiveStrategyWorker._snapshot(strategy, [], [])
+
+    assert snapshot["cross_first_order_aggregate_enabled"] is True
 
 
 @pytest.mark.asyncio
@@ -193,6 +217,150 @@ async def test_live_worker_renews_global_lease_while_execution_step_is_blocked()
     assert worker._repository.renew_calls >= 1
 
 
+@pytest.mark.asyncio
+async def test_live_worker_defers_one_unconfirmed_gate_query_without_stopping() -> None:
+    class Leases:
+        def acquire_lease(self, *_args):
+            return True
+
+        def renew_lease(self, *_args):
+            return True
+
+        def release_lease(self, *_args):
+            return True
+
+    class Runtime:
+        transitions = []
+
+        def claim_holder(self, _holder):
+            return None
+
+        def transition(self, _holder, phase, **kwargs):
+            self.transitions.append((phase, kwargs))
+
+        def release_holder(self, _holder):
+            return None
+
+        def heartbeat(self, _holder):
+            return None
+
+    class Notifications:
+        def error(self, *_args, **_kwargs):
+            raise AssertionError("one transient query failure must not notify a stop")
+
+    worker = object.__new__(LiveStrategyWorker)
+    worker._repository = Leases()
+    worker._runtime = Runtime()
+    worker._holder = "live-strategy-1"
+    worker._strategy_id = 1
+    worker._settings = SimpleNamespace(
+        execution_worker_lease_ttl_seconds=10,
+        execution_worker_renew_interval_seconds=1,
+        live_poll_interval_seconds=1,
+    )
+    worker._notifications = Notifications()
+    worker._strategy_status = lambda: "running"
+    worker._renew_leases = lambda _run: None
+    worker._set_strategy_status = lambda status: (_ for _ in ()).throw(
+        AssertionError(f"transient query changed strategy status to {status}")
+    )
+    worker._record_position_event = lambda *_args, **_kwargs: asyncio.sleep(0)
+    worker._record_position_event_before_error = (
+        lambda *_args, **_kwargs: asyncio.sleep(0)
+    )
+    worker._load_or_bootstrap_run = lambda: asyncio.sleep(
+        0, result=SimpleNamespace(id=1)
+    )
+    worker._wait_for_poll = lambda *_args: asyncio.sleep(0)
+    stop = asyncio.Event()
+    steps = 0
+
+    async def step(_run):
+        nonlocal steps
+        steps += 1
+        if steps == 1:
+            raise live_execution_worker_module._GateQueryDeferred()
+        stop.set()
+
+    worker._step = step
+
+    await worker.run(stop)
+
+    assert steps == 2
+    observing = [item for item in worker._runtime.transitions if item[0] == "observing"]
+    assert observing[-2][1]["rest_failures"] == 1
+    assert observing[-2][1]["error_code"] == "GATE_QUERY_UNCONFIRMED"
+    assert observing[-1][1]["rest_failures"] == 0
+    assert observing[-1][1]["error_code"] is None
+
+
+@pytest.mark.asyncio
+async def test_live_worker_stops_after_three_consecutive_unconfirmed_gate_queries() -> None:
+    class Leases:
+        def acquire_lease(self, *_args):
+            return True
+
+        def renew_lease(self, *_args):
+            return True
+
+        def release_lease(self, *_args):
+            return True
+
+    class Runtime:
+        def claim_holder(self, _holder):
+            return None
+
+        def transition(self, _holder, _phase, **_kwargs):
+            return None
+
+        def release_holder(self, _holder):
+            return None
+
+        def heartbeat(self, _holder):
+            return None
+
+    notifications = []
+    statuses = []
+    worker = object.__new__(LiveStrategyWorker)
+    worker._repository = Leases()
+    worker._runtime = Runtime()
+    worker._holder = "live-strategy-1"
+    worker._strategy_id = 1
+    worker._settings = SimpleNamespace(
+        execution_worker_lease_ttl_seconds=10,
+        execution_worker_renew_interval_seconds=1,
+        live_poll_interval_seconds=1,
+    )
+    worker._notifications = SimpleNamespace(
+        error=lambda code, **_kwargs: notifications.append(code)
+    )
+    worker._strategy_status = lambda: "running"
+    worker._renew_leases = lambda _run: None
+    worker._set_strategy_status = statuses.append
+    worker._record_position_event = lambda *_args, **_kwargs: asyncio.sleep(0)
+    worker._record_position_event_before_error = (
+        lambda *_args, **_kwargs: asyncio.sleep(0)
+    )
+    worker._load_or_bootstrap_run = lambda: asyncio.sleep(
+        0, result=SimpleNamespace(id=1)
+    )
+    worker._wait_for_poll = lambda *_args: asyncio.sleep(0)
+
+    async def step(_run):
+        raise live_execution_worker_module._GateQueryDeferred()
+
+    worker._step = step
+
+    with pytest.raises(
+        live_execution_worker_module.LiveExecutionError,
+        match="price_reconcile_gate_query_unconfirmed",
+    ):
+        await worker.run(asyncio.Event())
+
+    assert notifications == ["price_reconcile_gate_query_unconfirmed"]
+    assert statuses == ["error"]
+
+
 def test_maximum_planned_order_includes_tail_and_rolling_base_share() -> None:
     assert _maximum_planned_order_contracts(
         Decimal("7"), Decimal("1"), Decimal("0.50")
@@ -278,6 +446,145 @@ def test_position_change_uses_compact_values_and_position_semantics(tmp_path) ->
         assert "[已脱敏]" not in event.body
         assert f"运行编号 {run_id}" in event.body
         assert f"托管订单 {order_id}" in event.body
+
+
+def test_fill_position_change_notice_uses_exact_fill_not_order_cumulative(tmp_path):
+    database, _repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    order_id = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        layer=0,
+        order_id=72,
+        quantity=Decimal("5"),
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, order_id)
+        order.purpose = "base_refill"
+        order.average_fill_price = Decimal("100.4")
+        session.add(
+            NotificationSetting(
+                id=1,
+                enabled=True,
+                token_encrypted="encrypted-fixture-token",
+                token_masked="••••token",
+            )
+        )
+        session.commit()
+
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    worker._notify_position_change(
+        order_id,
+        event_code="position_change_fill_7201",
+        fill_quantity=Decimal("2"),
+        fill_price=Decimal("101"),
+    )
+
+    with database.session() as session:
+        event = session.scalar(select(NotificationOutbox))
+        assert "2 张" in event.body
+        assert "均价 101" in event.body
+        assert "5 张" not in event.body
+
+
+def test_feature_refill_and_each_cross_leg_create_deduplicated_position_notices(
+    tmp_path,
+) -> None:
+    database, _repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        session.add(
+            NotificationSetting(
+                id=1,
+                enabled=True,
+                token_encrypted="encrypted-fixture-token",
+                token_masked="••••token",
+            )
+        )
+        refill = ManagedOrder(
+            run_id=run_id,
+            side_cycle_id=cycles["long"],
+            side="long",
+            source_namespace=namespace,
+            purpose="base_refill",
+            kind="ordinary",
+            client_tag="t-notice-base-refill",
+            status="filled",
+            requested_quantity=Decimal("22"),
+            filled_quantity=Decimal("22"),
+            terminal_fill_quantity=Decimal("22"),
+            average_fill_price=Decimal("100.05"),
+            reduce_only=False,
+            layer_no=0,
+            attempt_no=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(refill)
+        group = CrossAggregateGroup(
+            run_id=run_id,
+            initiator_cycle_id=cycles["long"],
+            opposite_cycle_id=cycles["short"],
+            initiator_side="long",
+            status="completed",
+            opposite_layer_count=1,
+            selection_share=Decimal("0.5"),
+            initiator_quantity=Decimal("24"),
+            aggregate_quantity=Decimal("8"),
+            net_quantity=Decimal("16"),
+            initiator_reference_price=Decimal("300"),
+            opposite_reference_price=Decimal("100"),
+            virtual_price=Decimal("400"),
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(group)
+        session.flush()
+        cross_orders = []
+        for leg, side, quantity in (
+            ("initiator", "long", Decimal("24")),
+            ("opposite", "short", Decimal("8")),
+        ):
+            order = ManagedOrder(
+                run_id=run_id,
+                side_cycle_id=cycles[side],
+                side=side,
+                source_namespace=namespace,
+                purpose="cross_take_profit",
+                kind="ordinary",
+                client_tag=f"t-notice-cross-{leg}",
+                status="filled",
+                requested_quantity=quantity,
+                filled_quantity=quantity,
+                terminal_fill_quantity=quantity,
+                average_fill_price=Decimal("410"),
+                reduce_only=True,
+                layer_no=0,
+                attempt_no=1,
+                cross_aggregate_group_id=group.id,
+                cross_aggregate_leg=leg,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(order)
+            cross_orders.append(order)
+        session.commit()
+        order_ids = [refill.id, *(item.id for item in cross_orders)]
+
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    for order_id in order_ids:
+        worker._notify_position_change(order_id)
+        worker._notify_position_change(order_id)
+
+    with database.session() as session:
+        events = list(session.scalars(select(NotificationOutbox).order_by(NotificationOutbox.id)))
+        assert len(events) == 3
+        assert "首仓回补成交" in events[0].body
+        assert all("跨方向首仓聚合止盈成交" in item.body for item in events[1:])
+        assert [item.repeat_count for item in events] == [1, 1, 1]
 
 
 def test_live_error_contains_strategy_run_context(tmp_path) -> None:
@@ -449,6 +756,171 @@ def test_position_ledger_check_reconciles_price_fill_that_lands_after_snapshot(
     assert calls == [("reconcile", run_id), ("process", run_id)]
 
 
+def test_price_parent_query_uncertainty_defers_remaining_execution_work(tmp_path) -> None:
+    database, _repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        order = ManagedOrder(
+            run_id=run_id,
+            side_cycle_id=cycles["long"],
+            side="long",
+            source_namespace=namespace,
+            purpose="base_refill",
+            kind="price_triggered",
+            client_tag="t-query-deferred-refill",
+            gate_price_order_id="7000000000000091",
+            status="open",
+            requested_quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+            reduce_only=False,
+            trigger_price=Decimal("100"),
+            layer_no=0,
+            attempt_no=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(order)
+        session.flush()
+        session.add(
+            ExecutionIntent(
+                run_id=run_id,
+                managed_order_id=order.id,
+                side="long",
+                kind="create_price_triggered",
+                idempotency_key="query-deferred-refill",
+                payload_json="{}",
+                status="submitted",
+                gate_order_id="7000000000000091",
+                gate_order_id_format_version=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        session.commit()
+
+    class Reconciler:
+        async def reconcile_order(self, *_args):
+            return CoordinationResult(
+                "pause_required",
+                "create_price_triggered",
+                "gate_query_unconfirmed",
+            )
+
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    worker._reconciler = Reconciler()
+    worker._record_position_event = lambda *_args, **_kwargs: asyncio.sleep(0)
+    run = SimpleNamespace(id=run_id)
+
+    with pytest.raises(live_execution_worker_module._GateQueryDeferred):
+        asyncio.run(worker._reconcile_price_orders(run))
+
+
+def test_triggered_price_child_query_uncertainty_is_deferred(tmp_path) -> None:
+    database, _repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        session.add(
+            ManagedOrder(
+                run_id=run_id,
+                side_cycle_id=cycles["long"],
+                side="long",
+                source_namespace=namespace,
+                purpose="base_refill",
+                kind="price_triggered",
+                client_tag="t-child-query-deferred",
+                gate_order_id="8000000000000092",
+                gate_price_order_id="7000000000000092",
+                status="open",
+                requested_quantity=Decimal("7"),
+                filled_quantity=Decimal("0"),
+                reduce_only=False,
+                trigger_price=Decimal("100"),
+                layer_no=0,
+                attempt_no=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        session.commit()
+
+    class Client:
+        async def get_price_triggered_child_order(self, *_args, **_kwargs):
+            raise GateApiError(502, "NETWORK_ERROR", "Gate request failed")
+
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    worker._client = Client()
+    worker._repository = SimpleNamespace()
+    worker._reconciler = SimpleNamespace()
+    worker._record_position_event = lambda *_args, **_kwargs: asyncio.sleep(0)
+    run = SimpleNamespace(
+        id=run_id,
+        api_connection_id=1,
+        contract="SOXL_USDT",
+    )
+
+    with pytest.raises(live_execution_worker_module._GateQueryDeferred):
+        asyncio.run(worker._reconcile_price_orders(run))
+
+
+def test_gate_query_defer_stops_remaining_step_before_processing_or_actions() -> None:
+    worker = object.__new__(LiveStrategyWorker)
+    calls = []
+
+    async def resume(_run_id):
+        calls.append("resume")
+
+    async def reconcile(_run):
+        calls.append("reconcile")
+        raise live_execution_worker_module._GateQueryDeferred()
+
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError("deferred query allowed remaining execution work")
+
+    worker._resume_prepared_orders = resume
+    worker._reconcile_price_orders = reconcile
+    worker._process_completed_orders = forbidden
+    worker._repository = SimpleNamespace(
+        settle_cross_aggregate_runtime_status=lambda *_args: forbidden()
+    )
+    worker._assert_position_ledger_match = forbidden
+    worker._client = SimpleNamespace(
+        get_latest_trade=forbidden,
+        get_contract=forbidden,
+    )
+
+    with pytest.raises(live_execution_worker_module._GateQueryDeferred):
+        asyncio.run(worker._step(SimpleNamespace(id=1)))
+
+    assert calls == ["resume", "reconcile"]
+
+
+def test_exact_fill_query_uncertainty_is_deferred_without_weakening_validation() -> None:
+    class Repository:
+        def resolve_fill_order_bindings(self, *_args):
+            return [SimpleNamespace(managed_order_id=91)]
+
+    class Client:
+        async def list_order_fills(self, *_args):
+            raise GateApiError(502, "NETWORK_ERROR", "Gate request failed")
+
+        def validate_fill_for_order(self, *_args):
+            raise AssertionError("an unconfirmed fill query returned no fill to validate")
+
+    worker = object.__new__(LiveStrategyWorker)
+    worker._repository = Repository()
+    worker._client = Client()
+
+    with pytest.raises(live_execution_worker_module._GateQueryDeferred):
+        asyncio.run(
+            worker._ingest_exact_fills(
+                1,
+                "SOXL_USDT",
+                "8000000000000093",
+                Decimal("7"),
+            )
+        )
+
+
 def test_triggered_price_child_uses_parent_bound_gate_auto_identity(tmp_path) -> None:
     database, _repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
     with database.session() as session:
@@ -533,6 +1005,7 @@ def test_triggered_price_child_uses_parent_bound_gate_auto_identity(tmp_path) ->
 
     worker._record_position_event = audit
     worker._ingest_exact_fills = ingest
+    worker._process_completed_orders = lambda _run_id: asyncio.sleep(0)
     run = type(
         "Run",
         (),
@@ -554,6 +1027,482 @@ def test_triggered_price_child_uses_parent_bound_gate_auto_identity(tmp_path) ->
     assert repository.calls[0][0] == managed_order_id
     assert ingested == [(1, "SOXL_USDT", "8000000000000001", Decimal("7"))]
     assert audit_events[0][1] == "order_reconciled"
+
+
+@pytest.mark.parametrize("initial_status", ("open", "canceled"))
+def test_canceled_partial_base_refill_ingests_before_releasing_binding(
+    tmp_path, initial_status
+):
+    database, _repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        order = ManagedOrder(
+            run_id=run_id,
+            side_cycle_id=cycles["long"],
+            side="long",
+            source_namespace=namespace,
+            purpose="base_refill",
+            kind="price_triggered",
+            client_tag="t-partial-base-refill",
+            gate_order_id="8000000000000011",
+            gate_price_order_id="7000000000000011",
+            status=initial_status,
+            requested_quantity=Decimal("7"),
+            terminal_fill_quantity=(
+                Decimal("5") if initial_status == "canceled" else None
+            ),
+            reduce_only=False,
+            trigger_price=Decimal("100"),
+            layer_no=0,
+            attempt_no=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(order)
+        session.commit()
+
+    class Client:
+        async def get_price_triggered_child_order(self, *args, **kwargs):
+            return type(
+                "Child",
+                (),
+                {
+                    "gate_id": "8000000000000011",
+                    "signed_size": 7,
+                    "left": 2,
+                    "lifecycle_state": "canceled",
+                },
+            )()
+
+    calls = []
+
+    class Repository:
+        def apply_price_child_snapshot(self, order_id, **kwargs):
+            calls.append(("snapshot", kwargs["terminal_fill_quantity"]))
+            return type("Updated", (), {"requested_quantity": Decimal("7")})()
+
+        def clear_terminal_base_refill_binding(self, order_id):
+            calls.append(("clear", order_id))
+
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    worker._client = Client()
+    worker._repository = Repository()
+    worker._reconciler = type("Reconciler", (), {})()
+    worker._record_position_event = lambda *args, **kwargs: asyncio.sleep(
+        0, result=True
+    )
+
+    async def ingest(*_args):
+        calls.append(("ingest", Decimal("5")))
+
+    async def process(_run_id):
+        calls.append(("process", run_id))
+
+    worker._ingest_exact_fills = ingest
+    worker._process_completed_orders = process
+    run = type(
+        "Run",
+        (),
+        {"id": run_id, "api_connection_id": 1, "contract": "SOXL_USDT"},
+    )()
+
+    asyncio.run(worker._reconcile_price_orders(run))
+
+    assert calls == [
+        ("snapshot", Decimal("5")),
+        ("ingest", Decimal("5")),
+        ("process", run_id),
+        ("clear", order.id),
+    ]
+
+
+def test_active_partial_price_child_is_ingested_immediately(tmp_path):
+    database, _repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        order = ManagedOrder(
+            run_id=run_id,
+            side_cycle_id=cycles["long"],
+            side="long",
+            source_namespace=namespace,
+            purpose="base_refill",
+            kind="price_triggered",
+            client_tag="t-active-partial-base-refill",
+            gate_order_id="8000000000000012",
+            gate_price_order_id="7000000000000012",
+            status="partially_filled",
+            requested_quantity=Decimal("7"),
+            filled_quantity=Decimal("5"),
+            average_fill_price=Decimal("100.2"),
+            reduce_only=False,
+            trigger_price=Decimal("100"),
+            layer_no=0,
+            attempt_no=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(order)
+        session.commit()
+
+    class Client:
+        async def get_price_triggered_child_order(self, *args, **kwargs):
+            return type(
+                "Child",
+                (),
+                {
+                    "gate_id": "8000000000000012",
+                    "signed_size": 7,
+                    "left": 2,
+                    "lifecycle_state": "partially_filled",
+                },
+            )()
+
+    calls = []
+
+    class Repository:
+        def apply_price_child_snapshot(self, order_id, **kwargs):
+            calls.append(("snapshot", kwargs["order_status"]))
+            return type("Updated", (), {"requested_quantity": Decimal("7")})()
+
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    worker._client = Client()
+    worker._repository = Repository()
+    worker._reconciler = type("Reconciler", (), {})()
+    worker._record_position_event = lambda *args, **kwargs: asyncio.sleep(
+        0, result=True
+    )
+
+    async def ingest(*args):
+        calls.append(("ingest", args[-1]))
+
+    async def process(_run_id):
+        calls.append(("process", _run_id))
+
+    worker._ingest_exact_fills = ingest
+    worker._process_completed_orders = process
+    run = type(
+        "Run",
+        (),
+        {"id": run_id, "api_connection_id": 1, "contract": "SOXL_USDT"},
+    )()
+
+    asyncio.run(worker._reconcile_price_orders(run))
+
+    assert calls == [
+        ("snapshot", "partially_filled"),
+        ("ingest", Decimal("5")),
+        ("process", run_id),
+    ]
+
+
+def test_projection_keeps_only_partial_child_remainder_in_active_slot(tmp_path):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        run = session.get(StrategyRun, run_id)
+        cycle_rows = {
+            item.side: item
+            for item in session.scalars(
+                select(SideCycle).where(SideCycle.run_id == run_id)
+            )
+        }
+    repository.activate_strategy_run(
+        run_id,
+        cycles["long"],
+        cycles["short"],
+        expected_run_version=run.version,
+        expected_cycle_versions={
+            side: row.version for side, row in cycle_rows.items()
+        },
+    )
+    for side, order_id in (("long", 821), ("short", 822)):
+        entry = _filled_entry(
+            database,
+            namespace,
+            run_id,
+            cycles[side],
+            side=side,
+            layer=0,
+            order_id=order_id,
+        )
+        repository.apply_entry_order_completion(cycles[side], entry)
+    with database.session() as session:
+        partial = ManagedOrder(
+            run_id=run_id,
+            side_cycle_id=cycles["long"],
+            side="long",
+            source_namespace=namespace,
+            purpose="base_refill",
+            kind="price_triggered",
+            client_tag="t-projected-partial-refill",
+            gate_order_id="8000000000000021",
+            gate_price_order_id="7000000000000021",
+            status="partially_filled",
+            requested_quantity=Decimal("5"),
+            filled_quantity=Decimal("2"),
+            average_fill_price=Decimal("100.1"),
+            reduce_only=False,
+            trigger_price=Decimal("100"),
+            layer_no=0,
+            attempt_no=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(partial)
+        session.flush()
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == cycles["long"]
+            )
+        )
+        runtime.rolling_base_refill_order_id = partial.id
+        session.commit()
+
+    loaded = ExecutionProjectionLoader(database).load(
+        run_id,
+        latest=GateLatestTrade("1", "SOXL_USDT", Decimal("100"), NOW),
+        contract=GateFuturesContract(
+            "SOXL_USDT",
+            "trading",
+            False,
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            market_order_slip_ratio=Decimal("0.05"),
+            order_price_round=Decimal("0.01"),
+        ),
+        now=NOW,
+    )
+    long = next(item for item in loaded.state.sides if item.side is Side.LONG)
+
+    assert len(long.active_price_orders) == 1
+    assert long.active_price_orders[0].quantity == Decimal("3")
+    assert long.active_price_orders[0].is_triggered_child is True
+
+
+@pytest.mark.parametrize(
+    (
+        "terminal_status",
+        "terminal_fill",
+        "remaining_before_fill",
+        "expected_remaining",
+    ),
+    (
+        ("canceled", Decimal("0"), Decimal("2"), Decimal("2")),
+        ("canceled", Decimal("3"), Decimal("2"), Decimal("5")),
+        ("filled", Decimal("5"), Decimal("1"), Decimal("6")),
+    ),
+)
+def test_resume_and_fill_processing_release_terminal_base_refill_binding(
+    tmp_path,
+    terminal_status,
+    terminal_fill,
+    remaining_before_fill,
+    expected_remaining,
+):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    entry = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        layer=0,
+        order_id=823,
+    )
+    applied = repository.apply_entry_order_completion(cycles["long"], entry)
+    with database.session() as session:
+        batch = session.get(VirtualBatch, applied.runtime.rolling_base_batch_id)
+        batch.remaining_quantity = Decimal("2")
+        refill = ManagedOrder(
+            run_id=run_id,
+            side_cycle_id=cycles["long"],
+            side="long",
+            source_namespace=namespace,
+            purpose="base_refill",
+            kind="price_triggered",
+            client_tag="t-refill-crash-1",
+            gate_price_order_id="7000000000000023",
+            status="open",
+            requested_quantity=Decimal("5"),
+            reduce_only=False,
+            trigger_price=Decimal("100"),
+            layer_no=0,
+            attempt_no=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(refill)
+        session.commit()
+        refill_id = refill.id
+    repository.bind_base_refill_order(
+        cycles["long"],
+        applied.runtime.rolling_base_reference_version,
+        refill_id,
+    )
+    with database.session() as session:
+        refill = session.get(ManagedOrder, refill_id)
+        session.get(
+            VirtualBatch, applied.runtime.rolling_base_batch_id
+        ).remaining_quantity = remaining_before_fill
+        refill.status = terminal_status
+        refill.filled_quantity = terminal_fill
+        refill.terminal_fill_quantity = terminal_fill
+        refill.average_fill_price = (
+            None if terminal_fill == 0 else Decimal("100.1")
+        )
+        if terminal_fill > 0:
+            session.add(
+                ExecutionFill(
+                    managed_order_id=refill_id,
+                    source_namespace=namespace,
+                    gate_trade_id="9000000000000011",
+                    quantity=terminal_fill,
+                    price=Decimal("100.1"),
+                    fee=Decimal("0"),
+                    occurred_at=NOW,
+                    created_at=NOW,
+                )
+            )
+        session.commit()
+
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    worker._repository = repository
+    worker._holder = "live-worker-test"
+    worker._reconciler = type("Reconciler", (), {})()
+    worker._record_position_event = lambda *args, **kwargs: asyncio.sleep(0)
+
+    asyncio.run(worker._resume_prepared_orders(run_id))
+
+    with database.session() as session:
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == cycles["long"]
+            )
+        )
+        assert runtime.rolling_base_refill_order_id == (
+            None if terminal_fill == 0 else refill_id
+        )
+    if terminal_fill > 0:
+        worker._audit = type(
+            "Audit",
+            (),
+            {"event_exists": lambda *_args, **_kwargs: True},
+        )()
+        worker._record_position_event = lambda *args, **kwargs: asyncio.sleep(
+            0, result=False
+        )
+        worker._notify_position_change = lambda *args, **kwargs: None
+        asyncio.run(worker._process_completed_orders(run_id))
+        with database.session() as session:
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id == cycles["long"]
+                )
+            )
+            batch = session.get(VirtualBatch, runtime.rolling_base_batch_id)
+            assert runtime.rolling_base_refill_order_id is None
+            assert batch.remaining_quantity == expected_remaining
+
+
+def test_resume_prepared_cross_peer_uses_current_group_version(tmp_path):
+    database, _repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        group = CrossAggregateGroup(
+            run_id=run_id,
+            initiator_cycle_id=cycles["long"],
+            opposite_cycle_id=cycles["short"],
+            initiator_side="long",
+            status="prepared",
+            opposite_layer_count=1,
+            selection_share=Decimal("0.5"),
+            initiator_quantity=Decimal("24"),
+            aggregate_quantity=Decimal("8"),
+            net_quantity=Decimal("16"),
+            initiator_reference_price=Decimal("300"),
+            opposite_reference_price=Decimal("100"),
+            virtual_price=Decimal("400"),
+            version=7,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(group)
+        session.flush()
+        order = ManagedOrder(
+            run_id=run_id,
+            side_cycle_id=cycles["short"],
+            side="short",
+            source_namespace=namespace,
+            purpose="cross_take_profit",
+            kind="price_triggered",
+            client_tag="t-cross-resume-peer",
+            status="prepared",
+            requested_quantity=Decimal("8"),
+            reduce_only=True,
+            trigger_price=Decimal("400"),
+            layer_no=0,
+            attempt_no=1,
+            cross_aggregate_group_id=group.id,
+            cross_aggregate_leg="opposite",
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(order)
+        session.flush()
+        session.add(
+            ExecutionIntent(
+                run_id=run_id,
+                managed_order_id=order.id,
+                side="short",
+                kind="create_price_triggered",
+                idempotency_key="cross-resume-peer:1",
+                payload_json=json.dumps(
+                    {
+                        "operation": "short_cross_take_profit_lte",
+                        "expiration": 86400,
+                        "max_trade_age_seconds": 300,
+                    },
+                    separators=(",", ":"),
+                ),
+                status="prepared",
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        session.commit()
+        group_id = group.id
+
+    class Repository:
+        def cross_price_order_dispatch_ready(self, _order_id):
+            return True
+
+        def activate_cross_aggregate_group_if_dispatched(self, _group_id):
+            assert _group_id == group_id
+
+    class Reconciler:
+        requests = []
+
+        async def submit_price_create(self, request):
+            self.requests.append(request)
+            return CoordinationResult(
+                "completed",
+                "create_price_triggered",
+                "order_open",
+                intent_id=901,
+                managed_order_id=order.id,
+                gate_price_order_id="7000000000000091",
+            )
+
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    worker._repository = Repository()
+    worker._holder = "live-worker-test"
+    worker._reconciler = Reconciler()
+    worker._record_position_event = lambda *args, **kwargs: asyncio.sleep(0)
+
+    asyncio.run(worker._resume_prepared_orders(run_id))
+
+    assert len(worker._reconciler.requests) == 1
+    assert worker._reconciler.requests[0].cross_aggregate_group_version == 7
 
 
 def _runtime_fixture(tmp_path):
@@ -718,6 +1667,8 @@ def _filled_ordinary_take_profit(
     intent_gate_order_id=None,
     layer_no=1,
     average_fill_price=Decimal("102"),
+    allocation_mode=None,
+    base_allocation_quantity=None,
 ):
     gate_order_id = str(9000 + order_id)
     with database.session() as session:
@@ -751,7 +1702,18 @@ def _filled_ordinary_take_profit(
                 side=side,
                 kind="create_ordinary",
                 idempotency_key=f"manual-tp-{order_id}",
-                payload_json="{}",
+                payload_json=json.dumps(
+                    {
+                        "allocation_mode": allocation_mode,
+                        "base_allocation_quantity": (
+                            None
+                            if base_allocation_quantity is None
+                            else str(base_allocation_quantity)
+                        ),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
                 status="confirmed",
                 gate_order_id=(
                     intent_gate_order_id
@@ -765,6 +1727,51 @@ def _filled_ordinary_take_profit(
         )
         session.commit()
     return order_id
+
+
+def test_tail_only_exit_persists_mode_and_never_deducts_rolling_base(tmp_path):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    for layer, order_id in ((0, 491), (1, 492)):
+        entry_id = _filled_entry(
+            database,
+            namespace,
+            run_id,
+            cycles["long"],
+            side="long",
+            layer=layer,
+            order_id=order_id,
+            quantity=Decimal("8"),
+        )
+        repository.apply_entry_order_completion(cycles["long"], entry_id)
+    order_id = _filled_ordinary_take_profit(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        order_id=493,
+        quantity=Decimal("8"),
+        layer_no=1,
+        allocation_mode="tail_only",
+        base_allocation_quantity=Decimal("0"),
+    )
+
+    result = repository.allocate_executable_batch_exit(
+        cycles["long"], order_id, Decimal("8"), size_step=Decimal("1")
+    )
+
+    assert [item.remaining_quantity for item in result.batches] == [
+        Decimal("8"),
+        Decimal("0"),
+    ]
+    assert result.runtime.rolling_base_reference_quantity == Decimal("8")
+    with database.session() as session:
+        receipt = session.scalar(
+            select(ExecutionIntent).where(
+                ExecutionIntent.kind == "allocate_executable_batch_exit"
+            )
+        )
+        assert json.loads(receipt.payload_json)["mode"] == "tail_only"
 
 
 def test_activate_live_run_requires_exact_dual_cycles(tmp_path):
@@ -850,6 +1857,204 @@ def test_entry_completion_advances_layer_once_and_resets_trackers(tmp_path):
     assert advanced.runtime.take_profit_target_price is None
     assert advanced.runtime.rolling_base_batch_id == initial_batch.id
     assert advanced.runtime.rolling_base_reference_quantity == Decimal("7")
+
+
+def test_new_initial_fill_activates_waiting_cross_aggregate_mode(tmp_path):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        runtime = session.scalar(
+            select(ExecutionRunRuntime).where(
+                ExecutionRunRuntime.run_id == run_id
+            )
+        )
+        runtime.cross_first_order_aggregate_status = "enabled_waiting_cycle"
+        session.commit()
+    order_id = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        layer=0,
+        order_id=810,
+    )
+
+    repository.apply_entry_order_completion(cycles["long"], order_id)
+
+    with database.session() as session:
+        runtime = session.scalar(
+            select(ExecutionRunRuntime).where(
+                ExecutionRunRuntime.run_id == run_id
+            )
+        )
+        assert runtime.cross_first_order_aggregate_status == "enabled"
+
+
+def test_projection_exposes_one_exact_active_cross_group(tmp_path):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        run = session.get(StrategyRun, run_id)
+        cycle_rows = {
+            item.side: item
+            for item in session.scalars(
+                select(SideCycle).where(SideCycle.run_id == run_id)
+            )
+        }
+    repository.activate_strategy_run(
+        run_id,
+        cycles["long"],
+        cycles["short"],
+        expected_run_version=run.version,
+        expected_cycle_versions={
+            side: row.version for side, row in cycle_rows.items()
+        },
+    )
+    long_order = _filled_entry(
+        database, namespace, run_id, cycles["long"],
+        side="long", layer=0, order_id=811, quantity=Decimal("24")
+    )
+    short_order = _filled_entry(
+        database, namespace, run_id, cycles["short"],
+        side="short", layer=0, order_id=812, quantity=Decimal("8")
+    )
+    repository.apply_entry_order_completion(cycles["long"], long_order)
+    repository.apply_entry_order_completion(cycles["short"], short_order)
+    short_tail = _filled_entry(
+        database, namespace, run_id, cycles["short"],
+        side="short", layer=1, order_id=813, quantity=Decimal("8")
+    )
+    repository.apply_entry_order_completion(cycles["short"], short_tail)
+    with database.session() as session:
+        active_run = session.get(StrategyRun, run_id)
+        snapshot = json.loads(active_run.config_snapshot_json)
+        snapshot["cross_first_order_aggregate_enabled"] = True
+        active_run.config_snapshot_json = json.dumps(
+            snapshot, sort_keys=True, separators=(",", ":")
+        )
+        session.scalar(
+            select(ExecutionRunRuntime).where(
+                ExecutionRunRuntime.run_id == run_id
+            )
+        ).cross_first_order_aggregate_status = "enabled"
+        session.commit()
+        current_run_version = session.get(StrategyRun, run_id).version
+        cycle_versions = {
+            item.id: item.version
+            for item in session.scalars(
+                select(SideCycle).where(SideCycle.run_id == run_id)
+            )
+        }
+        runtime_versions = {
+            item.side_cycle_id: item.version
+            for item in session.scalars(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id.in_(cycles.values())
+                )
+            )
+        }
+    group = repository.create_cross_aggregate_group(
+        run_id,
+        cycles["long"],
+        cycles["short"],
+        expected_run_version=current_run_version,
+        expected_cycle_versions=cycle_versions,
+        expected_runtime_versions=runtime_versions,
+        size_step=Decimal("1"),
+    )
+
+    projected = ExecutionProjectionLoader(database).load(
+        run_id,
+        latest=GateLatestTrade("1", "SOXL_USDT", Decimal("100"), NOW),
+        contract=GateFuturesContract(
+            "SOXL_USDT", "trading", False,
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            market_order_slip_ratio=Decimal("0.05"),
+            order_price_round=Decimal("0.01"),
+        ),
+        now=NOW,
+    )
+    long_state = next(
+        item for item in projected.state.sides if item.side is Side.LONG
+    )
+
+    assert long_state.cross_aggregate_group is not None
+    assert long_state.cross_aggregate_group.id == group.id
+    assert long_state.cross_aggregate_group.initiator_quantity == Decimal("24")
+    assert long_state.cross_aggregate_group.aggregate_quantity == Decimal("8")
+    assert sum(
+        item.planned_quantity
+        for item in long_state.cross_aggregate_group.opposite_allocations
+    ) == Decimal("8")
+
+    decision = ExecutionEngine().decide(
+        projected.state.with_market(Decimal("102"), NOW)
+    )
+
+    class FakeReconciler:
+        requests = []
+
+        async def submit_price_create(self, request):
+            with database.session() as session:
+                group_row = session.get(CrossAggregateGroup, group.id)
+                prepared_orders = list(
+                    session.scalars(
+                        select(ManagedOrder)
+                        .where(
+                            ManagedOrder.cross_aggregate_group_id == group.id,
+                            ManagedOrder.purpose == "cross_take_profit",
+                        )
+                        .order_by(ManagedOrder.id)
+                    )
+                )
+                prepared_intents = list(
+                    session.scalars(
+                        select(ExecutionIntent)
+                        .join(
+                            ManagedOrder,
+                            ExecutionIntent.managed_order_id == ManagedOrder.id,
+                        )
+                        .where(
+                            ManagedOrder.cross_aggregate_group_id == group.id,
+                            ExecutionIntent.kind == "create_price_triggered",
+                        )
+                        .order_by(ExecutionIntent.id)
+                    )
+                )
+            assert group_row.status == "prepared"
+            assert {item.cross_aggregate_leg for item in prepared_orders} == {
+                "initiator",
+                "opposite",
+            }
+            assert len(prepared_intents) == 2
+            self.requests.append(request)
+            sequence = len(self.requests)
+            return CoordinationResult(
+                "completed",
+                "create_price_triggered",
+                "order_open",
+                intent_id=900 + sequence,
+                managed_order_id=950 + sequence,
+                gate_price_order_id=str(9900 + sequence),
+            )
+
+    fake = FakeReconciler()
+    asyncio.run(
+        ExecutionActionExecutor(database, repository, fake).execute(
+            projected, decision, holder_id="cross-group-test"
+        )
+    )
+    assert [item.operation for item in fake.requests] == [
+        "long_cross_take_profit_lte",
+        "short_cross_take_profit_lte",
+    ]
+    assert [item.cross_aggregate_leg for item in fake.requests] == [
+        "initiator",
+        "opposite",
+    ]
+    assert {item.cross_aggregate_group_id for item in fake.requests} == {
+        group.id
+    }
 
 
 def test_initial_completion_keeps_both_cycles_opening_until_atomic_activation(tmp_path):
@@ -956,6 +2161,7 @@ def test_projection_restores_dual_ledger_and_original_base_quantity(tmp_path):
         depleted.remaining_quantity = Decimal("0")
         runtime.rolling_base_batch_id = promoted.id
         runtime.rolling_base_reference_quantity = Decimal("13")
+        runtime.rolling_base_reference_average_price = promoted.average_price
         session.commit()
 
     projected = ExecutionProjectionLoader(database).load(
@@ -982,6 +2188,8 @@ def test_projection_restores_dual_ledger_and_original_base_quantity(tmp_path):
     assert long_side.base_contract_quantity == Decimal("7")
     assert long_side.rolling_base_batch_id == promoted.id
     assert long_side.rolling_base_reference_quantity == Decimal("13")
+    assert long_side.rolling_base_reference_average_price == Decimal("101")
+    assert long_side.rolling_base_reference_version == 1
     assert [item.remaining_quantity for item in long_side.batches] == [
         Decimal("0"),
         Decimal("14"),
@@ -991,6 +2199,12 @@ def test_projection_restores_dual_ledger_and_original_base_quantity(tmp_path):
         "short": cycles["short"],
     }
     assert projected.state.market.occurred_at == NOW
+    assert projected.state.cross_first_order_aggregate_enabled is False
+    with database.session() as session:
+        normalized = json.loads(
+            session.get(StrategyRun, run_id).config_snapshot_json
+        )
+    assert normalized["cross_first_order_aggregate_enabled"] is False
 
 
 def test_projection_rejects_active_batches_without_rolling_base_binding(tmp_path):
@@ -1031,6 +2245,7 @@ def test_projection_rejects_active_batches_without_rolling_base_binding(tmp_path
         )
         runtime.rolling_base_batch_id = None
         runtime.rolling_base_reference_quantity = None
+        runtime.rolling_base_reference_average_price = None
         session.commit()
 
     with pytest.raises(RuntimeError, match="rolling base"):
@@ -1206,6 +2421,15 @@ def test_action_executor_submits_exact_trigger_and_persists_projection(tmp_path)
             2,
             "short_open",
         ),
+        (
+            Side.LONG,
+            "base_refill",
+            Decimal("100"),
+            "gte",
+            False,
+            0,
+            "long_open",
+        ),
     ),
 )
 def test_action_executor_falls_back_to_ordinary_order_when_trigger_crosses_before_send(
@@ -1267,6 +2491,10 @@ def test_action_executor_falls_back_to_ordinary_order_when_trigger_crosses_befor
         ),
         now=NOW,
     )
+    if purpose == "base_refill":
+        repository.bind_base_refill_order = lambda *_args, **_kwargs: (
+            SimpleNamespace(version=loaded.runtime_versions[action_side.value])
+        )
     decision = ExecutionDecision(
         actions=(
             CreatePriceOrderAction(
@@ -1277,6 +2505,15 @@ def test_action_executor_falls_back_to_ordinary_order_when_trigger_crosses_befor
                 trigger_rule,
                 reduce_only,
                 layer_no,
+                reference_version=(
+                    next(
+                        side
+                        for side in loaded.state.sides
+                        if side.side is action_side
+                    ).rolling_base_reference_version
+                    if purpose == "base_refill"
+                    else None
+                ),
             ),
         ),
         projections=(),
@@ -1802,6 +3039,287 @@ def test_executable_aggregate_exit_rounds_half_up_without_fractional_carry(tmp_p
         ] == [(first.batches[0].id, Decimal("4"), Decimal("100"))]
 
 
+def test_aggregate_exit_can_reduce_base_while_untriggered_refill_remains_bound(
+    tmp_path,
+):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    initial_id = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        layer=0,
+        order_id=511,
+        quantity=Decimal("8"),
+    )
+    initial = repository.apply_entry_order_completion(cycles["long"], initial_id)
+    tail_id = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        layer=1,
+        order_id=512,
+        quantity=Decimal("21"),
+    )
+    repository.apply_entry_order_completion(cycles["long"], tail_id)
+    with database.session() as session:
+        base = session.get(VirtualBatch, initial.runtime.rolling_base_batch_id)
+        base.remaining_quantity = Decimal("6")
+        refill = ManagedOrder(
+            id=513,
+            run_id=run_id,
+            side_cycle_id=cycles["long"],
+            side="long",
+            source_namespace=namespace,
+            purpose="base_refill",
+            kind="price_triggered",
+            client_tag="t-live-safe-refill",
+            gate_price_order_id="8513",
+            status="open",
+            requested_quantity=Decimal("2"),
+            filled_quantity=Decimal("0"),
+            trigger_price=Decimal("100"),
+            reduce_only=False,
+            layer_no=0,
+            attempt_no=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(refill)
+        session.commit()
+    repository.bind_base_refill_order(
+        cycles["long"],
+        initial.runtime.rolling_base_reference_version,
+        513,
+    )
+    take_profit_id = _filled_ordinary_take_profit(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        order_id=514,
+        quantity=Decimal("25"),
+        layer_no=1,
+    )
+
+    first = repository.allocate_executable_batch_exit(
+        cycles["long"], take_profit_id, Decimal("25"), size_step=Decimal("1")
+    )
+    replayed = repository.allocate_executable_batch_exit(
+        cycles["long"], take_profit_id, Decimal("25"), size_step=Decimal("1")
+    )
+
+    assert [item.remaining_quantity for item in first.batches] == [
+        Decimal("2"),
+        Decimal("0"),
+    ]
+    assert first.runtime.rolling_base_refill_order_id == 513
+    assert replayed.runtime.version == first.runtime.version
+
+
+@pytest.mark.parametrize(
+    ("refill_status", "child_order_id", "terminal_fill"),
+    (
+        ("open", None, None),
+        ("filled", "9517", Decimal("4")),
+    ),
+)
+def test_aggregate_exit_cannot_deplete_base_while_refill_is_unresolved(
+    tmp_path,
+    refill_status,
+    child_order_id,
+    terminal_fill,
+):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    initial_id = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        layer=0,
+        order_id=515,
+        quantity=Decimal("8"),
+    )
+    initial = repository.apply_entry_order_completion(cycles["long"], initial_id)
+    tail_id = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        layer=1,
+        order_id=516,
+        quantity=Decimal("21"),
+    )
+    repository.apply_entry_order_completion(cycles["long"], tail_id)
+    with database.session() as session:
+        base = session.get(VirtualBatch, initial.runtime.rolling_base_batch_id)
+        base.remaining_quantity = Decimal("4")
+        refill = ManagedOrder(
+            id=517,
+            run_id=run_id,
+            side_cycle_id=cycles["long"],
+            side="long",
+            source_namespace=namespace,
+            purpose="base_refill",
+            kind="price_triggered",
+            client_tag="t-live-unsafe-refill",
+            gate_price_order_id="8517",
+            gate_order_id=child_order_id,
+            status=refill_status,
+            requested_quantity=Decimal("4"),
+            filled_quantity=Decimal("0"),
+            terminal_fill_quantity=terminal_fill,
+            trigger_price=Decimal("100"),
+            reduce_only=False,
+            layer_no=0,
+            attempt_no=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(refill)
+        session.commit()
+    repository.bind_base_refill_order(
+        cycles["long"],
+        initial.runtime.rolling_base_reference_version,
+        517,
+    )
+    take_profit_id = _filled_ordinary_take_profit(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        order_id=518,
+        quantity=Decimal("25"),
+        layer_no=1,
+    )
+
+    with pytest.raises(AllocationConflict, match="unresolved base refill"):
+        repository.allocate_executable_batch_exit(
+            cycles["long"],
+            take_profit_id,
+            Decimal("25"),
+            size_step=Decimal("1"),
+        )
+
+
+def test_completed_base_refill_recovers_exact_fill_before_ledger_apply(tmp_path):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    initial_id = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        layer=0,
+        order_id=519,
+        quantity=Decimal("7"),
+    )
+    initial = repository.apply_entry_order_completion(cycles["long"], initial_id)
+    with database.session() as session:
+        base = session.get(VirtualBatch, initial.runtime.rolling_base_batch_id)
+        base.remaining_quantity = Decimal("1")
+        refill = ManagedOrder(
+            id=520,
+            run_id=run_id,
+            side_cycle_id=cycles["long"],
+            side="long",
+            source_namespace=namespace,
+            purpose="base_refill",
+            kind="price_triggered",
+            client_tag="t-live-terminal-refill-crash",
+            gate_price_order_id="8520",
+            gate_order_id="9520",
+            status="filled",
+            requested_quantity=Decimal("6"),
+            filled_quantity=Decimal("0"),
+            terminal_fill_quantity=Decimal("6"),
+            trigger_price=Decimal("100"),
+            reduce_only=False,
+            layer_no=0,
+            attempt_no=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(refill)
+        session.flush()
+        session.add(
+            ExecutionIntent(
+                run_id=run_id,
+                managed_order_id=refill.id,
+                side="long",
+                kind="create_price_triggered",
+                idempotency_key="terminal-refill-crash-create",
+                payload_json=json.dumps(
+                    {
+                        "managed_order_id": refill.id,
+                        "order_kind": "price_triggered",
+                    },
+                    separators=(",", ":"),
+                ),
+                status="confirmed",
+                gate_order_id="8520",
+                gate_order_id_format_version=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        session.commit()
+    repository.bind_base_refill_order(
+        cycles["long"],
+        initial.runtime.rolling_base_reference_version,
+        520,
+    )
+
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    worker._repository = repository
+    worker._audit = type(
+        "Audit",
+        (),
+        {"event_exists": lambda *_args, **_kwargs: False},
+    )()
+    recovered = []
+
+    async def recover(managed_order_id):
+        recovered.append(managed_order_id)
+        repository.record_fill(
+            cycles["long"],
+            managed_order_id,
+            "9520001",
+            0,
+            Decimal("6"),
+            Decimal("100.2"),
+            Decimal("0.01"),
+            occurred_at=NOW,
+        )
+
+    worker._recover_completed_order_fill = recover
+    worker._record_position_event = lambda *_args, **_kwargs: asyncio.sleep(
+        0, result=False
+    )
+    worker._notify_position_change = lambda *_args, **_kwargs: None
+
+    asyncio.run(worker._process_completed_orders(run_id))
+
+    assert recovered == [520]
+    with database.session() as session:
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == cycles["long"]
+            )
+        )
+        base = session.get(VirtualBatch, runtime.rolling_base_batch_id)
+        assert base.remaining_quantity == Decimal("7")
+        assert runtime.rolling_base_refill_order_id is None
+
+
 def test_aggregate_exit_keeps_virtual_plan_but_only_deducts_available_old_base(
     tmp_path,
 ):
@@ -2251,6 +3769,7 @@ def test_promoted_aggregate_handoff_rebases_remaining_layers_at_fill_price(tmp_p
         initial.remaining_quantity = Decimal("0")
         runtime.rolling_base_batch_id = promoted.id
         runtime.rolling_base_reference_quantity = Decimal("7")
+        runtime.rolling_base_reference_average_price = promoted.average_price
         session.commit()
     order_id = _filled_ordinary_take_profit(
         database,

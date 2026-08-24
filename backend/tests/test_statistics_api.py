@@ -2,9 +2,12 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 
+from app.api.statistics import _executable_receipt_basis
 from app.models import (
     ApiConnection,
     ContractCache,
+    CrossAggregateAllocation,
+    CrossAggregateGroup,
     ExecutionFill,
     ExecutionIntent,
     ManagedOrder,
@@ -17,6 +20,26 @@ from tests.test_connections_api import authenticated_client
 
 
 NOW = datetime(2026, 8, 14, 0, 0, tzinfo=timezone.utc)
+
+
+def test_tail_only_receipt_has_complete_realized_basis() -> None:
+    order = ManagedOrder(side_cycle_id=1)
+
+    quantity, price, base_lots = _executable_receipt_basis(
+        None,
+        order=order,
+        payload={
+            "mode": "tail_only",
+            "tail_quantity": "21",
+            "tail_average_price": "140",
+            "base_allocations": [],
+            "actual_base_quantity": "0",
+        },
+    )
+
+    assert quantity == Decimal("21")
+    assert price == Decimal("140")
+    assert base_lots == ()
 
 
 def test_arbitrage_statistics_reads_version_three_real_batch_allocations(
@@ -281,3 +304,186 @@ def test_arbitrage_statistics_reads_version_three_real_batch_allocations(
     assert row["net_arbitrage_pnl"] == "0.4946137"
     assert row["aggregate_exit_count"] == 2
     assert row["calculation_complete"] is True
+
+
+def test_cross_aggregate_statistics_count_completed_group_once(test_context) -> None:
+    client, database, _settings = test_context
+    authenticated_client(client)
+    with database.session() as session:
+        connection = ApiConnection(
+            name="cross-statistics-live",
+            environment="live",
+            purpose="trading",
+            account_identity="d" * 64,
+            allowed_contracts_json='["SOXL_USDT"]',
+            api_key_masked="MASK••••KEY",
+            api_key_encrypted="encrypted-key",
+            api_secret_encrypted="encrypted-secret",
+            status="valid",
+        )
+        strategy = StrategyConfig(
+            name="SOXL cross aggregate",
+            connection=connection,
+            symbol="SOXL_USDT",
+            status="running",
+        )
+        session.add_all((strategy, ContractCache(
+            environment="live",
+            settle="usdt",
+            symbol="SOXL_USDT",
+            status="trading",
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            order_size_step=Decimal("1"),
+            leverage_max=Decimal("20"),
+            synced_at=NOW,
+        )))
+        session.flush()
+        run = StrategyRun(
+            strategy_id=strategy.id,
+            api_connection_id=connection.id,
+            environment="live",
+            source_namespace="gate.live.cross-statistics.usdt",
+            settle="usdt",
+            contract="SOXL_USDT",
+            config_snapshot_json="{}",
+            status="running",
+            desired_state="running",
+            started_at=NOW,
+        )
+        session.add(run)
+        session.flush()
+        cycles = {}
+        batches = {}
+        for side, quantity, price in (
+            ("long", Decimal("24"), Decimal("300")),
+            ("short", Decimal("8"), Decimal("100")),
+        ):
+            cycle = SideCycle(
+                run_id=run.id,
+                side=side,
+                cycle_no=1,
+                status="running",
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(cycle)
+            session.flush()
+            cycles[side] = cycle
+            entry = ManagedOrder(
+                run_id=run.id,
+                side_cycle_id=cycle.id,
+                side=side,
+                source_namespace=run.source_namespace,
+                purpose="initial",
+                kind="ordinary",
+                client_tag=f"t-cross-stat-entry-{side}",
+                status="filled",
+                requested_quantity=quantity,
+                filled_quantity=quantity,
+                terminal_fill_quantity=quantity,
+                average_fill_price=price,
+                reduce_only=False,
+                layer_no=0,
+                attempt_no=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(entry)
+            session.flush()
+            batch = VirtualBatch(
+                side_cycle_id=cycle.id,
+                sequence_no=1,
+                layer_no=0,
+                source_order_id=entry.id,
+                original_quantity=quantity,
+                remaining_quantity=Decimal("0"),
+                average_price=price,
+                opened_at=NOW,
+            )
+            session.add(batch)
+            session.flush()
+            batches[side] = batch
+        group = CrossAggregateGroup(
+            run_id=run.id,
+            initiator_cycle_id=cycles["long"].id,
+            opposite_cycle_id=cycles["short"].id,
+            initiator_side="long",
+            status="completed",
+            opposite_layer_count=1,
+            selection_share=Decimal("0.5"),
+            initiator_quantity=Decimal("24"),
+            aggregate_quantity=Decimal("8"),
+            net_quantity=Decimal("16"),
+            initiator_reference_price=Decimal("300"),
+            opposite_reference_price=Decimal("100"),
+            virtual_price=Decimal("400"),
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(group)
+        session.flush()
+        session.add_all((
+            CrossAggregateAllocation(
+                group_id=group.id, leg="initiator", batch_id=batches["long"].id,
+                planned_quantity=Decimal("24"), applied_quantity=Decimal("24"),
+            ),
+            CrossAggregateAllocation(
+                group_id=group.id, leg="opposite", batch_id=batches["short"].id,
+                planned_quantity=Decimal("8"), applied_quantity=Decimal("8"),
+            ),
+        ))
+        for index, (leg, side, quantity, fee) in enumerate((
+            ("initiator", "long", Decimal("24"), Decimal("0.24")),
+            ("opposite", "short", Decimal("8"), Decimal("0.08")),
+        ), start=1):
+            order = ManagedOrder(
+                run_id=run.id,
+                side_cycle_id=cycles[side].id,
+                side=side,
+                source_namespace=run.source_namespace,
+                purpose="cross_take_profit",
+                kind="ordinary",
+                client_tag=f"t-cross-stat-exit-{leg}",
+                status="filled",
+                requested_quantity=quantity,
+                filled_quantity=quantity,
+                terminal_fill_quantity=quantity,
+                average_fill_price=Decimal("410"),
+                reduce_only=True,
+                layer_no=0,
+                attempt_no=1,
+                cross_aggregate_group_id=group.id,
+                cross_aggregate_leg=leg,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(order)
+            session.flush()
+            session.add(ExecutionFill(
+                managed_order_id=order.id,
+                source_namespace=run.source_namespace,
+                gate_trade_id=str(7507450 + index),
+                quantity=quantity,
+                price=Decimal("410"),
+                fee=fee,
+                occurred_at=NOW,
+                created_at=NOW,
+            ))
+        session.commit()
+        group_id = group.id
+
+    completed = client.get("/api/statistics/arbitrage")
+    row = completed.json()["rows"][0]
+    assert row["gross_realized_pnl"] == "1.6"
+    assert row["fees"] == "-0.32"
+    assert row["net_arbitrage_pnl"] == "1.28"
+    assert row["aggregate_exit_count"] == 1
+    assert row["calculation_complete"] is True
+
+    with database.session() as session:
+        session.get(CrossAggregateGroup, group_id).status = "draining"
+        session.commit()
+    draining = client.get("/api/statistics/arbitrage").json()["rows"][0]
+    assert draining["net_arbitrage_pnl"] == "0"
+    assert draining["aggregate_exit_count"] == 0

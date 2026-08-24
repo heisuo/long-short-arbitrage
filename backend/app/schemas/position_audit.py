@@ -61,7 +61,31 @@ class PositionLayerResponse(BaseModel):
     average_price: str
     virtual_aggregate_average_price: str | None
     virtual_aggregate_base_quantity: str | None
+    cross_first_order_aggregate: "CrossFirstOrderAggregateAuditResponse | None"
     opened_at: datetime
+
+
+class CrossFirstOrderAggregateAuditResponse(BaseModel):
+    display_status: Literal[
+        "disabled", "waiting", "not_applicable", "active", "draining", "unavailable"
+    ]
+    configured_enabled: bool
+    runtime_status: Literal[
+        "disabled", "enabled_waiting_cycle", "enabled", "draining"
+    ]
+    opposite_side: Literal["long", "short"]
+    opposite_layer_count: int | None
+    long_layer_count: int | None = None
+    short_layer_count: int | None = None
+    total_layer_count: int | None = None
+    selection_share: str | None
+    reference_quantity: str | None
+    aggregate_quantity: str | None
+    net_quantity: str | None
+    virtual_price: str | None
+    group_id: int | None
+    group_version: int | None
+    group_status: str | None
 
 
 class PositionLayerSideResponse(BaseModel):

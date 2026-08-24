@@ -2087,9 +2087,251 @@ def rounded_aggregate_schema_mismatch(connection: Connection) -> str | None:
     )
 
 
-# The public validator name denotes the current execution schema. Ancestor
-# revisions remain registered against their private immutable snapshots.
-trading_connection_schema_mismatch = rounded_aggregate_schema_mismatch
+# Revision 14 is the current application schema. Preserve the exact physical
+# column order of revision 13, then append only revision-14 objects.
+CROSS_AGGREGATE_METADATA = MetaData()
+for _cross_aggregate_ancestor_table in ROUNDED_AGGREGATE_METADATA.tables.values():
+    _cross_aggregate_ancestor_table.to_metadata(CROSS_AGGREGATE_METADATA)
+
+_cross_strategy = CROSS_AGGREGATE_METADATA.tables["strategy_configs"]
+_cross_strategy.append_column(
+    Column(
+        "cross_first_order_aggregate_enabled",
+        Boolean(),
+        nullable=False,
+        server_default=text("false"),
+    )
+)
+
+_cross_run_runtime = CROSS_AGGREGATE_METADATA.tables["execution_run_runtime"]
+_cross_run_runtime.append_column(
+    Column(
+        "cross_first_order_aggregate_status",
+        String(32),
+        nullable=False,
+        server_default=text("'disabled'"),
+    )
+)
+_cross_run_runtime.append_constraint(
+    CheckConstraint(
+        "cross_first_order_aggregate_status IN "
+        "('disabled', 'enabled_waiting_cycle', 'enabled', 'draining')",
+        name="ck_execution_run_runtime_cross_aggregate_status",
+    )
+)
+
+_cross_cycle_runtime = CROSS_AGGREGATE_METADATA.tables["execution_cycle_runtime"]
+for _constraint in tuple(_cross_cycle_runtime.constraints):
+    if _constraint.name == "ck_execution_cycle_runtime_rolling_base_pair":
+        _cross_cycle_runtime.constraints.remove(_constraint)
+_cross_cycle_runtime.append_column(
+    Column("rolling_base_reference_average_price", String(38), nullable=True)
+)
+_cross_cycle_runtime.append_column(
+    Column("rolling_base_refill_order_id", Integer(), nullable=True)
+)
+_cross_cycle_runtime.append_column(
+    Column(
+        "rolling_base_reference_version",
+        Integer(),
+        nullable=False,
+        server_default=text("1"),
+    )
+)
+_cross_cycle_runtime.append_constraint(
+    ForeignKeyConstraint(
+        ["rolling_base_refill_order_id"],
+        ["managed_orders.id"],
+        name="fk_execution_cycle_runtime_refill_order",
+        ondelete="SET NULL",
+    )
+)
+_cross_cycle_runtime.append_constraint(
+    CheckConstraint(
+        "(rolling_base_batch_id IS NULL AND "
+        "rolling_base_reference_quantity IS NULL AND "
+        "rolling_base_reference_average_price IS NULL) OR "
+        "(rolling_base_batch_id IS NOT NULL AND "
+        "rolling_base_reference_quantity IS NOT NULL AND "
+        "rolling_base_reference_average_price IS NOT NULL)",
+        name="ck_execution_cycle_runtime_rolling_base_pair",
+    )
+)
+_cross_cycle_runtime.append_constraint(
+    CheckConstraint(
+        "rolling_base_reference_average_price IS NULL OR "
+        + _positive_execution_decimal_sql("rolling_base_reference_average_price"),
+        name="ck_execution_cycle_runtime_rolling_base_price_positive",
+    )
+)
+_cross_cycle_runtime.append_constraint(
+    CheckConstraint(
+        "rolling_base_reference_average_price IS NULL OR "
+        + _canonical_execution_decimal_sql("rolling_base_reference_average_price"),
+        name="ck_execution_cycle_runtime_rolling_base_price_canonical",
+    )
+)
+_cross_cycle_runtime.append_constraint(
+    CheckConstraint(
+        "rolling_base_refill_order_id IS NULL OR rolling_base_batch_id IS NOT NULL",
+        name="ck_execution_cycle_runtime_refill_requires_base",
+    )
+)
+_cross_cycle_runtime.append_constraint(
+    CheckConstraint(
+        "rolling_base_reference_version >= 1",
+        name="ck_execution_cycle_runtime_reference_version",
+    )
+)
+
+from app.models import Base as _ApplicationBase
+
+
+for _new_table_name in ("cross_aggregate_groups", "cross_aggregate_allocations"):
+    _ApplicationBase.metadata.tables[_new_table_name].to_metadata(
+        CROSS_AGGREGATE_METADATA
+    )
+for _table_name, _column_names in {
+    "cross_aggregate_groups": (
+        "selection_share",
+        "initiator_quantity",
+        "aggregate_quantity",
+        "net_quantity",
+        "initiator_reference_price",
+        "opposite_reference_price",
+        "virtual_price",
+        "peak_profit_rate",
+        "trigger_price",
+    ),
+    "cross_aggregate_allocations": (
+        "planned_quantity",
+        "applied_quantity",
+    ),
+}.items():
+    for _column_name in _column_names:
+        CROSS_AGGREGATE_METADATA.tables[_table_name].c[_column_name].type = String(38)
+
+_cross_orders = CROSS_AGGREGATE_METADATA.tables["managed_orders"]
+for _constraint in tuple(_cross_orders.constraints):
+    if _constraint.name == "ck_managed_orders_purpose":
+        _cross_orders.constraints.remove(_constraint)
+_cross_orders.append_column(
+    Column("cross_aggregate_group_id", Integer(), nullable=True)
+)
+_cross_orders.append_column(Column("cross_aggregate_leg", String(16), nullable=True))
+_cross_orders.append_constraint(
+    ForeignKeyConstraint(
+        ["cross_aggregate_group_id"],
+        ["cross_aggregate_groups.id"],
+        name="fk_managed_orders_cross_aggregate_group",
+        ondelete="RESTRICT",
+    )
+)
+
+_cross_orders.append_constraint(
+    CheckConstraint(
+        "purpose IN ('initial', 'replenishment', 'base_refill', "
+        "'take_profit', 'cross_take_profit', 'emergency_close')",
+        name="ck_managed_orders_purpose",
+    )
+)
+_cross_orders.append_constraint(
+    CheckConstraint(
+        "(purpose = 'cross_take_profit' AND "
+        "cross_aggregate_group_id IS NOT NULL AND "
+        "cross_aggregate_leg IN ('initiator', 'opposite')) OR "
+        "(purpose <> 'cross_take_profit' AND "
+        "cross_aggregate_group_id IS NULL AND cross_aggregate_leg IS NULL)",
+        name="ck_managed_orders_cross_aggregate_binding",
+    )
+)
+
+_cross_orders.append_constraint(
+    CheckConstraint(
+        "(purpose = 'base_refill' AND reduce_only = 0) OR "
+        "(purpose = 'cross_take_profit' AND reduce_only = 1) OR "
+        "purpose NOT IN ('base_refill', 'cross_take_profit')",
+        name="ck_managed_orders_cross_purpose_reduce_only",
+    )
+)
+
+# Revision 15 adds two columns without rebuilding the heavily referenced cross
+# group table.  Keep an exact revision-14 snapshot for pre-upgrade validation,
+# and use the unmodified copy for the current head.
+DYNAMIC_CROSS_AGGREGATE_METADATA = MetaData()
+for _table in CROSS_AGGREGATE_METADATA.tables.values():
+    _table.to_metadata(DYNAMIC_CROSS_AGGREGATE_METADATA)
+_dynamic_group = DYNAMIC_CROSS_AGGREGATE_METADATA.tables[
+    "cross_aggregate_groups"
+]
+for _column_name in ("total_layer_count", "replan_requested"):
+    _column = _dynamic_group.c[_column_name]
+    _dynamic_group._columns.remove(_column)
+    _dynamic_group._columns.add(_column)
+_revision_14_group = CROSS_AGGREGATE_METADATA.tables["cross_aggregate_groups"]
+for _constraint in tuple(_revision_14_group.constraints):
+    if _constraint.name in {
+        "ck_cross_aggregate_total_layer_count",
+        "ck_cross_aggregate_replan_requested",
+    }:
+        _revision_14_group.constraints.remove(_constraint)
+_revision_14_group._columns.remove(_revision_14_group.c.total_layer_count)
+_revision_14_group._columns.remove(_revision_14_group.c.replan_requested)
+
+
+def cross_aggregate_schema_mismatch(connection: Connection) -> str | None:
+    return _frozen_schema_mismatch(
+        connection,
+        CROSS_AGGREGATE_METADATA,
+        versioned=True,
+        sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
+    )
+
+
+def dynamic_cross_aggregate_schema_mismatch(connection: Connection) -> str | None:
+    return _frozen_schema_mismatch(
+        connection,
+        DYNAMIC_CROSS_AGGREGATE_METADATA,
+        versioned=True,
+        sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
+    )
+
+
+POSITION_AUDIT_EXECUTION_REASONS_METADATA = MetaData()
+for _table in DYNAMIC_CROSS_AGGREGATE_METADATA.tables.values():
+    _table.to_metadata(POSITION_AUDIT_EXECUTION_REASONS_METADATA)
+_execution_audit_table = POSITION_AUDIT_EXECUTION_REASONS_METADATA.tables[
+    "position_audit_snapshots"
+]
+for _constraint in tuple(_execution_audit_table.constraints):
+    if _constraint.name == "ck_position_audit_reason":
+        _execution_audit_table.constraints.remove(_constraint)
+_execution_audit_table.append_constraint(
+    CheckConstraint(
+        "reason IN ('startup_reconcile', 'initial_fill', 'replenishment_fill', "
+        "'base_refill_fill', 'take_profit_fill', 'cross_take_profit_fill', "
+        "'cross_aggregate_completed', 'order_reconciled', 'cycle_started', "
+        "'cycle_stopped', 'cycle_reset', 'position_mismatch', "
+        "'execution_error')",
+        name="ck_position_audit_reason",
+    )
+)
+
+
+def position_audit_execution_reasons_schema_mismatch(
+    connection: Connection,
+) -> str | None:
+    return _frozen_schema_mismatch(
+        connection,
+        POSITION_AUDIT_EXECUTION_REASONS_METADATA,
+        versioned=True,
+        sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
+    )
+
+
+trading_connection_schema_mismatch = (
+    position_audit_execution_reasons_schema_mismatch
+)
 
 
 SchemaValidator = Callable[[Connection], str | None]
@@ -2109,4 +2351,7 @@ REVISION_SCHEMA_VALIDATORS: dict[str, SchemaValidator] = {
     "20260811_11": execution_worker_schema_mismatch,
     "20260811_12": position_audit_schema_mismatch,
     "20260814_13": rounded_aggregate_schema_mismatch,
+    "20260821_14": cross_aggregate_schema_mismatch,
+    "20260821_15": dynamic_cross_aggregate_schema_mismatch,
+    "20260822_16": position_audit_execution_reasons_schema_mismatch,
 }

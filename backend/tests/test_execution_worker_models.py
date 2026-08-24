@@ -64,12 +64,16 @@ def test_runtime_rows_are_idempotently_created_with_safe_defaults(tmp_path) -> N
     assert run_runtime.command_seq == 1
     assert run_runtime.risk_action == "normal"
     assert run_runtime.consecutive_rest_failures == 0
+    assert run_runtime.cross_first_order_aggregate_status == "disabled"
     assert cycle_runtime.id == repeated_cycle.id
     assert cycle_runtime.replenishment_target_price is None
     assert cycle_runtime.take_profit_target_price is None
     assert cycle_runtime.base_exit_entitlement_carry == Decimal("0")
     assert cycle_runtime.rolling_base_batch_id is None
     assert cycle_runtime.rolling_base_reference_quantity is None
+    assert cycle_runtime.rolling_base_reference_average_price is None
+    assert cycle_runtime.rolling_base_refill_order_id is None
+    assert cycle_runtime.rolling_base_reference_version == 1
     with database.session() as session:
         assert session.query(ExecutionRunRuntime).count() == 1
         assert session.query(ExecutionCycleRuntime).count() == 1
@@ -147,6 +151,23 @@ def test_cycle_runtime_requires_complete_positive_rolling_base_binding(tmp_path)
         row.rolling_base_reference_quantity = Decimal("0")
         with pytest.raises(IntegrityError):
             session.commit()
+
+    with database.session() as session:
+        row = session.get(ExecutionCycleRuntime, runtime.id)
+        assert row is not None
+        row.rolling_base_batch_id = 7
+        row.rolling_base_reference_quantity = Decimal("8")
+        with pytest.raises(IntegrityError):
+            session.commit()
+
+    with database.session() as session:
+        row = session.get(ExecutionCycleRuntime, runtime.id)
+        assert row is not None
+        row.rolling_base_batch_id = 7
+        row.rolling_base_reference_quantity = Decimal("8")
+        row.rolling_base_reference_average_price = Decimal("100")
+        session.commit()
+        assert row.rolling_base_reference_version == 1
 
 
 def test_database_constraints_reject_half_populated_runtime_targets(tmp_path) -> None:

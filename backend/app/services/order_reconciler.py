@@ -62,6 +62,11 @@ class OrdinaryCreateRequest:
     layer_no: int | None = None
     attempt_no: int = 1
     market_order_slip_ratio: Decimal | None = None
+    cross_aggregate_group_id: int | None = None
+    cross_aggregate_leg: str | None = None
+    cross_aggregate_group_version: int | None = None
+    allocation_mode: str | None = None
+    base_allocation_quantity: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +86,11 @@ class PriceCreateRequest:
     holder_id: str
     layer_no: int | None = None
     attempt_no: int = 1
+    cross_aggregate_group_id: int | None = None
+    cross_aggregate_leg: str | None = None
+    cross_aggregate_group_version: int | None = None
+    allocation_mode: str | None = None
+    base_allocation_quantity: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -153,6 +163,13 @@ class OrderReconciler:
                 idempotency_key=request.idempotency_key,
                 layer_no=request.layer_no,
                 attempt_no=request.attempt_no,
+                cross_aggregate_group_id=request.cross_aggregate_group_id,
+                cross_aggregate_leg=request.cross_aggregate_leg,
+                cross_aggregate_group_version=(
+                    request.cross_aggregate_group_version
+                ),
+                allocation_mode=request.allocation_mode,
+                base_allocation_quantity=request.base_allocation_quantity,
             )
             if prepared.intent.status != "prepared" or prepared.order.status != "prepared":
                 return await self.reconcile_order(prepared.intent.id, prepared.order.id)
@@ -208,6 +225,13 @@ class OrderReconciler:
                 idempotency_key=request.idempotency_key,
                 layer_no=request.layer_no,
                 attempt_no=request.attempt_no,
+                cross_aggregate_group_id=request.cross_aggregate_group_id,
+                cross_aggregate_leg=request.cross_aggregate_leg,
+                cross_aggregate_group_version=(
+                    request.cross_aggregate_group_version
+                ),
+                allocation_mode=request.allocation_mode,
+                base_allocation_quantity=request.base_allocation_quantity,
             )
             if prepared.intent.status != "prepared" or prepared.order.status != "prepared":
                 return await self.reconcile_order(prepared.intent.id, prepared.order.id)

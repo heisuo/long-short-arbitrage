@@ -421,7 +421,7 @@ def test_worker_module_has_no_order_coordinator_authority() -> None:
     from pathlib import Path
     import app.worker as worker_module
 
-    source = Path(worker_module.__file__).read_text()
+    source = Path(worker_module.__file__).read_text(encoding="utf-8")
     assert "OrderCoordinator" not in source
     assert "create_ordinary_order" not in source
     assert "create_price_order" not in source

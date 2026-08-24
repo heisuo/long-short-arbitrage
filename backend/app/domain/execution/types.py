@@ -3,6 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
+from typing import Literal, TypeAlias
+
+
+TakeProfitAllocationMode: TypeAlias = Literal["aggregate", "tail_only"]
 
 
 class Side(str, Enum):
@@ -36,7 +40,9 @@ class CycleStatus(str, Enum):
 class OrderPurpose(str, Enum):
     INITIAL = "initial"
     REPLENISHMENT = "replenishment"
+    BASE_REFILL = "base_refill"
     TAKE_PROFIT = "take_profit"
+    CROSS_TAKE_PROFIT = "cross_take_profit"
     EMERGENCY_CLOSE = "emergency_close"
 
 
@@ -120,3 +126,34 @@ class AggregateExitPlan:
     base_allocations: tuple[tuple[int, Decimal], ...]
     tail_quantity: Decimal
     actual_quantity: Decimal
+
+
+@dataclass(frozen=True)
+class CrossAggregatePlan:
+    initiator_side: Side
+    total_layer_count: int
+    selection_share: Decimal
+    initiator_quantity: Decimal
+    raw_aggregate_quantity: Decimal
+    aggregate_quantity: Decimal
+    net_quantity: Decimal
+    initiator_reference_price: Decimal
+    opposite_reference_price: Decimal
+    virtual_price: Decimal
+
+
+@dataclass(frozen=True)
+class BaseRefillPlan:
+    side: Side
+    reference_quantity: Decimal
+    remaining_quantity: Decimal
+    quantity: Decimal
+    trigger_price: Decimal
+    trigger_direction: str
+    market_already_crossed: bool
+
+
+@dataclass(frozen=True)
+class RebuiltBaseReference:
+    quantity: Decimal
+    average_price: Decimal

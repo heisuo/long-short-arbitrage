@@ -14,6 +14,39 @@ class RealizedExit:
     net_pnl: Decimal
 
 
+def _cross_leg(
+    *,
+    side: str,
+    multiplier: Fraction,
+    fills: tuple[tuple[Decimal, Decimal, Decimal], ...],
+    lots: tuple[tuple[Decimal, Decimal], ...],
+) -> tuple[Fraction, Fraction]:
+    if not fills or not lots:
+        raise ValueError("cross aggregate leg is empty")
+    authorized = sum((Fraction(quantity) for quantity, _price in lots), Fraction(0))
+    filled = sum((Fraction(quantity) for quantity, _price, _fee in fills), Fraction(0))
+    if authorized <= 0 or any(
+        quantity <= 0 or price <= 0 for quantity, price in lots
+    ):
+        raise ValueError("cross aggregate lots are invalid")
+    if filled != authorized:
+        raise ValueError("fills do not complete cross aggregate leg")
+    if any(quantity <= 0 or price <= 0 for quantity, price, _fee in fills):
+        raise ValueError("cross aggregate fills are invalid")
+    entry_value = sum(
+        (Fraction(quantity) * Fraction(price) for quantity, price in lots),
+        Fraction(0),
+    )
+    exit_value = sum(
+        (Fraction(quantity) * Fraction(price) for quantity, price, _fee in fills),
+        Fraction(0),
+    )
+    direction = 1 if side == "long" else -1
+    gross = direction * (exit_value - entry_value) * multiplier
+    fees = -sum((abs(Fraction(fee)) for _quantity, _price, fee in fills), Fraction(0))
+    return gross, fees
+
+
 def _exact(value: Fraction) -> Decimal:
     numerator, denominator = value.numerator, value.denominator
     twos = fives = 0
@@ -30,6 +63,38 @@ def _exact(value: Fraction) -> Decimal:
     scale = max(twos, fives)
     coefficient = abs(numerator) * 2 ** (scale - twos) * 5 ** (scale - fives)
     return Decimal((int(numerator < 0), tuple(map(int, str(coefficient))), -scale))
+
+
+def calculate_cross_aggregate_exit(
+    *,
+    initiator_side: str,
+    multiplier: Decimal,
+    initiator_fills: tuple[tuple[Decimal, Decimal, Decimal], ...],
+    opposite_fills: tuple[tuple[Decimal, Decimal, Decimal], ...],
+    initiator_lots: tuple[tuple[Decimal, Decimal], ...],
+    opposite_lots: tuple[tuple[Decimal, Decimal], ...],
+) -> RealizedExit:
+    """Calculate one cross group once both reduce-only legs are complete."""
+    if initiator_side not in {"long", "short"}:
+        raise ValueError("side is invalid")
+    factor = Fraction(multiplier)
+    if factor <= 0:
+        raise ValueError("multiplier is invalid")
+    initiator_gross, initiator_fees = _cross_leg(
+        side=initiator_side,
+        multiplier=factor,
+        fills=initiator_fills,
+        lots=initiator_lots,
+    )
+    opposite_gross, opposite_fees = _cross_leg(
+        side="short" if initiator_side == "long" else "long",
+        multiplier=factor,
+        fills=opposite_fills,
+        lots=opposite_lots,
+    )
+    gross = initiator_gross + opposite_gross
+    fees = initiator_fees + opposite_fees
+    return RealizedExit(_exact(gross), _exact(fees), _exact(gross + fees))
 
 
 def calculate_realized_exit(

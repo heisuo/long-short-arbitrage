@@ -96,9 +96,11 @@ def test_worker_status_reports_live_execution_instead_of_testnet_observer(
 
 def test_compose_worker_is_fail_closed_non_root_and_observer_only() -> None:
     repository_root = Path(__file__).resolve().parents[2]
-    compose = (repository_root / "compose.yaml").read_text()
-    example_env = (repository_root / ".env.example").read_text()
-    dockerfile = (repository_root / "backend" / "Dockerfile").read_text()
+    compose = (repository_root / "compose.yaml").read_text(encoding="utf-8")
+    example_env = (repository_root / ".env.example").read_text(encoding="utf-8")
+    dockerfile = (repository_root / "backend" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
 
     worker_section = compose.split("\n  worker:\n", 1)[1].split("\n  web:\n", 1)[0]
     assert "python -m app.worker" in worker_section

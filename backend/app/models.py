@@ -240,6 +240,9 @@ class StrategyConfig(Base, TimestampMixin):
     leverage: Mapped[Decimal] = mapped_column(Numeric(18, 8), default=Decimal("20"))
     base_margin_usdt: Mapped[Decimal] = mapped_column(Numeric(24, 8), default=Decimal("2.5"))
     opening_double_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    cross_first_order_aggregate_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
     first_order_share: Mapped[Decimal] = mapped_column(Numeric(8, 6), default=Decimal("0.10"))
     max_layers: Mapped[int] = mapped_column(Integer, default=30)
     risk_warning_layer: Mapped[int] = mapped_column(Integer, default=10)
@@ -451,6 +454,11 @@ class ExecutionRunRuntime(Base, ExecutionTimestampMixin):
             "consecutive_rest_failures BETWEEN 0 AND 3",
             name="ck_execution_run_runtime_rest_failures",
         ),
+        CheckConstraint(
+            "cross_first_order_aggregate_status IN "
+            "('disabled', 'enabled_waiting_cycle', 'enabled', 'draining')",
+            name="ck_execution_run_runtime_cross_aggregate_status",
+        ),
         CheckConstraint("version >= 1", name="ck_execution_run_runtime_version"),
         CheckConstraint(
             "last_market_at IS NULL OR " + _utc_timestamp_sql("last_market_at"),
@@ -479,6 +487,9 @@ class ExecutionRunRuntime(Base, ExecutionTimestampMixin):
     )
     consecutive_rest_failures: Mapped[int] = mapped_column(
         Integer, default=0, server_default=text("0")
+    )
+    cross_first_order_aggregate_status: Mapped[str] = mapped_column(
+        String(32), default="disabled", server_default=text("'disabled'")
     )
     last_market_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
@@ -527,9 +538,11 @@ class ExecutionCycleRuntime(Base, ExecutionTimestampMixin):
         ),
         CheckConstraint(
             "(rolling_base_batch_id IS NULL AND "
-            "rolling_base_reference_quantity IS NULL) OR "
+            "rolling_base_reference_quantity IS NULL AND "
+            "rolling_base_reference_average_price IS NULL) OR "
             "(rolling_base_batch_id IS NOT NULL AND "
-            "rolling_base_reference_quantity IS NOT NULL)",
+            "rolling_base_reference_quantity IS NOT NULL AND "
+            "rolling_base_reference_average_price IS NOT NULL)",
             name="ck_execution_cycle_runtime_rolling_base_pair",
         ),
         CheckConstraint(
@@ -545,6 +558,25 @@ class ExecutionCycleRuntime(Base, ExecutionTimestampMixin):
             "rolling_base_reference_quantity IS NULL OR "
             + _canonical_decimal_sql("rolling_base_reference_quantity"),
             name="ck_execution_cycle_runtime_rolling_base_quantity_canonical",
+        ),
+        CheckConstraint(
+            "rolling_base_reference_average_price IS NULL OR "
+            + _positive_decimal_sql("rolling_base_reference_average_price"),
+            name="ck_execution_cycle_runtime_rolling_base_price_positive",
+        ),
+        CheckConstraint(
+            "rolling_base_reference_average_price IS NULL OR "
+            + _canonical_decimal_sql("rolling_base_reference_average_price"),
+            name="ck_execution_cycle_runtime_rolling_base_price_canonical",
+        ),
+        CheckConstraint(
+            "rolling_base_refill_order_id IS NULL OR "
+            "rolling_base_batch_id IS NOT NULL",
+            name="ck_execution_cycle_runtime_refill_requires_base",
+        ),
+        CheckConstraint(
+            "rolling_base_reference_version >= 1",
+            name="ck_execution_cycle_runtime_reference_version",
         ),
         CheckConstraint("version >= 1", name="ck_execution_cycle_runtime_version"),
         CheckConstraint(
@@ -583,6 +615,15 @@ class ExecutionCycleRuntime(Base, ExecutionTimestampMixin):
     rolling_base_batch_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     rolling_base_reference_quantity: Mapped[Decimal | None] = mapped_column(
         CanonicalDecimal(), nullable=True
+    )
+    rolling_base_reference_average_price: Mapped[Decimal | None] = mapped_column(
+        CanonicalDecimal(), nullable=True
+    )
+    rolling_base_refill_order_id: Mapped[int | None] = mapped_column(
+        ForeignKey("managed_orders.id", ondelete="SET NULL"), nullable=True
+    )
+    rolling_base_reference_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default=text("1")
     )
     last_market_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
@@ -662,8 +703,23 @@ class ManagedOrder(Base, ExecutionTimestampMixin):
         ),
         CheckConstraint("side IN ('long', 'short')", name="ck_managed_orders_side"),
         CheckConstraint(
-            "purpose IN ('initial', 'replenishment', 'take_profit', 'emergency_close')",
+            "purpose IN ('initial', 'replenishment', 'base_refill', 'take_profit', "
+            "'cross_take_profit', 'emergency_close')",
             name="ck_managed_orders_purpose",
+        ),
+        CheckConstraint(
+            "(purpose = 'cross_take_profit' AND "
+            "cross_aggregate_group_id IS NOT NULL AND "
+            "cross_aggregate_leg IN ('initiator', 'opposite')) OR "
+            "(purpose <> 'cross_take_profit' AND "
+            "cross_aggregate_group_id IS NULL AND cross_aggregate_leg IS NULL)",
+            name="ck_managed_orders_cross_aggregate_binding",
+        ),
+        CheckConstraint(
+            "(purpose = 'base_refill' AND reduce_only = 0) OR "
+            "(purpose = 'cross_take_profit' AND reduce_only = 1) OR "
+            "purpose NOT IN ('base_refill', 'cross_take_profit')",
+            name="ck_managed_orders_cross_purpose_reduce_only",
         ),
         CheckConstraint(
             "kind IN ('ordinary', 'price_triggered')", name="ck_managed_orders_kind"
@@ -864,6 +920,10 @@ class ManagedOrder(Base, ExecutionTimestampMixin):
     layer_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
     attempt_no: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
     gate_update_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    cross_aggregate_group_id: Mapped[int | None] = mapped_column(
+        ForeignKey("cross_aggregate_groups.id", ondelete="RESTRICT"), nullable=True
+    )
+    cross_aggregate_leg: Mapped[str | None] = mapped_column(String(16), nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
     gate_order_id_format_version: Mapped[int] = mapped_column(
         Integer, default=1, server_default=text("1")
@@ -924,6 +984,204 @@ class VirtualBatch(Base):
     source_order: Mapped[ManagedOrder] = relationship(back_populates="batch", overlaps="batches,side_cycle")
 
 
+class CrossAggregateGroup(Base, ExecutionTimestampMixin):
+    __tablename__ = "cross_aggregate_groups"
+    __table_args__ = (
+        Index(
+            "uq_cross_aggregate_active_initiator",
+            "initiator_cycle_id",
+            unique=True,
+            sqlite_where=text(
+                "status IN ('planned', 'prepared', 'active', 'draining')"
+            ),
+        ),
+        CheckConstraint(
+            "initiator_cycle_id <> opposite_cycle_id",
+            name="ck_cross_aggregate_distinct_cycles",
+        ),
+        CheckConstraint(
+            "initiator_side IN ('long', 'short')",
+            name="ck_cross_aggregate_initiator_side",
+        ),
+        CheckConstraint(
+            "status IN ('planned', 'prepared', 'active', 'draining', "
+            "'completed', 'canceled', 'error')",
+            name="ck_cross_aggregate_status",
+        ),
+        CheckConstraint(
+            "opposite_layer_count BETWEEN 1 AND 30",
+            name="ck_cross_aggregate_layer_count",
+        ),
+        CheckConstraint(
+            "total_layer_count BETWEEN 1 AND 60",
+            name="ck_cross_aggregate_total_layer_count",
+        ),
+        CheckConstraint(
+            "replan_requested IN (0, 1)",
+            name="ck_cross_aggregate_replan_requested",
+        ),
+        CheckConstraint(
+            _positive_decimal_sql("selection_share"),
+            name="ck_cross_aggregate_selection_share_positive",
+        ),
+        CheckConstraint(
+            _positive_decimal_sql("initiator_quantity"),
+            name="ck_cross_aggregate_initiator_quantity_positive",
+        ),
+        CheckConstraint(
+            _positive_decimal_sql("aggregate_quantity"),
+            name="ck_cross_aggregate_quantity_positive",
+        ),
+        CheckConstraint(
+            _positive_decimal_sql("net_quantity"),
+            name="ck_cross_aggregate_net_quantity_positive",
+        ),
+        CheckConstraint(
+            "aggregate_quantity < initiator_quantity",
+            name="ck_cross_aggregate_quantity_bound",
+        ),
+        CheckConstraint(
+            _positive_decimal_sql("initiator_reference_price"),
+            name="ck_cross_aggregate_initiator_price_positive",
+        ),
+        CheckConstraint(
+            _positive_decimal_sql("opposite_reference_price"),
+            name="ck_cross_aggregate_opposite_price_positive",
+        ),
+        CheckConstraint(
+            _positive_decimal_sql("virtual_price"),
+            name="ck_cross_aggregate_virtual_price_positive",
+        ),
+        CheckConstraint(
+            _nonnegative_decimal_sql("peak_profit_rate"),
+            name="ck_cross_aggregate_peak_nonnegative",
+        ),
+        CheckConstraint(
+            "(active_tier IS NULL AND trigger_price IS NULL) OR "
+            "(active_tier BETWEEN 1 AND 4 AND trigger_price IS NOT NULL)",
+            name="ck_cross_aggregate_tracker_pair",
+        ),
+        CheckConstraint(
+            "trigger_price IS NULL OR " + _positive_decimal_sql("trigger_price"),
+            name="ck_cross_aggregate_trigger_positive",
+        ),
+        *(
+            CheckConstraint(
+                _canonical_decimal_sql(column),
+                name=f"ck_cross_aggregate_{column}_canonical",
+            )
+            for column in (
+                "selection_share",
+                "initiator_quantity",
+                "aggregate_quantity",
+                "net_quantity",
+                "initiator_reference_price",
+                "opposite_reference_price",
+                "virtual_price",
+                "peak_profit_rate",
+            )
+        ),
+        CheckConstraint(
+            "trigger_price IS NULL OR " + _canonical_decimal_sql("trigger_price"),
+            name="ck_cross_aggregate_trigger_canonical",
+        ),
+        CheckConstraint("version >= 1", name="ck_cross_aggregate_version"),
+        CheckConstraint(
+            _utc_timestamp_sql("created_at"), name="ck_cross_aggregate_created_at_utc"
+        ),
+        CheckConstraint(
+            _utc_timestamp_sql("updated_at"), name="ck_cross_aggregate_updated_at_utc"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_runs.id", ondelete="CASCADE"), index=True
+    )
+    initiator_cycle_id: Mapped[int] = mapped_column(
+        ForeignKey("side_cycles.id", ondelete="CASCADE"), index=True
+    )
+    opposite_cycle_id: Mapped[int] = mapped_column(
+        ForeignKey("side_cycles.id", ondelete="CASCADE"), index=True
+    )
+    initiator_side: Mapped[str] = mapped_column(String(8))
+    status: Mapped[str] = mapped_column(
+        String(24), default="planned", server_default=text("'planned'")
+    )
+    opposite_layer_count: Mapped[int] = mapped_column(Integer)
+    total_layer_count: Mapped[int] = mapped_column(
+        Integer, default=1, server_default=text("1")
+    )
+    replan_requested: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
+    selection_share: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    initiator_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    aggregate_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    net_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    initiator_reference_price: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    opposite_reference_price: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    virtual_price: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    active_tier: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    peak_profit_rate: Mapped[Decimal] = mapped_column(
+        CanonicalDecimal(), default=Decimal("0"), server_default=text(f"'{CANONICAL_DECIMAL_ZERO}'")
+    )
+    trigger_price: Mapped[Decimal | None] = mapped_column(CanonicalDecimal(), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
+
+    allocations: Mapped[list[CrossAggregateAllocation]] = relationship(
+        back_populates="group", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+class CrossAggregateAllocation(Base):
+    __tablename__ = "cross_aggregate_allocations"
+    __table_args__ = (
+        UniqueConstraint(
+            "group_id", "leg", "batch_id", name="uq_cross_aggregate_allocation"
+        ),
+        CheckConstraint(
+            "leg IN ('initiator', 'opposite')",
+            name="ck_cross_aggregate_allocation_leg",
+        ),
+        CheckConstraint(
+            _positive_decimal_sql("planned_quantity"),
+            name="ck_cross_aggregate_allocation_planned_positive",
+        ),
+        CheckConstraint(
+            _nonnegative_decimal_sql("applied_quantity"),
+            name="ck_cross_aggregate_allocation_applied_nonnegative",
+        ),
+        CheckConstraint(
+            "applied_quantity <= planned_quantity",
+            name="ck_cross_aggregate_allocation_applied_bound",
+        ),
+        CheckConstraint(
+            _canonical_decimal_sql("planned_quantity"),
+            name="ck_cross_aggregate_allocation_planned_canonical",
+        ),
+        CheckConstraint(
+            _canonical_decimal_sql("applied_quantity"),
+            name="ck_cross_aggregate_allocation_applied_canonical",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    group_id: Mapped[int] = mapped_column(
+        ForeignKey("cross_aggregate_groups.id", ondelete="CASCADE"), index=True
+    )
+    leg: Mapped[str] = mapped_column(String(16))
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("virtual_batches.id", ondelete="RESTRICT"), index=True
+    )
+    planned_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    applied_quantity: Mapped[Decimal] = mapped_column(
+        CanonicalDecimal(), default=Decimal("0"), server_default=text(f"'{CANONICAL_DECIMAL_ZERO}'")
+    )
+
+    group: Mapped[CrossAggregateGroup] = relationship(back_populates="allocations")
+
+
 class PositionAuditSnapshot(Base):
     __tablename__ = "position_audit_snapshots"
     __table_args__ = (
@@ -958,8 +1216,10 @@ class PositionAuditSnapshot(Base):
         CheckConstraint(_contract_sql("contract"), name="ck_position_audit_contract"),
         CheckConstraint(
             "reason IN ('startup_reconcile', 'initial_fill', 'replenishment_fill', "
-            "'take_profit_fill', 'order_reconciled', 'cycle_started', "
-            "'cycle_stopped', 'cycle_reset', 'position_mismatch', 'execution_error')",
+            "'base_refill_fill', 'take_profit_fill', 'cross_take_profit_fill', "
+            "'cross_aggregate_completed', 'order_reconciled', 'cycle_started', "
+            "'cycle_stopped', 'cycle_reset', 'position_mismatch', "
+            "'execution_error')",
             name="ck_position_audit_reason",
         ),
         CheckConstraint(

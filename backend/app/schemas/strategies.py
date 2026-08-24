@@ -37,6 +37,7 @@ class StrategyCreate(BaseModel):
     leverage: Decimal = Field(default=Decimal("20"), gt=0)
     base_margin_usdt: Decimal = Field(default=Decimal("2.5"), gt=0)
     opening_double_enabled: bool = True
+    cross_first_order_aggregate_enabled: bool = False
     max_layers: int = Field(default=30, ge=1, le=30)
     risk_warning_layer: int = Field(default=10, ge=1, le=30)
     replenishment_rules: list[ReplenishmentRuleSchema] | None = None
@@ -57,6 +58,7 @@ class StrategyUpdate(BaseModel):
     leverage: Decimal | None = Field(default=None, gt=0)
     base_margin_usdt: Decimal | None = Field(default=None, gt=0)
     opening_double_enabled: bool | None = None
+    cross_first_order_aggregate_enabled: bool | None = None
     max_layers: int | None = Field(default=None, ge=1, le=30)
     risk_warning_layer: int | None = Field(default=None, ge=1, le=30)
     replenishment_rules: list[ReplenishmentRuleSchema] | None = None
@@ -65,6 +67,20 @@ class StrategyUpdate(BaseModel):
 
 class LiveBaseMarginUpdate(BaseModel):
     base_margin_usdt: Decimal = Field(gt=0)
+
+
+class CrossFirstOrderAggregateUpdate(BaseModel):
+    enabled: bool
+
+
+class CrossFirstOrderAggregateUpdateResponse(BaseModel):
+    strategy_id: int
+    enabled: bool
+    run_id: int
+    run_version: int
+    runtime_status: Literal[
+        "disabled", "enabled_waiting_cycle", "enabled", "draining"
+    ]
 
 
 class StrategyResponse(BaseModel):
@@ -80,6 +96,7 @@ class StrategyResponse(BaseModel):
     leverage: Decimal
     base_margin_usdt: Decimal
     opening_double_enabled: bool
+    cross_first_order_aggregate_enabled: bool
     first_order_share: Decimal
     max_layers: int
     risk_warning_layer: int

@@ -310,6 +310,19 @@ def test_decodes_private_channels_as_metadata_only(
             payload={"contract": "BTC_USDT"},
         ),
     ],
+    ids=[
+        "empty-object",
+        "duplicate-key",
+        "oversized-message",
+        "excessive-depth",
+        "unknown-channel",
+        "failed-subscription",
+        "authentication-error",
+        "non-finite-price",
+        "invalid-order-id",
+        "invalid-connection-id",
+        "invalid-subscription-payload",
+    ],
 )
 def test_decoder_fails_closed_on_malformed_or_untrusted_messages(raw: str | bytes) -> None:
     with pytest.raises(GateStreamProtocolError):

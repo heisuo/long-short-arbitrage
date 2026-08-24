@@ -1,6 +1,7 @@
 from decimal import Decimal as D
 
 from app.services.arbitrage_statistics import (
+    calculate_cross_aggregate_exit,
     calculate_realized_exit,
     calculate_realized_exit_lots,
 )
@@ -49,3 +50,34 @@ def test_short_realized_exit_supports_multiple_actual_base_lots_exactly() -> Non
 
     assert result.gross_pnl == D("0.3024")
     assert result.net_pnl == D("0.2864")
+
+
+def test_cross_aggregate_profit_posts_only_for_two_complete_actual_legs() -> None:
+    result = calculate_cross_aggregate_exit(
+        initiator_side="long",
+        multiplier=D("0.01"),
+        initiator_fills=((D("24"), D("410"), D("-0.24")),),
+        opposite_fills=((D("8"), D("410"), D("-0.08")),),
+        initiator_lots=((D("24"), D("300")),),
+        opposite_lots=((D("8"), D("100")),),
+    )
+
+    assert result.gross_pnl == D("1.6")
+    assert result.fees == D("-0.32")
+    assert result.net_pnl == D("1.28")
+
+
+def test_cross_aggregate_rejects_an_incomplete_leg() -> None:
+    try:
+        calculate_cross_aggregate_exit(
+            initiator_side="long",
+            multiplier=D("0.01"),
+            initiator_fills=((D("24"), D("410"), D("-0.24")),),
+            opposite_fills=((D("7"), D("410"), D("-0.07")),),
+            initiator_lots=((D("24"), D("300")),),
+            opposite_lots=((D("8"), D("100")),),
+        )
+    except ValueError as error:
+        assert str(error) == "fills do not complete cross aggregate leg"
+    else:
+        raise AssertionError("incomplete cross aggregate leg was accepted")

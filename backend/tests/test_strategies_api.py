@@ -7,7 +7,9 @@ from app.models import (
     ApiConnection,
     AuditLog,
     ContractCache,
+    CrossAggregateGroup,
     ExecutionIntent,
+    ExecutionRunRuntime,
     ManagedOrder,
     ReplenishmentRuleModel,
     SideCycle,
@@ -60,6 +62,7 @@ def test_new_strategy_uses_only_the_approved_default_template(client):
     assert strategy["leverage"] == "20.00000000"
     assert strategy["base_margin_usdt"] == "2.50000000"
     assert strategy["opening_double_enabled"] is True
+    assert strategy["cross_first_order_aggregate_enabled"] is False
     assert strategy["first_order_share"] == "0.100000"
     assert strategy["max_layers"] == 30
     assert len(strategy["replenishment_rules"]) == 30
@@ -72,6 +75,42 @@ def test_new_strategy_uses_only_the_approved_default_template(client):
     assert len(strategy["take_profit_tiers"]) == 4
     assert strategy["take_profit_tiers"][0]["activation_profit_rate"] == "1.50000000"
     assert strategy["take_profit_tiers"][0]["peak_drawdown_rate"] == "15.00000000"
+
+
+def test_cross_first_order_option_round_trips_update_and_clone(client):
+    headers, connection = setup_strategy_context(client)
+    strategy = client.post(
+        "/api/strategies",
+        headers=headers,
+        json={
+            "name": "Cross aggregate",
+            "api_connection_id": connection["id"],
+            "symbol": "BTC_USDT",
+            "cross_first_order_aggregate_enabled": True,
+        },
+    )
+
+    assert strategy.status_code == 201
+    assert strategy.json()["cross_first_order_aggregate_enabled"] is True
+
+    updated = client.patch(
+        f"/api/strategies/{strategy.json()['id']}",
+        headers=headers,
+        json={"cross_first_order_aggregate_enabled": False},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["cross_first_order_aggregate_enabled"] is False
+
+    client.patch(
+        f"/api/strategies/{strategy.json()['id']}",
+        headers=headers,
+        json={"cross_first_order_aggregate_enabled": True},
+    )
+    cloned = client.post(
+        f"/api/strategies/{strategy.json()['id']}/clone", headers=headers
+    )
+    assert cloned.status_code == 201
+    assert cloned.json()["cross_first_order_aggregate_enabled"] is True
 
 
 def test_strategy_preview_reports_30_31_32_units(client):
@@ -288,6 +327,7 @@ def _active_live_strategy(test_context):
         )
         session.add(run)
         session.flush()
+        session.add(ExecutionRunRuntime(run_id=run.id))
         cycle = SideCycle(run_id=run.id, side="long", cycle_no=1, status="running")
         session.add(cycle)
         session.commit()
@@ -431,3 +471,146 @@ def test_live_base_margin_update_rejects_transient_create_intent(test_context):
 
     assert response.status_code == 409
     assert "订单" in response.json()["detail"]
+
+
+def test_cross_first_order_aggregate_hot_enable_updates_snapshot_and_runtime(
+    test_context,
+):
+    client, database, headers, strategy_id, run_id, _cycle_id = (
+        _active_live_strategy(test_context)
+    )
+
+    response = client.patch(
+        f"/api/strategies/{strategy_id}/cross-first-order-aggregate",
+        headers=headers,
+        json={"enabled": True},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["enabled"] is True
+    assert response.json()["runtime_status"] == "enabled_waiting_cycle"
+    with database.session() as session:
+        strategy = session.get(StrategyConfig, strategy_id)
+        run = session.get(StrategyRun, run_id)
+        runtime = session.scalar(
+            select(ExecutionRunRuntime).where(
+                ExecutionRunRuntime.run_id == run_id
+            )
+        )
+        assert strategy.cross_first_order_aggregate_enabled is True
+        assert json.loads(run.config_snapshot_json)[
+            "cross_first_order_aggregate_enabled"
+        ] is True
+        assert runtime.cross_first_order_aggregate_status == (
+            "enabled_waiting_cycle"
+        )
+
+
+def test_cross_first_order_aggregate_hot_update_is_idempotent_and_blocks_cancel_transient(
+    test_context,
+):
+    client, database, headers, strategy_id, run_id, cycle_id = (
+        _active_live_strategy(test_context)
+    )
+    first = client.patch(
+        f"/api/strategies/{strategy_id}/cross-first-order-aggregate",
+        headers=headers,
+        json={"enabled": True},
+    )
+    second = client.patch(
+        f"/api/strategies/{strategy_id}/cross-first-order-aggregate",
+        headers=headers,
+        json={"enabled": True},
+    )
+    assert first.status_code == second.status_code == 200
+    assert first.json()["run_version"] == second.json()["run_version"]
+
+    with database.session() as session:
+        order = ManagedOrder(
+            run_id=run_id,
+            side_cycle_id=cycle_id,
+            side="long",
+            source_namespace="gate:live:test-account:usdt",
+            purpose="replenishment",
+            kind="price_triggered",
+            client_tag="t-cross-toggle-cancel",
+            requested_quantity=Decimal("1"),
+            trigger_price=Decimal("60000"),
+            reduce_only=False,
+            layer_no=1,
+            status="cancel_pending",
+        )
+        session.add(order)
+        session.flush()
+        session.add(
+            ExecutionIntent(
+                run_id=run_id,
+                managed_order_id=order.id,
+                side="long",
+                kind="cancel_price_triggered",
+                idempotency_key="cross-toggle-cancel",
+                payload_json="{}",
+                status="dispatching",
+            )
+        )
+        session.commit()
+
+    blocked = client.patch(
+        f"/api/strategies/{strategy_id}/cross-first-order-aggregate",
+        headers=headers,
+        json={"enabled": False},
+    )
+    assert blocked.status_code == 409
+    assert "撤销订单" in blocked.json()["detail"]
+
+
+def test_cross_first_order_hot_disable_cancels_unsent_planned_group(
+    test_context,
+):
+    client, database, headers, strategy_id, run_id, cycle_id = (
+        _active_live_strategy(test_context)
+    )
+    enabled = client.patch(
+        f"/api/strategies/{strategy_id}/cross-first-order-aggregate",
+        headers=headers,
+        json={"enabled": True},
+    )
+    assert enabled.status_code == 200
+    with database.session() as session:
+        opposite = SideCycle(
+            run_id=run_id,
+            side="short",
+            cycle_no=1,
+            status="running",
+        )
+        session.add(opposite)
+        session.flush()
+        group = CrossAggregateGroup(
+            run_id=run_id,
+            initiator_cycle_id=cycle_id,
+            opposite_cycle_id=opposite.id,
+            initiator_side="long",
+            status="planned",
+            opposite_layer_count=1,
+            selection_share=Decimal("0.5"),
+            initiator_quantity=Decimal("24"),
+            aggregate_quantity=Decimal("8"),
+            net_quantity=Decimal("16"),
+            initiator_reference_price=Decimal("300"),
+            opposite_reference_price=Decimal("100"),
+            virtual_price=Decimal("400"),
+        )
+        session.add(group)
+        session.commit()
+        group_id = group.id
+
+    disabled = client.patch(
+        f"/api/strategies/{strategy_id}/cross-first-order-aggregate",
+        headers=headers,
+        json={"enabled": False},
+    )
+
+    assert disabled.status_code == 200
+    assert disabled.json()["runtime_status"] == "disabled"
+    with database.session() as session:
+        assert session.get(CrossAggregateGroup, group_id).status == "canceled"

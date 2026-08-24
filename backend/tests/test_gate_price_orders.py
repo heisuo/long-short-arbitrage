@@ -21,6 +21,8 @@ from app.core.security import SecretBox
 from app.models import (
     AccountContractExecutionLease,
     ApiConnection,
+    CrossAggregateGroup,
+    CrossAggregateAllocation,
     ExecutionIntent,
     ManagedOrder,
     SideCycle,
@@ -229,6 +231,9 @@ def _prepare(
     key="price-create-1",
     attempt=1,
     layer_no=None,
+    cross_aggregate_group_id=None,
+    cross_aggregate_leg=None,
+    cross_aggregate_group_version=None,
 ):
     _database, repository, _secret_box, _namespace, (_connection_id, run_id, cycles) = price_domain
     return repository.prepare_price_order_create(
@@ -246,6 +251,9 @@ def _prepare(
         idempotency_key=key,
         attempt_no=attempt,
         layer_no=layer_no,
+        cross_aggregate_group_id=cross_aggregate_group_id,
+        cross_aggregate_leg=cross_aggregate_leg,
+        cross_aggregate_group_version=cross_aggregate_group_version,
     )
 
 
@@ -265,6 +273,8 @@ def _permit(price_domain, prepared):
     [
         ("long_replenishment", "long", "replenishment", "2", 1, False),
         ("short_replenishment", "short", "replenishment", "-2", 2, False),
+        ("long_base_refill", "long", "base_refill", "2", 1, False),
+        ("short_base_refill", "short", "base_refill", "-2", 2, False),
         ("long_take_profit", "long", "take_profit", "-2", 2, True),
         ("short_take_profit", "short", "take_profit", "2", 1, True),
     ],
@@ -280,6 +290,7 @@ def test_prepare_price_order_atomically_freezes_direction_rule_and_reduce_only(
         trigger=Decimal("99") if rule == 2 else Decimal("101"),
         tag=f"t-{operation}",
         key=operation,
+        layer_no=0 if purpose == "base_refill" else None,
     )
     payload = json.loads(prepared.intent.payload_json)
     assert prepared.order.kind == "price_triggered"
@@ -292,6 +303,136 @@ def test_prepare_price_order_atomically_freezes_direction_rule_and_reduce_only(
     assert payload["initial_price"] == "0"
     assert payload["tif"] == "ioc"
     assert prepared.intent.managed_order_id == prepared.order.id
+
+
+def test_cross_take_profit_legs_share_trigger_but_keep_exact_side_and_binding(
+    price_domain,
+):
+    database, repository, _box, _namespace, (_connection, run_id, cycles) = (
+        price_domain
+    )
+    with database.session() as session:
+        batches = {}
+        for side, quantity, price in (
+            ("long", Decimal("2"), Decimal("100")),
+            ("short", Decimal("1"), Decimal("99")),
+        ):
+            source = ManagedOrder(
+                run_id=run_id,
+                side_cycle_id=cycles[side],
+                side=side,
+                source_namespace=price_domain[3],
+                purpose="initial",
+                kind="ordinary",
+                client_tag=f"t-cross-source-{side[0]}",
+                status="filled",
+                requested_quantity=quantity,
+                filled_quantity=quantity,
+                terminal_fill_quantity=quantity,
+                average_fill_price=price,
+                reduce_only=False,
+                layer_no=0,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(source)
+            session.flush()
+            batch = VirtualBatch(
+                side_cycle_id=cycles[side],
+                sequence_no=1,
+                layer_no=0,
+                source_order_id=source.id,
+                original_quantity=quantity,
+                remaining_quantity=quantity,
+                average_price=price,
+                opened_at=NOW,
+            )
+            session.add(batch)
+            session.flush()
+            batches[side] = batch.id
+        group = CrossAggregateGroup(
+            run_id=run_id,
+            initiator_cycle_id=cycles["long"],
+            opposite_cycle_id=cycles["short"],
+            initiator_side="long",
+            status="planned",
+            opposite_layer_count=1,
+            selection_share=Decimal("0.5"),
+            initiator_quantity=Decimal("2"),
+            aggregate_quantity=Decimal("1"),
+            net_quantity=Decimal("1"),
+            initiator_reference_price=Decimal("100"),
+            opposite_reference_price=Decimal("99"),
+            virtual_price=Decimal("101"),
+            active_tier=1,
+            peak_profit_rate=Decimal("2"),
+            trigger_price=Decimal("101.5"),
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(group)
+        session.flush()
+        session.add_all(
+            (
+                CrossAggregateAllocation(
+                    group_id=group.id,
+                    leg="initiator",
+                    batch_id=batches["long"],
+                    planned_quantity=Decimal("2"),
+                    applied_quantity=Decimal("0"),
+                ),
+                CrossAggregateAllocation(
+                    group_id=group.id,
+                    leg="opposite",
+                    batch_id=batches["short"],
+                    planned_quantity=Decimal("1"),
+                    applied_quantity=Decimal("0"),
+                ),
+            )
+        )
+        session.commit()
+        group_id = group.id
+        group_version = group.version
+
+    initiator = _prepare(
+        price_domain,
+        operation="long_cross_take_profit_lte",
+        side="long",
+        purpose="cross_take_profit",
+        quantity=Decimal("2"),
+        trigger=Decimal("101.5"),
+        tag="t-cross-long",
+        key="cross-long",
+        layer_no=0,
+        cross_aggregate_group_id=group_id,
+        cross_aggregate_leg="initiator",
+        cross_aggregate_group_version=group_version,
+    )
+    opposite = _prepare(
+        price_domain,
+        operation="short_cross_take_profit_lte",
+        side="short",
+        purpose="cross_take_profit",
+        quantity=Decimal("1"),
+        trigger=Decimal("101.5"),
+        tag="t-cross-short",
+        key="cross-short",
+        layer_no=0,
+        cross_aggregate_group_id=group_id,
+        cross_aggregate_leg="opposite",
+        cross_aggregate_group_version=group_version,
+    )
+
+    initiator_payload = json.loads(initiator.intent.payload_json)
+    opposite_payload = json.loads(opposite.intent.payload_json)
+    assert initiator_payload["signed_size"] == "-2"
+    assert opposite_payload["signed_size"] == "1"
+    assert initiator_payload["rule"] == opposite_payload["rule"] == 2
+    assert initiator_payload["reduce_only"] is True
+    assert opposite_payload["reduce_only"] is True
+    assert initiator.order.cross_aggregate_group_id == group_id
+    assert initiator.order.cross_aggregate_leg == "initiator"
+    assert opposite.order.cross_aggregate_leg == "opposite"
 
 
 def test_price_child_database_guard_requires_parent(price_domain):
@@ -2633,6 +2774,50 @@ def test_prepare_allows_exact_next_attempt_only_after_explicit_cancel(price_doma
             key="price-create-3",
             attempt=4,
         )
+
+
+@pytest.mark.parametrize(
+    ("operation", "side", "trigger"),
+    (
+        ("long_base_refill", "long", Decimal("101")),
+        ("short_base_refill", "short", Decimal("99")),
+    ),
+)
+def test_base_refill_cancel_route_preserves_create_operation(
+    price_domain, operation, side, trigger
+):
+    prepared = _prepare(
+        price_domain,
+        operation=operation,
+        side=side,
+        purpose="base_refill",
+        trigger=trigger,
+        layer_no=0,
+        tag=f"t-{side}-base-refill-cancel",
+        key=f"{side}-base-refill-cancel-create",
+    )
+    created = _bind_parent_open(price_domain, prepared, "771")
+    cancel = price_domain[1].prepare_price_order_cancel(
+        created.order.run_id,
+        created.order.id,
+        idempotency_key=f"{side}-base-refill-cancel",
+    )
+
+    route = price_domain[1].inspect_order_reconcile_route(
+        cancel.id, created.order.id
+    )
+    permit = price_domain[1].begin_intent_dispatch(
+        cancel.id,
+        created.order.id,
+        "price-worker",
+        expected_intent_version=cancel.version,
+        expected_order_version=created.order.version,
+    )
+    binding = price_domain[1].inspect_intent_dispatch(permit)
+
+    assert route.kind == "cancel_price_triggered"
+    assert route.order_status in {"submitted", "open"}
+    assert binding.kind == "cancel_price_triggered"
 
 
 def test_take_profit_stream_allows_next_attempt_after_filled_child(price_domain):

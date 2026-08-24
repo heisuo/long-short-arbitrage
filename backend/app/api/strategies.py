@@ -9,6 +9,8 @@ from app.api.dependencies import get_current_session, get_db_session, require_cs
 from app.models import (
     ApiConnection,
     ContractCache,
+    CrossAggregateGroup,
+    ExecutionRunRuntime,
     ExecutionIntent,
     ManagedOrder,
     ReplenishmentRuleModel,
@@ -18,6 +20,8 @@ from app.models import (
     UserSession,
 )
 from app.schemas.strategies import (
+    CrossFirstOrderAggregateUpdate,
+    CrossFirstOrderAggregateUpdateResponse,
     LiveBaseMarginUpdate,
     PreviewRow,
     StrategyCreate,
@@ -92,6 +96,9 @@ def create_strategy(
         leverage=payload.leverage,
         base_margin_usdt=payload.base_margin_usdt,
         opening_double_enabled=payload.opening_double_enabled,
+        cross_first_order_aggregate_enabled=(
+            payload.cross_first_order_aggregate_enabled
+        ),
         max_layers=payload.max_layers,
         risk_warning_layer=payload.risk_warning_layer,
     )
@@ -150,6 +157,7 @@ def update_strategy(
         "leverage",
         "base_margin_usdt",
         "opening_double_enabled",
+        "cross_first_order_aggregate_enabled",
         "max_layers",
         "risk_warning_layer",
     }
@@ -399,6 +407,188 @@ def update_live_base_margin(
         return strategy
 
 
+@router.patch(
+    "/{strategy_id}/cross-first-order-aggregate",
+    response_model=CrossFirstOrderAggregateUpdateResponse,
+)
+def update_live_cross_first_order_aggregate(
+    strategy_id: int,
+    payload: CrossFirstOrderAggregateUpdate,
+    request: Request,
+    current: UserSession = Depends(require_csrf),
+) -> CrossFirstOrderAggregateUpdateResponse:
+    database = request.app.state.database
+    with database.immediate_session() as db:
+        strategy = _strategy(db, strategy_id)
+        if strategy.status not in {"start_requested", "running"}:
+            raise HTTPException(status_code=409, detail="该策略当前不处于运行状态")
+        _assert_live_web_control(request, strategy)
+        active_runs = list(
+            db.scalars(
+                select(StrategyRun)
+                .where(
+                    StrategyRun.strategy_id == strategy.id,
+                    StrategyRun.status.in_(_ACTIVE_RUN_STATUSES),
+                )
+                .order_by(StrategyRun.id.desc())
+                .limit(2)
+            )
+        )
+        if len(active_runs) != 1 or active_runs[0].desired_state != "running":
+            raise HTTPException(
+                status_code=409,
+                detail="策略活动运行记录不唯一或未处于运行目标",
+            )
+        run = active_runs[0]
+        runtime = db.scalar(
+            select(ExecutionRunRuntime).where(
+                ExecutionRunRuntime.run_id == run.id
+            )
+        )
+        if runtime is None:
+            raise HTTPException(status_code=409, detail="活动运行时状态不存在")
+        try:
+            snapshot = json.loads(run.config_snapshot_json)
+        except (json.JSONDecodeError, TypeError) as error:
+            raise HTTPException(status_code=409, detail="活动运行配置快照不可解析") from error
+        if not isinstance(snapshot, dict):
+            raise HTTPException(status_code=409, detail="活动运行配置快照格式错误")
+        snapshot_enabled = snapshot.get(
+            "cross_first_order_aggregate_enabled", False
+        )
+        if type(snapshot_enabled) is not bool:
+            raise HTTPException(status_code=409, detail="活动运行聚合配置格式错误")
+        if snapshot_enabled != strategy.cross_first_order_aggregate_enabled:
+            raise HTTPException(status_code=409, detail="策略配置与活动运行快照不一致")
+
+        transient_order = db.scalar(
+            select(ManagedOrder.id)
+            .where(
+                ManagedOrder.run_id == run.id,
+                ManagedOrder.status.in_(
+                    ("prepared", "cancel_pending", "unknown")
+                ),
+            )
+            .limit(1)
+        )
+        transient_intent = db.scalar(
+            select(ExecutionIntent.id)
+            .where(
+                ExecutionIntent.run_id == run.id,
+                ExecutionIntent.kind.in_(
+                    (
+                        "create_ordinary",
+                        "create_price_triggered",
+                        "cancel_ordinary",
+                        "cancel_price_triggered",
+                    )
+                ),
+                ExecutionIntent.status.in_(
+                    ("prepared", "dispatching", "unknown")
+                ),
+            )
+            .limit(1)
+        )
+        if transient_order is not None or transient_intent is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="存在状态未确定的创建或撤销订单，请稍后重试",
+            )
+
+        if payload.enabled == strategy.cross_first_order_aggregate_enabled:
+            return CrossFirstOrderAggregateUpdateResponse(
+                strategy_id=strategy.id,
+                enabled=payload.enabled,
+                run_id=run.id,
+                run_version=run.version,
+                runtime_status=runtime.cross_first_order_aggregate_status,
+            )
+
+        old_value = strategy.cross_first_order_aggregate_enabled
+        strategy.cross_first_order_aggregate_enabled = payload.enabled
+        snapshot["cross_first_order_aggregate_enabled"] = payload.enabled
+        run.config_snapshot_json = json.dumps(
+            snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        run.version += 1
+        if payload.enabled:
+            runtime.cross_first_order_aggregate_status = "enabled_waiting_cycle"
+        else:
+            planned_groups = list(
+                db.scalars(
+                    select(CrossAggregateGroup).where(
+                        CrossAggregateGroup.run_id == run.id,
+                        CrossAggregateGroup.status == "planned",
+                    )
+                )
+            )
+            for group in planned_groups:
+                has_order = db.scalar(
+                    select(ManagedOrder.id)
+                    .where(
+                        ManagedOrder.cross_aggregate_group_id == group.id
+                    )
+                    .limit(1)
+                )
+                if has_order is None:
+                    group.status = "canceled"
+                    group.version += 1
+            db.flush()
+            active_group = db.scalar(
+                select(CrossAggregateGroup.id)
+                .where(
+                    CrossAggregateGroup.run_id == run.id,
+                    CrossAggregateGroup.status.in_(
+                        ("planned", "prepared", "active", "draining")
+                    ),
+                )
+                .limit(1)
+            )
+            active_feature_order = db.scalar(
+                select(ManagedOrder.id)
+                .where(
+                    ManagedOrder.run_id == run.id,
+                    ManagedOrder.purpose.in_(
+                        ("base_refill", "cross_take_profit")
+                    ),
+                    ManagedOrder.status.in_(
+                        (
+                            "prepared", "submitted", "open",
+                            "partially_filled", "cancel_pending", "unknown",
+                        )
+                    ),
+                )
+                .limit(1)
+            )
+            runtime.cross_first_order_aggregate_status = (
+                "draining"
+                if active_group is not None or active_feature_order is not None
+                else "disabled"
+            )
+        runtime.version += 1
+        add_audit_log(
+            db,
+            event_type="strategy.cross_first_order_aggregate.update",
+            result="success",
+            actor_user_id=current.user_id,
+            resource_type="strategy",
+            resource_id=strategy.id,
+            detail={
+                "old_enabled": old_value,
+                "new_enabled": payload.enabled,
+                "run_id": run.id,
+                "runtime_status": runtime.cross_first_order_aggregate_status,
+            },
+        )
+        db.flush()
+        return CrossFirstOrderAggregateUpdateResponse(
+            strategy_id=strategy.id,
+            enabled=payload.enabled,
+            run_id=run.id,
+            run_version=run.version,
+            runtime_status=runtime.cross_first_order_aggregate_status,
+        )
+
 @router.post("/{strategy_id}/start", response_model=StrategyCommandResponse, status_code=202)
 def start_strategy(
     strategy_id: int,
@@ -550,6 +740,9 @@ def clone_strategy(
         leverage=source.leverage,
         base_margin_usdt=source.base_margin_usdt,
         opening_double_enabled=source.opening_double_enabled,
+        cross_first_order_aggregate_enabled=(
+            source.cross_first_order_aggregate_enabled
+        ),
         max_layers=source.max_layers,
         risk_warning_layer=source.risk_warning_layer,
         status="draft",

@@ -1322,6 +1322,15 @@ async def test_redirects_are_never_treated_as_success(method):
         b'{"value":"' + (b"x" * 16_385) + b'"}',
         b'{"duplicate":1,"duplicate":2}',
     ],
+    ids=[
+        "oversized-body",
+        "excessive-depth",
+        "excessive-items",
+        "float-value",
+        "oversized-integer",
+        "oversized-string",
+        "duplicate-key",
+    ],
 )
 async def test_response_limits_fail_closed_without_echoing_body(body):
     def handler(_request: httpx.Request) -> httpx.Response:

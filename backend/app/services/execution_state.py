@@ -44,6 +44,40 @@ class ActivePriceOrder:
     purpose: str
     trigger_price: Decimal
     quantity: Decimal
+    cross_aggregate_group_id: int | None = None
+    cross_aggregate_leg: str | None = None
+    is_triggered_child: bool = False
+
+
+@dataclass(frozen=True)
+class CrossAggregateAllocationView:
+    batch_id: int
+    planned_quantity: Decimal
+    applied_quantity: Decimal
+
+
+@dataclass(frozen=True)
+class ActiveCrossAggregateGroup:
+    id: int
+    version: int
+    status: str
+    initiator_side: Side
+    opposite_side: Side
+    opposite_layer_count: int
+    total_layer_count: int
+    replan_requested: bool
+    selection_share: Decimal
+    initiator_quantity: Decimal
+    aggregate_quantity: Decimal
+    net_quantity: Decimal
+    initiator_reference_price: Decimal
+    opposite_reference_price: Decimal
+    virtual_price: Decimal
+    active_tier: int | None
+    peak_profit_rate: Decimal
+    trigger_price: Decimal | None
+    initiator_allocations: tuple[CrossAggregateAllocationView, ...]
+    opposite_allocations: tuple[CrossAggregateAllocationView, ...]
 
 
 @dataclass(frozen=True)
@@ -60,9 +94,13 @@ class SideExecutionState:
     base_exit_entitlement_carry: Decimal = Decimal("0")
     rolling_base_batch_id: int | None = None
     rolling_base_reference_quantity: Decimal | None = None
+    rolling_base_reference_average_price: Decimal | None = None
+    rolling_base_refill_order_id: int | None = None
+    rolling_base_reference_version: int = 1
     batches: tuple[VirtualBatchView, ...] = ()
     active_price_orders: tuple[ActivePriceOrder, ...] = ()
     opening_pending: bool = False
+    cross_aggregate_group: ActiveCrossAggregateGroup | None = None
 
     def active_batches(self) -> tuple[VirtualBatchView, ...]:
         return tuple(batch for batch in self.batches if batch.remaining_quantity > 0)
@@ -82,6 +120,8 @@ class ExecutionState:
     replenishment_rules: tuple[ReplenishmentRule, ...]
     sides: tuple[SideExecutionState, ...]
     take_profit_tiers: TakeProfitTiers = DEFAULT_TIERS
+    cross_first_order_aggregate_enabled: bool = False
+    cross_first_order_aggregate_status: str = "enabled"
 
     def with_market(self, price: Decimal, occurred_at: datetime) -> "ExecutionState":
         return replace(

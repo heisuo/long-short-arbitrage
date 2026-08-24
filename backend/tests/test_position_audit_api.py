@@ -3,7 +3,10 @@ from decimal import Decimal
 
 from app.models import (
     ApiConnection,
+    CrossAggregateAllocation,
+    CrossAggregateGroup,
     ExecutionCycleRuntime,
+    ExecutionRunRuntime,
     ManagedOrder,
     PositionAuditSnapshot,
     SideCycle,
@@ -189,6 +192,7 @@ def test_layers_return_only_current_open_batches(test_context):
                 side_cycle_id=cycles["long"].id,
                 rolling_base_batch_id=batches[("long", 2)].id,
                 rolling_base_reference_quantity=Decimal("7"),
+                rolling_base_reference_average_price=Decimal("129"),
                 created_at=NOW,
                 updated_at=NOW,
             )
@@ -227,6 +231,181 @@ def test_layers_return_only_current_open_batches(test_context):
         for layer in short_side["layers"]
     )
     assert short_side["total_remaining"] == "14"
+
+
+def test_layers_expose_exact_cross_aggregate_on_base_only(test_context):
+    client, database, _settings = test_context
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    active_id, _stopped_id = _seed(database)
+    with database.session() as session:
+        run = session.get(StrategyRun, active_id)
+        strategy = session.get(StrategyConfig, run.strategy_id)
+        strategy.cross_first_order_aggregate_enabled = True
+        cycles = {}
+        for side in ("long", "short"):
+            cycle = SideCycle(
+                run_id=run.id,
+                side=side,
+                cycle_no=1,
+                status="running",
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(cycle)
+            session.flush()
+            cycles[side] = cycle
+
+        batches = {}
+        for sequence, (side, layer, price) in enumerate(
+            (("long", 0, "300"), ("short", 0, "100"), ("short", 1, "90")),
+            start=1,
+        ):
+            cycle = cycles[side]
+            order = ManagedOrder(
+                run_id=run.id,
+                side_cycle_id=cycle.id,
+                side=side,
+                source_namespace=run.source_namespace,
+                purpose="initial" if layer == 0 else "replenishment",
+                kind="ordinary",
+                client_tag=f"t-cross-audit-{sequence}",
+                gate_order_id=str(9900 + sequence),
+                status="filled",
+                requested_quantity=Decimal("24"),
+                filled_quantity=Decimal("24"),
+                terminal_fill_quantity=Decimal("24"),
+                average_fill_price=Decimal(price),
+                reduce_only=False,
+                layer_no=layer,
+                attempt_no=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(order)
+            session.flush()
+            batch = VirtualBatch(
+                side_cycle_id=cycle.id,
+                sequence_no=(layer + 1),
+                layer_no=layer,
+                source_order_id=order.id,
+                original_quantity=Decimal("24"),
+                remaining_quantity=Decimal("24"),
+                average_price=Decimal(price),
+                opened_at=NOW,
+            )
+            session.add(batch)
+            session.flush()
+            batches[(side, layer)] = batch
+
+        session.add(
+            ExecutionRunRuntime(
+                run_id=run.id,
+                cross_first_order_aggregate_status="enabled",
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        for side, price in (("long", "300"), ("short", "100")):
+            base = batches[(side, 0)]
+            session.add(
+                ExecutionCycleRuntime(
+                    side_cycle_id=cycles[side].id,
+                    rolling_base_batch_id=base.id,
+                    rolling_base_reference_quantity=Decimal("24"),
+                    rolling_base_reference_average_price=Decimal(price),
+                    created_at=NOW,
+                    updated_at=NOW,
+                )
+            )
+        group = CrossAggregateGroup(
+            run_id=run.id,
+            initiator_cycle_id=cycles["long"].id,
+            opposite_cycle_id=cycles["short"].id,
+            initiator_side="long",
+            status="active",
+            opposite_layer_count=1,
+            selection_share=Decimal("0.5"),
+            initiator_quantity=Decimal("24"),
+            aggregate_quantity=Decimal("8"),
+            net_quantity=Decimal("16"),
+            initiator_reference_price=Decimal("300"),
+            opposite_reference_price=Decimal("100"),
+            virtual_price=Decimal("400"),
+            version=3,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(group)
+        session.flush()
+        session.add_all(
+            (
+                CrossAggregateAllocation(
+                    group_id=group.id,
+                    leg="initiator",
+                    batch_id=batches[("long", 0)].id,
+                    planned_quantity=Decimal("24"),
+                ),
+                CrossAggregateAllocation(
+                    group_id=group.id,
+                    leg="opposite",
+                    batch_id=batches[("short", 0)].id,
+                    planned_quantity=Decimal("8"),
+                ),
+            )
+        )
+        session.commit()
+        group_id = group.id
+
+    response = client.get("/api/position-audit/layers")
+
+    assert response.status_code == 200
+    sides = response.json()[0]["sides"]
+    long_layers = next(item for item in sides if item["side"] == "long")["layers"]
+    short_layers = next(item for item in sides if item["side"] == "short")["layers"]
+    cross = long_layers[0]["cross_first_order_aggregate"]
+    assert cross == {
+        "display_status": "active",
+        "configured_enabled": True,
+        "runtime_status": "enabled",
+        "opposite_side": "short",
+        "opposite_layer_count": 1,
+        "long_layer_count": 0,
+        "short_layer_count": 1,
+        "total_layer_count": 1,
+        "selection_share": "0.5",
+        "reference_quantity": "24",
+        "aggregate_quantity": "8",
+        "net_quantity": "16",
+        "virtual_price": "400",
+        "group_id": group_id,
+        "group_version": 3,
+        "group_status": "active",
+    }
+    assert all(
+        layer["cross_first_order_aggregate"] is None
+        for layer in short_layers
+        if layer["role"] not in ("base", "base_tail")
+    )
+
+    with database.session() as session:
+        for allocation in session.query(CrossAggregateAllocation).filter_by(
+            group_id=group_id
+        ):
+            session.delete(allocation)
+        session.commit()
+
+    malformed = client.get("/api/position-audit/layers")
+
+    assert malformed.status_code == 200
+    malformed_long = next(
+        item
+        for item in malformed.json()[0]["sides"]
+        if item["side"] == "long"
+    )
+    assert len(malformed_long["layers"]) == 1
+    assert malformed_long["layers"][0]["cross_first_order_aggregate"][
+        "display_status"
+    ] == "unavailable"
 
 
 def test_latest_returns_only_latest_snapshot_for_each_active_run_contract(test_context):

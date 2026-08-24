@@ -9,7 +9,7 @@ import json
 import secrets
 from typing import Callable
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from app.core.config import Settings
 from app.core.database import Database
@@ -18,6 +18,9 @@ from app.domain.execution.pricing import contracts_for_margin
 from app.domain.execution.types import Side
 from app.models import (
     ApiConnection,
+    CrossAggregateGroup,
+    ExecutionCycleRuntime,
+    ExecutionFill,
     ExecutionIntent,
     ManagedOrder,
     ReplenishmentRuleModel,
@@ -32,7 +35,12 @@ from app.services.execution_actions import ExecutionActionExecutor
 from app.services.execution_authority import ExecutionAuthority
 from app.services.execution_engine import ExecutionEngine
 from app.services.execution_projection import ExecutionProjectionLoader
-from app.services.execution_repository import ExecutionRepository, StateConflict
+from app.services.execution_repository import (
+    PRICE_PARENT_FAILED_UNTRIGGERED_ERROR,
+    ExecutionRepository,
+    StateConflict,
+)
+from app.services.gate_client import GateApiError, GateClockError, GateOutcomeUnknown
 from app.services.gate_trading_client import (
     GateFillRecovery,
     GateOrdinaryOrderCoordinator,
@@ -59,6 +67,10 @@ _PROTECTED = ("starting", "running", "paused", "reconciling", "error")
 
 class LiveExecutionError(RuntimeError):
     pass
+
+
+class _GateQueryDeferred(RuntimeError):
+    """Abort one write-capable iteration after an inconclusive Gate read."""
 
 
 def _utc_now() -> datetime:
@@ -267,6 +279,7 @@ class LiveStrategyWorker:
         phase = "starting"
         failed = False
         run = None
+        gate_query_failures = 0
         lease_lost = asyncio.Event()
         renewal_task = asyncio.create_task(
             self._renew_global_lease_in_background(stop, lease_lost)
@@ -307,11 +320,20 @@ class LiveStrategyWorker:
                             strategy_status = "running"
                     self._renew_leases(run)
                     if strategy_status == "close_requested":
-                        await self._close_run(run)
-                        self._set_strategy_status("validated")
-                        run = None
-                        self._runtime.transition(self._holder, "paused")
-                        phase = "paused"
+                        try:
+                            await self._close_run(run)
+                        except _GateQueryDeferred:
+                            gate_query_failures = self._defer_gate_query(
+                                phase, gate_query_failures
+                            )
+                        else:
+                            gate_query_failures = self._clear_gate_query_defer(
+                                phase, gate_query_failures
+                            )
+                            self._set_strategy_status("validated")
+                            run = None
+                            self._runtime.transition(self._holder, "paused")
+                            phase = "paused"
                     else:
                         if phase != "observing":
                             self._runtime.transition(
@@ -323,7 +345,16 @@ class LiveStrategyWorker:
                                 last_rest_success_at=_utc_now(),
                             )
                             phase = "observing"
-                        await self._step(run)
+                        try:
+                            await self._step(run)
+                        except _GateQueryDeferred:
+                            gate_query_failures = self._defer_gate_query(
+                                phase, gate_query_failures
+                            )
+                        else:
+                            gate_query_failures = self._clear_gate_query_defer(
+                                phase, gate_query_failures
+                            )
                 if lease_lost.is_set():
                     raise LiveExecutionError("global_worker_lease_lost")
                 self._runtime.heartbeat(self._holder)
@@ -380,6 +411,33 @@ class LiveStrategyWorker:
                             self._runtime.release_holder(self._holder)
                         except Exception:
                             pass
+
+    def _defer_gate_query(self, phase: str, failures: int) -> int:
+        failures += 1
+        if failures >= 3:
+            raise LiveExecutionError("price_reconcile_gate_query_unconfirmed")
+        self._runtime.transition(
+            self._holder,
+            phase,
+            active_runs=1,
+            active_contracts=1,
+            rest_failures=failures,
+            error_code="GATE_QUERY_UNCONFIRMED",
+        )
+        return failures
+
+    def _clear_gate_query_defer(self, phase: str, failures: int) -> int:
+        if failures:
+            self._runtime.transition(
+                self._holder,
+                phase,
+                active_runs=1,
+                active_contracts=1,
+                rest_failures=0,
+                last_rest_success_at=_utc_now(),
+                error_code=None,
+            )
+        return 0
 
     async def _renew_global_lease_in_background(
         self,
@@ -497,6 +555,9 @@ class LiveStrategyWorker:
             "leverage": str(strategy.leverage),
             "base_margin_usdt": str(strategy.base_margin_usdt),
             "opening_double_enabled": strategy.opening_double_enabled,
+            "cross_first_order_aggregate_enabled": (
+                strategy.cross_first_order_aggregate_enabled
+            ),
             "cycle_mode": strategy.cycle_mode,
             "first_order_share": str(strategy.first_order_share),
             "max_layers": strategy.max_layers,
@@ -835,7 +896,14 @@ class LiveStrategyWorker:
         )
         return True
 
-    def _notify_position_change(self, managed_order_id: int) -> None:
+    def _notify_position_change(
+        self,
+        managed_order_id: int,
+        *,
+        event_code: str | None = None,
+        fill_quantity: Decimal | None = None,
+        fill_price: Decimal | None = None,
+    ) -> None:
         with self._database.session() as session:
             order = session.get(ManagedOrder, managed_order_id)
             if order is None:
@@ -847,7 +915,9 @@ class LiveStrategyWorker:
             purpose = {
                 "initial": "首单",
                 "replenishment": "补仓",
+                "base_refill": "首仓回补",
                 "take_profit": "聚合止盈",
+                "cross_take_profit": "跨方向首仓聚合止盈",
                 "emergency_close": "一键平仓",
             }.get(order.purpose)
             if purpose is None:
@@ -855,15 +925,25 @@ class LiveStrategyWorker:
             if order.purpose == "take_profit" and order.layer_no == 0:
                 purpose = "首仓止盈"
             direction = "多仓" if order.side == "long" else "空仓"
-            quantity = _compact_decimal(order.filled_quantity)
-            average_fill_price = _compact_decimal(order.average_fill_price)
+            if (fill_quantity is None) != (fill_price is None):
+                raise LiveExecutionError("position_notification_fill_is_incomplete")
+            quantity = _compact_decimal(
+                order.filled_quantity if fill_quantity is None else fill_quantity
+            )
+            average_fill_price = _compact_decimal(
+                order.average_fill_price if fill_price is None else fill_price
+            )
             enqueue_notification(
                 session,
                 NotificationEvent(
                     category="transaction",
                     notification_type="position_change",
                     environment=run.environment,
-                    event_code=f"position_change_order_{order.id}",
+                    event_code=(
+                        event_code
+                        if event_code is not None
+                        else f"position_change_order_{order.id}"
+                    ),
                     headline=f"{direction}{purpose}",
                     summary=f"{purpose}成交：{quantity} 张，均价 {average_fill_price}",
                     action=(
@@ -932,6 +1012,7 @@ class LiveStrategyWorker:
         await self._resume_prepared_orders(run.id)
         await self._reconcile_price_orders(run)
         await self._process_completed_orders(run.id)
+        self._repository.settle_cross_aggregate_runtime_status(run.id)
         await self._assert_position_ledger_match(run.id, reconcile_run=run)
         latest = await self._client.get_latest_trade("usdt", run.contract)
         contract = await self._client.get_contract("usdt", run.contract)
@@ -1055,6 +1136,125 @@ class LiveStrategyWorker:
 
     async def _resume_prepared_orders(self, run_id: int) -> None:
         with self._database.session() as session:
+            failed_refill_ids = list(
+                session.scalars(
+                    select(ManagedOrder.id)
+                    .join(
+                        ExecutionCycleRuntime,
+                        ExecutionCycleRuntime.rolling_base_refill_order_id
+                        == ManagedOrder.id,
+                    )
+                    .join(
+                        ExecutionIntent,
+                        ExecutionIntent.managed_order_id == ManagedOrder.id,
+                    )
+                    .where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.purpose == "base_refill",
+                        ManagedOrder.kind == "price_triggered",
+                        ManagedOrder.status == "failed",
+                        ExecutionIntent.kind == "create_price_triggered",
+                        ExecutionIntent.status == "failed",
+                    )
+                )
+            )
+            terminal_refill_ids = list(
+                session.scalars(
+                    select(ManagedOrder.id)
+                    .join(
+                        ExecutionCycleRuntime,
+                        ExecutionCycleRuntime.rolling_base_refill_order_id
+                        == ManagedOrder.id,
+                    )
+                    .where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.purpose == "base_refill",
+                        ManagedOrder.status == "canceled",
+                        ManagedOrder.filled_quantity == 0,
+                        ManagedOrder.terminal_fill_quantity == 0,
+                    )
+                )
+            )
+            rejected_refill_ids = list(
+                session.scalars(
+                    select(ManagedOrder.id)
+                    .join(
+                        ExecutionIntent,
+                        ExecutionIntent.managed_order_id == ManagedOrder.id,
+                    )
+                    .where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.purpose == "base_refill",
+                        ManagedOrder.kind == "price_triggered",
+                        ManagedOrder.status == "failed",
+                        ManagedOrder.gate_price_order_id.is_(None),
+                        ManagedOrder.gate_order_id.is_(None),
+                        ExecutionIntent.kind == "create_price_triggered",
+                        ExecutionIntent.status == "failed",
+                        ExecutionIntent.error_code
+                        == "gate_price_create_rejected",
+                    )
+                )
+            )
+            rejected_cross_ids = list(
+                session.scalars(
+                    select(ManagedOrder.id)
+                    .join(
+                        ExecutionIntent,
+                        ExecutionIntent.managed_order_id == ManagedOrder.id,
+                    )
+                    .where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.purpose == "cross_take_profit",
+                        ManagedOrder.kind == "price_triggered",
+                        ManagedOrder.status == "failed",
+                        ExecutionIntent.kind == "create_price_triggered",
+                        ExecutionIntent.status == "failed",
+                        ExecutionIntent.error_code
+                        == "gate_price_create_rejected",
+                    )
+                )
+            )
+        for order_id in failed_refill_ids:
+            self._repository.release_failed_untriggered_base_refill(order_id)
+        for order_id in terminal_refill_ids:
+            self._repository.clear_terminal_base_refill_binding(order_id)
+        for order_id in rejected_refill_ids:
+            self._repository.release_rejected_base_refill_price_order(
+                order_id
+            )
+        for order_id in rejected_cross_ids:
+            self._repository.release_rejected_cross_price_order(order_id)
+        with self._database.session() as session:
+            released_refill_intents = list(
+                session.scalars(
+                    select(ExecutionIntent.id)
+                    .join(
+                        ManagedOrder,
+                        ExecutionIntent.managed_order_id == ManagedOrder.id,
+                    )
+                    .where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.purpose == "base_refill",
+                        ManagedOrder.status == "canceled",
+                        ManagedOrder.terminal_fill_quantity == 0,
+                        ExecutionIntent.kind == "create_price_triggered",
+                        ExecutionIntent.status == "failed",
+                        ExecutionIntent.error_code
+                        == PRICE_PARENT_FAILED_UNTRIGGERED_ERROR,
+                    )
+                )
+            )
+        for intent_id in released_refill_intents:
+            await self._record_position_event(
+                run_id,
+                reason="order_reconciled",
+                event_key=(
+                    f"intent:{intent_id}:create_price_triggered:"
+                    "durable_execution_failed"
+                ),
+            )
+        with self._database.session() as session:
             run = session.get(StrategyRun, run_id)
             if run is None:
                 raise LiveExecutionError("strategy_run_missing")
@@ -1085,6 +1285,22 @@ class LiveStrategyWorker:
                     )
                 )
             else:
+                cross_group_version = None
+                if order.purpose == "cross_take_profit":
+                    if not self._repository.cross_price_order_dispatch_ready(
+                        order.id
+                    ):
+                        continue
+                    with self._database.session() as session:
+                        group = session.get(
+                            CrossAggregateGroup,
+                            order.cross_aggregate_group_id,
+                        )
+                        if group is None:
+                            raise LiveExecutionError(
+                                "resume_cross_take_profit_group_missing"
+                            )
+                        cross_group_version = group.version
                 payload = json.loads(intent.payload_json)
                 result = await self._reconciler.submit_price_create(
                     PriceCreateRequest(
@@ -1103,10 +1319,34 @@ class LiveStrategyWorker:
                         holder_id=self._holder,
                         layer_no=order.layer_no,
                         attempt_no=order.attempt_no,
+                        cross_aggregate_group_id=(
+                            order.cross_aggregate_group_id
+                        ),
+                        cross_aggregate_leg=order.cross_aggregate_leg,
+                        cross_aggregate_group_version=(
+                            None
+                            if order.cross_aggregate_group_id is None
+                            else cross_group_version
+                        ),
+                        allocation_mode=payload.get("allocation_mode"),
+                        base_allocation_quantity=(
+                            None
+                            if payload.get("base_allocation_quantity") is None
+                            else Decimal(payload["base_allocation_quantity"])
+                        ),
                     )
                 )
             if result.status != "completed":
                 raise LiveExecutionError(f"resume_{result.code}")
+            if intent.kind == "cancel_price_triggered" and order.purpose == "base_refill":
+                self._repository.clear_terminal_base_refill_binding(order.id)
+            if (
+                order.purpose == "cross_take_profit"
+                and order.cross_aggregate_group_id is not None
+            ):
+                self._repository.activate_cross_aggregate_group_if_dispatched(
+                    order.cross_aggregate_group_id
+                )
             if result.intent_id is None:
                 raise LiveExecutionError("resume_intent_missing")
             await self._record_position_event(
@@ -1131,7 +1371,14 @@ class LiveStrategyWorker:
         for intent, order in cancel_rows:
             result = await self._reconciler.reconcile_order(intent.id, order.id)
             if result.status != "completed":
+                if (
+                    result.status == "pause_required"
+                    and result.code == "gate_query_unconfirmed"
+                ):
+                    raise _GateQueryDeferred()
                 raise LiveExecutionError(f"cancel_reconcile_{result.code}")
+            if order.purpose == "base_refill":
+                self._repository.clear_terminal_base_refill_binding(order.id)
             await self._record_position_event(
                 run.id,
                 reason="order_reconciled",
@@ -1155,7 +1402,23 @@ class LiveStrategyWorker:
         for intent, order in create_rows:
             result = await self._reconciler.reconcile_order(intent.id, order.id)
             if result.status != "completed":
-                raise LiveExecutionError(f"price_reconcile_{result.code}")
+                if (
+                    result.status == "pause_required"
+                    and result.code == "gate_query_unconfirmed"
+                ):
+                    raise _GateQueryDeferred()
+                if (
+                    result.status == "manual_recovery"
+                    and result.code == "durable_execution_failed"
+                    and order.purpose == "base_refill"
+                ):
+                    self._repository.release_failed_untriggered_base_refill(
+                        order.id
+                    )
+                else:
+                    raise LiveExecutionError(
+                        f"price_reconcile_{result.code}"
+                    )
             await self._record_position_event(
                 run.id,
                 reason="order_reconciled",
@@ -1169,7 +1432,16 @@ class LiveStrategyWorker:
                         ManagedOrder.run_id == run.id,
                         ManagedOrder.kind == "price_triggered",
                         ManagedOrder.gate_order_id.is_not(None),
-                        ManagedOrder.status.in_(("submitted", "open", "partially_filled")),
+                        or_(
+                            ManagedOrder.status.in_(
+                                ("submitted", "open", "partially_filled")
+                            ),
+                            and_(
+                                ManagedOrder.status == "canceled",
+                                ManagedOrder.terminal_fill_quantity
+                                > ManagedOrder.filled_quantity,
+                            ),
+                        ),
                     )
                 ).all()
             )
@@ -1178,14 +1450,17 @@ class LiveStrategyWorker:
             if Decimal(quantity) != order.requested_quantity or quantity <= 0:
                 raise LiveExecutionError("price_child_quantity_invalid")
             positive_size = (order.side == "long") != order.reduce_only
-            child = await self._client.get_price_triggered_child_order(
-                "usdt",
-                run.contract,
-                order.gate_order_id,
-                parent_order_id=order.gate_price_order_id,
-                expected_signed_size=quantity if positive_size else -quantity,
-                expected_reduce_only=order.reduce_only,
-            )
+            try:
+                child = await self._client.get_price_triggered_child_order(
+                    "usdt",
+                    run.contract,
+                    order.gate_order_id,
+                    parent_order_id=order.gate_price_order_id,
+                    expected_signed_size=quantity if positive_size else -quantity,
+                    expected_reduce_only=order.reduce_only,
+                )
+            except (GateOutcomeUnknown, GateApiError, GateClockError):
+                raise _GateQueryDeferred() from None
             filled = Decimal(abs(child.signed_size) - abs(child.left))
             status = child.lifecycle_state
             if status not in {"open", "partially_filled", "filled", "canceled"}:
@@ -1206,15 +1481,27 @@ class LiveStrategyWorker:
                     f"{child.gate_id}:{abs(child.left)}"
                 ),
             )
-            if terminal is not None:
-                if terminal != updated.requested_quantity:
-                    raise LiveExecutionError("price_child_partial_fill")
+            if filled > 0 and status in {
+                "partially_filled", "filled", "canceled"
+            }:
                 await self._ingest_exact_fills(
                     run.api_connection_id,
                     run.contract,
                     child.gate_id,
-                    terminal,
+                    filled,
                 )
+                await self._process_completed_orders(run.id)
+            if terminal is not None:
+                if order.purpose == "base_refill" and status == "canceled":
+                    self._repository.clear_terminal_base_refill_binding(
+                        order.id
+                    )
+                if (
+                    terminal != updated.requested_quantity
+                    and order.purpose
+                    not in {"base_refill", "cross_take_profit"}
+                ):
+                    raise LiveExecutionError("price_child_partial_fill")
 
     async def _ingest_exact_fills(
         self,
@@ -1231,9 +1518,12 @@ class LiveStrategyWorker:
         binding = bindings[0]
         validated = []
         for attempt in range(20):
-            fills = await self._client.list_order_fills(
-                "usdt", contract, gate_order_id
-            )
+            try:
+                fills = await self._client.list_order_fills(
+                    "usdt", contract, gate_order_id
+                )
+            except (GateOutcomeUnknown, GateApiError, GateClockError):
+                raise _GateQueryDeferred() from None
             validated = [
                 self._client.validate_fill_for_order(item, binding) for item in fills
             ]
@@ -1258,11 +1548,19 @@ class LiveStrategyWorker:
                 raise LiveExecutionError("completed_fill_run_missing")
             expected_reduce_only = order.purpose in {
                 "take_profit",
+                "cross_take_profit",
                 "emergency_close",
             }
             if (
                 order.purpose
-                not in {"initial", "replenishment", "take_profit", "emergency_close"}
+                not in {
+                    "initial",
+                    "replenishment",
+                    "base_refill",
+                    "take_profit",
+                    "cross_take_profit",
+                    "emergency_close",
+                }
                 or order.kind not in {"ordinary", "price_triggered"}
                 or order.status != "filled"
                 or order.reduce_only != expected_reduce_only
@@ -1286,6 +1584,137 @@ class LiveStrategyWorker:
         )
 
     async def _process_completed_orders(self, run_id: int) -> None:
+        # The child snapshot is committed before exact fills are fetched.  A
+        # crash in that gap leaves a terminal child outside the active-price
+        # recovery query, so recover its fills before applying either ledger.
+        with self._database.session() as session:
+            unrecovered_terminal_orders = list(
+                session.scalars(
+                    select(ManagedOrder)
+                    .where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.purpose.in_(
+                            ("base_refill", "cross_take_profit")
+                        ),
+                        ManagedOrder.status == "filled",
+                        ManagedOrder.gate_order_id.is_not(None),
+                        ManagedOrder.terminal_fill_quantity.is_not(None),
+                        ManagedOrder.filled_quantity
+                        < ManagedOrder.terminal_fill_quantity,
+                    )
+                    .order_by(ManagedOrder.id)
+                ).all()
+            )
+        for order in unrecovered_terminal_orders:
+            await self._recover_completed_order_fill(order.id)
+
+        with self._database.session() as session:
+            refill_fills = list(
+                session.execute(
+                    select(ExecutionFill, ManagedOrder)
+                    .join(
+                        ManagedOrder,
+                        ManagedOrder.id == ExecutionFill.managed_order_id,
+                    )
+                    .where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.purpose == "base_refill",
+                    )
+                    .order_by(ExecutionFill.id)
+                ).all()
+            )
+        applied_refill_quantity_by_order: dict[int, Decimal] = {}
+        for fill, order in refill_fills:
+            self._repository.apply_confirmed_base_refill(
+                order.id,
+                fill.quantity,
+                fill.price,
+                f"execution-fill:{fill.id}",
+            )
+            applied_refill_quantity_by_order[order.id] = (
+                applied_refill_quantity_by_order.get(order.id, Decimal("0"))
+                + fill.quantity
+            )
+            recorded = await self._record_position_event(
+                run_id,
+                reason="base_refill_fill",
+                event_key=(
+                    f"fill:{fill.source_namespace}:{fill.gate_trade_id}:"
+                    "ledger:base_refill"
+                ),
+            )
+            if recorded:
+                self._notify_position_change(
+                    order.id,
+                    event_code=f"position_change_fill_{fill.id}",
+                    fill_quantity=fill.quantity,
+                    fill_price=fill.price,
+                )
+        with self._database.session() as session:
+            terminal_refills = list(
+                session.scalars(
+                    select(ManagedOrder)
+                    .join(
+                        ExecutionCycleRuntime,
+                        ExecutionCycleRuntime.rolling_base_refill_order_id
+                        == ManagedOrder.id,
+                    )
+                    .where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.purpose == "base_refill",
+                        ManagedOrder.status.in_(("canceled", "filled")),
+                        ManagedOrder.terminal_fill_quantity > 0,
+                    )
+                )
+            )
+        for order in terminal_refills:
+            if (
+                applied_refill_quantity_by_order.get(order.id, Decimal("0"))
+                == order.terminal_fill_quantity
+            ):
+                self._repository.clear_terminal_base_refill_binding(order.id)
+        with self._database.session() as session:
+            cross_fills = list(
+                session.execute(
+                    select(ExecutionFill, ManagedOrder)
+                    .join(
+                        ManagedOrder,
+                        ManagedOrder.id == ExecutionFill.managed_order_id,
+                    )
+                    .where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.purpose == "cross_take_profit",
+                    )
+                    .order_by(ExecutionFill.id)
+                ).all()
+            )
+        for fill, order in cross_fills:
+            group = self._repository.apply_confirmed_cross_aggregate_fill(
+                order.id,
+                fill.quantity,
+                f"execution-fill:{fill.id}",
+            )
+            recorded = await self._record_position_event(
+                run_id,
+                reason="cross_take_profit_fill",
+                event_key=(
+                    f"fill:{fill.source_namespace}:{fill.gate_trade_id}:"
+                    "ledger:cross_take_profit"
+                ),
+            )
+            if recorded:
+                self._notify_position_change(
+                    order.id,
+                    event_code=f"position_change_fill_{fill.id}",
+                    fill_quantity=fill.quantity,
+                    fill_price=fill.price,
+                )
+            if getattr(group, "status", None) == "completed":
+                await self._record_position_event(
+                    run_id,
+                    reason="cross_aggregate_completed",
+                    event_key=f"cross-group:{group.id}:completed",
+                )
         with self._database.session() as session:
             run = session.get(StrategyRun, run_id)
             if run is None:
@@ -1305,10 +1734,14 @@ class LiveStrategyWorker:
             reason = {
                 "initial": "initial_fill",
                 "replenishment": "replenishment_fill",
+                "base_refill": "base_refill_fill",
                 "take_profit": "take_profit_fill",
+                "cross_take_profit": "cross_take_profit_fill",
                 "emergency_close": "cycle_stopped",
             }.get(order.purpose)
             if reason is None:
+                continue
+            if order.purpose in {"base_refill", "cross_take_profit"}:
                 continue
             event_key = f"order:{order.id}:ledger:{order.purpose}"
             if self._audit.event_exists(
@@ -1339,6 +1772,43 @@ class LiveStrategyWorker:
                 await self._cancel_active_price_orders(
                     run_id, side=order.side, purpose="replenishment"
                 )
+            elif order.purpose == "cross_take_profit":
+                with self._database.session() as session:
+                    confirmed = list(
+                        session.scalars(
+                            select(ExecutionFill)
+                            .where(ExecutionFill.managed_order_id == order.id)
+                            .order_by(ExecutionFill.id)
+                        ).all()
+                    )
+                for fill in confirmed:
+                    self._repository.apply_confirmed_cross_aggregate_fill(
+                        order.id,
+                        fill.quantity,
+                        (
+                            f"gate-trade:{fill.source_namespace}:"
+                            f"{fill.gate_trade_id}"
+                        ),
+                    )
+            elif order.purpose == "base_refill":
+                with self._database.session() as session:
+                    confirmed = list(
+                        session.scalars(
+                            select(ExecutionFill)
+                            .where(ExecutionFill.managed_order_id == order.id)
+                            .order_by(ExecutionFill.id)
+                        ).all()
+                    )
+                for fill in confirmed:
+                    self._repository.apply_confirmed_base_refill(
+                        order.id,
+                        fill.quantity,
+                        fill.price,
+                        (
+                            f"gate-trade:{fill.source_namespace}:"
+                            f"{fill.gate_trade_id}"
+                        ),
+                    )
             elif order.purpose == "emergency_close":
                 self._repository.allocate_emergency_close(
                     order.side_cycle_id, order.id

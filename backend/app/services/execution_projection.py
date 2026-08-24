@@ -7,25 +7,30 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from app.core.database import Database
 from app.domain.execution.take_profit import restore_take_profit_tracker, tiers_from_snapshot
 from app.domain.execution.types import Side, VirtualBatchView
 from app.models import (
+    CrossAggregateAllocation,
+    CrossAggregateGroup,
     ExecutionCycleRuntime,
+    ExecutionRunRuntime,
     ManagedOrder,
     SideCycle,
     StrategyRun,
     VirtualBatch,
 )
 from app.services.execution_state import (
+    ActiveCrossAggregateGroup,
     ActivePriceOrder,
     ContractRules,
     ExecutionState,
     MarketState,
     ReplenishmentRule,
     SideExecutionState,
+    CrossAggregateAllocationView,
 )
 from app.services.gate_trading_client import GateFuturesContract, GateLatestTrade
 
@@ -109,6 +114,26 @@ class ExecutionProjectionLoader:
                 raise ExecutionProjectionError("strategy snapshot is invalid") from None
             if not isinstance(snapshot, dict):
                 raise ExecutionProjectionError("strategy snapshot is invalid")
+            if "cross_first_order_aggregate_enabled" not in snapshot:
+                snapshot["cross_first_order_aggregate_enabled"] = False
+                run.config_snapshot_json = json.dumps(
+                    snapshot, sort_keys=True, separators=(",", ":")
+                )
+                session.commit()
+            cross_first_order_aggregate_enabled = snapshot.get(
+                "cross_first_order_aggregate_enabled"
+            )
+            if type(cross_first_order_aggregate_enabled) is not bool:
+                raise ExecutionProjectionError(
+                    "strategy snapshot cross aggregate option is invalid"
+                )
+            run_runtime = session.scalar(
+                select(ExecutionRunRuntime).where(
+                    ExecutionRunRuntime.run_id == run.id
+                )
+            )
+            if run_runtime is None:
+                raise ExecutionProjectionError("strategy run runtime is missing")
             rules = self._rules(snapshot)
             leverage = _decimal("snapshot leverage", snapshot.get("leverage"))
             base_margin = _decimal(
@@ -134,6 +159,115 @@ class ExecutionProjectionLoader:
                 "short",
             }:
                 raise ExecutionProjectionError("run does not have an exact dual cycle")
+            cycle_by_id = {item.id: item for item in cycles}
+            active_groups = list(
+                session.scalars(
+                    select(CrossAggregateGroup)
+                    .where(
+                        CrossAggregateGroup.run_id == run.id,
+                        CrossAggregateGroup.status.in_(
+                            ("planned", "prepared", "active", "draining")
+                        ),
+                    )
+                    .order_by(CrossAggregateGroup.id)
+                ).all()
+            )
+            if len({item.initiator_cycle_id for item in active_groups}) != len(
+                active_groups
+            ):
+                raise ExecutionProjectionError(
+                    "cross aggregate initiator stream is ambiguous"
+                )
+            group_ids = [item.id for item in active_groups]
+            allocation_rows = (
+                []
+                if not group_ids
+                else list(
+                    session.scalars(
+                        select(CrossAggregateAllocation)
+                        .where(CrossAggregateAllocation.group_id.in_(group_ids))
+                        .order_by(CrossAggregateAllocation.id)
+                    ).all()
+                )
+            )
+            batch_ids = {item.batch_id for item in allocation_rows}
+            allocation_batches = {
+                item.id: item
+                for item in (
+                    []
+                    if not batch_ids
+                    else session.scalars(
+                        select(VirtualBatch).where(VirtualBatch.id.in_(batch_ids))
+                    ).all()
+                )
+            }
+            group_views: dict[int, ActiveCrossAggregateGroup] = {}
+            for group in active_groups:
+                initiator_cycle = cycle_by_id.get(group.initiator_cycle_id)
+                opposite_cycle = cycle_by_id.get(group.opposite_cycle_id)
+                rows = [
+                    item for item in allocation_rows if item.group_id == group.id
+                ]
+                initiator_rows = [item for item in rows if item.leg == "initiator"]
+                opposite_rows = [item for item in rows if item.leg == "opposite"]
+                if (
+                    initiator_cycle is None
+                    or opposite_cycle is None
+                    or initiator_cycle.side != group.initiator_side
+                    or initiator_cycle.side == opposite_cycle.side
+                    or not initiator_rows
+                    or not opposite_rows
+                    or any(item.batch_id not in allocation_batches for item in rows)
+                    or any(
+                        allocation_batches[item.batch_id].side_cycle_id
+                        != (
+                            group.initiator_cycle_id
+                            if item.leg == "initiator"
+                            else group.opposite_cycle_id
+                        )
+                        for item in rows
+                    )
+                    or sum(
+                        (item.planned_quantity for item in initiator_rows),
+                        Decimal("0"),
+                    )
+                    != group.initiator_quantity
+                    or sum(
+                        (item.planned_quantity for item in opposite_rows),
+                        Decimal("0"),
+                    )
+                    != group.aggregate_quantity
+                ):
+                    raise ExecutionProjectionError(
+                        "cross aggregate allocation state is malformed"
+                    )
+                to_view = lambda item: CrossAggregateAllocationView(
+                    batch_id=item.batch_id,
+                    planned_quantity=item.planned_quantity,
+                    applied_quantity=item.applied_quantity,
+                )
+                group_views[group.initiator_cycle_id] = ActiveCrossAggregateGroup(
+                    id=group.id,
+                    version=group.version,
+                    status=group.status,
+                    initiator_side=Side(group.initiator_side),
+                    opposite_side=Side(opposite_cycle.side),
+                    opposite_layer_count=group.opposite_layer_count,
+                    total_layer_count=group.total_layer_count,
+                    replan_requested=group.replan_requested,
+                    selection_share=group.selection_share,
+                    initiator_quantity=group.initiator_quantity,
+                    aggregate_quantity=group.aggregate_quantity,
+                    net_quantity=group.net_quantity,
+                    initiator_reference_price=group.initiator_reference_price,
+                    opposite_reference_price=group.opposite_reference_price,
+                    virtual_price=group.virtual_price,
+                    active_tier=group.active_tier,
+                    peak_profit_rate=group.peak_profit_rate,
+                    trigger_price=group.trigger_price,
+                    initiator_allocations=tuple(map(to_view, initiator_rows)),
+                    opposite_allocations=tuple(map(to_view, opposite_rows)),
+                )
             side_states: list[SideExecutionState] = []
             cycle_ids: dict[str, int] = {}
             cycle_versions: dict[str, int] = {}
@@ -160,9 +294,18 @@ class ExecutionProjectionLoader:
                             ManagedOrder.side_cycle_id == cycle.id,
                             ManagedOrder.kind == "price_triggered",
                             ManagedOrder.status.in_(
-                                ("prepared", "submitted", "open", "unknown")
+                                (
+                                    "prepared",
+                                    "submitted",
+                                    "open",
+                                    "partially_filled",
+                                    "unknown",
+                                )
                             ),
-                            ManagedOrder.gate_order_id.is_(None),
+                            or_(
+                                ManagedOrder.gate_order_id.is_(None),
+                                ManagedOrder.status == "partially_filled",
+                            ),
                         )
                         .order_by(ManagedOrder.id)
                     ).all()
@@ -209,6 +352,8 @@ class ExecutionProjectionLoader:
                         runtime.rolling_base_batch_id != active_views[0].id
                         or runtime.rolling_base_reference_quantity is None
                         or runtime.rolling_base_reference_quantity <= 0
+                        or runtime.rolling_base_reference_average_price is None
+                        or runtime.rolling_base_reference_average_price <= 0
                     ):
                         raise ExecutionProjectionError(
                             "rolling base binding conflicts with active batches"
@@ -216,6 +361,8 @@ class ExecutionProjectionLoader:
                 elif (
                     runtime.rolling_base_batch_id is not None
                     or runtime.rolling_base_reference_quantity is not None
+                    or runtime.rolling_base_reference_average_price is not None
+                    or runtime.rolling_base_refill_order_id is not None
                 ):
                     raise ExecutionProjectionError(
                         "flat side cannot retain a rolling base binding"
@@ -240,18 +387,41 @@ class ExecutionProjectionLoader:
                         rolling_base_reference_quantity=(
                             runtime.rolling_base_reference_quantity
                         ),
+                        rolling_base_reference_average_price=(
+                            runtime.rolling_base_reference_average_price
+                        ),
+                        rolling_base_refill_order_id=(
+                            runtime.rolling_base_refill_order_id
+                        ),
+                        rolling_base_reference_version=(
+                            runtime.rolling_base_reference_version
+                        ),
                         batches=views,
                         active_price_orders=tuple(
                             ActivePriceOrder(
                                 managed_order_id=item.id,
                                 purpose=item.purpose,
                                 trigger_price=item.trigger_price,
-                                quantity=item.requested_quantity,
+                                quantity=(
+                                    item.requested_quantity
+                                    - item.filled_quantity
+                                    if item.status == "partially_filled"
+                                    else item.requested_quantity
+                                ),
+                                cross_aggregate_group_id=(
+                                    item.cross_aggregate_group_id
+                                ),
+                                cross_aggregate_leg=item.cross_aggregate_leg,
+                                is_triggered_child=(
+                                    item.status == "partially_filled"
+                                    and item.gate_order_id is not None
+                                ),
                             )
                             for item in price_orders
                             if item.trigger_price is not None
                         ),
                         opening_pending=opening_pending,
+                        cross_aggregate_group=group_views.get(cycle.id),
                     )
                 )
                 cycle_ids[cycle.side] = cycle.id
@@ -265,6 +435,12 @@ class ExecutionProjectionLoader:
                 base_margin_usdt=base_margin,
                 opening_double_enabled=opening_double,
                 cycle_mode=cycle_mode,
+                cross_first_order_aggregate_enabled=(
+                    cross_first_order_aggregate_enabled
+                ),
+                cross_first_order_aggregate_status=(
+                    run_runtime.cross_first_order_aggregate_status
+                ),
                 market=MarketState(
                     latest.price,
                     latest.price,

@@ -1,289 +1,397 @@
-# Gate 多空双开聚合止盈量化系统
+# Gate 多空双开量化控制台
 
-面向 Gate USDT 永续合约的多空双开量化交易与运维控制台。系统支持正式盘自动执行、策略参数管理、双边独立循环、回调补仓、聚合移动止盈、仓位审计、套利统计和 PushPlus 通知。
+本项目是一套面向 Gate USDT 永续合约的多空双开量化系统，包含网页配置、双向独立循环执行、回调补仓、聚合移动止盈、仓位审计、套利统计和 PushPlus 通知。执行 Worker 支持正式环境，但必须同时满足交易连接、合约白名单、仓位上限、保证金上限和实盘确认口令等安全条件；默认配置不启用自动交易。
 
-系统默认不具备交易写权限。正式盘执行必须同时启用 Worker、选择 `live` 模式，并配置合约白名单、杠杆、单笔张数和策略保证金等安全上限。
+## 已实现
 
-> **风险提示**：本项目会在正式盘使用真实资金下单。多空双开、分层补仓和移动止盈不能消除强平、滑点、手续费、资金费、网络故障或单边行情风险。请先阅读“安全与风险”章节，并以可承受损失的小额资金验证。
+- 本地管理员初始化、Argon2 密码校验、HttpOnly 会话与 CSRF 防护
+- Gate 正式环境 / TestNet API 连接；API Key 与 Secret 使用 Fernet 加密落库
+- 保存前读取 `/account/main_keys`，按连接用途校验主账户 APIv4 Key 的 futures 只读或读写权限
+- 账户余额、永续持仓和合约列表只读查询，合约缓存与手动刷新
+- 单次 / 循环、多空双开、开仓加倍、杠杆、首单保证金、最大层数等配置
+- 30 层回调补仓表和实时最大仓位预算
+- 同方向聚合止盈：尾单按 `50% ÷ 当前层级 N` 聚合滚动首仓张数，四舍五入且最低 1 张，再按组合总盈亏执行四档移动止盈
+- 可选跨方向首仓聚合：固定参考首仓按对侧补仓层数计算比例、聚合张数和虚拟价；默认关闭，运行中可安全打开、关闭和收口
+- 首仓被聚合削减后，在滚动首仓参考价按实际成交均价回补；首仓耗尽时由下一批次晋升并重新建立参考
+- 策略新建、回读编辑、后端校验/预览接口和脱敏审计日志
+- Alembic 无损迁移、执行运行/双边轮次/订单/逐笔成交/虚拟批次/幂等意图/worker 租约持久化
+- 保证金转张数、回调补仓、滚动基准仓、四档组合移动止盈和预算/MMR 风控纯算法
+- 幂等执行仓储：按成交事实重放、组合减仓分配、跨重启状态恢复基础和单 worker 租约
+- 响应式网页、Docker Compose 单机部署
+- 默认只读的 TestNet smoke CLI；执行模式具有最小张数、最大名义价值、行情年龄和市价滑点四重上限，并持久化专用 run/cycle/order/intent/fill 审计记录
+- PushPlus APP 通道设置、加密 Token、持久通知出站箱、静默期去重、后台发送与失败重试
+- 单实例执行 Worker：启动先恢复订单、成交、条件单和本地批次账本，再按唯一租约持续执行；网页显示脱敏心跳和故障状态
+- 网页启动、运行中首单保证金更新、跨方向首仓聚合热切换、一键平仓、逐层仓位审计与多空合并套利统计
 
-## 核心功能
+默认补仓总量为 `105B`，不开仓加倍时单边为 `105B + 1B = 106B`；开启后多空两侧首单均由 `1B` 增至 `2B`，后续补仓倍数不变，因此单边最大为 `105B + 2B = 107B`。默认四档止盈为 `1.5%/15%`、`2.2%/10%`、`3.5%/10%`、`4%/10%`（激活收益率 / 峰值回撤比例）。
 
-- Gate APIv4 正式盘与 TestNet 连接管理
-- API Key、Secret 和 PushPlus Token 加密存储
-- 网页创建、编辑、启动和一键平仓策略
-- 多仓与空仓独立运行、独立补仓和独立止盈
-- 单次策略与循环策略
-- 30 层回调补仓参数和实时仓位预算预览
-- 单仓移动止盈与“尾单 + 计划首仓张数”聚合移动止盈
-- 交易所条件市价单的创建、更新、撤销和成交恢复
-- 实际成交记录、当前逐层仓位审计和 Gate/本地账本核对
-- 按策略和币种统计已实现聚合止盈利润，多空合并展示
-- 仓位变化、执行异常和服务状态 PushPlus 通知
-- 单实例执行租约、订单幂等、重启恢复和异常停写
-- Docker Compose 单机部署
+## Gate TestNet smoke CLI
 
-## 策略说明
-
-### 多空双开
-
-启动新策略时，系统在同一个 USDT 永续合约上同时建立多仓首单和空仓首单。账户使用全仓保证金与双向持仓模式；执行器会在下单前核对账户、连接、合约、杠杆、现有仓位和活动委托。
-
-首单以受滑点边界约束的 IOC 市价单执行。若双边开仓结果不对称，系统会停止继续扩仓，并在结果能够被明确证明时执行补偿平仓；无法确定订单或成交状态时进入异常状态，不盲目重复下单。
-
-开启“开仓加倍”后，多空两侧的首单均由 `1B` 增加为 `2B`，后续补仓数量不受该开关影响。`B` 表示网页中配置的单边首单保证金基准。
-
-### 回调补仓
-
-多仓和空仓分别维护自己的最后成交价、补仓层数和行情极值。
-
-1. 价格相对该侧上一笔成交价逆向运行，达到当前层的差价比例后，补仓进入待触发状态。
-2. 进入待触发状态后，执行器持续跟踪新的最低点或最高点。
-3. 行情从极值回调到设定比例时，由 Gate 条件单触发 IOC 市价补仓。
-4. 极值继续变化时，执行器只在目标触发价发生变化后更新条件单。
-5. 一侧完成补仓或止盈不会重置另一侧的运行状态。
-
-默认补仓参数：
-
-| 补仓层 | 单层数量 | 与上一单差价 | 极值回调 |
-| --- | ---: | ---: | ---: |
-| 1–3 | 1B | 2% | 0.5% |
-| 4–11 | 1B | 3% | 0.5% |
-| 12–18 | 1B | 4% | 0.5% |
-| 19–24 | 1B | 5% | 0.5% |
-| 25–30 | 1B | 6% | 0.5% |
-
-以上参数可以在策略页面修改；运行中的策略仅允许调整首单保证金，新值只影响之后的新首单和补单，不改变已有仓位。
-
-### 聚合移动止盈
-
-当某一侧只有首仓时，系统直接按该首仓的实际均价和全部剩余数量执行四档移动止盈。
-
-存在补仓时，仅跟踪当前最末尾补仓层对应的聚合仓位：
-
-```text
-计划首仓张数 = 首仓基准张数 × (50% ÷ 当前尾单层数 N)
-虚拟组合仓位 = 完整尾单 + 计划首仓张数
-```
-
-计划首仓张数按合约张数步长四舍五入，最低为 1 张。虚拟组合均价使用完整尾单和计划首仓张数计算；实际平仓时，系统平掉完整尾单，并从最老的活动批次开始扣除可执行的计划首仓张数。最老首仓不足时依次从后续旧批次补足，但不会把当前尾单重复计入首仓部分。
-
-当前尾单完成聚合止盈后，次尾单成为新的尾单。如果它已经达到止盈激活线，则从上一笔止盈成交时的行情重新开始移动止盈，之前记录的峰值不再沿用。
-
-默认移动止盈档位：
-
-| 档位 | 组合收益激活比例 | 峰值利润回撤比例 |
-| --- | ---: | ---: |
-| 1 | 1.5% | 15% |
-| 2 | 2.2% | 10% |
-| 3 | 3.5% | 10% |
-| 4 | 4.0% | 10% |
-
-回撤比例基于已经达到的峰值利润计算，不是固定价格差。止盈使用 reduce-only 条件单，防止平仓订单反向开仓。
-
-### 单次与循环模式
-
-- **单次策略**：某一侧完成全部仓位退出后，该侧本轮结束，不再自动建立新首单。
-- **循环策略**：某一侧完成全部仓位退出后，该侧独立建立新的首单并进入下一轮；另一侧继续保持自己的层数和止盈状态。
-
-## 管理控制台
-
-网页端提供以下页面：
-
-- **总览**：账户、策略和执行器运行状态
-- **API 连接**：添加、验证和更新 Gate 连接
-- **合约列表**：同步可交易的 USDT 永续合约及交易规则
-- **量化策略**：配置参数、保存并运行、一键平仓
-- **套利统计**：只统计聚合止盈实际成交产生的已实现利润，不包含浮盈浮亏
-- **仓位审计**：展示当前活动首仓和补仓层，并核对 Gate 实际仓位
-- **仓位记录**：记录首单、补仓、聚合止盈和一键平仓的实际成交
-- **通知设置**：配置 PushPlus Token 和仓位变化推送开关
-- **安全设置**：修改管理员密码
-- **操作日志**：查看脱敏后的管理和执行审计记录
-
-当前每套部署只允许一个未收口的实盘策略运行，避免多个策略争用同一账户执行权。
-
-## 技术架构
-
-| 组件 | 技术 | 职责 |
-| --- | --- | --- |
-| Web | React 19、TypeScript、Vite、Nginx | 策略配置、运行控制和审计展示 |
-| API | FastAPI、SQLAlchemy、Alembic | 管理接口、认证、配置和持久化 |
-| Worker | Python 异步执行器 | Gate 行情、订单、成交恢复和策略循环 |
-| 数据库 | SQLite WAL | 策略、订单、成交、批次、审计和通知队列 |
-| 交易接口 | Gate APIv4 REST / WebSocket | 合约行情、账户状态和订单执行 |
-| 部署 | Docker Compose | API、Worker、Web 和持久卷编排 |
-
-## 快速部署
-
-### 环境要求
-
-- Linux 服务器
-- Docker Engine
-- Docker Compose v2
-- 可访问 Gate API 和 PushPlus（如启用通知）
-
-### 启动控制台
+CLI 永远不接收 API Key 或 Secret 参数，只会读取数据库中已验证、已加密且用途为 `trading` 的 TestNet 连接。默认命令只执行 GET 预检，输出不会包含余额、仓位金额、行情价格或凭据：
 
 ```bash
-git clone https://github.com/heisuo/long-short-arbitrage.git
-cd long-short-arbitrage
-cp .env.example .env
-python3 -c "import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
+docker compose run --rm --no-deps api \
+  python -m app.cli.testnet_smoke \
+  --connection-id 1 \
+  --strategy-id 1
 ```
 
-将生成的 Fernet Key 写入 `.env`：
-
-```dotenv
-APP_MASTER_KEY=替换为生成的Fernet密钥
-APP_HOST=127.0.0.1
-APP_PORT=8080
-SESSION_SECURE=false
-```
-
-首次部署建议保持以下默认值，使系统只启动管理界面而不执行交易：
-
-```dotenv
-EXECUTION_WORKER_ENABLED=false
-EXECUTION_MODE=observer
-```
-
-启动服务：
+产生 TestNet 写入必须同时提供 `--execute`、`--yes`、明确的 `--symbol`、`--max-contracts` 和 `--max-notional-usdt`。以下只是命令格式示例，数值必须根据目标合约的最小张数与合约乘数单独设定：
 
 ```bash
-docker compose up --build -d
-docker compose ps
+docker compose run --rm --no-deps api \
+  python -m app.cli.testnet_smoke \
+  --connection-id 1 \
+  --strategy-id 1 \
+  --execute --yes \
+  --symbol BTC_USDT \
+  --side long \
+  --max-contracts 1 \
+  --max-notional-usdt 20 \
+  --max-quote-age-seconds 5 \
+  --max-slippage 0.01
 ```
 
-在服务器本机访问 `http://127.0.0.1:8080`。首次访问需要创建本地管理员账户。
+写入流程固定为：核对双向全仓与杠杆 → 仅开交易所最小张数 → 查询订单、成交和仓位 → 创建一张 reduce-only 条件市价单 → 查询并撤销；如果条件单在撤销前意外触发，则改为查询子订单、成交和剩余仓位 → 最终用 reduce-only 市价单清理 → 确认仓位为零。名义价值上限按 `最新价 × 合约乘数 × 最小张数 × (1 + 最大滑点)` 的最坏成交边界核算。条件单不能保证绝不触发。任何写入结果 unknown、查询冲突或仓位无法证明时，CLI 会立即停止后续自动写入并保留 `error` run，必须依据审计记录和 Gate 页面人工恢复；不会盲目重试 POST/DELETE。
 
-默认只监听 `127.0.0.1`。需要远程访问时，建议使用 SSH 端口转发，或者通过同机 HTTPS 反向代理暴露服务。启用 HTTPS 后设置：
+Smoke CLI 只用于最小化 TestNet 连通性与订单生命周期检查，不会启动量化策略，也不能替代常驻执行 Worker 的恢复、对账和风控流程。
 
-```dotenv
-SESSION_SECURE=true
-```
+## 执行 Worker
 
-不要直接把未启用 TLS 的管理端口暴露到公网。
+Compose 包含独立的 `worker` 服务，默认 `EXECUTION_WORKER_ENABLED=false`。TestNet 或正式环境均需先配置明确的执行模式和安全边界，再启用 Worker；正式环境还必须设置实盘确认口令、唯一策略 ID、允许合约及各项硬上限。
 
-## 启用正式盘
-
-### 1. 创建 Gate API Key
-
-正式盘交易连接必须满足以下条件：
-
-- Gate 主账户 APIv4 Key
-- Classic 账户模式
-- 永续合约权限为读写
-- 其他业务权限不得包含写权限
-- 不授予提现、钱包或现货写权限
-- 推荐绑定运行服务器的固定 IP
-- API Key 的合约范围必须包含策略使用的合约
-
-正式盘执行必须使用 `environment=live`、`purpose=trading` 的 Gate 连接，并在启动前完成权限验证。凭据使用 `APP_MASTER_KEY` 加密写入数据库，网页和日志不会回显完整内容。
-
-### 2. 创建策略
-
-在“量化策略”页面选择连接和合约，配置杠杆、首单保证金、单次或循环模式、补仓层数及移动止盈参数，然后先保存策略。策略编号可以从编辑页面地址中确认。
-
-目标合约在首次启动新运行前不得存在无法归属的仓位、普通委托或条件委托。执行器不会接管来源不明的仓位。
-
-### 3. 配置实盘授权边界
-
-下面仅为配置格式示例，数值必须根据账户资金、目标合约乘数和最大风险预算重新计算：
-
-```dotenv
+```bash
 EXECUTION_WORKER_ENABLED=true
 EXECUTION_MODE=live
 LIVE_TRADING_ACK=GATE_LIVE_REAL_FUNDS
-LIVE_ALLOWED_CONTRACTS=BTC_USDT
-LIVE_MAX_LEVERAGE=20
-LIVE_MAX_BASE_MARGIN_USDT=2.5
-LIVE_MAX_ORDER_CONTRACTS=100
-LIVE_MAX_STRATEGY_MARGIN_USDT=500
+LIVE_ALLOWED_CONTRACTS=SOXL_USDT
 LIVE_STRATEGY_ID=1
-LIVE_POLL_INTERVAL_SECONDS=2
+# 同时设置 LIVE_MAX_LEVERAGE、LIVE_MAX_BASE_MARGIN_USDT、
+# LIVE_MAX_ORDER_CONTRACTS、LIVE_MAX_STRATEGY_MARGIN_USDT
+docker compose up --build -d api worker web
 ```
 
-字段说明：
+Worker 启动后先核对连接身份、权限、双向全仓模式、合约白名单、杠杆和资金上限，再恢复普通订单、条件订单、逐笔成交、本地批次、循环状态和未完成意图。任何身份不一致、未知订单、成交数量无法证明、仓位账本不一致或唯一租约丢失都会停止写入，不会盲目重发不确定请求。
 
-| 变量 | 作用 |
-| --- | --- |
-| `LIVE_ALLOWED_CONTRACTS` | 正式盘合约白名单，多个合约按字典序使用英文逗号连接且不留空格 |
-| `LIVE_MAX_LEVERAGE` | 策略允许使用的最大杠杆 |
-| `LIVE_MAX_BASE_MARGIN_USDT` | 单边首单保证金上限 |
-| `LIVE_MAX_ORDER_CONTRACTS` | 任意一次下单允许的最大合约张数 |
-| `LIVE_MAX_STRATEGY_MARGIN_USDT` | 双边完整策略的计划保证金上限 |
-| `LIVE_STRATEGY_ID` | 本次部署唯一授权执行的策略编号 |
-| `LIVE_POLL_INTERVAL_SECONDS` | 策略轮询间隔，允许范围为 0.25–10 秒 |
+首页 Worker 卡片区分未启用、离线、启动、恢复核对、运行、暂停和异常。在线状态同时要求数据库心跳新鲜且唯一租约未过期。仓位变化、身份/范围/模式异常、连续 REST 失败、订单冲突、连接恢复和租约丢失等事件会经过脱敏后进入 PushPlus 出站箱。
 
-应用配置并查看日志：
+## 跨方向首仓聚合
+
+该功能默认关闭。启用后，仅新一轮首仓可以作为发起侧，根据对侧当前补仓层数 `N` 采用 `50% ÷ N` 的选择比例；实际聚合张数按固定参考首仓张数计算、四舍五入并至少为 1 张。系统以真实聚合张数重新计算虚拟开仓价，按虚拟组合总盈亏执行四档移动止盈，两条 reduce-only 平仓腿全部完成后才计入一次套利利润。
+
+运行中打开时状态先进入“等待下一轮首仓”，不会把已有首仓追溯组合；关闭时若存在已建立的聚合组或相关订单，则进入“关闭收口中”，完成既有两腿后再彻底关闭。仓位审计页只在滚动首仓行显示对侧层数、比例、聚合张数、净张数、虚拟价和活动组版本；后续补仓行不重复显示。
+
+## 一键启动
+
+要求 Docker 与 Docker Compose。
 
 ```bash
-docker compose up --build -d --force-recreate api worker web
-docker compose logs -f worker
+cp .env.example .env
+python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-确认 Worker 状态正常后，在网页策略列表点击“启动”。执行器会核对账户身份、正式盘连接、合约白名单、安全上限、双向持仓模式、全仓杠杆、活动委托和本地账本，然后才会创建首单。
-
-需要退出策略时，使用网页“一键平仓”。系统会请求执行器以 reduce-only 方式平掉该策略管理的多空仓位并保存成交审计。不要在订单结果不明确或本地账本与 Gate 不一致时反复点击启动或平仓。
-
-## PushPlus 通知
-
-登录后在“通知设置”页面填写 PushPlus Token。Token 加密保存，读取接口只返回掩码。
-
-- 执行异常会强制进入通知队列
-- 仓位变化推送可在网页单独开关
-- 同一异常在静默窗口内合并，避免重复轰炸
-- PushPlus 网络失败不会回滚已经确认的交易状态
-- 页面显示“已受理”只表示 PushPlus 服务端接受请求，不代表手机已读
-
-## 数据与备份
-
-SQLite 数据库保存在 Docker 命名卷 `gate_quant_data`，包括：
-
-- 管理员、会话和审计日志
-- 加密后的 Gate 连接与 PushPlus Token
-- 策略配置和运行快照
-- 订单、成交、虚拟批次和幂等意图
-- 当前仓位审计、套利统计和通知出站箱
-
-必须同时备份数据库和 `.env` 中的 `APP_MASTER_KEY`。丢失主密钥后，已保存的 Gate 凭据无法解密。
-
-数据库运行在 WAL 模式。在线备份应使用 SQLite Backup API，并对备份执行 `PRAGMA integrity_check` 和恢复演练；不要只复制正在运行的主 `.db` 文件。
+把生成值填入 `.env` 的 `APP_MASTER_KEY`，然后启动：
 
 ```bash
+docker compose up --build -d
+```
+
+浏览器打开 <http://127.0.0.1:8080>，首次访问会要求创建本地管理员。
+
+查看状态或停止：
+
+```bash
+docker compose ps
+docker compose logs -f
 docker compose down
 ```
 
-以上命令会保留数据卷。以下命令会删除数据库卷，不应在包含有效配置、审计数据或实盘运行记录的环境中执行：
+SQLite 数据保存在 Docker 命名卷 `gate_quant_data`。务必备份 `.env` 中的 `APP_MASTER_KEY`；丢失后已保存的 Gate 凭据无法解密。
+
+## PushPlus 推送
+
+登录网页后从“推送设置”配置 PushPlus Token、总开关、交易异常/网络恢复/风险告警/服务故障四类开关，以及 1～60 分钟的同类事件静默期。Token 使用 `APP_MASTER_KEY` 加密后写入数据库；读取接口和页面只显示尾部掩码，留空保存表示保留原 Token。测试按钮只把测试事件写入本地队列，页面显示“已入队”不代表手机已经收到。
+
+业务组件只负责在数据库事务中写入经过脱敏的通知事件，不等待 PushPlus 网络请求。后台调度器独立领取并发送：PushPlus 返回 `code=200` 时只记录为 `accepted`（服务端已受理），不宣称 APP 已送达或用户已读；可重试错误从本次网络请求结束起在 10 秒、30 秒后重试，最多尝试 3 次。调度循环会持续回收超过 60 秒仍处于发送中的中断记录。PushPlus 超时、拒绝或客户端异常只改变通知记录，不改变交易状态。
+
+静默期内若第一条尚未发送，重复事件会合并进该待发记录；若第一条已经领取或结束，则创建一条延迟到静默期结束的后续记录并累计重复次数，不修改已经发送的正文或流水号。测试消息绕过去重，因此每次点击都对应一条新的待发记录。
+
+活跃出站箱最多保留 10,000 条 `pending/retry/dispatching` 记录。达到上限时只允许淘汰最早、尚未发送且被事件创建方显式标为可淘汰的测试/恢复记录；交易异常和风险告警在应用与数据库两层均禁止标为可淘汰。没有可安全淘汰的记录时拒绝新事件并增加数据库中的本地丢弃计数，交易事务仍继续。结束状态作为历史记录保留，不计入活跃容量。
+
+`.env` 中的 `NOTIFICATION_DISPATCH_ENABLED=false` 可停止后台发送而保留待处理记录；`NOTIFICATION_DISPATCH_INTERVAL_SECONDS` 的允许范围为 0.1～60 秒，默认 1 秒；`PUSHPLUS_TIMEOUT_SECONDS` 独立于 Gate 超时，范围为大于 0 且不超过 30 秒，默认 10 秒。网页总开关关闭后不再创建新通知。PushPlus APP 通道请求格式以其[官方发送消息接口](https://www.pushplus.plus/doc/guide/api.html)为准。
+
+观察 Worker 已接入身份/范围/模式异常、REST 连续失败、WebSocket 断开与恢复、租约丢失和 Worker 恢复事件，并提供心跳离线检测。尚未存在的自动交易执行器自然没有真实下单、成交或风险处置事件；测试推送只能验证配置与发送链路，不能证明自动量化交易已经启用。
+
+## 数据库升级与备份
+
+迁移会保留现有管理员、连接、策略和审计数据，但升级前仍必须同时备份数据库与 `.env`。数据库使用 WAL 模式，直接复制主 `.db` 文件可能遗漏尚未 checkpoint 的已提交事务；备份必须使用 SQLite 在线备份接口。所有升级必须调用应用的 `Database.migrate()`，它负责识别并 stamp 完整的一期未版本化数据库、校验已版本化结构并在事务内升级；不要把裸 `alembic upgrade` 当作运维入口。
+
+### 本地目录部署
+
+先停止本地 API、观察 Worker 和其他所有可能写数据库的进程。将 `OFFSITE_BACKUP_DIR` 指向已挂载的独立存储或异地主机文件系统；以下脚本用受限权限创建独立备份，重新以只读方式打开、执行完整性检查、恢复到另一个数据库，并逐字节核对异地副本：
 
 ```bash
-docker compose down -v
+set -euo pipefail
+umask 077
+
+SOURCE_DB="$PWD/data/gate_quant.db"
+: "${OFFSITE_BACKUP_DIR:?set OFFSITE_BACKUP_DIR to mounted external or off-host storage}"
+BACKUP_DIR="${BACKUP_DIR:-$PWD/backups}"
+BACKUP_NAME="gate_quant.$(date +%Y%m%d-%H%M%S).db"
+BACKUP_DB="$BACKUP_DIR/$BACKUP_NAME"
+OFFSITE_BACKUP="$OFFSITE_BACKUP_DIR/$BACKUP_NAME"
+RESTORE_PROBE="$BACKUP_DIR/.restore-probe.$BACKUP_NAME"
+install -d -m 700 "$BACKUP_DIR" "$OFFSITE_BACKUP_DIR"
+test "$BACKUP_DIR" != "$OFFSITE_BACKUP_DIR"
+test ! -e "$BACKUP_DB"
+test ! -e "$OFFSITE_BACKUP"
+test ! -e "$RESTORE_PROBE"
+
+python3 - "$SOURCE_DB" "$BACKUP_DB" "$RESTORE_PROBE" <<'PY'
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+source_path = Path(sys.argv[1]).resolve()
+backup_path = Path(sys.argv[2]).resolve()
+restore_path = Path(sys.argv[3]).resolve()
+if not source_path.is_file():
+    raise SystemExit(f"source database does not exist: {source_path}")
+if backup_path.exists() or restore_path.exists():
+    raise SystemExit("refusing to overwrite backup or restore probe")
+
+source_uri = source_path.as_uri() + "?mode=ro"
+with sqlite3.connect(source_uri, uri=True) as source:
+    source.execute("PRAGMA busy_timeout=5000")
+    with sqlite3.connect(backup_path) as backup:
+        source.backup(backup)
+os.chmod(backup_path, 0o600)
+
+def inspect_database(path: Path) -> set[str]:
+    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as connection:
+        result = connection.execute("PRAGMA integrity_check").fetchall()
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+    if result != [("ok",)] or not {"users", "strategy_configs"} <= tables:
+        raise SystemExit(f"database verification failed for {path}: {result!r}")
+    return tables
+
+backup_tables = inspect_database(backup_path)
+with sqlite3.connect(backup_path.as_uri() + "?mode=ro", uri=True) as source:
+    with sqlite3.connect(restore_path) as restored:
+        source.backup(restored)
+os.chmod(restore_path, 0o600)
+if inspect_database(restore_path) != backup_tables:
+    raise SystemExit("restore rehearsal table set differs from backup")
+print(f"backup and restore rehearsal verified: {backup_path}")
+PY
+
+install -m 600 "$BACKUP_DB" "$OFFSITE_BACKUP"
+cmp --silent "$BACKUP_DB" "$OFFSITE_BACKUP"
 ```
 
-## 安全与风险
+确认 `BACKUP_DB`、`RESTORE_PROBE` 和 `OFFSITE_BACKUP` 均保留，并把 `.env` 加密复制到独立存储且实际读取核对后，才可使用当前应用的受保护迁移入口：
 
-- 正式盘写入默认关闭，只有完整实盘授权配置才能启用。
-- 合约白名单、杠杆、首单保证金、单笔张数和策略总保证金均设置硬上限。
-- 执行器使用全局租约，阻止多个 Worker 同时操作同一策略。
-- 下单意图先持久化再发送；网络结果不明确时停止写入，不盲目重试。
-- 平仓订单使用 reduce-only，避免因超量平仓形成反向仓位。
-- 启动和恢复都会核对 Gate 仓位、活动委托、成交及本地批次账本。
-- 达到风险提示层只会告警，不会自动止损。
-- 最大补仓层数是停止继续加仓的边界，不是强平保护线。
-- 仓位预算不包含手续费、资金费、滑点和维持保证金动态变化。
-- 条件市价单可以提高成交概率，但不能保证成交价格或绝对完整成交。
-- 多空双开不能抵消所有风险，单边持续行情会使逆势侧仓位和保证金占用持续增加。
+```bash
+set -euo pipefail
+export DATABASE_URL='sqlite:///./data/gate_quant.db'
+PYTHONPATH=backend python3 - <<'PY'
+from app.core.config import Settings
+from app.core.database import Database
 
-实盘运行前，应先使用 TestNet 验证连接与最小订单链路，再以最小可承受的正式盘仓位验证开仓、补仓、止盈、一键平仓、重启恢复和异常通知。当前完整自动策略执行器仅用于 `live` 模式；TestNet Worker 用于观察和隔离验证。
+settings = Settings()
+database = Database(settings.database_url)
+database.migrate()
+with database.engine.connect() as connection:
+    revision = connection.exec_driver_sql(
+        "SELECT version_num FROM alembic_version"
+    ).scalar_one()
+if revision != "20260822_16":
+    raise SystemExit(f"unexpected database revision: {revision}")
+print(f"database revision: {revision}")
+PY
+```
 
-## 本地开发
+### Docker Compose 命名卷部署
+
+Docker Compose 数据位于命名卷，不能只复制仓库里的 `data/`。下面是完整的 fail-fast 升级流程。执行前将 `OFFSITE_BACKUP_DIR` 指向已挂载的独立存储或异地主机文件系统；`api` 和观察 `worker` 都会写入运维状态，因此必须同时停止，不能遗漏任何 writer。
+
+```bash
+set -euo pipefail
+umask 077
+
+: "${OFFSITE_BACKUP_DIR:?set OFFSITE_BACKUP_DIR to mounted external or off-host storage}"
+BACKUP_DIR="${BACKUP_DIR:-$PWD/backups}"
+BACKUP_FILE="gate_quant.$(date +%Y%m%d-%H%M%S).db"
+HOST_BACKUP="$BACKUP_DIR/$BACKUP_FILE"
+OFFSITE_BACKUP="$OFFSITE_BACKUP_DIR/$BACKUP_FILE"
+RESTORE_PROBE="$BACKUP_DIR/.restore-probe.$BACKUP_FILE"
+VOLUME_BACKUP="/data/.$BACKUP_FILE.pending-verification"
+
+install -d -m 700 "$BACKUP_DIR" "$OFFSITE_BACKUP_DIR"
+test "$BACKUP_DIR" != "$OFFSITE_BACKUP_DIR"
+
+docker compose stop api worker
+
+# This runs before image rebuild, so it uses the existing API image and named volume.
+docker compose run --rm --no-deps --pull never -T api python - "$VOLUME_BACKUP" <<'PY'
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+source_path = Path("/data/gate_quant.db")
+backup_path = Path(sys.argv[1])
+if not source_path.is_file():
+    raise SystemExit("source database is missing from the named volume")
+if backup_path.exists():
+    raise SystemExit(f"refusing to overwrite volume backup: {backup_path}")
+with sqlite3.connect(source_path.resolve().as_uri() + "?mode=ro", uri=True) as source:
+    source.execute("PRAGMA busy_timeout=5000")
+    with sqlite3.connect(backup_path) as backup:
+        source.backup(backup)
+os.chmod(backup_path, 0o600)
+with sqlite3.connect(backup_path.resolve().as_uri() + "?mode=ro", uri=True) as verified:
+    result = verified.execute("PRAGMA integrity_check").fetchall()
+if result != [("ok",)]:
+    raise SystemExit(f"volume backup verification failed: {result!r}")
+PY
+
+# Container status stays on stderr; stdout carries only database bytes.
+docker compose run --rm --no-deps --pull never -T api python - "$VOLUME_BACKUP" >"$HOST_BACKUP" <<'PY'
+from pathlib import Path
+import sys
+
+with Path(sys.argv[1]).open("rb") as source:
+    while chunk := source.read(1024 * 1024):
+        sys.stdout.buffer.write(chunk)
+PY
+chmod 600 "$HOST_BACKUP"
+
+# Open the host copy, run integrity_check, and restore it into a separate probe DB.
+python3 - "$HOST_BACKUP" "$RESTORE_PROBE" <<'PY'
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+backup_path = Path(sys.argv[1]).resolve()
+restore_path = Path(sys.argv[2]).resolve()
+if restore_path.exists():
+    raise SystemExit(f"refusing to overwrite restore probe: {restore_path}")
+
+def inspect_database(path: Path) -> set[str]:
+    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as connection:
+        result = connection.execute("PRAGMA integrity_check").fetchall()
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+    if result != [("ok",)] or not {"users", "strategy_configs"} <= tables:
+        raise SystemExit(f"database verification failed for {path}: {result!r}")
+    return tables
+
+source_tables = inspect_database(backup_path)
+with sqlite3.connect(backup_path.as_uri() + "?mode=ro", uri=True) as source:
+    with sqlite3.connect(restore_path) as restored:
+        source.backup(restored)
+os.chmod(restore_path, 0o600)
+if inspect_database(restore_path) != source_tables:
+    raise SystemExit("restore rehearsal table set differs from backup")
+print(f"host backup and restore rehearsal verified: {backup_path}")
+PY
+
+# Confirm the external/off-host copy byte-for-byte before cleaning the volume copy.
+install -m 600 "$HOST_BACKUP" "$OFFSITE_BACKUP"
+cmp --silent "$HOST_BACKUP" "$OFFSITE_BACKUP"
+
+docker compose run --rm --no-deps --pull never -T api python - "$VOLUME_BACKUP" <<'PY'
+from pathlib import Path
+import sys
+
+Path(sys.argv[1]).unlink()
+PY
+
+docker compose build api web
+
+# The newly built API image performs the only supported upgrade path.
+docker compose run --rm --no-deps --pull never -T api python - <<'PY'
+from app.core.config import Settings
+from app.core.database import Database
+
+settings = Settings()
+database = Database(settings.database_url)
+database.migrate()
+with database.engine.connect() as connection:
+    revision = connection.exec_driver_sql(
+        "SELECT version_num FROM alembic_version"
+    ).scalar_one()
+if revision != "20260822_16":
+    raise SystemExit(f"unexpected database revision: {revision}")
+print(f"database revision: {revision}")
+PY
+
+docker compose up -d
+docker compose ps
+
+HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8080/api/health/ready}"
+python3 - "$HEALTH_URL" <<'PY'
+import json
+import sys
+import urllib.request
+
+with urllib.request.urlopen(sys.argv[1], timeout=10) as response:
+    payload = json.load(response)
+if response.status != 200 or payload.get("status") != "ready":
+    raise SystemExit(f"readiness check failed: {payload!r}")
+print(payload)
+PY
+
+# Re-run protected validation against the started database and report current revision.
+docker compose run --rm --no-deps --pull never -T api python - <<'PY'
+from app.core.config import Settings
+from app.core.database import Database
+
+settings = Settings()
+database = Database(settings.database_url)
+database.migrate()
+with database.engine.connect() as connection:
+    revision = connection.exec_driver_sql(
+        "SELECT version_num FROM alembic_version"
+    ).scalar_one()
+if revision != "20260822_16":
+    raise SystemExit(f"post-start revision check failed: {revision}")
+print(f"post-start database revision: {revision}")
+PY
+```
+
+`HOST_BACKUP`、`OFFSITE_BACKUP` 和恢复演练文件不得在验收完成前删除。`docker compose down` 会保留命名卷；`docker compose down -v` 会删除数据库卷。**没有通过 SQLite 完整性检查、恢复演练和异地副本核对时，禁止执行 `docker compose down -v`。**
+
+## Gate API Key 要求
+
+1. 创建 Gate APIv4 **主账户** Key。
+2. 仅看余额/行情的连接选择“只读”用途：开启永续合约（`futures`）只读权限，其他已启用权限也必须为只读。
+3. 自动执行或 smoke CLI 使用的连接选择“交易”用途，永续合约权限必须读写；正式环境还必须配置固定 IP 白名单和应用侧实盘硬上限。
+4. 不要授予提现、钱包或现货写权限；推荐配置服务器固定 IP 白名单。
+5. 正式环境 Key 与 TestNet Key 不能混用；首次实盘启用前应先在 TestNet 完成恢复、下单、撤单、成交与平仓验收。
+
+Gate 当前官方地址和权限说明见 [APIv4 文档](https://www.gate.com/docs/developers/apiv4/en/)；主账户 Key 权限结构见 [Account API](https://www.gate.com/docs/developers/apiv4/en/account/)。
+
+## 本地开发与验证
 
 后端：
 
 ```bash
 cd backend
-python3 -m pip install -e '.[dev]'
-APP_MASTER_KEY='有效的Fernet密钥' DATABASE_URL='sqlite:///./dev.db' uvicorn app.main:app --reload
+python3 -m pip install --user -e '.[dev]'
+APP_MASTER_KEY='你的Fernet密钥' DATABASE_URL='sqlite:///./dev.db' uvicorn app.main:app --reload
 python3 -m pytest tests -q
 ```
 
@@ -297,12 +405,10 @@ npm test -- --run
 npm run build
 ```
 
-开发模式下，Vite 将 `/api` 代理到 `127.0.0.1:8000`。生产环境由 Nginx 提供前端页面并代理同源 API。
+开发模式下 Vite 会把 `/api` 代理到 `127.0.0.1:8000`。生产容器由 Nginx 提供网页并代理同源 API。
 
-## 项目边界
+## 风险与适用边界
 
-- 当前交易适配器面向 Gate USDT 永续合约。
-- 当前正式盘每套部署只授权一个策略编号。
-- TestNet 提供连接、观察和独立 smoke 验证，不运行完整自动策略循环。
-- 系统不提供收益保证，也不代替账户级风险管理。
-- 使用者需要自行确认所在地法律、交易所规则和账户权限是否允许自动化交易。
+本系统能够连接正式合约账户并自动创建、撤销和平仓，但不承诺盈利，也不能消除单边行情、跳空、流动性不足、滑点、资金费、网络中断、交易所限频或强平风险。网页预算用于约束策略名义规模，不等同于交易所实时维持保证金或强平价格计算。
+
+条件触发后的市价成交只能提高成交概率，不能保证成交价格；两条跨方向平仓腿也不能在交易所侧形成原子事务。系统通过先持久化意图、逐笔成交对账、幂等分配、未知状态停写和启动恢复降低风险，但任何无法证明的交易所状态仍需人工核对。正式运行前必须设置最小权限 API Key、固定 IP 白名单、独立资金账户、保守硬上限和可恢复数据库备份。

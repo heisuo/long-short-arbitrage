@@ -61,7 +61,7 @@ const layers = [{
     side: 'long',
     total_remaining: '21',
     layers: [
-      { batch_id: 1, sequence_no: 1, layer_no: 0, role: 'base', original_quantity: '7', remaining_quantity: '7', average_price: '132', virtual_aggregate_average_price: null, virtual_aggregate_base_quantity: null, opened_at: '2026-08-11T04:00:00Z' },
+      { batch_id: 1, sequence_no: 1, layer_no: 0, role: 'base', original_quantity: '7', remaining_quantity: '7', average_price: '132', virtual_aggregate_average_price: null, virtual_aggregate_base_quantity: null, cross_first_order_aggregate: { display_status: 'active', configured_enabled: true, runtime_status: 'enabled', opposite_side: 'short', opposite_layer_count: 1, selection_share: '0.5', reference_quantity: '24', aggregate_quantity: '8', net_quantity: '16', virtual_price: '399.995', group_id: 7, group_version: 3, group_status: 'active' }, opened_at: '2026-08-11T04:00:00Z' },
       { batch_id: 2, sequence_no: 2, layer_no: 1, role: 'middle', original_quantity: '7', remaining_quantity: '7', average_price: '129', virtual_aggregate_average_price: '9.995', virtual_aggregate_base_quantity: '1', opened_at: '2026-08-11T04:30:00Z' },
       { batch_id: 3, sequence_no: 3, layer_no: 2, role: 'tail', original_quantity: '7', remaining_quantity: '7', average_price: '126', virtual_aggregate_average_price: '127.096', virtual_aggregate_base_quantity: '4', opened_at: '2026-08-11T04:45:00Z' },
     ],
@@ -110,6 +110,8 @@ test('position audit shows latest Gate/local comparison and event timeline', asy
   expect(screen.getByText('中间层')).toBeInTheDocument()
   expect(screen.getAllByText('当前尾单').length).toBe(2)
   expect(screen.getAllByText('虚拟聚合均价').length).toBeGreaterThan(0)
+  expect(screen.getAllByText('跨方向首仓聚合').length).toBeGreaterThan(0)
+  expect(screen.getByText('聚合8张 · 虚拟聚合价 400.00')).toBeInTheDocument()
   expect(screen.getByText('127.10（聚合首单4张）')).toBeInTheDocument()
   expect(screen.getByText('10.00（聚合首单1张）')).toBeInTheDocument()
   const baseRow = screen.getAllByText('滚动首单')[0].closest('tr')
@@ -149,6 +151,72 @@ test('position audit applies filters and loads the next cursor page', async () =
   await user.click(screen.getByRole('button', { name: '加载更多' }))
   expect(await screen.findByText('BTC_USDT')).toBeInTheDocument()
   expect(requested.some((path) => path.includes('cursor=next-page'))).toBe(true)
+})
+
+
+test('position audit renders cross aggregate lifecycle states', async () => {
+  window.history.pushState({}, '', '/position-audit')
+  const baseCross = {
+    configured_enabled: true,
+    runtime_status: 'enabled',
+    opposite_side: 'short',
+    opposite_layer_count: 2,
+    selection_share: null,
+    reference_quantity: '24',
+    aggregate_quantity: null,
+    net_quantity: null,
+    virtual_price: null,
+    group_id: null,
+    group_version: null,
+    group_status: null,
+  }
+  const states = [
+    { display_status: 'disabled', configured_enabled: false, runtime_status: 'disabled' },
+    { display_status: 'waiting', runtime_status: 'enabled_waiting_cycle' },
+    { display_status: 'draining', runtime_status: 'draining', selection_share: '0.25', aggregate_quantity: '5', net_quantity: '19', virtual_price: '123.455', group_id: 9, group_version: 4, group_status: 'draining' },
+    { display_status: 'unavailable' },
+  ]
+  const stateLayers = states.map((state, index) => ({
+    strategy_id: index + 1,
+    strategy_name: `状态 ${index + 1}`,
+    run_id: 100 + index,
+    contract: `STATE_${index + 1}`,
+    run_status: 'running',
+    updated_at: '2026-08-11T05:00:00Z',
+    sides: [{
+      side: 'long',
+      total_remaining: '24',
+      layers: [{
+        batch_id: 100 + index,
+        sequence_no: 1,
+        layer_no: 0,
+        role: 'base_tail',
+        original_quantity: '24',
+        remaining_quantity: '24',
+        average_price: '100',
+        virtual_aggregate_average_price: null,
+        virtual_aggregate_base_quantity: null,
+        cross_first_order_aggregate: { ...baseCross, ...state },
+        opened_at: '2026-08-11T04:00:00Z',
+      }],
+    }],
+  }))
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+    const path = String(input)
+    if (path.endsWith('/api/auth/status')) return json({ initialized: true, authenticated: true })
+    if (path.endsWith('/api/auth/session')) return json({ authenticated: true, csrf_token: 'csrf' })
+    if (path.endsWith('/api/worker/status')) return json({ enabled: true, phase: 'observing', online: true, environment: 'live', observer_only: false })
+    if (path.endsWith('/api/position-audit/latest')) return json([])
+    if (path.endsWith('/api/position-audit/layers')) return json(stateLayers)
+    if (path.includes('/api/position-audit/history')) return json({ items: [], next_cursor: null })
+    return json({})
+  }))
+
+  render(<App />)
+
+  expect(await screen.findByText('已关闭')).toBeInTheDocument()
+  expect(screen.getByText('关闭收口中 · 聚合5张 · 虚拟聚合价 123.46')).toBeInTheDocument()
+  expect(screen.getAllByText('不可计算')).toHaveLength(2)
 })
 
 

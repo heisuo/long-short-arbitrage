@@ -6,10 +6,16 @@ from decimal import Decimal as D
 from app.domain.execution.types import Side, TakeProfitTracker
 from app.services.execution_engine import (
     CancelPriceOrderAction,
+    CreateCrossAggregateGroupAction,
+    ApplyCrossAggregateReplanAction,
+    CreateOrdinaryAction,
     CreatePriceOrderAction,
     ExecutionEngine,
+    RequestCrossAggregateReplanAction,
 )
 from app.services.execution_state import (
+    ActiveCrossAggregateGroup,
+    CrossAggregateAllocationView,
     ActivePriceOrder,
     ReplenishmentRule,
     SideExecutionState,
@@ -317,3 +323,609 @@ def test_take_profit_order_has_priority_over_replenishment_write() -> None:
 
     assert len(decision.actions) == 1
     assert decision.actions[0].purpose == "take_profit"
+
+
+def _capacity_state(side: Side, market: str) -> tuple:
+    base_price, tail_price = (
+        ("100", "90") if side is Side.LONG else ("100", "110")
+    )
+    active = SideExecutionState(
+        side=side,
+        next_layer=2,
+        last_fill_price=D(tail_price),
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("8"),
+        rolling_base_reference_average_price=D(base_price),
+        batches=(
+            batch(1, 1, "8", "8", base_price),
+            batch(2, 2, "8", "8", tail_price),
+        ),
+    )
+    other = SideExecutionState(
+        side=Side.SHORT if side is Side.LONG else Side.LONG,
+        opening_pending=True,
+    )
+    state = replace(
+        empty_state(market), cross_first_order_aggregate_enabled=True
+    ).with_sides(active, other)
+    return state, active
+
+
+def test_long_capacity_boundary_uses_aggregate_below_and_tail_only_above():
+    below, _ = _capacity_state(Side.LONG, "96")
+    above, _ = _capacity_state(Side.LONG, "101")
+
+    aggregate = ExecutionEngine().decide(below).actions[0]
+    tail_only = ExecutionEngine().decide(above).actions[0]
+
+    assert aggregate.allocation_mode == "aggregate"
+    assert aggregate.base_allocation_quantity == D("4")
+    assert aggregate.quantity == D("12")
+    assert tail_only.allocation_mode == "tail_only"
+    assert tail_only.base_allocation_quantity == D("0")
+    assert tail_only.quantity == D("8")
+
+
+def test_short_capacity_boundary_mirrors_aggregate_and_tail_only():
+    above, _ = _capacity_state(Side.SHORT, "104")
+    below, _ = _capacity_state(Side.SHORT, "99")
+
+    aggregate = ExecutionEngine().decide(above).actions[0]
+    tail_only = ExecutionEngine().decide(below).actions[0]
+
+    assert aggregate.allocation_mode == "aggregate"
+    assert aggregate.base_allocation_quantity == D("4")
+    assert tail_only.allocation_mode == "tail_only"
+    assert tail_only.base_allocation_quantity == D("0")
+    assert tail_only.quantity == D("8")
+
+
+def test_capacity_boundary_equality_is_tail_only_for_both_sides():
+    long_equal, _ = _capacity_state(Side.LONG, "100.75")
+    short_equal, _ = _capacity_state(Side.SHORT, "99.25")
+
+    long_action = ExecutionEngine().decide(long_equal).actions[0]
+    short_action = ExecutionEngine().decide(short_equal).actions[0]
+
+    assert long_action.allocation_mode == "tail_only"
+    assert short_action.allocation_mode == "tail_only"
+    assert long_action.base_allocation_quantity == D("0")
+    assert short_action.base_allocation_quantity == D("0")
+
+
+def test_tail_only_mode_does_not_revert_after_price_order_is_prepared():
+    state, side = _capacity_state(Side.LONG, "101")
+    first = ExecutionEngine().decide(state)
+    action = first.actions[0]
+    prepared = replace(
+        first.projection_for(Side.LONG).side_state,
+        active_price_orders=(
+            ActivePriceOrder(
+                91, "take_profit", action.trigger_price, action.quantity
+            ),
+        ),
+    )
+
+    reversed_market = state.with_market(D("96"), state.now).with_side(prepared)
+    second = ExecutionEngine().decide(reversed_market)
+
+    assert not second.actions
+    assert second.projection_for(Side.LONG).take_profit_tracker == (
+        first.projection_for(Side.LONG).take_profit_tracker
+    )
+
+
+def test_base_refill_creates_one_anchor_price_order_without_churn():
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        rolling_base_reference_version=7,
+        batches=(batch(1, 1, "24", "2", "100"),),
+    )
+    state = replace(
+        empty_state("90"), cross_first_order_aggregate_enabled=True
+    ).with_sides(
+        long, SideExecutionState(side=Side.SHORT, opening_pending=True)
+    )
+
+    first = ExecutionEngine().decide(state)
+    action = first.actions[0]
+    unchanged = replace(
+        long,
+        active_price_orders=(
+            ActivePriceOrder(88, "base_refill", D("100"), D("22")),
+        ),
+    )
+    second = ExecutionEngine().decide(state.with_side(unchanged))
+
+    assert isinstance(action, CreatePriceOrderAction)
+    assert action.purpose == "base_refill"
+    assert action.quantity == D("22")
+    assert action.trigger_price == D("100")
+    assert action.trigger_rule == "gte"
+    assert action.reduce_only is False
+    assert action.layer_no == 0
+    assert action.reference_version == 7
+    assert not second.actions
+
+
+def test_triggered_partial_refill_child_is_not_canceled_when_feature_is_disabled():
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(batch(1, 1, "24", "7", "100"),),
+        active_price_orders=(
+            ActivePriceOrder(
+                88,
+                "base_refill",
+                D("100"),
+                D("17"),
+                is_triggered_child=True,
+            ),
+        ),
+    )
+    state = empty_state("99").with_sides(
+        long, SideExecutionState(side=Side.SHORT, opening_pending=True)
+    )
+
+    assert not ExecutionEngine().decide(state).actions
+
+
+def test_triggered_partial_refill_child_is_not_canceled_outside_anchor_zone():
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(batch(1, 1, "24", "7", "100"),),
+        active_price_orders=(
+            ActivePriceOrder(
+                88,
+                "base_refill",
+                D("100"),
+                D("17"),
+                is_triggered_child=True,
+            ),
+        ),
+    )
+    state = replace(
+        empty_state("101"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, SideExecutionState(side=Side.SHORT, opening_pending=True))
+
+    assert not ExecutionEngine().decide(state).actions
+
+
+def test_short_base_refill_uses_downward_anchor_and_crossed_fallback_shape():
+    short = SideExecutionState(
+        side=Side.SHORT,
+        rolling_base_batch_id=2,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        rolling_base_reference_version=3,
+        batches=(batch(2, 1, "24", "8", "100"),),
+    )
+    state = replace(
+        empty_state("99"), cross_first_order_aggregate_enabled=True
+    ).with_sides(
+        SideExecutionState(side=Side.LONG, opening_pending=True), short
+    )
+
+    action = ExecutionEngine().decide(state).actions[0]
+
+    assert action.purpose == "base_refill"
+    assert action.quantity == D("16")
+    assert action.trigger_rule == "lte"
+    assert action.reference_version == 3
+
+
+def test_changed_base_refill_reference_cancels_before_replacement():
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("101"),
+        rolling_base_reference_version=8,
+        batches=(batch(1, 1, "24", "2", "100"),),
+        active_price_orders=(
+            ActivePriceOrder(88, "base_refill", D("100"), D("22")),
+        ),
+    )
+    state = replace(
+        empty_state("90"), cross_first_order_aggregate_enabled=True
+    ).with_sides(
+        long, SideExecutionState(side=Side.SHORT, opening_pending=True)
+    )
+
+    decision = ExecutionEngine().decide(state)
+
+    assert decision.actions == (
+        CancelPriceOrderAction(Side.LONG, 88, "base_refill"),
+    )
+
+
+def test_unchanged_base_refill_does_not_block_profitable_take_profit():
+    long = SideExecutionState(
+        side=Side.LONG,
+        next_layer=2,
+        last_fill_price=D("90"),
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        rolling_base_reference_version=7,
+        batches=(
+            batch(1, 1, "24", "2", "100"),
+            batch(2, 2, "7", "7", "90"),
+        ),
+        active_price_orders=(
+            ActivePriceOrder(88, "base_refill", D("100"), D("22")),
+        ),
+    )
+    state = replace(
+        empty_state("101"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, SideExecutionState(side=Side.SHORT, opening_pending=True))
+
+    decision = ExecutionEngine().decide(state)
+
+    assert len(decision.actions) == 1
+    assert decision.actions[0].purpose == "take_profit"
+
+
+def test_unchanged_take_profit_does_not_block_missing_base_refill():
+    long = SideExecutionState(
+        side=Side.LONG,
+        next_layer=2,
+        last_fill_price=D("90"),
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        rolling_base_reference_version=7,
+        batches=(
+            batch(1, 1, "24", "2", "100"),
+            batch(2, 2, "7", "7", "90"),
+        ),
+    )
+    state = replace(
+        empty_state("101"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, SideExecutionState(side=Side.SHORT, opening_pending=True))
+    take_profit = ExecutionEngine().decide(state).actions[0]
+    with_take_profit = replace(
+        long,
+        active_price_orders=(
+            ActivePriceOrder(
+                89,
+                "take_profit",
+                take_profit.trigger_price,
+                take_profit.quantity,
+            ),
+        ),
+    )
+
+    decision = ExecutionEngine().decide(state.with_side(with_take_profit))
+
+    assert len(decision.actions) == 1
+    assert decision.actions[0].purpose == "base_refill"
+
+
+def _active_cross_group() -> ActiveCrossAggregateGroup:
+    return ActiveCrossAggregateGroup(
+        id=51,
+        version=1,
+        status="planned",
+        initiator_side=Side.LONG,
+        opposite_side=Side.SHORT,
+        opposite_layer_count=1,
+        total_layer_count=1,
+        replan_requested=False,
+        selection_share=D("0.5"),
+        initiator_quantity=D("24"),
+        aggregate_quantity=D("8"),
+        net_quantity=D("16"),
+        initiator_reference_price=D("100"),
+        opposite_reference_price=D("80"),
+        virtual_price=D("110"),
+        active_tier=None,
+        peak_profit_rate=D("0"),
+        trigger_price=None,
+        initiator_allocations=(
+            CrossAggregateAllocationView(1, D("24"), D("0")),
+        ),
+        opposite_allocations=(
+            CrossAggregateAllocationView(2, D("8"), D("0")),
+        ),
+    )
+
+
+def test_cross_group_uses_virtual_price_and_emits_two_shared_trigger_legs():
+    group = _active_cross_group()
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(batch(1, 1, "24", "24", "100"),),
+        cross_aggregate_group=group,
+    )
+    short = SideExecutionState(
+        side=Side.SHORT,
+        rolling_base_batch_id=2,
+        rolling_base_reference_quantity=D("8"),
+        rolling_base_reference_average_price=D("80"),
+        batches=(
+            batch(2, 1, "8", "8", "80"),
+            batch(3, 2, "8", "8", "90"),
+        ),
+    )
+    state = replace(
+        empty_state("112.2"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, short)
+
+    decision = ExecutionEngine().decide(state)
+
+    assert len(decision.actions) == 2
+    initiator, opposite = decision.actions
+    assert initiator.purpose == opposite.purpose == "cross_take_profit"
+    assert initiator.quantity == D("24")
+    assert opposite.quantity == D("8")
+    assert initiator.trigger_price == opposite.trigger_price == D("111.87")
+    assert initiator.trigger_rule == opposite.trigger_rule == "lte"
+    assert initiator.cross_aggregate_group_id == 51
+    assert initiator.cross_aggregate_leg == "initiator"
+    assert opposite.cross_aggregate_leg == "opposite"
+    assert initiator.reduce_only is opposite.reduce_only is True
+
+
+def test_cross_group_does_not_block_initiator_replenishment_maintenance():
+    group = _active_cross_group()
+    long = SideExecutionState(
+        side=Side.LONG,
+        next_layer=1,
+        last_fill_price=D("100"),
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(batch(1, 1, "24", "24", "100"),),
+        cross_aggregate_group=group,
+    )
+    short = SideExecutionState(
+        side=Side.SHORT,
+        rolling_base_batch_id=2,
+        rolling_base_reference_quantity=D("8"),
+        rolling_base_reference_average_price=D("80"),
+        batches=(
+            batch(2, 1, "8", "8", "80"),
+            batch(3, 2, "8", "8", "90"),
+        ),
+    )
+    state = replace(
+        empty_state("97"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, short)
+
+    decision = ExecutionEngine().decide(state)
+
+    replenishment = next(
+        item for item in decision.actions if item.purpose == "replenishment"
+    )
+    assert replenishment.side is Side.LONG
+    assert replenishment.trigger_price == D("97.49")
+
+
+def test_cross_group_requests_replan_when_combined_depth_changes():
+    group = _active_cross_group()
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(
+            batch(1, 1, "24", "24", "100"),
+            batch(4, 2, "7", "7", "90"),
+        ),
+        cross_aggregate_group=group,
+    )
+    short = SideExecutionState(
+        side=Side.SHORT,
+        rolling_base_batch_id=2,
+        rolling_base_reference_quantity=D("8"),
+        rolling_base_reference_average_price=D("80"),
+        batches=(
+            batch(2, 1, "8", "8", "80"),
+            batch(3, 2, "8", "8", "90"),
+        ),
+    )
+    state = replace(
+        empty_state("100"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, short)
+
+    decision = ExecutionEngine().decide(state)
+
+    assert decision.actions == (
+        RequestCrossAggregateReplanAction(group.id, group.version),
+    )
+
+
+def test_requested_cross_replan_cancels_both_untriggered_parent_legs():
+    group = replace(_active_cross_group(), replan_requested=True, version=2)
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(batch(1, 1, "24", "24", "100"),),
+        active_price_orders=(
+            ActivePriceOrder(91, "cross_take_profit", D("111"), D("24"), 51, "initiator"),
+        ),
+        cross_aggregate_group=group,
+    )
+    short = SideExecutionState(
+        side=Side.SHORT,
+        rolling_base_batch_id=2,
+        rolling_base_reference_quantity=D("8"),
+        rolling_base_reference_average_price=D("80"),
+        batches=(
+            batch(2, 1, "8", "8", "80"),
+            batch(3, 2, "8", "8", "90"),
+        ),
+        active_price_orders=(
+            ActivePriceOrder(92, "cross_take_profit", D("111"), D("8"), 51, "opposite"),
+        ),
+    )
+    state = replace(
+        empty_state("100"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, short)
+
+    decision = ExecutionEngine().decide(state)
+
+    assert {(item.managed_order_id, item.purpose) for item in decision.actions} == {
+        (91, "cross_take_profit"),
+        (92, "cross_take_profit"),
+    }
+
+
+def test_requested_cross_replan_applies_after_both_parents_are_terminal():
+    group = replace(_active_cross_group(), replan_requested=True, version=2)
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(batch(1, 1, "24", "24", "100"),),
+        cross_aggregate_group=group,
+    )
+    short = SideExecutionState(
+        side=Side.SHORT,
+        rolling_base_batch_id=2,
+        rolling_base_reference_quantity=D("8"),
+        rolling_base_reference_average_price=D("80"),
+        batches=(
+            batch(2, 1, "8", "8", "80"),
+            batch(3, 2, "8", "8", "90"),
+        ),
+    )
+    state = replace(
+        empty_state("100"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, short)
+
+    decision = ExecutionEngine().decide(state)
+
+    assert decision.actions == (
+        ApplyCrossAggregateReplanAction(group.id, group.version),
+    )
+
+
+def test_cross_group_blocks_new_initial_until_both_legs_finish():
+    group = replace(
+        _active_cross_group(),
+        status="draining",
+        opposite_allocations=(
+            CrossAggregateAllocationView(2, D("8"), D("8")),
+        ),
+    )
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(batch(1, 1, "24", "24", "100"),),
+        cross_aggregate_group=group,
+    )
+    short = SideExecutionState(side=Side.SHORT, batches=())
+    state = replace(
+        empty_state("100"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, short)
+
+    decision = ExecutionEngine().decide(state)
+
+    assert not any(isinstance(item, CreateOrdinaryAction) for item in decision.actions)
+
+
+def test_cross_group_creation_suppresses_ordinary_single_base_take_profit():
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(batch(1, 1, "24", "24", "100"),),
+    )
+    short = SideExecutionState(
+        side=Side.SHORT,
+        rolling_base_batch_id=2,
+        rolling_base_reference_quantity=D("8"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(
+            batch(2, 1, "8", "8", "100"),
+            batch(3, 2, "8", "8", "110"),
+        ),
+    )
+    state = replace(
+        empty_state("102"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, short)
+
+    decision = ExecutionEngine().decide(state)
+
+    assert decision.actions == (
+        CreateCrossAggregateGroupAction(Side.LONG, Side.SHORT),
+    )
+
+
+def test_waiting_cycle_does_not_retroactively_group_existing_first_order():
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(batch(1, 1, "24", "24", "100"),),
+    )
+    short = SideExecutionState(
+        side=Side.SHORT,
+        rolling_base_batch_id=2,
+        rolling_base_reference_quantity=D("8"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(
+            batch(2, 1, "8", "8", "100"),
+            batch(3, 2, "8", "8", "110"),
+        ),
+    )
+    state = replace(
+        empty_state("100"),
+        cross_first_order_aggregate_enabled=True,
+        cross_first_order_aggregate_status="enabled_waiting_cycle",
+    ).with_sides(long, short)
+
+    decision = ExecutionEngine().decide(state)
+
+    assert not any(
+        isinstance(item, CreateCrossAggregateGroupAction)
+        for item in decision.actions
+    )
+
+
+def test_waiting_cycle_still_maintains_rolling_base_refill():
+    long = SideExecutionState(
+        side=Side.LONG,
+        next_layer=2,
+        last_fill_price=D("90"),
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        rolling_base_reference_version=7,
+        batches=(batch(1, 1, "24", "2", "100"),),
+    )
+    state = replace(
+        empty_state("90"),
+        cross_first_order_aggregate_enabled=True,
+        cross_first_order_aggregate_status="enabled_waiting_cycle",
+    ).with_sides(long, SideExecutionState(side=Side.SHORT, opening_pending=True))
+
+    decision = ExecutionEngine().decide(state)
+
+    refill = next(item for item in decision.actions if item.purpose == "base_refill")
+    assert refill.quantity == D("22")
+    assert refill.trigger_price == D("100")
+    assert not any(
+        isinstance(item, CreateCrossAggregateGroupAction)
+        for item in decision.actions
+    )

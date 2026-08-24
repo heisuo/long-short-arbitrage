@@ -17,7 +17,10 @@ from app.domain.execution.ledger import BASE_SHARE, select_aggregate_slice
 from app.domain.execution.types import VirtualBatchView
 from app.models import (
     ApiConnection,
+    CrossAggregateAllocation,
+    CrossAggregateGroup,
     ExecutionFill,
+    ExecutionCycleRuntime,
     ExecutionIntent,
     FillWatermark,
     ManagedOrder,
@@ -29,6 +32,7 @@ from app.models import (
 )
 from app.services.execution_repository import (
     AllocationConflict,
+    CrossPriceOrderPreparation,
     ExecutionRepository,
     ExecutionRepositoryError,
     FillConflict,
@@ -190,6 +194,1192 @@ def _seed_virtual_batch_history(
                 )
             )
         session.commit()
+
+
+def _base_batch(
+    database: Database,
+    run: StrategyRun,
+    cycle: SideCycle,
+    *,
+    sequence_no: int,
+    quantity: str,
+    remaining: str,
+    price: str,
+) -> VirtualBatch:
+    with database.session() as session:
+        order = ManagedOrder(
+            run_id=run.id,
+            side_cycle_id=cycle.id,
+            side=cycle.side,
+            source_namespace=run.source_namespace,
+            purpose="initial" if sequence_no == 1 else "replenishment",
+            client_tag=f"t-base-{cycle.id}-{sequence_no}",
+            status="filled",
+            requested_quantity=Decimal(quantity),
+            filled_quantity=Decimal(quantity),
+            terminal_fill_quantity=Decimal(quantity),
+            average_fill_price=Decimal(price),
+            reduce_only=False,
+            layer_no=sequence_no - 1,
+        )
+        session.add(order)
+        session.flush()
+        batch = VirtualBatch(
+            side_cycle_id=cycle.id,
+            sequence_no=sequence_no,
+            layer_no=sequence_no - 1,
+            source_order_id=order.id,
+            original_quantity=Decimal(quantity),
+            remaining_quantity=Decimal(remaining),
+            average_price=Decimal(price),
+            opened_at=FILL_OCCURRED_AT + timedelta(seconds=sequence_no),
+        )
+        session.add(batch)
+        session.commit()
+        session.expunge(batch)
+        return batch
+
+
+@pytest.mark.parametrize(
+    "unresolved_status",
+    ("prepared", "open", "partially_filled", "cancel_pending", "unknown"),
+)
+def test_rolling_base_reference_refuses_promotion_until_refill_is_terminally_released(
+    database, repository, strategy_run, side_cycle, unresolved_status
+):
+    repository.ensure_cycle_runtime(side_cycle.id)
+    first = _base_batch(
+        database, strategy_run, side_cycle,
+        sequence_no=1, quantity="24", remaining="0", price="100"
+    )
+    second = _base_batch(
+        database, strategy_run, side_cycle,
+        sequence_no=2, quantity="12", remaining="7", price="90"
+    )
+
+    initialized = repository.initialize_rolling_base_reference(
+        side_cycle.id, first.id, Decimal("24"), Decimal("100")
+    )
+    with database.session() as session:
+        old_refill = ManagedOrder(
+            run_id=strategy_run.id,
+            side_cycle_id=side_cycle.id,
+            side=side_cycle.side,
+            source_namespace=strategy_run.source_namespace,
+            purpose="base_refill",
+            kind="price_triggered",
+            client_tag=f"t-old-refill-{side_cycle.id}",
+            status=unresolved_status,
+            requested_quantity=Decimal("24"),
+            trigger_price=Decimal("100"),
+            reduce_only=False,
+            layer_no=0,
+        )
+        session.add(old_refill)
+        session.commit()
+        old_refill_id = old_refill.id
+    bound = repository.bind_base_refill_order(
+        side_cycle.id,
+        initialized.rolling_base_reference_version,
+        old_refill_id,
+    )
+    with pytest.raises(StateConflict, match="refill"):
+        repository.promote_rolling_base_reference(
+            side_cycle.id, first.id, second.id
+        )
+    with database.session() as session:
+        old_refill = session.get(ManagedOrder, old_refill_id)
+        old_refill.status = "canceled"
+        old_refill.filled_quantity = Decimal("0")
+        old_refill.terminal_fill_quantity = Decimal("0")
+        session.commit()
+    released = repository.clear_terminal_base_refill_binding(old_refill_id)
+    promoted = repository.promote_rolling_base_reference(
+        side_cycle.id, first.id, second.id
+    )
+
+    assert initialized.rolling_base_batch_id == first.id
+    assert initialized.rolling_base_reference_quantity == Decimal("24")
+    assert initialized.rolling_base_reference_average_price == Decimal("100")
+    assert released.rolling_base_refill_order_id is None
+    assert promoted.rolling_base_batch_id == second.id
+    assert promoted.rolling_base_reference_quantity == Decimal("7")
+    assert promoted.rolling_base_reference_average_price == Decimal("90")
+    assert promoted.rolling_base_refill_order_id is None
+    assert bound.rolling_base_refill_order_id == old_refill_id
+    assert promoted.rolling_base_reference_version == 3
+    with pytest.raises(StateConflict, match="stale|conflict"):
+        repository.promote_rolling_base_reference(
+            side_cycle.id, first.id, second.id
+        )
+
+
+def test_base_refill_binding_and_confirmed_fill_are_versioned_and_idempotent(
+    database, repository, strategy_run, side_cycle
+):
+    repository.ensure_cycle_runtime(side_cycle.id)
+    base = _base_batch(
+        database, strategy_run, side_cycle,
+        sequence_no=1, quantity="24", remaining="2", price="100"
+    )
+    initialized = repository.initialize_rolling_base_reference(
+        side_cycle.id, base.id, Decimal("24"), Decimal("100")
+    )
+    with database.session() as session:
+        order = ManagedOrder(
+            run_id=strategy_run.id,
+            side_cycle_id=side_cycle.id,
+            side=side_cycle.side,
+            source_namespace=strategy_run.source_namespace,
+            purpose="base_refill",
+            kind="price_triggered",
+            client_tag=f"t-refill-{side_cycle.id}",
+            status="filled",
+            requested_quantity=Decimal("22"),
+            filled_quantity=Decimal("22"),
+            terminal_fill_quantity=Decimal("22"),
+            average_fill_price=Decimal("100.05"),
+            trigger_price=Decimal("100"),
+            reduce_only=False,
+            layer_no=0,
+        )
+        session.add(order)
+        session.commit()
+        order_id = order.id
+
+    bound = repository.bind_base_refill_order(
+        side_cycle.id,
+        initialized.rolling_base_reference_version,
+        order_id,
+    )
+    partially_applied = repository.apply_confirmed_base_refill(
+        order_id,
+        Decimal("10"),
+        Decimal("100.1"),
+        "gate-fill:refill-1a",
+    )
+    applied = repository.apply_confirmed_base_refill(
+        order_id,
+        Decimal("12"),
+        Decimal("99.9"),
+        "gate-fill:refill-1b",
+    )
+    replayed = repository.apply_confirmed_base_refill(
+        order_id,
+        Decimal("12"),
+        Decimal("99.9"),
+        "gate-fill:refill-1b",
+    )
+
+    assert bound.rolling_base_refill_order_id == order_id
+    assert applied.rolling_base_reference_quantity == Decimal("24")
+    assert partially_applied.rolling_base_refill_order_id == order_id
+    assert applied.rolling_base_reference_average_price == Decimal(
+        "99.991666666666666666"
+    )
+    assert applied.rolling_base_refill_order_id is None
+    assert replayed.rolling_base_reference_version == (
+        applied.rolling_base_reference_version
+    )
+    with database.session() as session:
+        stored = session.get(VirtualBatch, base.id)
+        assert stored.remaining_quantity == Decimal("24")
+
+
+def test_canceled_partial_base_refill_applies_fill_then_releases_for_rearm(
+    database, repository, strategy_run, side_cycle
+):
+    repository.ensure_cycle_runtime(side_cycle.id)
+    base = _base_batch(
+        database, strategy_run, side_cycle,
+        sequence_no=1, quantity="24", remaining="2", price="100"
+    )
+    initialized = repository.initialize_rolling_base_reference(
+        side_cycle.id, base.id, Decimal("24"), Decimal("100")
+    )
+    with database.session() as session:
+        canceled = ManagedOrder(
+            run_id=strategy_run.id,
+            side_cycle_id=side_cycle.id,
+            side=side_cycle.side,
+            source_namespace=strategy_run.source_namespace,
+            purpose="base_refill",
+            kind="price_triggered",
+            client_tag=f"t-canceled-partial-refill-{side_cycle.id}",
+            gate_price_order_id="7000000000000041",
+            gate_order_id="8000000000000041",
+            status="partially_filled",
+            requested_quantity=Decimal("22"),
+            filled_quantity=Decimal("5"),
+            terminal_fill_quantity=None,
+            average_fill_price=Decimal("100.2"),
+            trigger_price=Decimal("100"),
+            reduce_only=False,
+            layer_no=0,
+        )
+        session.add(canceled)
+        session.commit()
+        canceled_id = canceled.id
+
+    repository.bind_base_refill_order(
+        side_cycle.id,
+        initialized.rolling_base_reference_version,
+        canceled_id,
+    )
+    with database.session() as session:
+        terminal = session.get(ManagedOrder, canceled_id)
+        terminal.status = "canceled"
+        terminal.terminal_fill_quantity = Decimal("5")
+        session.commit()
+    applied = repository.apply_confirmed_base_refill(
+        canceled_id,
+        Decimal("5"),
+        Decimal("100.2"),
+        "gate-fill:canceled-partial-refill",
+    )
+    released = repository.clear_terminal_base_refill_binding(canceled_id)
+
+    with database.session() as session:
+        stored = session.get(VirtualBatch, base.id)
+        assert stored.remaining_quantity == Decimal("7")
+    replacement = repository.prepare_price_order_create(
+        strategy_run.id,
+        side_cycle.id,
+        expected_run_version=strategy_run.version,
+        operation="long_base_refill",
+        purpose="base_refill",
+        client_tag=f"t-rearmed-refill-{side_cycle.id}",
+        requested_quantity=Decimal("17"),
+        trigger_price=Decimal("100"),
+        expiration=86400,
+        max_trade_age_seconds=300,
+        full_close=False,
+        idempotency_key=f"base-refill-rearm:{side_cycle.id}:2",
+        layer_no=0,
+        attempt_no=2,
+    )
+    replacement_id = replacement.order.id
+
+    rebound = repository.bind_base_refill_order(
+        side_cycle.id,
+        released.rolling_base_reference_version,
+        replacement_id,
+    )
+
+    assert applied.rolling_base_refill_order_id == canceled_id
+    assert released.rolling_base_refill_order_id is None
+    assert rebound.rolling_base_refill_order_id == replacement_id
+
+
+def test_filled_base_refill_can_release_after_an_exit_increases_the_deficit(
+    database, repository, strategy_run, side_cycle
+):
+    repository.ensure_cycle_runtime(side_cycle.id)
+    base = _base_batch(
+        database,
+        strategy_run,
+        side_cycle,
+        sequence_no=1,
+        quantity="8",
+        remaining="6",
+        price="100",
+    )
+    initialized = repository.initialize_rolling_base_reference(
+        side_cycle.id, base.id, Decimal("8"), Decimal("100")
+    )
+    with database.session() as session:
+        refill = ManagedOrder(
+            run_id=strategy_run.id,
+            side_cycle_id=side_cycle.id,
+            side=side_cycle.side,
+            source_namespace=strategy_run.source_namespace,
+            purpose="base_refill",
+            kind="price_triggered",
+            client_tag=f"t-filled-under-refill-{side_cycle.id}",
+            gate_price_order_id="7000000000000042",
+            gate_order_id="8000000000000042",
+            status="filled",
+            requested_quantity=Decimal("2"),
+            filled_quantity=Decimal("2"),
+            terminal_fill_quantity=Decimal("2"),
+            average_fill_price=Decimal("100.2"),
+            trigger_price=Decimal("100"),
+            reduce_only=False,
+            layer_no=0,
+        )
+        session.add(refill)
+        session.commit()
+        refill_id = refill.id
+
+    repository.bind_base_refill_order(
+        side_cycle.id,
+        initialized.rolling_base_reference_version,
+        refill_id,
+    )
+    with database.session() as session:
+        session.get(VirtualBatch, base.id).remaining_quantity = Decimal("5")
+        session.commit()
+
+    applied = repository.apply_confirmed_base_refill(
+        refill_id,
+        Decimal("2"),
+        Decimal("100.2"),
+        "gate-fill:filled-under-refill",
+    )
+    released = repository.clear_terminal_base_refill_binding(refill_id)
+
+    assert applied.rolling_base_refill_order_id == refill_id
+    assert released.rolling_base_refill_order_id is None
+    with database.session() as session:
+        assert session.get(VirtualBatch, base.id).remaining_quantity == Decimal("7")
+
+
+def test_base_refill_rejects_stale_binding_and_overfill(
+    database, repository, strategy_run, side_cycle
+):
+    repository.ensure_cycle_runtime(side_cycle.id)
+    base = _base_batch(
+        database, strategy_run, side_cycle,
+        sequence_no=1, quantity="24", remaining="23", price="100"
+    )
+    initialized = repository.initialize_rolling_base_reference(
+        side_cycle.id, base.id, Decimal("24"), Decimal("100")
+    )
+    with pytest.raises(StateConflict, match="version"):
+        repository.bind_base_refill_order(
+            side_cycle.id,
+            initialized.rolling_base_reference_version + 1,
+            999,
+        )
+
+
+def _cross_group_fixture(database, repository, strategy_run, side_cycle):
+    opposite = repository.create_side_cycle(strategy_run.id, "short", 1)
+    with database.session() as session:
+        for cycle_id in (side_cycle.id, opposite.id):
+            session.get(SideCycle, cycle_id).status = "running"
+        session.commit()
+    repository.ensure_cycle_runtime(side_cycle.id)
+    repository.ensure_cycle_runtime(opposite.id)
+    initiator = _base_batch(
+        database, strategy_run, side_cycle,
+        sequence_no=1, quantity="24", remaining="24", price="300"
+    )
+    opposite_base = _base_batch(
+        database, strategy_run, opposite,
+        sequence_no=1, quantity="8", remaining="2", price="100"
+    )
+    opposite_tail = _base_batch(
+        database, strategy_run, opposite,
+        sequence_no=2, quantity="6", remaining="6", price="90"
+    )
+    repository.initialize_rolling_base_reference(
+        side_cycle.id, initiator.id, Decimal("24"), Decimal("300")
+    )
+    repository.initialize_rolling_base_reference(
+        opposite.id, opposite_base.id, Decimal("8"), Decimal("100")
+    )
+    with database.session() as session:
+        initiator_cycle = session.get(SideCycle, side_cycle.id)
+        initiator_cycle.last_fill_price = Decimal("300")
+        initiator_cycle.next_layer = 1
+        initiator_cycle.armed = True
+        initiator_cycle.extremum_price = Decimal("290")
+        opposite_cycle = session.get(SideCycle, opposite.id)
+        opposite_cycle.last_fill_price = Decimal("90")
+        opposite_cycle.next_layer = 2
+        opposite_cycle.armed = True
+        opposite_cycle.extremum_price = Decimal("95")
+        session.commit()
+        cycles = {
+            item.id: item.version
+            for item in session.scalars(
+                select(SideCycle).where(
+                    SideCycle.id.in_((side_cycle.id, opposite.id))
+                )
+            )
+        }
+        runtimes = {
+            item.side_cycle_id: item.version
+            for item in session.scalars(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id.in_(
+                        (side_cycle.id, opposite.id)
+                    )
+                )
+            )
+        }
+    return opposite, initiator, opposite_base, opposite_tail, cycles, runtimes
+
+
+def test_cross_group_reserves_fixed_reference_and_oldest_opposite_batches(
+    database, repository, strategy_run, side_cycle
+):
+    opposite, initiator, opposite_base, opposite_tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+
+    group = repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+
+    assert group.status == "planned"
+    assert group.opposite_layer_count == 1
+    assert group.selection_share == Decimal("0.5")
+    assert group.initiator_quantity == Decimal("24")
+    assert group.aggregate_quantity == Decimal("8")
+    assert group.net_quantity == Decimal("16")
+    assert group.virtual_price == Decimal("400")
+    with database.session() as session:
+        allocations = list(
+            session.scalars(
+                select(CrossAggregateAllocation)
+                .where(CrossAggregateAllocation.group_id == group.id)
+                .order_by(CrossAggregateAllocation.leg, CrossAggregateAllocation.id)
+            )
+        )
+    assert [
+        (item.leg, item.batch_id, item.planned_quantity)
+        for item in allocations
+    ] == [
+        ("initiator", initiator.id, Decimal("24")),
+        ("opposite", opposite_base.id, Decimal("2")),
+        ("opposite", opposite_tail.id, Decimal("6")),
+    ]
+
+
+def test_cross_group_rejects_duplicate_overlap_and_stale_versions(
+    database, repository, strategy_run, side_cycle
+):
+    opposite, _initiator, _base, _tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+    with pytest.raises(StateConflict, match="active|reserved|version"):
+        repository.create_cross_aggregate_group(
+            strategy_run.id,
+            side_cycle.id,
+            opposite.id,
+            expected_run_version=strategy_run.version,
+            expected_cycle_versions=cycles,
+            expected_runtime_versions=runtimes,
+            size_step=Decimal("1"),
+        )
+
+
+@pytest.mark.parametrize("purpose", ("take_profit", "base_refill"))
+def test_cross_group_rejects_existing_active_feature_order(
+    database, repository, strategy_run, side_cycle, purpose
+):
+    opposite, _initiator, _base, _tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    with database.session() as session:
+        session.add(
+            ManagedOrder(
+                run_id=strategy_run.id,
+                side_cycle_id=side_cycle.id,
+                side="long",
+                source_namespace=strategy_run.source_namespace,
+                purpose=purpose,
+                kind="price_triggered",
+                client_tag=f"t-block-cross-{purpose}",
+                status="open",
+                requested_quantity=Decimal("1"),
+                trigger_price=Decimal("301"),
+                reduce_only=purpose == "take_profit",
+                layer_no=0,
+            )
+        )
+        session.commit()
+
+    with pytest.raises(StateConflict, match="active order"):
+        repository.create_cross_aggregate_group(
+            strategy_run.id,
+            side_cycle.id,
+            opposite.id,
+            expected_run_version=strategy_run.version,
+            expected_cycle_versions=cycles,
+            expected_runtime_versions=runtimes,
+            size_step=Decimal("1"),
+        )
+
+
+def test_cross_group_can_cancel_only_before_any_order_is_sent(
+    database, repository, strategy_run, side_cycle
+):
+    opposite, _initiator, _base, _tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    group = repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+
+    canceled = repository.cancel_planned_cross_aggregate_group(
+        group.id, expected_version=group.version
+    )
+
+    assert canceled.status == "canceled"
+    with pytest.raises(StateConflict, match="planned"):
+        repository.cancel_planned_cross_aggregate_group(
+            group.id, expected_version=canceled.version
+        )
+
+
+def test_cross_group_replan_uses_combined_live_depth_and_resets_tracker(
+    database, repository, strategy_run, side_cycle
+):
+    opposite, _initiator, _base, _tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    group = repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+    group = repository.update_cross_aggregate_tracker(
+        group.id,
+        expected_version=group.version,
+        peak_profit_rate=Decimal("0.02"),
+        active_tier=1,
+        trigger_price=Decimal("350"),
+    )
+    _base_batch(
+        database,
+        strategy_run,
+        side_cycle,
+        sequence_no=2,
+        quantity="7",
+        remaining="7",
+        price="280",
+    )
+
+    requested = repository.request_cross_aggregate_replan(
+        group.id, expected_version=group.version
+    )
+    replanned = repository.apply_cross_aggregate_replan(
+        group.id,
+        expected_version=requested.version,
+        size_step=Decimal("1"),
+    )
+
+    assert replanned.replan_requested is False
+    assert replanned.total_layer_count == 2
+    assert replanned.selection_share == Decimal("0.25")
+    assert replanned.aggregate_quantity == Decimal("5")
+    assert replanned.net_quantity == Decimal("19")
+    assert replanned.virtual_price == Decimal("352.631578947368421053")
+    assert replanned.active_tier is None
+    assert replanned.peak_profit_rate == Decimal("0")
+    assert replanned.trigger_price is None
+
+
+def test_cross_group_replan_cancels_group_when_combined_depth_becomes_zero(
+    database, repository, strategy_run, side_cycle
+):
+    opposite, _initiator, _base, tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    group = repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+    with database.session() as session:
+        session.get(VirtualBatch, tail.id).remaining_quantity = Decimal("0")
+        session.commit()
+
+    requested = repository.request_cross_aggregate_replan(
+        group.id, expected_version=group.version
+    )
+    replanned = repository.apply_cross_aggregate_replan(
+        group.id,
+        expected_version=requested.version,
+        size_step=Decimal("1"),
+    )
+
+    assert replanned.status == "canceled"
+    assert replanned.replan_requested is False
+
+
+def test_cross_price_pair_rolls_back_both_legs_when_second_is_invalid(
+    database, repository, strategy_run, side_cycle
+):
+    opposite, _initiator, _base, _tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    group = repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+    group = repository.update_cross_aggregate_tracker(
+        group.id,
+        expected_version=group.version,
+        peak_profit_rate=Decimal("0.02"),
+        active_tier=1,
+        trigger_price=Decimal("400"),
+    )
+    common = {
+        "run_id": strategy_run.id,
+        "expected_run_version": strategy_run.version,
+        "purpose": "cross_take_profit",
+        "trigger_price": Decimal("400"),
+        "expiration": 86400,
+        "max_trade_age_seconds": 300,
+        "full_close": False,
+        "layer_no": 0,
+        "attempt_no": 1,
+        "cross_aggregate_group_id": group.id,
+        "cross_aggregate_group_version": group.version,
+    }
+    preparations = (
+        CrossPriceOrderPreparation(
+            side_cycle_id=side_cycle.id,
+            operation="long_cross_take_profit_lte",
+            client_tag=f"t-g{group.id}i1",
+            requested_quantity=Decimal("24"),
+            idempotency_key=f"cross-pair:{group.id}:initiator",
+            cross_aggregate_leg="initiator",
+            **common,
+        ),
+        CrossPriceOrderPreparation(
+            side_cycle_id=opposite.id,
+            operation="short_cross_take_profit_lte",
+            client_tag=f"t-g{group.id}o1",
+            requested_quantity=Decimal("7"),
+            idempotency_key=f"cross-pair:{group.id}:opposite",
+            cross_aggregate_leg="opposite",
+            **common,
+        ),
+    )
+
+    with pytest.raises(StateConflict, match="binding"):
+        repository.prepare_cross_price_order_pair(preparations)
+
+    with database.session() as session:
+        assert list(
+            session.scalars(
+                select(ManagedOrder).where(
+                    ManagedOrder.cross_aggregate_group_id == group.id
+                )
+            )
+        ) == []
+        assert session.get(CrossAggregateGroup, group.id).status == "planned"
+
+
+def test_rejected_cross_leg_can_be_replaced_before_prepared_peer_dispatches(
+    database, repository, strategy_run, side_cycle
+):
+    opposite, _initiator, _base, _tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    group = repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+    group = repository.update_cross_aggregate_tracker(
+        group.id,
+        expected_version=group.version,
+        peak_profit_rate=Decimal("0.02"),
+        active_tier=1,
+        trigger_price=Decimal("400"),
+    )
+    common = {
+        "run_id": strategy_run.id,
+        "expected_run_version": strategy_run.version,
+        "purpose": "cross_take_profit",
+        "trigger_price": Decimal("400"),
+        "expiration": 86400,
+        "max_trade_age_seconds": 300,
+        "full_close": False,
+        "layer_no": 0,
+        "attempt_no": 1,
+        "cross_aggregate_group_id": group.id,
+        "cross_aggregate_group_version": group.version,
+    }
+    pair = repository.prepare_cross_price_order_pair(
+        (
+            CrossPriceOrderPreparation(
+                side_cycle_id=side_cycle.id,
+                operation="long_cross_take_profit_lte",
+                client_tag=f"t-g{group.id}i1",
+                requested_quantity=Decimal("24"),
+                idempotency_key=f"cross-recover:{group.id}:initiator:1",
+                cross_aggregate_leg="initiator",
+                **common,
+            ),
+            CrossPriceOrderPreparation(
+                side_cycle_id=opposite.id,
+                operation="short_cross_take_profit_lte",
+                client_tag=f"t-g{group.id}o1",
+                requested_quantity=Decimal("8"),
+                idempotency_key=f"cross-recover:{group.id}:opposite:1",
+                cross_aggregate_leg="opposite",
+                **common,
+            ),
+        )
+    )
+    rejected_order = pair.orders[0].order
+    waiting_order = pair.orders[1].order
+    with database.session() as session:
+        stored_order = session.get(ManagedOrder, rejected_order.id)
+        stored_order.status = "failed"
+        stored_order.version += 1
+        intent = session.get(ExecutionIntent, pair.orders[0].intent.id)
+        intent.status = "failed"
+        intent.error_code = "gate_price_create_rejected"
+        intent.version += 1
+        session.commit()
+
+    assert repository.cross_price_order_dispatch_ready(waiting_order.id) is False
+    repository.release_rejected_cross_price_order(rejected_order.id)
+    replacement = repository.prepare_price_order_create(
+        strategy_run.id,
+        side_cycle.id,
+        expected_run_version=strategy_run.version,
+        operation="long_cross_take_profit_lte",
+        purpose="cross_take_profit",
+        client_tag=f"t-g{group.id}i2",
+        requested_quantity=Decimal("24"),
+        trigger_price=Decimal("400"),
+        expiration=86400,
+        max_trade_age_seconds=300,
+        full_close=False,
+        idempotency_key=f"cross-recover:{group.id}:initiator:2",
+        layer_no=0,
+        attempt_no=2,
+        cross_aggregate_group_id=group.id,
+        cross_aggregate_leg="initiator",
+        cross_aggregate_group_version=pair.group.version,
+    )
+
+    assert repository.cross_price_order_dispatch_ready(replacement.order.id) is True
+    assert repository.cross_price_order_dispatch_ready(waiting_order.id) is True
+
+
+def test_canceled_partial_cross_leg_can_replace_only_its_unfilled_remainder(
+    database, repository, strategy_run, side_cycle
+):
+    opposite, _initiator, _base, _tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    group = repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+    group = repository.update_cross_aggregate_tracker(
+        group.id,
+        expected_version=group.version,
+        peak_profit_rate=Decimal("0.02"),
+        active_tier=1,
+        trigger_price=Decimal("400"),
+    )
+    common = {
+        "run_id": strategy_run.id,
+        "expected_run_version": strategy_run.version,
+        "purpose": "cross_take_profit",
+        "trigger_price": Decimal("400"),
+        "expiration": 86400,
+        "max_trade_age_seconds": 300,
+        "full_close": False,
+        "layer_no": 0,
+        "attempt_no": 1,
+        "cross_aggregate_group_id": group.id,
+        "cross_aggregate_group_version": group.version,
+    }
+    pair = repository.prepare_cross_price_order_pair(
+        (
+            CrossPriceOrderPreparation(
+                side_cycle_id=side_cycle.id,
+                operation="long_cross_take_profit_lte",
+                client_tag=f"t-g{group.id}pi1",
+                requested_quantity=Decimal("24"),
+                idempotency_key=f"cross-partial:{group.id}:initiator:1",
+                cross_aggregate_leg="initiator",
+                **common,
+            ),
+            CrossPriceOrderPreparation(
+                side_cycle_id=opposite.id,
+                operation="short_cross_take_profit_lte",
+                client_tag=f"t-g{group.id}po1",
+                requested_quantity=Decimal("8"),
+                idempotency_key=f"cross-partial:{group.id}:opposite:1",
+                cross_aggregate_leg="opposite",
+                **common,
+            ),
+        )
+    )
+    partial = pair.orders[0]
+    with database.session() as session:
+        order = session.get(ManagedOrder, partial.order.id)
+        order.status = "canceled"
+        order.gate_price_order_id = "7000000000000031"
+        order.gate_order_id = "8000000000000031"
+        order.filled_quantity = Decimal("5")
+        order.terminal_fill_quantity = Decimal("5")
+        order.average_fill_price = Decimal("401")
+        order.version += 1
+        intent = session.get(ExecutionIntent, partial.intent.id)
+        intent.status = "confirmed"
+        intent.gate_order_id = order.gate_price_order_id
+        intent.gate_order_id_format_version = 1
+        intent.version += 1
+        session.commit()
+    applied = repository.apply_confirmed_cross_aggregate_fill(
+        partial.order.id,
+        Decimal("5"),
+        "gate-cross:canceled-partial-initiator",
+    )
+
+    replacement = repository.prepare_price_order_create(
+        strategy_run.id,
+        side_cycle.id,
+        expected_run_version=strategy_run.version,
+        operation="long_cross_take_profit_lte",
+        purpose="cross_take_profit",
+        client_tag=f"t-g{group.id}pi2",
+        requested_quantity=Decimal("19"),
+        trigger_price=Decimal("400"),
+        expiration=86400,
+        max_trade_age_seconds=300,
+        full_close=False,
+        idempotency_key=f"cross-partial:{group.id}:initiator:2",
+        layer_no=0,
+        attempt_no=2,
+        cross_aggregate_group_id=group.id,
+        cross_aggregate_leg="initiator",
+        cross_aggregate_group_version=applied.version,
+    )
+
+    assert replacement.order.requested_quantity == Decimal("19")
+    assert repository.cross_price_order_dispatch_ready(replacement.order.id) is True
+
+
+def test_cross_group_rejects_insufficient_opposite_inventory(
+    database, repository, strategy_run, side_cycle
+):
+    opposite, _initiator, _base, tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    with database.session() as session:
+        session.get(VirtualBatch, tail.id).remaining_quantity = Decimal("5")
+        session.commit()
+
+    with pytest.raises(StateConflict, match="insufficient"):
+        repository.create_cross_aggregate_group(
+            strategy_run.id,
+            side_cycle.id,
+            opposite.id,
+            expected_run_version=strategy_run.version,
+            expected_cycle_versions=cycles,
+            expected_runtime_versions=runtimes,
+            size_step=Decimal("1"),
+        )
+
+
+def test_cross_group_with_a_prepared_leg_cannot_release_reservations(
+    database, repository, strategy_run, side_cycle
+):
+    opposite, _initiator, _base, _tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    group = repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+    with database.session() as session:
+        session.add(
+            ManagedOrder(
+                run_id=strategy_run.id,
+                side_cycle_id=side_cycle.id,
+                side="long",
+                source_namespace=strategy_run.source_namespace,
+                purpose="cross_take_profit",
+                kind="price_triggered",
+                client_tag=f"t-cross-{group.id}",
+                status="prepared",
+                requested_quantity=Decimal("24"),
+                trigger_price=Decimal("400"),
+                reduce_only=True,
+                layer_no=0,
+                cross_aggregate_group_id=group.id,
+                cross_aggregate_leg="initiator",
+            )
+        )
+        session.commit()
+
+    with pytest.raises(StateConflict, match="unsent"):
+        repository.cancel_planned_cross_aggregate_group(
+            group.id, expected_version=group.version
+        )
+
+
+def test_cross_group_applies_either_leg_first_and_finalizes_only_after_both(
+    database, repository, strategy_run, side_cycle
+):
+    opposite, initiator, opposite_base, opposite_tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    group = repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+    with database.session() as session:
+        orders = {}
+        for leg, cycle, side, quantity in (
+            ("initiator", side_cycle, "long", Decimal("24")),
+            ("opposite", opposite, "short", Decimal("8")),
+        ):
+            order = ManagedOrder(
+                run_id=strategy_run.id,
+                side_cycle_id=cycle.id,
+                side=side,
+                source_namespace=strategy_run.source_namespace,
+                purpose="cross_take_profit",
+                kind="ordinary",
+                client_tag=f"t-cross-fill-{leg[0]}",
+                status="filled",
+                requested_quantity=quantity,
+                filled_quantity=quantity,
+                terminal_fill_quantity=quantity,
+                average_fill_price=Decimal("110"),
+                reduce_only=True,
+                layer_no=0,
+                cross_aggregate_group_id=group.id,
+                cross_aggregate_leg=leg,
+            )
+            session.add(order)
+            session.flush()
+            orders[leg] = order.id
+        session.commit()
+
+    first = repository.apply_confirmed_cross_aggregate_fill(
+        orders["opposite"], Decimal("8"), "gate-cross:opposite-1"
+    )
+    with database.session() as session:
+        waiting_cycle = session.get(SideCycle, opposite.id)
+        waiting_runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == opposite.id
+            )
+        )
+        assert waiting_cycle.last_fill_price == Decimal("90")
+        assert waiting_cycle.next_layer == 2
+        assert waiting_cycle.armed is True
+        assert waiting_runtime.rolling_base_batch_id is None
+    replay = repository.apply_confirmed_cross_aggregate_fill(
+        orders["opposite"], Decimal("8"), "gate-cross:opposite-1"
+    )
+    completed = repository.apply_confirmed_cross_aggregate_fill(
+        orders["initiator"], Decimal("24"), "gate-cross:initiator-1"
+    )
+
+    assert first.status == "draining"
+    assert replay.version == first.version
+    assert completed.status == "completed"
+    with database.session() as session:
+        assert session.get(VirtualBatch, initiator.id).remaining_quantity == 0
+        assert session.get(VirtualBatch, opposite_base.id).remaining_quantity == 0
+        assert session.get(VirtualBatch, opposite_tail.id).remaining_quantity == 0
+        for cycle_id in (side_cycle.id, opposite.id):
+            cycle = session.get(SideCycle, cycle_id)
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id == cycle_id
+                )
+            )
+            assert cycle.status == "running"
+            assert cycle.last_fill_price is None
+            assert cycle.next_layer == 1
+            assert cycle.armed is False
+            assert cycle.extremum_price is None
+            assert cycle.peak_profit_rate == Decimal("0")
+            assert cycle.active_tier is None
+            assert runtime.rolling_base_batch_id is None
+            assert runtime.replenishment_armed is False
+            assert runtime.replenishment_target_price is None
+            assert runtime.active_tier_snapshot is None
+            assert runtime.take_profit_target_price is None
+
+
+def test_cross_group_partial_fill_is_applied_exactly_oldest_first(
+    database, repository, strategy_run, side_cycle
+):
+    opposite, _initiator, opposite_base, opposite_tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    group = repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+    with database.session() as session:
+        order = ManagedOrder(
+            run_id=strategy_run.id,
+            side_cycle_id=opposite.id,
+            side="short",
+            source_namespace=strategy_run.source_namespace,
+            purpose="cross_take_profit",
+            kind="ordinary",
+            client_tag="t-cross-partial",
+            status="partially_filled",
+            requested_quantity=Decimal("8"),
+            filled_quantity=Decimal("5"),
+            average_fill_price=Decimal("110"),
+            reduce_only=True,
+            layer_no=0,
+            cross_aggregate_group_id=group.id,
+            cross_aggregate_leg="opposite",
+        )
+        session.add(order)
+        session.commit()
+        order_id = order.id
+
+    repository.apply_confirmed_cross_aggregate_fill(
+        order_id, Decimal("3"), "gate-cross:partial-1"
+    )
+    applied = repository.apply_confirmed_cross_aggregate_fill(
+        order_id, Decimal("2"), "gate-cross:partial-2"
+    )
+
+    assert applied.status == "draining"
+    with database.session() as session:
+        assert session.get(VirtualBatch, opposite_base.id).remaining_quantity == 0
+        assert session.get(VirtualBatch, opposite_tail.id).remaining_quantity == 3
+        rows = list(
+            session.scalars(
+                select(CrossAggregateAllocation)
+                .where(
+                    CrossAggregateAllocation.group_id == group.id,
+                    CrossAggregateAllocation.leg == "opposite",
+                )
+                .order_by(CrossAggregateAllocation.id)
+            )
+        )
+        assert [item.applied_quantity for item in rows] == [
+            Decimal("2"), Decimal("3")
+        ]
+
+
+def test_completed_cross_group_does_not_reopen_single_mode_cycles(
+    database, repository, strategy_run, side_cycle
+):
+    with database.session() as session:
+        run = session.get(StrategyRun, strategy_run.id)
+        run.config_snapshot_json = '{"cycle_mode":"single"}'
+        session.commit()
+    opposite, _initiator, _base, _tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    group = repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+    order_ids = []
+    with database.session() as session:
+        for leg, cycle_id, side, quantity in (
+            ("initiator", side_cycle.id, "long", Decimal("24")),
+            ("opposite", opposite.id, "short", Decimal("8")),
+        ):
+            order = ManagedOrder(
+                run_id=strategy_run.id,
+                side_cycle_id=cycle_id,
+                side=side,
+                source_namespace=strategy_run.source_namespace,
+                purpose="cross_take_profit",
+                kind="ordinary",
+                client_tag=f"t-cross-single-{leg[0]}",
+                status="filled",
+                requested_quantity=quantity,
+                filled_quantity=quantity,
+                terminal_fill_quantity=quantity,
+                average_fill_price=Decimal("110"),
+                reduce_only=True,
+                layer_no=0,
+                cross_aggregate_group_id=group.id,
+                cross_aggregate_leg=leg,
+            )
+            session.add(order)
+            session.flush()
+            order_ids.append(order.id)
+        session.commit()
+
+    repository.apply_confirmed_cross_aggregate_fill(
+        order_ids[0], Decimal("24"), "gate-cross:single-initiator"
+    )
+    repository.apply_confirmed_cross_aggregate_fill(
+        order_ids[1], Decimal("8"), "gate-cross:single-opposite"
+    )
+
+    with database.session() as session:
+        assert {
+            item.status
+            for item in session.scalars(
+                select(SideCycle).where(SideCycle.run_id == strategy_run.id)
+            )
+        } == {"complete"}
 
 
 def test_recovered_smoke_can_stop_only_after_exact_local_entry_exit_balance(

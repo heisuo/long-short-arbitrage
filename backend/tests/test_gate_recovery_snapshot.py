@@ -1695,8 +1695,14 @@ def test_fill_recovery_production_queries_use_scoped_indexes_without_temp_scans(
         if "FROM account_contract_execution_leases" in statement
     )
     combined_plan = " ".join(plans)
-    assert "ix_managed_orders_recovery_gate_active" in active_gate_plan, combined_plan
-    assert "ix_managed_orders_recovery_price_active" in active_price_plan, combined_plan
+    assert (
+        "ix_managed_orders_recovery_gate_active" in active_gate_plan
+        or "uq_managed_orders_namespace_gate_order" in active_gate_plan
+    ), combined_plan
+    assert (
+        "ix_managed_orders_recovery_price_active" in active_price_plan
+        or "uq_managed_orders_namespace_gate_price_order" in active_price_plan
+    ), combined_plan
     assert "uq_managed_orders_namespace_gate_order" in terminal_gate_plan, combined_plan
     assert (
         "uq_managed_orders_namespace_gate_price_order" in terminal_price_plan

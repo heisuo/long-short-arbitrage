@@ -20,7 +20,7 @@ import threading
 from typing import Callable, Generator, TypeVar
 from weakref import WeakKeyDictionary
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -32,6 +32,8 @@ from app.domain.execution.ledger import (
     plan_rounded_aggregate_exit,
     select_aggregate_slice,
 )
+from app.domain.execution.base_refill import rebuild_reference
+from app.domain.execution.cross_aggregate import plan_cross_aggregate
 from app.domain.execution.pricing import round_trigger_price, validated_execution_decimal
 from app.domain.execution.take_profit import (
     advance_take_profit,
@@ -45,6 +47,8 @@ from app.models import (
     AccountContractExecutionLease,
     ApiConnection,
     AuditLog,
+    CrossAggregateAllocation,
+    CrossAggregateGroup,
     ExecutionFill,
     ExecutionCycleRuntime,
     ExecutionIntent,
@@ -120,10 +124,19 @@ _ORDINARY_OPERATIONS = {
 _PRICE_OPERATIONS = {
     "long_replenishment": ("long", "replenishment", False, 1, 1),
     "short_replenishment": ("short", "replenishment", False, -1, 2),
+    "long_base_refill": ("long", "base_refill", False, 1, 1),
+    "short_base_refill": ("short", "base_refill", False, -1, 2),
     "long_take_profit": ("long", "take_profit", True, -1, 2),
     "short_take_profit": ("short", "take_profit", True, 1, 1),
+    "long_cross_take_profit_lte": ("long", "cross_take_profit", True, -1, 2),
+    "long_cross_take_profit_gte": ("long", "cross_take_profit", True, -1, 1),
+    "short_cross_take_profit_lte": ("short", "cross_take_profit", True, 1, 2),
+    "short_cross_take_profit_gte": ("short", "cross_take_profit", True, 1, 1),
 }
 PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR = "price_trigger_crossed_before_send"
+PRICE_PARENT_FAILED_UNTRIGGERED_ERROR = (
+    "gate_price_parent_failed_untriggered"
+)
 _SPECIALIZED_INTENT_KINDS = frozenset(
     {
         "create_ordinary",
@@ -312,6 +325,33 @@ class PreparedOrdinaryOrder:
 class PreparedPriceOrder:
     order: ManagedOrder
     intent: ExecutionIntent
+
+
+@dataclass(frozen=True)
+class CrossPriceOrderPreparation:
+    run_id: int
+    side_cycle_id: int
+    expected_run_version: int
+    operation: str
+    purpose: str
+    client_tag: str
+    requested_quantity: Decimal
+    trigger_price: Decimal
+    expiration: int
+    max_trade_age_seconds: int
+    full_close: bool
+    idempotency_key: str
+    layer_no: int | None
+    attempt_no: int
+    cross_aggregate_group_id: int
+    cross_aggregate_leg: str
+    cross_aggregate_group_version: int
+
+
+@dataclass(frozen=True)
+class PreparedCrossPriceOrderPair:
+    orders: tuple[PreparedPriceOrder, PreparedPriceOrder]
+    group: CrossAggregateGroup
 
 
 @dataclass(frozen=True)
@@ -558,8 +598,12 @@ def _ordinary_operation(
     if not isinstance(operation, str) or operation not in _ORDINARY_OPERATIONS:
         raise RepositoryValidationError("ordinary order operation is unsupported")
     expected_side, expected_reduce_only, sign = _ORDINARY_OPERATIONS[operation]
-    opening_purpose = purpose in {"initial", "replenishment"}
-    closing_purpose = purpose in {"take_profit", "emergency_close"}
+    opening_purpose = purpose in {"initial", "replenishment", "base_refill"}
+    closing_purpose = purpose in {
+        "take_profit",
+        "cross_take_profit",
+        "emergency_close",
+    }
     if (
         side != expected_side
         or reduce_only != expected_reduce_only
@@ -593,6 +637,34 @@ def _price_operation(
             "price order operation conflicts with side, purpose, or reduce_only"
         )
     return sign, rule
+
+
+def _price_cancel_create_operation(
+    *, side: str, purpose: str, reduce_only: bool, rule: object
+) -> str:
+    """Recover the unique create operation frozen into a cancel payload."""
+
+    operations = [
+        candidate
+        for candidate, (
+            expected_side,
+            expected_purpose,
+            expected_reduce_only,
+            _sign,
+            expected_rule,
+        ) in _PRICE_OPERATIONS.items()
+        if (
+            expected_side == side
+            and expected_purpose == purpose
+            and expected_reduce_only == reduce_only
+            and expected_rule == rule
+        )
+    ]
+    if len(operations) != 1:
+        raise RepositoryValidationError(
+            "price cancel create operation is ambiguous"
+        )
+    return operations[0]
 
 
 def _price_expiration(value: object) -> int:
@@ -681,15 +753,20 @@ def _expected_specialized_intent_payload(
             )
         return _canonical_json_object("intent payload", expected)
 
-    operation = (
-        payload.get("operation")
-        if intent.kind == "create_price_triggered"
-        else (
-            f"{order.side}_take_profit"
-            if order.reduce_only
-            else f"{order.side}_replenishment"
+    if intent.kind == "create_price_triggered":
+        operation = payload.get("operation")
+    else:
+        # A cancel freezes the original trigger direction/rule but replaces
+        # its public operation with ``cancel``.  Recover the unique create
+        # operation from the durable order identity plus that frozen rule;
+        # purpose cannot be collapsed to replenishment/take-profit because
+        # base-refill and cross-aggregate orders use distinct operations.
+        operation = _price_cancel_create_operation(
+            side=order.side,
+            purpose=order.purpose,
+            reduce_only=order.reduce_only,
+            rule=payload.get("rule"),
         )
-    )
     sign, rule = _price_operation(
         operation,
         side=order.side,
@@ -838,6 +915,101 @@ def _price_order_replacement_allowed_in_session(
         and cancel_intents[0].status == "confirmed"
         and cancel_intents[0].error_code is None
     )
+
+
+def _cross_price_order_pair_ready_in_session(
+    session: Session, order: ManagedOrder
+) -> bool:
+    """Require one latest recoverable durable order for each cross leg."""
+
+    if (
+        order.purpose != "cross_take_profit"
+        or order.kind != "price_triggered"
+        or order.cross_aggregate_group_id is None
+        or order.cross_aggregate_leg not in {"initiator", "opposite"}
+    ):
+        return False
+    group = session.get(CrossAggregateGroup, order.cross_aggregate_group_id)
+    if group is None or group.status not in {"prepared", "active", "draining"}:
+        return False
+    rows = list(
+        session.execute(
+            select(ManagedOrder, ExecutionIntent)
+            .join(
+                ExecutionIntent,
+                ExecutionIntent.managed_order_id == ManagedOrder.id,
+            )
+            .where(
+                ManagedOrder.cross_aggregate_group_id == group.id,
+                ManagedOrder.purpose == "cross_take_profit",
+                ManagedOrder.kind == "price_triggered",
+                ExecutionIntent.kind == "create_price_triggered",
+            )
+            .order_by(ManagedOrder.id, ExecutionIntent.id)
+        ).all()
+    )
+    latest: dict[str, tuple[ManagedOrder, ExecutionIntent]] = {}
+    for candidate, intent in rows:
+        if candidate.cross_aggregate_leg in {"initiator", "opposite"}:
+            latest[candidate.cross_aggregate_leg] = (candidate, intent)
+    if set(latest) != {"initiator", "opposite"}:
+        return False
+    if latest[order.cross_aggregate_leg][0].id != order.id:
+        return False
+
+    def leg_ready(
+        leg: str, candidate: ManagedOrder, intent: ExecutionIntent
+    ) -> bool:
+        if candidate.status == "prepared":
+            return intent.status == "prepared"
+        if candidate.status in {"submitted", "open", "partially_filled"}:
+            return (
+                candidate.gate_price_order_id is not None
+                and intent.status in {"submitted", "confirmed"}
+            )
+        if candidate.status in {"filled", "canceled"}:
+            pending = sum(
+                (
+                    allocation.planned_quantity - allocation.applied_quantity
+                    for allocation in session.scalars(
+                        select(CrossAggregateAllocation).where(
+                            CrossAggregateAllocation.group_id == group.id,
+                            CrossAggregateAllocation.leg == leg,
+                        )
+                    )
+                ),
+                ZERO,
+            )
+            return pending == ZERO
+        return False
+
+    return all(
+        leg_ready(leg, candidate, intent)
+        for leg, (candidate, intent) in latest.items()
+    )
+
+
+def _confirmed_special_fill_quantity(
+    session: Session, order: ManagedOrder, *, intent_kind: str
+) -> Decimal:
+    total = ZERO
+    for receipt in session.scalars(
+        select(ExecutionIntent).where(
+            ExecutionIntent.run_id == order.run_id,
+            ExecutionIntent.kind == intent_kind,
+            ExecutionIntent.status == "confirmed",
+        )
+    ):
+        try:
+            payload = json.loads(receipt.payload_json)
+            if payload.get("order_id") == order.id:
+                total += _canonical_positive_decimal(
+                    "confirmed fill delta",
+                    Decimal(str(payload["exact_fill_delta"])),
+                )
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise StateConflict("special fill receipt is invalid") from None
+    return total
 
 
 def _validate_order_reconcile_lifecycle(
@@ -1114,11 +1286,22 @@ def _validate_specialized_create_intent_candidates(
             and intent.error_code == PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR
             and intent.gate_order_id is None
         )
+        definitively_rejected = (
+            order.kind == "price_triggered"
+            and order.status == "canceled"
+            and order.gate_price_order_id is None
+            and order.gate_order_id is None
+            and order.filled_quantity == ZERO
+            and order.terminal_fill_quantity == ZERO
+            and intent.status == "failed"
+            and intent.error_code == "gate_price_create_rejected"
+            and intent.gate_order_id is None
+        )
         if (
             order.kind != "price_triggered"
             or (
                 order.gate_price_order_id is None
-                and not locally_crossed
+                and not (locally_crossed or definitively_rejected)
             )
         ):
             raise StateConflict(
@@ -1568,6 +1751,7 @@ class ExecutionRepository:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._execution_authority = execution_authority
         self._capability_lock = threading.Lock()
+        self._transaction_local = threading.local()
         self._dispatch_permits: WeakKeyDictionary[
             AccountActionDispatchPermit, _DispatchCapabilityState
         ] = WeakKeyDictionary()
@@ -1606,6 +1790,10 @@ class ExecutionRepository:
 
     @contextmanager
     def _transaction(self, *, immediate: bool = True) -> Generator[Session, None, None]:
+        parent_session = getattr(self._transaction_local, "session", None)
+        if parent_session is not None:
+            yield parent_session
+            return
         connection = None
         transaction = None
         session = None
@@ -1616,6 +1804,7 @@ class ExecutionRepository:
                 connection.info["migration_transaction"] = True
             transaction = connection.begin()
             session = Session(bind=connection, expire_on_commit=False, autoflush=False)
+            self._transaction_local.session = session
             yield session
             session.flush()
             transaction.commit()
@@ -1632,6 +1821,12 @@ class ExecutionRepository:
                 transaction.rollback()
             raise
         finally:
+            if (
+                session is not None
+                and getattr(self._transaction_local, "session", None)
+                is session
+            ):
+                del self._transaction_local.session
             if session is not None:
                 session.close()
             if connection is not None:
@@ -1777,6 +1972,1392 @@ class ExecutionRepository:
                 session.add(runtime)
             return self._detach(session, runtime)
 
+    def initialize_rolling_base_reference(
+        self,
+        side_cycle_id: int,
+        batch_id: int,
+        quantity: Decimal,
+        average_price: Decimal,
+    ) -> ExecutionCycleRuntime:
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        batch_id = _positive_int("batch_id", batch_id)
+        quantity = _canonical_positive_decimal("quantity", quantity)
+        average_price = _canonical_positive_decimal(
+            "average_price", average_price
+        )
+        now = self._now()
+        with self._transaction() as session:
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id == side_cycle_id
+                )
+            )
+            batch = session.get(VirtualBatch, batch_id)
+            if runtime is None or batch is None:
+                raise RepositoryNotFound("rolling base runtime or batch was not found")
+            if batch.side_cycle_id != side_cycle_id:
+                raise StateConflict("rolling base batch belongs to another cycle")
+            supplied = (batch.id, quantity, average_price)
+            persisted = (
+                runtime.rolling_base_batch_id,
+                runtime.rolling_base_reference_quantity,
+                runtime.rolling_base_reference_average_price,
+            )
+            if persisted == supplied:
+                return self._detach(session, runtime)
+            if persisted != (None, None, None):
+                raise StateConflict("rolling base reference is already initialized")
+            if quantity != batch.original_quantity or average_price != batch.average_price:
+                raise StateConflict("rolling base reference conflicts with batch evidence")
+            runtime.rolling_base_batch_id = batch.id
+            runtime.rolling_base_reference_quantity = quantity
+            runtime.rolling_base_reference_average_price = average_price
+            runtime.rolling_base_refill_order_id = None
+            runtime.version += 1
+            runtime.updated_at = now
+            return self._detach(session, runtime)
+
+    def promote_rolling_base_reference(
+        self,
+        side_cycle_id: int,
+        expected_batch_id: int,
+        next_batch_id: int,
+    ) -> ExecutionCycleRuntime:
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        expected_batch_id = _positive_int("expected_batch_id", expected_batch_id)
+        next_batch_id = _positive_int("next_batch_id", next_batch_id)
+        now = self._now()
+        with self._transaction() as session:
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id == side_cycle_id
+                )
+            )
+            current = session.get(VirtualBatch, expected_batch_id)
+            promoted = session.get(VirtualBatch, next_batch_id)
+            if runtime is None or current is None or promoted is None:
+                raise RepositoryNotFound("rolling base promotion state was not found")
+            if runtime.rolling_base_batch_id != expected_batch_id:
+                raise StateConflict("rolling base promotion has a stale batch conflict")
+            if runtime.rolling_base_refill_order_id is not None:
+                raise StateConflict(
+                    "rolling base promotion conflicts with a bound refill order"
+                )
+            if (
+                current.side_cycle_id != side_cycle_id
+                or promoted.side_cycle_id != side_cycle_id
+                or current.remaining_quantity != ZERO
+                or promoted.remaining_quantity <= ZERO
+                or promoted.sequence_no <= current.sequence_no
+            ):
+                raise StateConflict("rolling base promotion evidence conflicts")
+            runtime.rolling_base_batch_id = promoted.id
+            runtime.rolling_base_reference_quantity = promoted.remaining_quantity
+            runtime.rolling_base_reference_average_price = promoted.average_price
+            runtime.rolling_base_reference_version += 1
+            runtime.version += 1
+            runtime.updated_at = now
+            return self._detach(session, runtime)
+
+    def bind_base_refill_order(
+        self,
+        side_cycle_id: int,
+        expected_reference_version: int,
+        order_id: int,
+    ) -> ExecutionCycleRuntime:
+        side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
+        expected_reference_version = _expected_version(
+            expected_reference_version
+        )
+        order_id = _positive_int("order_id", order_id)
+        now = self._now()
+        with self._transaction() as session:
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id == side_cycle_id
+                )
+            )
+            if runtime is None:
+                raise RepositoryNotFound("rolling base runtime was not found")
+            if runtime.rolling_base_reference_version != expected_reference_version:
+                raise StateConflict("rolling base reference version is stale")
+            order = session.get(ManagedOrder, order_id)
+            batch = session.get(VirtualBatch, runtime.rolling_base_batch_id)
+            if order is None or batch is None:
+                raise RepositoryNotFound("base refill order or batch was not found")
+            if runtime.rolling_base_refill_order_id == order.id:
+                return self._detach(session, runtime)
+            if runtime.rolling_base_refill_order_id is not None:
+                raise StateConflict("rolling base already has a refill order")
+            reference = runtime.rolling_base_reference_quantity
+            if (
+                runtime.rolling_base_reference_average_price is None
+                or reference is None
+                or order.side_cycle_id != side_cycle_id
+                or order.purpose != "base_refill"
+                or order.reduce_only
+                or order.status in {"canceled", "failed"}
+                or order.requested_quantity != reference - batch.remaining_quantity
+            ):
+                raise StateConflict("base refill order binding conflicts")
+            runtime.rolling_base_refill_order_id = order.id
+            runtime.version += 1
+            runtime.updated_at = now
+            return self._detach(session, runtime)
+
+    def apply_confirmed_base_refill(
+        self,
+        order_id: int,
+        exact_fill_delta: Decimal,
+        fill_vwap: Decimal,
+        fingerprint: str,
+    ) -> ExecutionCycleRuntime:
+        order_id = _positive_int("order_id", order_id)
+        exact_fill_delta = _canonical_positive_decimal(
+            "exact_fill_delta", exact_fill_delta
+        )
+        fill_vwap = _canonical_positive_decimal("fill_vwap", fill_vwap)
+        if (
+            not isinstance(fingerprint, str)
+            or not 1 <= len(fingerprint) <= 120
+            or _LEASE_NAME_RE.fullmatch(fingerprint) is None
+        ):
+            raise RepositoryValidationError("base refill fingerprint is invalid")
+        receipt_key = f"repo-base-refill:{fingerprint}"
+        now = self._now()
+        with self._transaction() as session:
+            order = session.get(ManagedOrder, order_id)
+            if order is None:
+                raise RepositoryNotFound("base refill order was not found")
+            payload = _canonical_json_object(
+                "base refill receipt",
+                {
+                    "order_id": order_id,
+                    "exact_fill_delta": str(exact_fill_delta),
+                    "fill_vwap": str(fill_vwap),
+                },
+            )
+            receipt = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == receipt_key
+                )
+            )
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id == order.side_cycle_id
+                )
+            )
+            if runtime is None:
+                raise RepositoryNotFound("rolling base runtime was not found")
+            if receipt is not None:
+                if (
+                    receipt.run_id != order.run_id
+                    or receipt.side != order.side
+                    or receipt.kind != "apply_base_refill"
+                    or receipt.status != "confirmed"
+                    or receipt.payload_json != payload
+                ):
+                    raise StateConflict("base refill replay conflicts")
+                return self._detach(session, runtime)
+            batch = session.get(VirtualBatch, runtime.rolling_base_batch_id)
+            reference = runtime.rolling_base_reference_quantity
+            reference_price = runtime.rolling_base_reference_average_price
+            if (
+                batch is None
+                or reference is None
+                or reference_price is None
+                or runtime.rolling_base_refill_order_id != order.id
+                or order.purpose != "base_refill"
+                or order.reduce_only
+                or order.status
+                not in {"partially_filled", "filled", "canceled"}
+                or exact_fill_delta > order.filled_quantity
+                or batch.side_cycle_id != order.side_cycle_id
+                or batch.remaining_quantity + exact_fill_delta > reference
+            ):
+                raise StateConflict("confirmed base refill evidence conflicts")
+            rebuilt = rebuild_reference(
+                batch.remaining_quantity,
+                reference_price,
+                exact_fill_delta,
+                fill_vwap,
+            )
+            batch.remaining_quantity = rebuilt.quantity
+            runtime.rolling_base_reference_average_price = rebuilt.average_price
+            if rebuilt.quantity == reference:
+                runtime.rolling_base_refill_order_id = None
+            runtime.rolling_base_reference_version += 1
+            runtime.version += 1
+            runtime.updated_at = now
+            session.add(
+                ExecutionIntent(
+                    run_id=order.run_id,
+                    side=order.side,
+                    kind="apply_base_refill",
+                    idempotency_key=receipt_key,
+                    payload_json=payload,
+                    status="confirmed",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            return self._detach(session, runtime)
+
+    def clear_terminal_base_refill_binding(
+        self, order_id: int
+    ) -> ExecutionCycleRuntime:
+        """Release a fully applied terminal refill so a remaining deficit can rearm."""
+
+        order_id = _positive_int("order_id", order_id)
+        now = self._now()
+        with self._transaction() as session:
+            order = session.get(ManagedOrder, order_id)
+            if order is None:
+                raise RepositoryNotFound("base refill order was not found")
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id
+                    == order.side_cycle_id
+                )
+            )
+            if runtime is None:
+                raise RepositoryNotFound("rolling base runtime was not found")
+            if runtime.rolling_base_refill_order_id != order.id:
+                return self._detach(session, runtime)
+            if (
+                order.purpose != "base_refill"
+                or order.reduce_only
+                or order.status not in {"canceled", "filled"}
+                or order.terminal_fill_quantity is None
+                or order.filled_quantity != order.terminal_fill_quantity
+            ):
+                raise StateConflict(
+                    "base refill binding is not safely terminal"
+                )
+            applied_quantity = ZERO
+            receipts = list(
+                session.scalars(
+                    select(ExecutionIntent).where(
+                        ExecutionIntent.run_id == order.run_id,
+                        ExecutionIntent.side == order.side,
+                        ExecutionIntent.kind == "apply_base_refill",
+                        ExecutionIntent.status == "confirmed",
+                    )
+                )
+            )
+            for receipt in receipts:
+                try:
+                    payload = json.loads(receipt.payload_json)
+                    if payload.get("order_id") != order.id:
+                        continue
+                    delta = Decimal(payload["exact_fill_delta"])
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    raise StateConflict(
+                        "base refill application receipt is invalid"
+                    ) from None
+                if not delta.is_finite() or delta <= ZERO:
+                    raise StateConflict(
+                        "base refill application receipt is invalid"
+                    )
+                applied_quantity += delta
+            if applied_quantity != order.terminal_fill_quantity:
+                raise StateConflict(
+                    "base refill terminal fills are not fully applied"
+                )
+            runtime.rolling_base_refill_order_id = None
+            runtime.rolling_base_reference_version += 1
+            runtime.version += 1
+            runtime.updated_at = now
+            return self._detach(session, runtime)
+
+    def release_failed_untriggered_base_refill(
+        self, order_id: int
+    ) -> ManagedOrder:
+        """Convert a proven zero-fill failed refill parent into a rearmable terminal."""
+
+        order_id = _positive_int("order_id", order_id)
+        now = self._now()
+        with self._transaction() as session:
+            order = session.get(ManagedOrder, order_id)
+            if order is None:
+                raise RepositoryNotFound("failed price order was not found")
+            create_intents = list(
+                session.scalars(
+                    select(ExecutionIntent).where(
+                        ExecutionIntent.managed_order_id == order.id,
+                        ExecutionIntent.kind == "create_price_triggered",
+                    )
+                )
+            )
+            has_fill = session.scalar(
+                select(ExecutionFill.id)
+                .where(ExecutionFill.managed_order_id == order.id)
+                .limit(1)
+            ) is not None
+            if (
+                order.kind != "price_triggered"
+                or order.purpose != "base_refill"
+                or order.reduce_only
+                or order.status != "failed"
+                or order.gate_price_order_id is None
+                or order.gate_order_id is not None
+                or order.filled_quantity != ZERO
+                or order.terminal_fill_quantity is not None
+                or order.average_fill_price is not None
+                or has_fill
+                or len(create_intents) != 1
+                or create_intents[0].status != "failed"
+                or create_intents[0].gate_order_id
+                != order.gate_price_order_id
+            ):
+                raise StateConflict(
+                    "failed price parent is not proven untriggered and zero-fill"
+                )
+            intent = create_intents[0]
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id
+                    == order.side_cycle_id
+                )
+            )
+            if runtime is None:
+                raise RepositoryNotFound("rolling base runtime was not found")
+            if runtime.rolling_base_refill_order_id == order.id:
+                runtime.rolling_base_refill_order_id = None
+                runtime.rolling_base_reference_version += 1
+                runtime.version += 1
+                runtime.updated_at = now
+            elif runtime.rolling_base_refill_order_id is not None:
+                raise StateConflict(
+                    "failed base refill binding conflicts with current runtime"
+                )
+            order.status = "canceled"
+            order.terminal_fill_quantity = ZERO
+            order.version += 1
+            order.updated_at = now
+            intent.error_code = PRICE_PARENT_FAILED_UNTRIGGERED_ERROR
+            intent.version += 1
+            intent.updated_at = now
+            return self._detach(session, order)
+
+    def create_cross_aggregate_group(
+        self,
+        run_id: int,
+        initiator_cycle_id: int,
+        opposite_cycle_id: int,
+        *,
+        expected_run_version: int,
+        expected_cycle_versions: dict[int, int],
+        expected_runtime_versions: dict[int, int],
+        size_step: Decimal,
+    ) -> CrossAggregateGroup:
+        """Atomically snapshot and reserve one immutable cross-side group."""
+        run_id = _positive_int("run_id", run_id)
+        initiator_cycle_id = _positive_int(
+            "initiator_cycle_id", initiator_cycle_id
+        )
+        opposite_cycle_id = _positive_int(
+            "opposite_cycle_id", opposite_cycle_id
+        )
+        expected_run_version = _expected_version(expected_run_version)
+        if initiator_cycle_id == opposite_cycle_id:
+            raise RepositoryValidationError("cross aggregate cycles must differ")
+        expected_ids = {initiator_cycle_id, opposite_cycle_id}
+        if (
+            not isinstance(expected_cycle_versions, dict)
+            or set(expected_cycle_versions) != expected_ids
+            or not isinstance(expected_runtime_versions, dict)
+            or set(expected_runtime_versions) != expected_ids
+        ):
+            raise RepositoryValidationError(
+                "cross aggregate version maps are incomplete"
+            )
+        cycle_versions = {
+            key: _expected_version(value)
+            for key, value in expected_cycle_versions.items()
+        }
+        runtime_versions = {
+            key: _expected_version(value)
+            for key, value in expected_runtime_versions.items()
+        }
+        size_step = _canonical_positive_decimal("size_step", size_step)
+        now = self._now()
+        with self._transaction() as session:
+            run = session.get(StrategyRun, run_id)
+            if run is None:
+                raise RepositoryNotFound("cross aggregate run was not found")
+            if run.version != expected_run_version:
+                raise StateConflict("cross aggregate run version conflicts")
+            cycles = {
+                item.id: item
+                for item in session.scalars(
+                    select(SideCycle).where(SideCycle.id.in_(expected_ids))
+                )
+            }
+            runtimes = {
+                item.side_cycle_id: item
+                for item in session.scalars(
+                    select(ExecutionCycleRuntime).where(
+                        ExecutionCycleRuntime.side_cycle_id.in_(expected_ids)
+                    )
+                )
+            }
+            if set(cycles) != expected_ids or set(runtimes) != expected_ids:
+                raise RepositoryNotFound("cross aggregate cycle state was not found")
+            initiator_cycle = cycles[initiator_cycle_id]
+            opposite_cycle = cycles[opposite_cycle_id]
+            if (
+                initiator_cycle.run_id != run_id
+                or opposite_cycle.run_id != run_id
+                or initiator_cycle.side == opposite_cycle.side
+                or initiator_cycle.status != "running"
+                or opposite_cycle.status != "running"
+            ):
+                raise StateConflict("cross aggregate cycle identity conflicts")
+            for cycle_id in expected_ids:
+                if (
+                    cycles[cycle_id].version != cycle_versions[cycle_id]
+                    or runtimes[cycle_id].version != runtime_versions[cycle_id]
+                ):
+                    raise StateConflict("cross aggregate version conflicts")
+            active_order = session.scalar(
+                select(ManagedOrder.id)
+                .where(
+                    ManagedOrder.side_cycle_id.in_(expected_ids),
+                    ManagedOrder.status.in_(
+                        (
+                            "prepared",
+                            "submitted",
+                            "open",
+                            "partially_filled",
+                            "cancel_pending",
+                            "failed",
+                            "unknown",
+                        )
+                    ),
+                )
+                .limit(1)
+            )
+            if active_order is not None:
+                raise StateConflict(
+                    "cross aggregate cycle has an active order"
+                )
+            existing = session.scalar(
+                select(CrossAggregateGroup.id).where(
+                    CrossAggregateGroup.initiator_cycle_id
+                    == initiator_cycle_id,
+                    CrossAggregateGroup.status.in_(
+                        ("planned", "prepared", "active", "draining")
+                    ),
+                )
+            )
+            if existing is not None:
+                raise StateConflict("cross aggregate initiator already has an active group")
+
+            batches = list(
+                session.scalars(
+                    select(VirtualBatch)
+                    .where(
+                        VirtualBatch.side_cycle_id.in_(expected_ids),
+                        VirtualBatch.remaining_quantity > ZERO,
+                    )
+                    .order_by(
+                        VirtualBatch.side_cycle_id,
+                        VirtualBatch.sequence_no,
+                        VirtualBatch.id,
+                    )
+                )
+            )
+            initiator_batches = [
+                item for item in batches
+                if item.side_cycle_id == initiator_cycle_id
+            ]
+            opposite_batches = [
+                item for item in batches
+                if item.side_cycle_id == opposite_cycle_id
+            ]
+            initiator_runtime = runtimes[initiator_cycle_id]
+            opposite_runtime = runtimes[opposite_cycle_id]
+            if (
+                len(initiator_batches) != 1
+                or len(opposite_batches) < 2
+                or initiator_runtime.rolling_base_batch_id
+                != initiator_batches[0].id
+                or opposite_runtime.rolling_base_batch_id
+                != opposite_batches[0].id
+                or initiator_runtime.rolling_base_reference_quantity is None
+                or initiator_runtime.rolling_base_reference_average_price is None
+                or opposite_runtime.rolling_base_reference_average_price is None
+            ):
+                raise StateConflict("cross aggregate reference state is ineligible")
+            layer_count = len(opposite_batches) - 1
+            plan = plan_cross_aggregate(
+                initiator_side=Side(initiator_cycle.side),
+                initiator_reference_quantity=(
+                    initiator_runtime.rolling_base_reference_quantity
+                ),
+                initiator_reference_price=(
+                    initiator_runtime.rolling_base_reference_average_price
+                ),
+                opposite_reference_price=(
+                    opposite_runtime.rolling_base_reference_average_price
+                ),
+                total_layer_count=layer_count,
+                size_step=size_step,
+            )
+
+            active_reservations = list(
+                session.execute(
+                    select(CrossAggregateAllocation, CrossAggregateGroup)
+                    .join(
+                        CrossAggregateGroup,
+                        CrossAggregateGroup.id
+                        == CrossAggregateAllocation.group_id,
+                    )
+                    .where(
+                        CrossAggregateAllocation.batch_id.in_(
+                            [item.id for item in batches]
+                        ),
+                        CrossAggregateGroup.status.in_(
+                            ("planned", "prepared", "active", "draining")
+                        ),
+                    )
+                ).all()
+            )
+            reserved_by_batch: dict[int, Decimal] = {}
+            for allocation, _group in active_reservations:
+                pending = allocation.planned_quantity - allocation.applied_quantity
+                reserved_by_batch[allocation.batch_id] = (
+                    reserved_by_batch.get(allocation.batch_id, ZERO) + pending
+                )
+
+            initiator_batch = initiator_batches[0]
+            if (
+                initiator_batch.remaining_quantity
+                - reserved_by_batch.get(initiator_batch.id, ZERO)
+                < plan.initiator_quantity
+            ):
+                raise StateConflict("cross aggregate initiator quantity is reserved")
+            remaining = plan.aggregate_quantity
+            opposite_allocations: list[tuple[VirtualBatch, Decimal]] = []
+            for batch in opposite_batches:
+                available = (
+                    batch.remaining_quantity
+                    - reserved_by_batch.get(batch.id, ZERO)
+                )
+                if available <= ZERO:
+                    continue
+                selected = min(available, remaining)
+                if selected > ZERO:
+                    opposite_allocations.append((batch, selected))
+                    remaining -= selected
+                if remaining == ZERO:
+                    break
+            if remaining != ZERO:
+                raise StateConflict("cross aggregate opposite quantity is insufficient")
+
+            group = CrossAggregateGroup(
+                run_id=run_id,
+                initiator_cycle_id=initiator_cycle_id,
+                opposite_cycle_id=opposite_cycle_id,
+                initiator_side=initiator_cycle.side,
+                status="planned",
+                opposite_layer_count=layer_count,
+                total_layer_count=plan.total_layer_count,
+                replan_requested=False,
+                selection_share=plan.selection_share,
+                initiator_quantity=plan.initiator_quantity,
+                aggregate_quantity=plan.aggregate_quantity,
+                net_quantity=plan.net_quantity,
+                initiator_reference_price=plan.initiator_reference_price,
+                opposite_reference_price=plan.opposite_reference_price,
+                virtual_price=plan.virtual_price,
+                active_tier=None,
+                peak_profit_rate=ZERO,
+                trigger_price=None,
+                version=1,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(group)
+            session.flush()
+            session.add(
+                CrossAggregateAllocation(
+                    group_id=group.id,
+                    leg="initiator",
+                    batch_id=initiator_batch.id,
+                    planned_quantity=plan.initiator_quantity,
+                    applied_quantity=ZERO,
+                )
+            )
+            session.add_all(
+                CrossAggregateAllocation(
+                    group_id=group.id,
+                    leg="opposite",
+                    batch_id=batch.id,
+                    planned_quantity=quantity,
+                    applied_quantity=ZERO,
+                )
+                for batch, quantity in opposite_allocations
+            )
+            for cycle_id in expected_ids:
+                cycles[cycle_id].version += 1
+                cycles[cycle_id].updated_at = now
+                runtimes[cycle_id].version += 1
+                runtimes[cycle_id].updated_at = now
+            return self._detach(session, group)
+
+    def cancel_planned_cross_aggregate_group(
+        self, group_id: int, *, expected_version: int
+    ) -> CrossAggregateGroup:
+        group_id = _positive_int("group_id", group_id)
+        expected_version = _expected_version(expected_version)
+        now = self._now()
+        with self._transaction() as session:
+            group = session.get(CrossAggregateGroup, group_id)
+            if group is None:
+                raise RepositoryNotFound("cross aggregate group was not found")
+            if group.version != expected_version:
+                raise StateConflict("cross aggregate group version conflicts")
+            has_order = session.scalar(
+                select(ManagedOrder.id)
+                .where(ManagedOrder.cross_aggregate_group_id == group.id)
+                .limit(1)
+            )
+            applied = session.scalar(
+                select(CrossAggregateAllocation.id)
+                .where(
+                    CrossAggregateAllocation.group_id == group.id,
+                    CrossAggregateAllocation.applied_quantity > ZERO,
+                )
+                .limit(1)
+            )
+            if group.status != "planned" or has_order is not None or applied is not None:
+                raise StateConflict("only an unsent planned cross group can be canceled")
+            group.status = "canceled"
+            group.version += 1
+            group.updated_at = now
+            return self._detach(session, group)
+
+    def request_cross_aggregate_replan(
+        self, group_id: int, *, expected_version: int
+    ) -> CrossAggregateGroup:
+        """Persist a dynamic replan barrier before any Gate parent is canceled."""
+
+        group_id = _positive_int("group_id", group_id)
+        expected_version = _expected_version(expected_version)
+        now = self._now()
+        with self._transaction() as session:
+            group = session.get(CrossAggregateGroup, group_id)
+            if group is None:
+                raise RepositoryNotFound("cross aggregate group was not found")
+            if group.version != expected_version:
+                raise StateConflict("cross aggregate group version conflicts")
+            if group.status not in {"planned", "prepared", "active"}:
+                raise StateConflict("cross aggregate group cannot be replanned")
+            applied = session.scalar(
+                select(CrossAggregateAllocation.id)
+                .where(
+                    CrossAggregateAllocation.group_id == group.id,
+                    CrossAggregateAllocation.applied_quantity > ZERO,
+                )
+                .limit(1)
+            )
+            filled = session.scalar(
+                select(ManagedOrder.id)
+                .where(
+                    ManagedOrder.cross_aggregate_group_id == group.id,
+                    ManagedOrder.filled_quantity > ZERO,
+                )
+                .limit(1)
+            )
+            if applied is not None or filled is not None:
+                raise StateConflict("filled cross aggregate group cannot be replanned")
+            if group.replan_requested:
+                return self._detach(session, group)
+            group.replan_requested = True
+            group.version += 1
+            group.updated_at = now
+            return self._detach(session, group)
+
+    def apply_cross_aggregate_replan(
+        self,
+        group_id: int,
+        *,
+        expected_version: int,
+        size_step: Decimal,
+    ) -> CrossAggregateGroup:
+        """Replace an unfilled group's allocations and price plan atomically."""
+
+        group_id = _positive_int("group_id", group_id)
+        expected_version = _expected_version(expected_version)
+        size_step = _canonical_positive_decimal("size_step", size_step)
+        now = self._now()
+        with self._transaction() as session:
+            group = session.get(CrossAggregateGroup, group_id)
+            if group is None:
+                raise RepositoryNotFound("cross aggregate group was not found")
+            if group.version != expected_version:
+                raise StateConflict("cross aggregate group version conflicts")
+            if (
+                not group.replan_requested
+                or group.status not in {"planned", "prepared", "active"}
+            ):
+                raise StateConflict("cross aggregate replan was not requested")
+            allocations = list(
+                session.scalars(
+                    select(CrossAggregateAllocation).where(
+                        CrossAggregateAllocation.group_id == group.id
+                    )
+                )
+            )
+            if any(item.applied_quantity > ZERO for item in allocations):
+                raise StateConflict("applied cross aggregate cannot be replanned")
+            orders = list(
+                session.scalars(
+                    select(ManagedOrder).where(
+                        ManagedOrder.cross_aggregate_group_id == group.id
+                    )
+                )
+            )
+            if any(
+                item.status != "canceled"
+                or item.filled_quantity != ZERO
+                or item.terminal_fill_quantity != ZERO
+                for item in orders
+            ):
+                raise StateConflict("cross aggregate orders are not safely terminal")
+
+            cycle_ids = {group.initiator_cycle_id, group.opposite_cycle_id}
+            cycles = {
+                item.id: item
+                for item in session.scalars(
+                    select(SideCycle).where(SideCycle.id.in_(cycle_ids))
+                )
+            }
+            runtimes = {
+                item.side_cycle_id: item
+                for item in session.scalars(
+                    select(ExecutionCycleRuntime).where(
+                        ExecutionCycleRuntime.side_cycle_id.in_(cycle_ids)
+                    )
+                )
+            }
+            if set(cycles) != cycle_ids or set(runtimes) != cycle_ids:
+                raise RepositoryNotFound("cross aggregate cycle state was not found")
+            batches = list(
+                session.scalars(
+                    select(VirtualBatch)
+                    .where(
+                        VirtualBatch.side_cycle_id.in_(cycle_ids),
+                        VirtualBatch.remaining_quantity > ZERO,
+                    )
+                    .order_by(
+                        VirtualBatch.side_cycle_id,
+                        VirtualBatch.sequence_no,
+                        VirtualBatch.id,
+                    )
+                )
+            )
+            by_cycle = {
+                cycle_id: [
+                    item for item in batches if item.side_cycle_id == cycle_id
+                ]
+                for cycle_id in cycle_ids
+            }
+            total_layer_count = sum(
+                max(len(items) - 1, 0) for items in by_cycle.values()
+            )
+            if total_layer_count == 0:
+                group.status = "canceled"
+                group.replan_requested = False
+                group.active_tier = None
+                group.peak_profit_rate = ZERO
+                group.trigger_price = None
+                group.version += 1
+                group.updated_at = now
+                return self._detach(session, group)
+
+            initiator_runtime = runtimes[group.initiator_cycle_id]
+            opposite_runtime = runtimes[group.opposite_cycle_id]
+            initiator_batch = next(
+                (
+                    item
+                    for item in by_cycle[group.initiator_cycle_id]
+                    if item.id == initiator_runtime.rolling_base_batch_id
+                ),
+                None,
+            )
+            opposite_batches = by_cycle[group.opposite_cycle_id]
+            if (
+                initiator_batch is None
+                or not opposite_batches
+                or opposite_runtime.rolling_base_batch_id
+                != opposite_batches[0].id
+                or initiator_runtime.rolling_base_reference_quantity is None
+                or initiator_runtime.rolling_base_reference_average_price is None
+                or opposite_runtime.rolling_base_reference_average_price is None
+            ):
+                raise StateConflict("cross aggregate reference state is ineligible")
+            plan = plan_cross_aggregate(
+                initiator_side=Side(group.initiator_side),
+                initiator_reference_quantity=(
+                    initiator_runtime.rolling_base_reference_quantity
+                ),
+                initiator_reference_price=(
+                    initiator_runtime.rolling_base_reference_average_price
+                ),
+                opposite_reference_price=(
+                    opposite_runtime.rolling_base_reference_average_price
+                ),
+                total_layer_count=total_layer_count,
+                size_step=size_step,
+            )
+            if initiator_batch.remaining_quantity < plan.initiator_quantity:
+                raise StateConflict("cross aggregate initiator quantity is insufficient")
+            remaining = plan.aggregate_quantity
+            opposite_allocations: list[tuple[VirtualBatch, Decimal]] = []
+            for batch in opposite_batches:
+                selected = min(batch.remaining_quantity, remaining)
+                if selected > ZERO:
+                    opposite_allocations.append((batch, selected))
+                    remaining -= selected
+                if remaining == ZERO:
+                    break
+            if remaining != ZERO:
+                raise StateConflict("cross aggregate opposite quantity is insufficient")
+
+            session.execute(
+                delete(CrossAggregateAllocation).where(
+                    CrossAggregateAllocation.group_id == group.id
+                )
+            )
+            session.add(
+                CrossAggregateAllocation(
+                    group_id=group.id,
+                    leg="initiator",
+                    batch_id=initiator_batch.id,
+                    planned_quantity=plan.initiator_quantity,
+                    applied_quantity=ZERO,
+                )
+            )
+            session.add_all(
+                CrossAggregateAllocation(
+                    group_id=group.id,
+                    leg="opposite",
+                    batch_id=batch.id,
+                    planned_quantity=quantity,
+                    applied_quantity=ZERO,
+                )
+                for batch, quantity in opposite_allocations
+            )
+            group.status = "planned"
+            group.opposite_layer_count = max(len(opposite_batches) - 1, 1)
+            group.total_layer_count = plan.total_layer_count
+            group.selection_share = plan.selection_share
+            group.initiator_quantity = plan.initiator_quantity
+            group.aggregate_quantity = plan.aggregate_quantity
+            group.net_quantity = plan.net_quantity
+            group.initiator_reference_price = plan.initiator_reference_price
+            group.opposite_reference_price = plan.opposite_reference_price
+            group.virtual_price = plan.virtual_price
+            group.active_tier = None
+            group.peak_profit_rate = ZERO
+            group.trigger_price = None
+            group.replan_requested = False
+            group.version += 1
+            group.updated_at = now
+            for cycle_id in cycle_ids:
+                cycles[cycle_id].version += 1
+                cycles[cycle_id].updated_at = now
+                runtimes[cycle_id].version += 1
+                runtimes[cycle_id].updated_at = now
+            return self._detach(session, group)
+
+    def transition_cross_aggregate_group(
+        self,
+        group_id: int,
+        *,
+        expected_version: int,
+        status: str,
+    ) -> CrossAggregateGroup:
+        """Advance a cross group through explicit durable lifecycle states."""
+        group_id = _positive_int("group_id", group_id)
+        expected_version = _expected_version(expected_version)
+        transitions = {
+            "planned": {"prepared", "draining", "error"},
+            "prepared": {"active", "draining", "error"},
+            "active": {"draining", "completed", "error"},
+            "draining": {"completed", "error"},
+        }
+        if status not in {"prepared", "active", "draining", "completed", "error"}:
+            raise RepositoryValidationError("cross aggregate status is unsupported")
+        now = self._now()
+        with self._transaction() as session:
+            group = session.get(CrossAggregateGroup, group_id)
+            if group is None:
+                raise RepositoryNotFound("cross aggregate group was not found")
+            if group.version != expected_version:
+                raise StateConflict("cross aggregate group version conflicts")
+            if status not in transitions.get(group.status, set()):
+                raise StateConflict("cross aggregate status transition conflicts")
+            group.status = status
+            group.version += 1
+            group.updated_at = now
+            return self._detach(session, group)
+
+    def activate_cross_aggregate_group_if_dispatched(
+        self, group_id: int
+    ) -> CrossAggregateGroup:
+        """Mark a prepared group active only after both legs reached Gate."""
+
+        group_id = _positive_int("group_id", group_id)
+        now = self._now()
+        with self._transaction() as session:
+            group = session.get(CrossAggregateGroup, group_id)
+            if group is None:
+                raise RepositoryNotFound("cross aggregate group was not found")
+            if group.status != "prepared":
+                return self._detach(session, group)
+            rows = list(
+                session.scalars(
+                    select(ManagedOrder).where(
+                        ManagedOrder.cross_aggregate_group_id == group.id,
+                        ManagedOrder.purpose == "cross_take_profit",
+                    )
+                )
+            )
+            dispatched_legs = {
+                item.cross_aggregate_leg
+                for item in rows
+                if (
+                    item.kind == "price_triggered"
+                    and item.gate_price_order_id is not None
+                )
+                or (
+                    item.kind == "ordinary"
+                    and item.gate_order_id is not None
+                )
+            }
+            if dispatched_legs == {"initiator", "opposite"}:
+                group.status = "active"
+                group.version += 1
+                group.updated_at = now
+            return self._detach(session, group)
+
+    def cross_price_order_dispatch_ready(self, order_id: int) -> bool:
+        order_id = _positive_int("order_id", order_id)
+        with self._transaction(immediate=False) as session:
+            order = session.get(ManagedOrder, order_id)
+            if order is None:
+                raise RepositoryNotFound("cross price order was not found")
+            return _cross_price_order_pair_ready_in_session(session, order)
+
+    def release_rejected_cross_price_order(self, order_id: int) -> ManagedOrder:
+        """Make a proven non-accepted cross create safely replaceable."""
+
+        order_id = _positive_int("order_id", order_id)
+        now = self._now()
+        with self._transaction() as session:
+            order = session.get(ManagedOrder, order_id)
+            if order is None:
+                raise RepositoryNotFound("rejected cross price order was not found")
+            intent = _specialized_create_intent_for_order(
+                session, order, required=True
+            )
+            if (
+                order.purpose != "cross_take_profit"
+                or order.kind != "price_triggered"
+                or order.cross_aggregate_group_id is None
+                or order.cross_aggregate_leg not in {"initiator", "opposite"}
+                or intent is None
+                or intent.status != "failed"
+                or intent.error_code != "gate_price_create_rejected"
+                or order.gate_price_order_id is not None
+                or order.gate_order_id is not None
+                or order.filled_quantity != ZERO
+            ):
+                raise StateConflict("cross price rejection evidence conflicts")
+            if order.status == "canceled":
+                if order.terminal_fill_quantity != ZERO:
+                    raise StateConflict("cross price rejection terminal conflicts")
+                return self._detach(session, order)
+            if order.status != "failed" or order.terminal_fill_quantity is not None:
+                raise StateConflict("cross price rejection lifecycle conflicts")
+            order.status = "canceled"
+            order.terminal_fill_quantity = ZERO
+            order.version += 1
+            order.updated_at = now
+            return self._detach(session, order)
+
+    def release_rejected_base_refill_price_order(
+        self, order_id: int
+    ) -> ManagedOrder:
+        """Make a proven non-accepted base-refill create safely replaceable."""
+
+        order_id = _positive_int("order_id", order_id)
+        now = self._now()
+        with self._transaction() as session:
+            order = session.get(ManagedOrder, order_id)
+            if order is None:
+                raise RepositoryNotFound(
+                    "rejected base refill price order was not found"
+                )
+            intent = _specialized_create_intent_for_order(
+                session, order, required=True
+            )
+            has_fill = session.scalar(
+                select(ExecutionFill.id)
+                .where(ExecutionFill.managed_order_id == order.id)
+                .limit(1)
+            ) is not None
+            is_bound = session.scalar(
+                select(ExecutionCycleRuntime.id)
+                .where(
+                    ExecutionCycleRuntime.rolling_base_refill_order_id
+                    == order.id
+                )
+                .limit(1)
+            ) is not None
+            if (
+                order.purpose != "base_refill"
+                or order.kind != "price_triggered"
+                or order.cross_aggregate_group_id is not None
+                or order.cross_aggregate_leg is not None
+                or intent is None
+                or intent.status != "failed"
+                or intent.error_code != "gate_price_create_rejected"
+                or intent.gate_order_id is not None
+                or order.status != "failed"
+                or order.gate_price_order_id is not None
+                or order.gate_order_id is not None
+                or order.filled_quantity != ZERO
+                or order.terminal_fill_quantity is not None
+                or order.average_fill_price is not None
+                or has_fill
+                or is_bound
+            ):
+                raise StateConflict(
+                    "base refill price rejection evidence conflicts"
+                )
+            order.status = "canceled"
+            order.terminal_fill_quantity = ZERO
+            order.version += 1
+            order.updated_at = now
+            return self._detach(session, order)
+
+    def update_cross_aggregate_tracker(
+        self,
+        group_id: int,
+        *,
+        expected_version: int,
+        peak_profit_rate: Decimal,
+        active_tier: int | None,
+        trigger_price: Decimal | None,
+    ) -> CrossAggregateGroup:
+        group_id = _positive_int("group_id", group_id)
+        expected_version = _expected_version(expected_version)
+        peak = _canonical_nonnegative_decimal(
+            "peak_profit_rate", peak_profit_rate
+        )
+        if active_tier is not None and (
+            type(active_tier) is not int or not 1 <= active_tier <= 4
+        ):
+            raise RepositoryValidationError("active_tier is invalid")
+        if (active_tier is None) != (trigger_price is None):
+            raise RepositoryValidationError(
+                "cross aggregate tracker fields must be paired"
+            )
+        trigger = (
+            None
+            if trigger_price is None
+            else _canonical_positive_decimal("trigger_price", trigger_price)
+        )
+        now = self._now()
+        with self._transaction() as session:
+            group = session.get(CrossAggregateGroup, group_id)
+            if group is None:
+                raise RepositoryNotFound("cross aggregate group was not found")
+            if group.version != expected_version:
+                raise StateConflict("cross aggregate group version conflicts")
+            if group.status not in {"planned", "prepared", "active", "draining"}:
+                raise StateConflict("cross aggregate group is terminal")
+            supplied = (active_tier, peak, trigger)
+            persisted = (
+                group.active_tier,
+                group.peak_profit_rate,
+                group.trigger_price,
+            )
+            if persisted == supplied:
+                return self._detach(session, group)
+            if peak < group.peak_profit_rate:
+                raise StateConflict("cross aggregate peak cannot decrease")
+            group.active_tier = active_tier
+            group.peak_profit_rate = peak
+            group.trigger_price = trigger
+            group.version += 1
+            group.updated_at = now
+            return self._detach(session, group)
+
+    def apply_confirmed_cross_aggregate_fill(
+        self,
+        order_id: int,
+        exact_fill_delta: Decimal,
+        fingerprint: str,
+    ) -> CrossAggregateGroup:
+        """Apply one confirmed cross-leg fill to its reserved batches once."""
+        order_id = _positive_int("order_id", order_id)
+        delta = _canonical_positive_decimal(
+            "exact_fill_delta", exact_fill_delta
+        )
+        if (
+            not isinstance(fingerprint, str)
+            or not 1 <= len(fingerprint) <= 120
+            or _LEASE_NAME_RE.fullmatch(fingerprint) is None
+        ):
+            raise RepositoryValidationError(
+                "cross aggregate fill fingerprint is invalid"
+            )
+        receipt_key = f"repo-cross-fill:{fingerprint}"
+        now = self._now()
+        with self._transaction() as session:
+            order = session.get(ManagedOrder, order_id)
+            if (
+                order is None
+                or order.purpose != "cross_take_profit"
+                or not order.reduce_only
+                or order.cross_aggregate_group_id is None
+                or order.cross_aggregate_leg not in {"initiator", "opposite"}
+                or order.status not in {"partially_filled", "filled", "canceled"}
+                or delta > order.filled_quantity
+            ):
+                raise StateConflict("confirmed cross fill evidence conflicts")
+            group = session.get(
+                CrossAggregateGroup, order.cross_aggregate_group_id
+            )
+            if group is None:
+                raise RepositoryNotFound("cross aggregate group was not found")
+            payload = _canonical_json_object(
+                "cross aggregate fill receipt",
+                {
+                    "order_id": order.id,
+                    "group_id": group.id,
+                    "leg": order.cross_aggregate_leg,
+                    "exact_fill_delta": str(delta),
+                },
+            )
+            receipt = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == receipt_key
+                )
+            )
+            if receipt is not None:
+                if (
+                    receipt.run_id != order.run_id
+                    or receipt.side != order.side
+                    or receipt.kind != "apply_cross_aggregate_fill"
+                    or receipt.status != "confirmed"
+                    or receipt.payload_json != payload
+                ):
+                    raise StateConflict("cross aggregate fill replay conflicts")
+                return self._detach(session, group)
+            allocations = list(
+                session.scalars(
+                    select(CrossAggregateAllocation)
+                    .join(
+                        VirtualBatch,
+                        VirtualBatch.id == CrossAggregateAllocation.batch_id,
+                    )
+                    .where(
+                        CrossAggregateAllocation.group_id == group.id,
+                        CrossAggregateAllocation.leg
+                        == order.cross_aggregate_leg,
+                    )
+                    .order_by(VirtualBatch.sequence_no, VirtualBatch.id)
+                ).all()
+            )
+            allocation_cycle_ids = {
+                batch.side_cycle_id
+                for allocation in allocations
+                if (
+                    batch := session.get(
+                        VirtualBatch, allocation.batch_id
+                    )
+                )
+                is not None
+            }
+            for cycle_id in allocation_cycle_ids:
+                cycle_runtime = session.scalar(
+                    select(ExecutionCycleRuntime).where(
+                        ExecutionCycleRuntime.side_cycle_id == cycle_id
+                    )
+                )
+                if (
+                    cycle_runtime is not None
+                    and cycle_runtime.rolling_base_refill_order_id is not None
+                ):
+                    raise AllocationConflict(
+                        "cross aggregate fill conflicts with an unresolved base refill"
+                    )
+            remaining = delta
+            affected_cycle_ids: set[int] = set()
+            for allocation in allocations:
+                pending = allocation.planned_quantity - allocation.applied_quantity
+                if pending <= ZERO:
+                    continue
+                batch = session.get(VirtualBatch, allocation.batch_id)
+                if batch is None:
+                    raise RepositoryNotFound(
+                        "cross aggregate allocation batch was not found"
+                    )
+                applied = min(pending, remaining)
+                if batch.remaining_quantity < applied:
+                    raise AllocationConflict(
+                        "cross aggregate reserved batch quantity is insufficient"
+                    )
+                batch.remaining_quantity -= applied
+                allocation.applied_quantity += applied
+                affected_cycle_ids.add(batch.side_cycle_id)
+                remaining -= applied
+                if remaining == ZERO:
+                    break
+            if remaining != ZERO:
+                raise AllocationConflict(
+                    "cross aggregate fill exceeds its reserved allocations"
+                )
+            session.flush()
+
+            all_allocations = list(
+                session.scalars(
+                    select(CrossAggregateAllocation).where(
+                        CrossAggregateAllocation.group_id == group.id
+                    )
+                ).all()
+            )
+            completed = all(
+                item.applied_quantity == item.planned_quantity
+                for item in all_allocations
+            )
+            group.status = "completed" if completed else "draining"
+            group.version += 1
+            group.updated_at = now
+
+            run = session.get(StrategyRun, order.run_id)
+            if run is None:
+                raise RepositoryNotFound(
+                    "cross aggregate strategy run was not found"
+                )
+            try:
+                cycle_mode = json.loads(run.config_snapshot_json).get(
+                    "cycle_mode", "cycle"
+                )
+            except (TypeError, ValueError):
+                raise StateConflict(
+                    "cross aggregate strategy snapshot is invalid"
+                ) from None
+            if cycle_mode not in {"cycle", "single"}:
+                raise StateConflict(
+                    "cross aggregate cycle mode is invalid"
+                )
+
+            all_cycle_ids = {
+                batch.side_cycle_id
+                for allocation in all_allocations
+                if (
+                    batch := session.get(VirtualBatch, allocation.batch_id)
+                )
+                is not None
+            }
+            cycle_ids_to_reconcile = (
+                all_cycle_ids if completed else affected_cycle_ids
+            )
+            for cycle_id in cycle_ids_to_reconcile:
+                cycle = session.get(SideCycle, cycle_id)
+                runtime = session.scalar(
+                    select(ExecutionCycleRuntime).where(
+                        ExecutionCycleRuntime.side_cycle_id == cycle_id
+                    )
+                )
+                if cycle is None or runtime is None:
+                    raise RepositoryNotFound(
+                        "cross aggregate cycle runtime was not found"
+                    )
+                active_batches = list(
+                    session.scalars(
+                        select(VirtualBatch)
+                        .where(
+                            VirtualBatch.side_cycle_id == cycle_id,
+                            VirtualBatch.remaining_quantity > ZERO,
+                        )
+                        .order_by(VirtualBatch.sequence_no)
+                    ).all()
+                )
+                current = (
+                    None
+                    if runtime.rolling_base_batch_id is None
+                    else session.get(
+                        VirtualBatch, runtime.rolling_base_batch_id
+                    )
+                )
+                if current is not None and current.remaining_quantity == ZERO:
+                    if active_batches:
+                        promoted = active_batches[0]
+                        runtime.rolling_base_batch_id = promoted.id
+                        runtime.rolling_base_reference_quantity = (
+                            promoted.remaining_quantity
+                        )
+                        runtime.rolling_base_reference_average_price = (
+                            promoted.average_price
+                        )
+                    else:
+                        runtime.rolling_base_batch_id = None
+                        runtime.rolling_base_reference_quantity = None
+                        runtime.rolling_base_reference_average_price = None
+                    runtime.rolling_base_refill_order_id = None
+                    runtime.rolling_base_reference_version += 1
+                if not completed:
+                    runtime.version += 1
+                    runtime.updated_at = now
+                    continue
+                cycle.armed = False
+                cycle.extremum_price = None
+                cycle.peak_profit_rate = ZERO
+                cycle.active_tier = None
+                runtime.replenishment_armed = False
+                runtime.replenishment_target_price = None
+                runtime.active_tier_snapshot = None
+                runtime.take_profit_target_price = None
+                runtime.base_exit_entitlement_carry = ZERO
+                runtime.last_market_at = None
+                if active_batches:
+                    newest = active_batches[-1]
+                    cycle.last_fill_price = newest.average_price
+                    cycle.next_layer = min(newest.layer_no + 1, 31)
+                    cycle.status = "running"
+                else:
+                    cycle.last_fill_price = None
+                    cycle.next_layer = 1
+                    cycle.status = (
+                        "running" if cycle_mode == "cycle" else "complete"
+                    )
+                cycle.version += 1
+                cycle.updated_at = now
+                runtime.version += 1
+                runtime.updated_at = now
+            session.add(
+                ExecutionIntent(
+                    run_id=order.run_id,
+                    side=order.side,
+                    kind="apply_cross_aggregate_fill",
+                    idempotency_key=receipt_key,
+                    payload_json=payload,
+                    status="confirmed",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            return self._detach(session, group)
+
     def issue_run_command(
         self, run_id: int, command_kind: str, *, expected_version: int
     ) -> ExecutionRunRuntime:
@@ -1799,6 +3380,53 @@ class ExecutionRepository:
             runtime.command_seq += 1
             runtime.version += 1
             runtime.updated_at = now
+            return self._detach(session, runtime)
+
+    def settle_cross_aggregate_runtime_status(
+        self, run_id: int
+    ) -> ExecutionRunRuntime:
+        run_id = _positive_int("run_id", run_id)
+        now = self._now()
+        with self._transaction() as session:
+            runtime = session.scalar(
+                select(ExecutionRunRuntime).where(
+                    ExecutionRunRuntime.run_id == run_id
+                )
+            )
+            if runtime is None:
+                raise RepositoryNotFound("strategy run runtime was not found")
+            if runtime.cross_first_order_aggregate_status != "draining":
+                return self._detach(session, runtime)
+            active_group = session.scalar(
+                select(CrossAggregateGroup.id)
+                .where(
+                    CrossAggregateGroup.run_id == run_id,
+                    CrossAggregateGroup.status.in_(
+                        ("planned", "prepared", "active", "draining")
+                    ),
+                )
+                .limit(1)
+            )
+            active_order = session.scalar(
+                select(ManagedOrder.id)
+                .where(
+                    ManagedOrder.run_id == run_id,
+                    ManagedOrder.purpose.in_(
+                        ("base_refill", "cross_take_profit")
+                    ),
+                    ManagedOrder.status.in_(
+                        (
+                            "prepared", "submitted", "open",
+                            "partially_filled", "cancel_pending", "unknown",
+                        )
+                    ),
+                )
+                .limit(1)
+            )
+            if active_group is None and active_order is None:
+                runtime.cross_first_order_aggregate_status = "disabled"
+                runtime.version += 1
+                runtime.updated_at = now
             return self._detach(session, runtime)
 
     def update_run_risk(
@@ -2097,8 +3725,10 @@ class ExecutionRepository:
                     raise StateConflict("rolling base cannot be initialized safely")
                 runtime.rolling_base_batch_id = batch.id
                 runtime.rolling_base_reference_quantity = batch.original_quantity
+                runtime.rolling_base_reference_average_price = batch.average_price
             elif (
                 runtime.rolling_base_reference_quantity is None
+                or runtime.rolling_base_reference_average_price is None
                 or not active_batches
                 or active_batches[0].id != runtime.rolling_base_batch_id
             ):
@@ -2168,6 +3798,20 @@ class ExecutionRepository:
             runtime.last_market_at = None
             runtime.version += 1
             runtime.updated_at = now
+            if order.purpose == "initial":
+                run_runtime = session.scalar(
+                    select(ExecutionRunRuntime).where(
+                        ExecutionRunRuntime.run_id == cycle.run_id
+                    )
+                )
+                if (
+                    run_runtime is not None
+                    and run_runtime.cross_first_order_aggregate_status
+                    == "enabled_waiting_cycle"
+                ):
+                    run_runtime.cross_first_order_aggregate_status = "enabled"
+                    run_runtime.version += 1
+                    run_runtime.updated_at = now
             session.add(
                 ExecutionIntent(
                     run_id=cycle.run_id,
@@ -2386,12 +4030,21 @@ class ExecutionRepository:
         trigger_price: Decimal | None = None,
         layer_no: int | None = None,
         attempt_no: int = 1,
+        cross_aggregate_group_id: int | None = None,
+        cross_aggregate_leg: str | None = None,
     ) -> ManagedOrder:
         run_id = _positive_int("run_id", run_id)
         side_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
         if kind not in {"ordinary", "price_triggered"}:
             raise RepositoryValidationError("managed order kind is unsupported")
-        if purpose not in {"initial", "replenishment", "take_profit", "emergency_close"}:
+        if purpose not in {
+            "initial",
+            "replenishment",
+            "base_refill",
+            "take_profit",
+            "cross_take_profit",
+            "emergency_close",
+        }:
             raise RepositoryValidationError("managed order purpose is unsupported")
         if not isinstance(client_tag, str) or _CLIENT_TAG_RE.fullmatch(client_tag) is None:
             raise RepositoryValidationError("client_tag is invalid")
@@ -2400,7 +4053,9 @@ class ExecutionRepository:
         )
         if type(reduce_only) is not bool:
             raise RepositoryValidationError("reduce_only must be a boolean")
-        expects_reduce_only = purpose in {"take_profit", "emergency_close"}
+        expects_reduce_only = purpose in {
+            "take_profit", "cross_take_profit", "emergency_close"
+        }
         if reduce_only != expects_reduce_only:
             raise RepositoryValidationError("purpose conflicts with reduce_only")
         if kind == "ordinary" and trigger_price is not None:
@@ -2466,6 +4121,8 @@ class ExecutionRepository:
                 reduce_only=reduce_only,
                 layer_no=layer_no,
                 attempt_no=attempt_no,
+                cross_aggregate_group_id=cross_aggregate_group_id,
+                cross_aggregate_leg=cross_aggregate_leg,
                 created_at=now,
                 updated_at=now,
             )
@@ -2487,6 +4144,11 @@ class ExecutionRepository:
         idempotency_key: str,
         layer_no: int | None = None,
         attempt_no: int = 1,
+        cross_aggregate_group_id: int | None = None,
+        cross_aggregate_leg: str | None = None,
+        cross_aggregate_group_version: int | None = None,
+        allocation_mode: str | None = None,
+        base_allocation_quantity: Decimal | None = None,
     ) -> PreparedOrdinaryOrder:
         """Atomically prepare one ordinary ManagedOrder and its create intent."""
 
@@ -2498,7 +4160,9 @@ class ExecutionRepository:
         if purpose not in {
             "initial",
             "replenishment",
+            "base_refill",
             "take_profit",
+            "cross_take_profit",
             "emergency_close",
         }:
             raise RepositoryValidationError("managed order purpose is unsupported")
@@ -2529,6 +4193,31 @@ class ExecutionRepository:
                 "layer_no must be null or an integer from 0 to 30"
             )
         attempt_no = _positive_int("attempt_no", attempt_no)
+        if allocation_mode is None:
+            if base_allocation_quantity is not None:
+                raise RepositoryValidationError(
+                    "base allocation requires an allocation mode"
+                )
+        else:
+            if purpose != "take_profit" or allocation_mode not in {
+                "aggregate", "tail_only"
+            }:
+                raise RepositoryValidationError(
+                    "take-profit allocation mode is invalid"
+                )
+            base_allocation_quantity = _canonical_nonnegative_decimal(
+                "base_allocation_quantity", base_allocation_quantity
+            )
+            if (
+                allocation_mode == "tail_only"
+                and base_allocation_quantity != ZERO
+            ) or (
+                allocation_mode == "aggregate"
+                and base_allocation_quantity <= ZERO
+            ):
+                raise RepositoryValidationError(
+                    "take-profit base allocation conflicts with its mode"
+                )
         now = self._now()
         with self._transaction() as session:
             run = session.get(StrategyRun, run_id)
@@ -2540,6 +4229,69 @@ class ExecutionRepository:
             if cycle.run_id != run.id:
                 raise StateConflict("side cycle does not belong to the strategy run")
             side = _side(cycle.side)
+            if purpose == "cross_take_profit":
+                if (
+                    cross_aggregate_group_id is None
+                    or cross_aggregate_group_version is None
+                    or cross_aggregate_leg not in {"initiator", "opposite"}
+                ):
+                    raise RepositoryValidationError(
+                        "cross take-profit binding is incomplete"
+                    )
+                group = session.get(
+                    CrossAggregateGroup,
+                    _positive_int(
+                        "cross_aggregate_group_id", cross_aggregate_group_id
+                    ),
+                )
+                remaining_authorized = (
+                    None
+                    if group is None
+                    else sum(
+                        (
+                            item.planned_quantity - item.applied_quantity
+                            for item in session.scalars(
+                                select(CrossAggregateAllocation).where(
+                                    CrossAggregateAllocation.group_id
+                                    == group.id,
+                                    CrossAggregateAllocation.leg
+                                    == cross_aggregate_leg,
+                                )
+                            )
+                        ),
+                        ZERO,
+                    )
+                )
+                if (
+                    group is None
+                    or group.version != _expected_version(
+                        cross_aggregate_group_version
+                    )
+                    or group.status not in {
+                        "planned", "prepared", "active", "draining"
+                    }
+                    or (
+                        cycle.id
+                        != (
+                            group.initiator_cycle_id
+                            if cross_aggregate_leg == "initiator"
+                            else group.opposite_cycle_id
+                        )
+                    )
+                    or quantity != remaining_authorized
+                ):
+                    raise StateConflict("cross take-profit binding conflicts")
+            elif any(
+                item is not None
+                for item in (
+                    cross_aggregate_group_id,
+                    cross_aggregate_leg,
+                    cross_aggregate_group_version,
+                )
+            ):
+                raise RepositoryValidationError(
+                    "non-cross order cannot carry a cross binding"
+                )
             sign = _ordinary_operation(
                 operation,
                 side=side,
@@ -2574,6 +4326,8 @@ class ExecutionRepository:
                     reduce_only=reduce_only,
                     layer_no=layer_no,
                     attempt_no=attempt_no,
+                    cross_aggregate_group_id=cross_aggregate_group_id,
+                    cross_aggregate_leg=cross_aggregate_leg,
                     created_at=now,
                     updated_at=now,
                 )
@@ -2598,6 +4352,11 @@ class ExecutionRepository:
             if market_order_slip_ratio is not None:
                 payload["market_order_slip_ratio"] = _plain_positive_decimal_text(
                     "market_order_slip_ratio", market_order_slip_ratio
+                )
+            if allocation_mode is not None:
+                payload["allocation_mode"] = allocation_mode
+                payload["base_allocation_quantity"] = str(
+                    base_allocation_quantity
                 )
             payload_json = _canonical_json_object("intent payload", payload)
             if existing_intent is None:
@@ -2626,6 +4385,8 @@ class ExecutionRepository:
                     order.reduce_only,
                     order.layer_no,
                     order.attempt_no,
+                    order.cross_aggregate_group_id,
+                    order.cross_aggregate_leg,
                 )
                 supplied_order = (
                     run.id,
@@ -2639,6 +4400,8 @@ class ExecutionRepository:
                     reduce_only,
                     layer_no,
                     attempt_no,
+                    cross_aggregate_group_id,
+                    cross_aggregate_leg,
                 )
                 if persisted_order != supplied_order or (
                     intent.managed_order_id,
@@ -2654,6 +4417,116 @@ class ExecutionRepository:
             session.expunge(order)
             session.expunge(intent)
             return PreparedOrdinaryOrder(order=order, intent=intent)
+
+    def prepare_cross_price_order_pair(
+        self,
+        preparations: tuple[
+            CrossPriceOrderPreparation, CrossPriceOrderPreparation
+        ],
+    ) -> PreparedCrossPriceOrderPair:
+        """Prepare both cross-group price legs and release them atomically."""
+
+        if (
+            not isinstance(preparations, tuple)
+            or len(preparations) != 2
+            or any(
+                not isinstance(item, CrossPriceOrderPreparation)
+                for item in preparations
+            )
+        ):
+            raise RepositoryValidationError(
+                "cross price-order pair must contain exactly two preparations"
+            )
+        group_ids = {
+            item.cross_aggregate_group_id for item in preparations
+        }
+        group_versions = {
+            item.cross_aggregate_group_version for item in preparations
+        }
+        if (
+            len(group_ids) != 1
+            or len(group_versions) != 1
+            or {item.cross_aggregate_leg for item in preparations}
+            != {"initiator", "opposite"}
+            or any(item.purpose != "cross_take_profit" for item in preparations)
+        ):
+            raise RepositoryValidationError(
+                "cross price-order pair binding is incomplete"
+            )
+        group_id = next(iter(group_ids))
+        expected_version = next(iter(group_versions))
+        now = self._now()
+        with self._transaction() as session:
+            group = session.get(CrossAggregateGroup, group_id)
+            if group is None:
+                raise RepositoryNotFound("cross aggregate group was not found")
+            if (
+                group.version != expected_version
+                or group.status not in {"planned", "prepared"}
+            ):
+                raise StateConflict("cross price-order pair lifecycle conflicts")
+            prepared = tuple(
+                self.prepare_price_order_create(
+                    item.run_id,
+                    item.side_cycle_id,
+                    expected_run_version=item.expected_run_version,
+                    operation=item.operation,
+                    purpose=item.purpose,
+                    client_tag=item.client_tag,
+                    requested_quantity=item.requested_quantity,
+                    trigger_price=item.trigger_price,
+                    expiration=item.expiration,
+                    max_trade_age_seconds=item.max_trade_age_seconds,
+                    full_close=item.full_close,
+                    idempotency_key=item.idempotency_key,
+                    layer_no=item.layer_no,
+                    attempt_no=item.attempt_no,
+                    cross_aggregate_group_id=(
+                        item.cross_aggregate_group_id
+                    ),
+                    cross_aggregate_leg=item.cross_aggregate_leg,
+                    cross_aggregate_group_version=(
+                        item.cross_aggregate_group_version
+                    ),
+                )
+                for item in preparations
+            )
+            durable_rows = list(
+                session.execute(
+                    select(ManagedOrder, ExecutionIntent)
+                    .join(
+                        ExecutionIntent,
+                        ExecutionIntent.managed_order_id == ManagedOrder.id,
+                    )
+                    .where(
+                        ManagedOrder.cross_aggregate_group_id == group.id,
+                        ManagedOrder.purpose == "cross_take_profit",
+                        ManagedOrder.kind == "price_triggered",
+                        ManagedOrder.status == "prepared",
+                        ExecutionIntent.kind == "create_price_triggered",
+                        ExecutionIntent.status == "prepared",
+                    )
+                ).all()
+            )
+            if (
+                len(durable_rows) != 2
+                or {order.cross_aggregate_leg for order, _ in durable_rows}
+                != {"initiator", "opposite"}
+                or len({intent.id for _, intent in durable_rows}) != 2
+            ):
+                raise StateConflict(
+                    "cross price-order pair is not durably complete"
+                )
+            if group.status == "planned":
+                group.status = "prepared"
+                group.version += 1
+                group.updated_at = now
+            session.flush()
+            detached_group = self._detach(session, group)
+            return PreparedCrossPriceOrderPair(
+                orders=(prepared[0], prepared[1]),
+                group=detached_group,
+            )
 
     def prepare_price_order_create(
         self,
@@ -2672,6 +4545,11 @@ class ExecutionRepository:
         idempotency_key: str,
         layer_no: int | None = None,
         attempt_no: int = 1,
+        cross_aggregate_group_id: int | None = None,
+        cross_aggregate_leg: str | None = None,
+        cross_aggregate_group_version: int | None = None,
+        allocation_mode: str | None = None,
+        base_allocation_quantity: Decimal | None = None,
     ) -> PreparedPriceOrder:
         """Atomically prepare one price-triggered order and create intent."""
 
@@ -2707,6 +4585,31 @@ class ExecutionRepository:
                 "layer_no must be null or an integer from 0 to 30"
             )
         attempt_no = _positive_int("attempt_no", attempt_no)
+        if allocation_mode is None:
+            if base_allocation_quantity is not None:
+                raise RepositoryValidationError(
+                    "base allocation requires an allocation mode"
+                )
+        else:
+            if purpose != "take_profit" or allocation_mode not in {
+                "aggregate", "tail_only"
+            }:
+                raise RepositoryValidationError(
+                    "take-profit allocation mode is invalid"
+                )
+            base_allocation_quantity = _canonical_nonnegative_decimal(
+                "base_allocation_quantity", base_allocation_quantity
+            )
+            if (
+                allocation_mode == "tail_only"
+                and base_allocation_quantity != ZERO
+            ) or (
+                allocation_mode == "aggregate"
+                and base_allocation_quantity <= ZERO
+            ):
+                raise RepositoryValidationError(
+                    "take-profit base allocation conflicts with its mode"
+                )
         now = self._now()
         with self._transaction() as session:
             run = session.get(StrategyRun, run_id)
@@ -2718,13 +4621,75 @@ class ExecutionRepository:
             if cycle.run_id != run.id:
                 raise StateConflict("side cycle does not belong to the strategy run")
             side = _side(cycle.side)
-            reduce_only = purpose == "take_profit"
+            reduce_only = purpose in {"take_profit", "cross_take_profit"}
             sign, rule = _price_operation(
                 operation,
                 side=side,
                 purpose=purpose,
                 reduce_only=reduce_only,
             )
+            if purpose == "cross_take_profit":
+                if (
+                    cross_aggregate_group_id is None
+                    or cross_aggregate_group_version is None
+                    or cross_aggregate_leg not in {"initiator", "opposite"}
+                ):
+                    raise RepositoryValidationError(
+                        "cross take-profit binding is incomplete"
+                    )
+                group = session.get(
+                    CrossAggregateGroup,
+                    _positive_int(
+                        "cross_aggregate_group_id", cross_aggregate_group_id
+                    ),
+                )
+                remaining_authorized = (
+                    None
+                    if group is None
+                    else sum(
+                        (
+                            item.planned_quantity - item.applied_quantity
+                            for item in session.scalars(
+                                select(CrossAggregateAllocation).where(
+                                    CrossAggregateAllocation.group_id
+                                    == group.id,
+                                    CrossAggregateAllocation.leg
+                                    == cross_aggregate_leg,
+                                )
+                            )
+                        ),
+                        ZERO,
+                    )
+                )
+                if (
+                    group is None
+                    or group.version != _expected_version(
+                        cross_aggregate_group_version
+                    )
+                    or group.status not in {
+                        "planned", "prepared", "active", "draining"
+                    }
+                    or cycle.id
+                    != (
+                        group.initiator_cycle_id
+                        if cross_aggregate_leg == "initiator"
+                        else group.opposite_cycle_id
+                    )
+                    or quantity != remaining_authorized
+                    or group.trigger_price != trigger_price
+                ):
+                    raise StateConflict("cross take-profit binding conflicts")
+            elif any(
+                item is not None
+                for item in (
+                    cross_aggregate_group_id,
+                    cross_aggregate_leg,
+                    cross_aggregate_group_version,
+                )
+            ):
+                raise RepositoryValidationError(
+                    "non-cross order cannot carry a cross binding"
+                )
             if full_close and not reduce_only:
                 raise RepositoryValidationError(
                     "full close conflicts with a replenishment price order"
@@ -2826,6 +4791,10 @@ class ExecutionRepository:
                         # Compatibility for repository-level preparation tests;
                         # the live engine never emits take profit without a batch.
                         expected_layer = cycle.next_layer - 1
+                elif purpose == "base_refill":
+                    expected_layer = 0
+                elif purpose == "cross_take_profit":
+                    expected_layer = 0
                 if layer_no is not None and layer_no != expected_layer:
                     raise StateConflict(
                         "price-order layer conflicts with strategy progress"
@@ -2853,6 +4822,21 @@ class ExecutionRepository:
                         if latest_slot.gate_price_order_id is None
                         else None
                     )
+                    failed_parent_create_intent = (
+                        _specialized_create_intent_for_order(
+                            session,
+                            latest_slot,
+                            required=True,
+                            price_stage="replacement",
+                        )
+                        if (
+                            latest_slot.status == "canceled"
+                            and latest_slot.gate_price_order_id is not None
+                            and latest_slot.gate_order_id is None
+                            and not cancel_intents
+                        )
+                        else None
+                    )
                     canceled_predecessor = (
                         latest_slot.status == "canceled"
                         and latest_slot.gate_price_order_id is not None
@@ -2873,6 +4857,31 @@ class ExecutionRepository:
                         and create_intent.status == "failed"
                         and create_intent.error_code
                         == PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR
+                    )
+                    rejected_predecessor = (
+                        latest_slot.status == "canceled"
+                        and latest_slot.gate_price_order_id is None
+                        and latest_slot.gate_order_id is None
+                        and latest_slot.filled_quantity == ZERO
+                        and latest_slot.terminal_fill_quantity == ZERO
+                        and not cancel_intents
+                        and create_intent is not None
+                        and create_intent.status == "failed"
+                        and create_intent.error_code
+                        == "gate_price_create_rejected"
+                    )
+                    failed_parent_predecessor = (
+                        purpose == "base_refill"
+                        and latest_slot.status == "canceled"
+                        and latest_slot.gate_price_order_id is not None
+                        and latest_slot.gate_order_id is None
+                        and latest_slot.filled_quantity == ZERO
+                        and latest_slot.terminal_fill_quantity == ZERO
+                        and not cancel_intents
+                        and failed_parent_create_intent is not None
+                        and failed_parent_create_intent.status == "failed"
+                        and failed_parent_create_intent.error_code
+                        == PRICE_PARENT_FAILED_UNTRIGGERED_ERROR
                     )
                     filled_take_profit_predecessor = (
                         purpose == "take_profit"
@@ -2913,11 +4922,56 @@ class ExecutionRepository:
                         and depleted_batch.remaining_quantity == ZERO
                         and cycle.next_layer == layer_no
                     )
+                    filled_base_refill_predecessor = (
+                        purpose == "base_refill"
+                        and latest_slot.status == "filled"
+                        and latest_slot.terminal_fill_quantity
+                        == latest_slot.requested_quantity
+                        and latest_slot.filled_quantity
+                        == latest_slot.requested_quantity
+                        and not cancel_intents
+                    )
+                    filled_cross_predecessor = (
+                        purpose == "cross_take_profit"
+                        and latest_slot.status == "filled"
+                        and latest_slot.terminal_fill_quantity
+                        == latest_slot.requested_quantity
+                        and latest_slot.filled_quantity
+                        == latest_slot.requested_quantity
+                        and not cancel_intents
+                    )
+                    terminal_partial_predecessor = (
+                        purpose in {"base_refill", "cross_take_profit"}
+                        and latest_slot.status == "canceled"
+                        and latest_slot.gate_price_order_id is not None
+                        and latest_slot.gate_order_id is not None
+                        and latest_slot.terminal_fill_quantity is not None
+                        and ZERO < latest_slot.terminal_fill_quantity
+                        < latest_slot.requested_quantity
+                        and latest_slot.filled_quantity
+                        == latest_slot.terminal_fill_quantity
+                        and not cancel_intents
+                        and _confirmed_special_fill_quantity(
+                            session,
+                            latest_slot,
+                            intent_kind=(
+                                "apply_base_refill"
+                                if purpose == "base_refill"
+                                else "apply_cross_aggregate_fill"
+                            ),
+                        )
+                        == latest_slot.terminal_fill_quantity
+                    )
                     if not (
                         canceled_predecessor
                         or crossed_predecessor
+                        or rejected_predecessor
+                        or failed_parent_predecessor
                         or filled_take_profit_predecessor
                         or depleted_replenishment_predecessor
+                        or filled_base_refill_predecessor
+                        or filled_cross_predecessor
+                        or terminal_partial_predecessor
                     ):
                         raise StateConflict(
                             "price-order slot predecessor is not safely terminal"
@@ -2942,6 +4996,8 @@ class ExecutionRepository:
                     authorized_max_quantity=quantity if full_close else None,
                     layer_no=layer_no,
                     attempt_no=attempt_no,
+                    cross_aggregate_group_id=cross_aggregate_group_id,
+                    cross_aggregate_leg=cross_aggregate_leg,
                     created_at=now,
                     updated_at=now,
                 )
@@ -2976,6 +5032,11 @@ class ExecutionRepository:
                     "trigger_price", trigger_price
                 ),
             }
+            if allocation_mode is not None:
+                payload["allocation_mode"] = allocation_mode
+                payload["base_allocation_quantity"] = str(
+                    base_allocation_quantity
+                )
             payload_json = _canonical_json_object("intent payload", payload)
             if existing_intent is None:
                 intent = ExecutionIntent(
@@ -3010,6 +5071,8 @@ class ExecutionRepository:
                     order.authorized_max_quantity,
                     order.layer_no,
                     order.attempt_no,
+                    order.cross_aggregate_group_id,
+                    order.cross_aggregate_leg,
                 )
                 supplied_order = (
                     run.id,
@@ -3026,6 +5089,8 @@ class ExecutionRepository:
                     quantity if full_close else None,
                     layer_no,
                     attempt_no,
+                    cross_aggregate_group_id,
+                    cross_aggregate_leg,
                 )
                 if persisted_order != supplied_order or (
                     intent.managed_order_id,
@@ -5704,7 +7769,9 @@ class ExecutionRepository:
             raise FillConflict(
                 "dynamic full-close fills require an exchange-confirmed terminal cap"
             )
-        expects_reduce_only = order.purpose in {"take_profit", "emergency_close"}
+        expects_reduce_only = order.purpose in {
+            "take_profit", "cross_take_profit", "emergency_close"
+        }
         if order.reduce_only != expects_reduce_only:
             raise StateConflict("managed order purpose conflicts with reduce-only state")
         if order.layer_no is None:
@@ -5853,7 +7920,7 @@ class ExecutionRepository:
         order.version += 1
         order.updated_at = now
 
-        if not order.reduce_only:
+        if not order.reduce_only and order.purpose != "base_refill":
             batch = (
                 session.scalar(
                     select(VirtualBatch).where(
@@ -6261,6 +8328,13 @@ class ExecutionRepository:
                 raise RepositoryNotFound(
                     "executable exit cycle, runtime, or order was not found"
                 )
+            # A terminal snapshot can be committed before its exact fills and
+            # apply receipts are recovered after a crash.  The durable binding,
+            # not the latest order status, therefore marks unsettled refill
+            # work and must prevent rolling-base promotion.
+            unresolved_refill = (
+                runtime.rolling_base_refill_order_id is not None
+            )
             create_intents = list(
                 session.scalars(
                     select(ExecutionIntent).where(
@@ -6305,6 +8379,43 @@ class ExecutionRepository:
                 raise AllocationConflict(
                     "executable aggregate exit evidence conflicts"
                 )
+            try:
+                create_payload = json.loads(intent.payload_json)
+            except (TypeError, ValueError):
+                raise AllocationConflict(
+                    "take-profit allocation metadata is invalid"
+                ) from None
+            allocation_mode = create_payload.get("allocation_mode")
+            explicit_allocation_mode = allocation_mode is not None
+            if allocation_mode is None:
+                allocation_mode = "aggregate"
+            if allocation_mode not in {"aggregate", "tail_only"}:
+                raise AllocationConflict(
+                    "take-profit allocation mode is invalid"
+                )
+            base_allocation_text = create_payload.get(
+                "base_allocation_quantity"
+            )
+            persisted_base_allocation: Decimal | None = None
+            if explicit_allocation_mode:
+                try:
+                    persisted_base_allocation = Decimal(
+                        base_allocation_text
+                    )
+                except (TypeError, ValueError):
+                    raise AllocationConflict(
+                        "tail-only allocation metadata is incomplete"
+                    ) from None
+                if (
+                    allocation_mode == "tail_only"
+                    and persisted_base_allocation != ZERO
+                ) or (
+                    allocation_mode == "aggregate"
+                    and persisted_base_allocation <= ZERO
+                ):
+                    raise AllocationConflict(
+                        "take-profit base allocation conflicts with its mode"
+                    )
             receipt_key = (
                 f"repo-grid-exit:{order.source_namespace}:{managed_order_id}"
             )
@@ -6336,7 +8447,8 @@ class ExecutionRepository:
                     or payload.get("side_cycle_id") != cycle.id
                     or payload.get("filled_quantity") != str(filled_quantity)
                     or payload.get("size_step") != str(size_step)
-                    or payload.get("mode") not in {"single_batch", "aggregate"}
+                    or payload.get("mode")
+                    not in {"single_batch", "aggregate", "tail_only"}
                 ):
                     raise AllocationConflict(
                         "executable aggregate exit receipt conflicts"
@@ -6373,6 +8485,10 @@ class ExecutionRepository:
                 )
             if len(active) == 1:
                 sole = active[0]
+                if unresolved_refill:
+                    raise AllocationConflict(
+                        "take-profit exit conflicts with an unresolved base refill"
+                    )
                 if order.layer_no != 0:
                     raise AllocationConflict(
                         "take-profit order conflicts with current take-profit mode"
@@ -6402,79 +8518,124 @@ class ExecutionRepository:
                     raise AllocationConflict(
                         "take-profit order conflicts with current take-profit mode"
                     )
-                try:
-                    aggregate = plan_rounded_aggregate_exit(
-                        views,
-                        tail_layer=effective_tail_layer,
-                        rolling_base_batch_id=runtime.rolling_base_batch_id,
-                        base_reference_quantity=(
-                            runtime.rolling_base_reference_quantity
-                        ),
-                        size_step=size_step,
-                    )
-                except (TypeError, ValueError) as error:
-                    raise AllocationConflict(
-                        "executable aggregate exit cannot be authorized"
-                    ) from error
                 next_carry = ZERO
-                if aggregate.actual_quantity != order.requested_quantity:
-                    raise AllocationConflict(
-                        "take-profit order does not match executable aggregate"
-                    )
-                tail = by_id.get(aggregate.tail_batch_id)
-                if tail is None or tail.id == aggregate.rolling_base_batch_id:
-                    raise AllocationConflict(
-                        "executable aggregate requires distinct base and tail"
-                    )
-                if aggregate.tail_quantity != tail.remaining_quantity:
-                    raise AllocationConflict(
-                        "executable aggregate exceeds remaining batch quantity"
-                    )
-                for batch_id, quantity in aggregate.base_allocations:
-                    allocated_batch = by_id.get(batch_id)
+                if allocation_mode == "tail_only":
+                    tail = active[-1]
+                    if order.requested_quantity != tail.remaining_quantity:
+                        raise AllocationConflict(
+                            "tail-only order does not match newest batch"
+                        )
+                    tail.remaining_quantity = ZERO
+                    receipt_evidence = {
+                        "mode": "tail_only",
+                        "tail_layer": effective_tail_layer,
+                        "tail_batch_id": tail.id,
+                        "tail_average_price": str(tail.average_price),
+                        "tail_quantity": str(order.requested_quantity),
+                        "actual_quantity": str(order.requested_quantity),
+                        "base_allocations": [],
+                        "actual_base_quantity": str(ZERO),
+                        "carry_before": str(carry_before),
+                        "carry_after": str(next_carry),
+                    }
+                else:
+                    try:
+                        aggregate = plan_rounded_aggregate_exit(
+                            views,
+                            tail_layer=effective_tail_layer,
+                            rolling_base_batch_id=runtime.rolling_base_batch_id,
+                            base_reference_quantity=(
+                                runtime.rolling_base_reference_quantity
+                            ),
+                            size_step=size_step,
+                        )
+                    except (TypeError, ValueError) as error:
+                        raise AllocationConflict(
+                            "executable aggregate exit cannot be authorized"
+                        ) from error
+                    if aggregate.actual_quantity != order.requested_quantity:
+                        raise AllocationConflict(
+                            "take-profit order does not match executable aggregate"
+                        )
                     if (
-                        allocated_batch is None
-                        or allocated_batch.id == tail.id
-                        or quantity > allocated_batch.remaining_quantity
+                        persisted_base_allocation is not None
+                        and persisted_base_allocation
+                        != aggregate.actual_base_quantity
                     ):
                         raise AllocationConflict(
-                            "executable aggregate allocation exceeds real batches"
+                            "persisted take-profit base allocation conflicts"
                         )
-                    allocated_batch.remaining_quantity -= quantity
-                tail.remaining_quantity -= aggregate.tail_quantity
-                receipt_evidence = {
-                    "mode": "aggregate",
-                    "tail_layer": aggregate.tail_layer,
-                    "rolling_base_batch_id": aggregate.rolling_base_batch_id,
-                    "tail_batch_id": tail.id,
-                    "tail_average_price": str(tail.average_price),
-                    "base_reference_quantity": str(
-                        aggregate.base_reference_quantity
-                    ),
-                    "raw_base_quantity": str(aggregate.raw_base_quantity),
-                    "planned_base_quantity": str(
-                        aggregate.planned_base_quantity
-                    ),
-                    "virtual_quantity": str(aggregate.virtual_quantity),
-                    "virtual_average_price": str(
-                        aggregate.virtual_average_price
-                    ),
-                    "actual_base_quantity": str(
-                        aggregate.actual_base_quantity
-                    ),
-                    "base_allocations": [
-                        {
-                            "batch_id": batch_id,
-                            "quantity": str(quantity),
-                            "average_price": str(by_id[batch_id].average_price),
-                        }
-                        for batch_id, quantity in aggregate.base_allocations
-                    ],
-                    "tail_quantity": str(aggregate.tail_quantity),
-                    "actual_quantity": str(aggregate.actual_quantity),
-                    "carry_before": str(carry_before),
-                    "carry_after": str(next_carry),
-                }
+                    rolling_base = by_id.get(runtime.rolling_base_batch_id)
+                    rolling_base_exit_quantity = sum(
+                        (
+                            quantity
+                            for batch_id, quantity in aggregate.base_allocations
+                            if batch_id == runtime.rolling_base_batch_id
+                        ),
+                        ZERO,
+                    )
+                    if unresolved_refill and (
+                        rolling_base is None
+                        or rolling_base_exit_quantity
+                        >= rolling_base.remaining_quantity
+                    ):
+                        raise AllocationConflict(
+                            "take-profit exit conflicts with an unresolved base refill"
+                        )
+                    tail = by_id.get(aggregate.tail_batch_id)
+                    if tail is None or tail.id == aggregate.rolling_base_batch_id:
+                        raise AllocationConflict(
+                            "executable aggregate requires distinct base and tail"
+                        )
+                    if aggregate.tail_quantity != tail.remaining_quantity:
+                        raise AllocationConflict(
+                            "executable aggregate exceeds remaining batch quantity"
+                        )
+                    for batch_id, quantity in aggregate.base_allocations:
+                        allocated_batch = by_id.get(batch_id)
+                        if (
+                            allocated_batch is None
+                            or allocated_batch.id == tail.id
+                            or quantity > allocated_batch.remaining_quantity
+                        ):
+                            raise AllocationConflict(
+                                "executable aggregate allocation exceeds real batches"
+                            )
+                        allocated_batch.remaining_quantity -= quantity
+                    tail.remaining_quantity -= aggregate.tail_quantity
+                    receipt_evidence = {
+                        "mode": "aggregate",
+                        "tail_layer": aggregate.tail_layer,
+                        "rolling_base_batch_id": aggregate.rolling_base_batch_id,
+                        "tail_batch_id": tail.id,
+                        "tail_average_price": str(tail.average_price),
+                        "base_reference_quantity": str(
+                            aggregate.base_reference_quantity
+                        ),
+                        "raw_base_quantity": str(aggregate.raw_base_quantity),
+                        "planned_base_quantity": str(
+                            aggregate.planned_base_quantity
+                        ),
+                        "virtual_quantity": str(aggregate.virtual_quantity),
+                        "virtual_average_price": str(
+                            aggregate.virtual_average_price
+                        ),
+                        "actual_base_quantity": str(
+                            aggregate.actual_base_quantity
+                        ),
+                        "base_allocations": [
+                            {
+                                "batch_id": batch_id,
+                                "quantity": str(quantity),
+                                "average_price": str(by_id[batch_id].average_price),
+                            }
+                            for batch_id, quantity in aggregate.base_allocations
+                        ],
+                        "tail_quantity": str(aggregate.tail_quantity),
+                        "actual_quantity": str(aggregate.actual_quantity),
+                        "carry_before": str(carry_before),
+                        "carry_after": str(next_carry),
+                    }
             else:
                 raise AllocationConflict("take-profit exit has no remaining batch")
             remaining_batches = sorted(
@@ -6502,9 +8663,17 @@ class ExecutionRepository:
                     runtime.rolling_base_reference_quantity = (
                         promoted.remaining_quantity
                     )
+                    runtime.rolling_base_reference_average_price = (
+                        promoted.average_price
+                    )
+                    runtime.rolling_base_refill_order_id = None
+                    runtime.rolling_base_reference_version += 1
             else:
                 runtime.rolling_base_batch_id = None
                 runtime.rolling_base_reference_quantity = None
+                runtime.rolling_base_reference_average_price = None
+                runtime.rolling_base_refill_order_id = None
+                runtime.rolling_base_reference_version += 1
             runtime.replenishment_armed = False
             runtime.replenishment_target_price = None
             runtime.active_tier_snapshot = None
@@ -6720,6 +8889,9 @@ class ExecutionRepository:
             runtime.base_exit_entitlement_carry = ZERO
             runtime.rolling_base_batch_id = None
             runtime.rolling_base_reference_quantity = None
+            runtime.rolling_base_reference_average_price = None
+            runtime.rolling_base_refill_order_id = None
+            runtime.rolling_base_reference_version += 1
             runtime.last_market_at = None
             runtime.version += 1
             runtime.updated_at = now
@@ -6874,6 +9046,9 @@ class ExecutionRepository:
                     runtime.base_exit_entitlement_carry = ZERO
                     runtime.rolling_base_batch_id = None
                     runtime.rolling_base_reference_quantity = None
+                    runtime.rolling_base_reference_average_price = None
+                    runtime.rolling_base_refill_order_id = None
+                    runtime.rolling_base_reference_version += 1
                     runtime.last_market_at = None
                     runtime.version += 1
                     runtime.updated_at = now
@@ -8349,10 +10524,11 @@ def _install_intent_dispatch_protocol():
         order: ManagedOrder,
         payload: dict[str, object],
     ) -> str:
-        operation = (
-            f"{order.side}_take_profit"
-            if order.reduce_only
-            else f"{order.side}_replenishment"
+        operation = _price_cancel_create_operation(
+            side=order.side,
+            purpose=order.purpose,
+            reduce_only=order.reduce_only,
+            rule=payload.get("rule"),
         )
         sign, rule = _price_operation(
             operation,
@@ -8549,6 +10725,11 @@ def _install_intent_dispatch_protocol():
             order = session.get(ManagedOrder, managed_order_id)
             if intent is None or order is None:
                 raise RepositoryNotFound("execution intent or managed order was not found")
+            if order.purpose == "cross_take_profit":
+                if not _cross_price_order_pair_ready_in_session(session, order):
+                    raise StateConflict(
+                        "cross take-profit pair is not ready for dispatch"
+                    )
             allowed_order_statuses = (
                 {"prepared"}
                 if intent.kind in {"create_ordinary", "create_price_triggered"}
@@ -9029,6 +11210,8 @@ __all__ = [
     "OrderReconcileRoute",
     "PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR",
     "ConsumedIntentDispatch",
+    "CrossPriceOrderPreparation",
+    "PreparedCrossPriceOrderPair",
     "PreparedOrdinaryOrder",
     "PreparedPriceOrder",
     "PriceOrderReconcileBinding",

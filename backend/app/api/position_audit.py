@@ -10,9 +10,13 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_session, get_db_session
 from app.domain.execution.ledger import plan_rounded_aggregate_exit
-from app.domain.execution.types import VirtualBatchView
+from app.domain.execution.cross_aggregate import plan_cross_aggregate
+from app.domain.execution.types import Side, VirtualBatchView
 from app.models import (
+    CrossAggregateAllocation,
+    CrossAggregateGroup,
     ExecutionCycleRuntime,
+    ExecutionRunRuntime,
     PositionAuditSnapshot,
     SideCycle,
     StrategyConfig,
@@ -27,6 +31,7 @@ from app.schemas.position_audit import (
     LocalAuditSideResponse,
     PositionAuditHistoryResponse,
     PositionLayerResponse,
+    CrossFirstOrderAggregateAuditResponse,
     PositionLayerRunResponse,
     PositionLayerSideResponse,
     PositionAuditSnapshotResponse,
@@ -42,6 +47,271 @@ def _plain(value: Decimal | None) -> str | None:
         return None
     rendered = format(value, "f")
     return rendered.rstrip("0").rstrip(".") if "." in rendered else rendered
+
+
+def _cross_aggregate_audit(
+    db: Session,
+    *,
+    strategy: StrategyConfig,
+    run_runtime: ExecutionRunRuntime | None,
+    cycle: SideCycle,
+    runtime: ExecutionCycleRuntime | None,
+    cycles: list[SideCycle],
+    batches: list[VirtualBatch],
+    active_group: CrossAggregateGroup | None,
+) -> CrossFirstOrderAggregateAuditResponse:
+    opposite_side = "short" if cycle.side == "long" else "long"
+    runtime_status = (
+        "disabled"
+        if run_runtime is None
+        else run_runtime.cross_first_order_aggregate_status
+    )
+    common = {
+        "configured_enabled": strategy.cross_first_order_aggregate_enabled,
+        "runtime_status": runtime_status,
+        "opposite_side": opposite_side,
+    }
+    if (
+        not strategy.cross_first_order_aggregate_enabled
+        and runtime_status != "draining"
+        and active_group is None
+    ):
+        return CrossFirstOrderAggregateAuditResponse(
+            display_status="disabled",
+            opposite_layer_count=None,
+            selection_share=None,
+            reference_quantity=None,
+            aggregate_quantity=None,
+            net_quantity=None,
+            virtual_price=None,
+            group_id=None,
+            group_version=None,
+            group_status=None,
+            **common,
+        )
+    if run_runtime is None or runtime is None:
+        return CrossFirstOrderAggregateAuditResponse(
+            display_status="unavailable",
+            opposite_layer_count=None,
+            selection_share=None,
+            reference_quantity=None,
+            aggregate_quantity=None,
+            net_quantity=None,
+            virtual_price=None,
+            group_id=None,
+            group_version=None,
+            group_status=None,
+            **common,
+        )
+    opposite_cycle = next(
+        (item for item in cycles if item.side == opposite_side), None
+    )
+    opposite_runtime = (
+        None
+        if opposite_cycle is None
+        else db.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == opposite_cycle.id
+            )
+        )
+    )
+    opposite_batches = (
+        []
+        if opposite_cycle is None
+        else list(
+            db.scalars(
+                select(VirtualBatch)
+                .where(
+                    VirtualBatch.side_cycle_id == opposite_cycle.id,
+                    VirtualBatch.remaining_quantity > Decimal("0"),
+                )
+                .order_by(VirtualBatch.sequence_no)
+            )
+        )
+    )
+    current_layer_count = max(len(batches) - 1, 0)
+    opposite_layer_count = max(len(opposite_batches) - 1, 0)
+    long_layer_count = (
+        current_layer_count if cycle.side == "long" else opposite_layer_count
+    )
+    short_layer_count = (
+        current_layer_count if cycle.side == "short" else opposite_layer_count
+    )
+    total_layer_count = long_layer_count + short_layer_count
+    dynamic_counts = {
+        "long_layer_count": long_layer_count,
+        "short_layer_count": short_layer_count,
+        "total_layer_count": total_layer_count,
+    }
+    if active_group is not None:
+        allocations = list(
+            db.scalars(
+                select(CrossAggregateAllocation).where(
+                    CrossAggregateAllocation.group_id == active_group.id
+                )
+            )
+        )
+        allocated_batches = {
+            item.id: item.side_cycle_id
+            for item in db.scalars(
+                select(VirtualBatch).where(
+                    VirtualBatch.id.in_(
+                        [allocation.batch_id for allocation in allocations]
+                    )
+                )
+            )
+        } if allocations else {}
+        initiator_total = sum(
+            (
+                item.planned_quantity
+                for item in allocations
+                if item.leg == "initiator"
+            ),
+            Decimal("0"),
+        )
+        opposite_total = sum(
+            (
+                item.planned_quantity
+                for item in allocations
+                if item.leg == "opposite"
+            ),
+            Decimal("0"),
+        )
+        allocations_valid = (
+            initiator_total == active_group.initiator_quantity
+            and opposite_total == active_group.aggregate_quantity
+            and all(
+                allocated_batches.get(item.batch_id)
+                == (
+                    active_group.initiator_cycle_id
+                    if item.leg == "initiator"
+                    else active_group.opposite_cycle_id
+                )
+                for item in allocations
+            )
+        )
+        if not allocations_valid:
+            return CrossFirstOrderAggregateAuditResponse(
+                display_status="unavailable",
+                opposite_layer_count=active_group.opposite_layer_count,
+                selection_share=None,
+                reference_quantity=None,
+                aggregate_quantity=None,
+                net_quantity=None,
+                virtual_price=None,
+                group_id=active_group.id,
+                group_version=active_group.version,
+                group_status=active_group.status,
+                **dynamic_counts,
+                **common,
+            )
+        return CrossFirstOrderAggregateAuditResponse(
+            display_status=(
+                "draining"
+                if runtime_status == "draining"
+                or active_group.status == "draining"
+                else "active"
+            ),
+            opposite_layer_count=active_group.opposite_layer_count,
+            selection_share=_plain(active_group.selection_share),
+            reference_quantity=_plain(active_group.initiator_quantity),
+            aggregate_quantity=_plain(active_group.aggregate_quantity),
+            net_quantity=_plain(active_group.net_quantity),
+            virtual_price=_plain(active_group.virtual_price),
+            group_id=active_group.id,
+            group_version=active_group.version,
+            group_status=active_group.status,
+            **dynamic_counts,
+            **common,
+        )
+    if runtime_status == "draining":
+        return CrossFirstOrderAggregateAuditResponse(
+            display_status="draining",
+            opposite_layer_count=None,
+            selection_share=None,
+            reference_quantity=_plain(
+                runtime.rolling_base_reference_quantity
+            ),
+            aggregate_quantity=None,
+            net_quantity=None,
+            virtual_price=None,
+            group_id=None,
+            group_version=None,
+            group_status=None,
+            **dynamic_counts,
+            **common,
+        )
+    if total_layer_count == 0:
+        return CrossFirstOrderAggregateAuditResponse(
+            display_status="not_applicable",
+            opposite_layer_count=opposite_layer_count,
+            selection_share=None,
+            reference_quantity=_plain(
+                runtime.rolling_base_reference_quantity
+            ),
+            aggregate_quantity=None,
+            net_quantity=None,
+            virtual_price=None,
+            group_id=None,
+            group_version=None,
+            group_status=None,
+            **dynamic_counts,
+            **common,
+        )
+    try:
+        if (
+            runtime.rolling_base_reference_quantity is None
+            or runtime.rolling_base_reference_average_price is None
+            or opposite_runtime is None
+            or opposite_runtime.rolling_base_reference_average_price is None
+            or not batches
+        ):
+            raise ValueError("cross aggregate reference is incomplete")
+        plan = plan_cross_aggregate(
+            initiator_side=Side(cycle.side),
+            initiator_reference_quantity=(
+                runtime.rolling_base_reference_quantity
+            ),
+            initiator_reference_price=(
+                runtime.rolling_base_reference_average_price
+            ),
+            opposite_reference_price=(
+                opposite_runtime.rolling_base_reference_average_price
+            ),
+            total_layer_count=total_layer_count,
+            size_step=Decimal("1"),
+        )
+    except (TypeError, ValueError):
+        return CrossFirstOrderAggregateAuditResponse(
+            display_status="unavailable",
+            opposite_layer_count=opposite_layer_count,
+            selection_share=None,
+            reference_quantity=_plain(
+                runtime.rolling_base_reference_quantity
+            ),
+            aggregate_quantity=None,
+            net_quantity=None,
+            virtual_price=None,
+            group_id=None,
+            group_version=None,
+            group_status=None,
+            **dynamic_counts,
+            **common,
+        )
+    return CrossFirstOrderAggregateAuditResponse(
+        display_status="waiting",
+        opposite_layer_count=opposite_layer_count,
+        selection_share=_plain(plan.selection_share),
+        reference_quantity=_plain(plan.initiator_quantity),
+        aggregate_quantity=_plain(plan.aggregate_quantity),
+        net_quantity=_plain(plan.net_quantity),
+        virtual_price=_plain(plan.virtual_price),
+        group_id=None,
+        group_version=None,
+        group_status=None,
+        **dynamic_counts,
+        **common,
+    )
 
 
 def _side(row: PositionAuditSnapshot, side: str) -> GateAuditSideResponse:
@@ -180,6 +450,22 @@ def current_position_layers(
                 .order_by(SideCycle.side)
             ).all()
         )
+        run_runtime = db.scalar(
+            select(ExecutionRunRuntime).where(
+                ExecutionRunRuntime.run_id == run.id
+            )
+        )
+        active_groups = {
+            item.initiator_cycle_id: item
+            for item in db.scalars(
+                select(CrossAggregateGroup).where(
+                    CrossAggregateGroup.run_id == run.id,
+                    CrossAggregateGroup.status.in_(
+                        ("planned", "prepared", "active", "draining")
+                    ),
+                )
+            )
+        }
         sides: list[PositionLayerSideResponse] = []
         for cycle in cycles:
             batches = list(
@@ -196,6 +482,16 @@ def current_position_layers(
                 select(ExecutionCycleRuntime).where(
                     ExecutionCycleRuntime.side_cycle_id == cycle.id
                 )
+            )
+            cross_audit = _cross_aggregate_audit(
+                db,
+                strategy=strategy,
+                run_runtime=run_runtime,
+                cycle=cycle,
+                runtime=runtime,
+                cycles=cycles,
+                batches=batches,
+                active_group=active_groups.get(cycle.id),
             )
             views = tuple(
                 VirtualBatchView(
@@ -256,6 +552,9 @@ def current_position_layers(
                         average_price=_plain(item.average_price),
                         virtual_aggregate_average_price=virtual_average,
                         virtual_aggregate_base_quantity=virtual_base,
+                        cross_first_order_aggregate=(
+                            cross_audit if item.id == base_id else None
+                        ),
                         opened_at=item.opened_at,
                     )
                 )

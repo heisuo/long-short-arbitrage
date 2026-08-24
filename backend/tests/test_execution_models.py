@@ -23,6 +23,8 @@ from app.domain.execution import (
 from app.models import (
     AccountActionJournal,
     ApiConnection,
+    CrossAggregateAllocation,
+    CrossAggregateGroup,
     ExecutionFill,
     ExecutionIntent,
     FillWatermark,
@@ -121,6 +123,8 @@ def test_execution_value_objects_are_immutable_and_export_stable_literals():
     assert DesiredState.PAUSED.value == "paused"
     assert CycleStatus.COMPLETE.value == "complete"
     assert OrderPurpose.TAKE_PROFIT.value == "take_profit"
+    assert OrderPurpose.BASE_REFILL.value == "base_refill"
+    assert OrderPurpose.CROSS_TAKE_PROFIT.value == "cross_take_profit"
     assert OrderStatus.PARTIALLY_FILLED.value == "partially_filled"
     assert IntentStatus.CONFIRMED.value == "confirmed"
     assert ReplenishmentTracker().armed is False
@@ -128,6 +132,43 @@ def test_execution_value_objects_are_immutable_and_export_stable_literals():
         ReplenishmentTracker().armed = True
     assert VirtualBatchView(1, 2, Decimal("3"), Decimal("2"), Decimal("4")).sequence_no == 2
     assert AggregateSlice(1, 2, Decimal("1"), Decimal("2"), Decimal("3"), Decimal("4")).quantity == 3
+
+
+def test_strategy_cross_aggregate_defaults_off(tmp_path):
+    database = Database(f"sqlite:///{tmp_path / 'cross-default.db'}")
+    database.migrate()
+    with database.session() as session:
+        _connection, strategy = _strategy(session)
+        session.commit()
+        assert strategy.cross_first_order_aggregate_enabled is False
+
+
+def test_cross_aggregate_model_classes_expose_persisted_identity():
+    group = CrossAggregateGroup(
+        run_id=1,
+        initiator_cycle_id=1,
+        opposite_cycle_id=2,
+        initiator_side="long",
+        status="planned",
+        opposite_layer_count=1,
+        selection_share=Decimal("0.5"),
+        initiator_quantity=Decimal("24"),
+        aggregate_quantity=Decimal("8"),
+        net_quantity=Decimal("16"),
+        initiator_reference_price=Decimal("300"),
+        opposite_reference_price=Decimal("100"),
+        virtual_price=Decimal("400"),
+    )
+    allocation = CrossAggregateAllocation(
+        group_id=1,
+        leg="opposite",
+        batch_id=2,
+        planned_quantity=Decimal("8"),
+    )
+
+    assert group.status == "planned"
+    assert group.aggregate_quantity == Decimal("8")
+    assert allocation.applied_quantity is None
 
 
 @pytest.mark.parametrize("value", ["t-a", "t-abcdefghijklmnopqrstuvwxyz12"])
@@ -829,8 +870,8 @@ def test_execution_constraints_reject_every_constrained_category(tmp_path):
         ("t-bad-order-purpose", {"purpose": "invalid"}, "ck_managed_orders_purpose"),
         ("t-bad-order-status", {"status": "invalid"}, "ck_managed_orders_status"),
         ("t-bad-order-request", {"requested_quantity": Decimal("0")}, "ck_managed_orders_requested_quantity"),
-        ("t-bad-order-negative-fill", {"filled_quantity": Decimal("-1")}, "ck_managed_orders_filled_quantity_nonnegative"),
-        ("t-bad-order-overfill", {"filled_quantity": Decimal("2")}, "ck_managed_orders_filled_quantity_bound"),
+        ("t-bad-order-negative-fill", {"filled_quantity": Decimal("-1"), "average_fill_price": Decimal("1")}, "ck_managed_orders_filled_quantity_nonnegative"),
+        ("t-bad-order-overfill", {"filled_quantity": Decimal("2"), "average_fill_price": Decimal("1")}, "ck_managed_orders_filled_quantity_bound"),
         ("t-bad-order-attempt", {"attempt_no": 0}, "ck_managed_orders_attempt_no"),
         ("t-bad-order-negative-layer", {"layer_no": -1}, "ck_managed_orders_layer_no"),
         ("t-bad-order-large-layer", {"layer_no": 31}, "ck_managed_orders_layer_no"),
