@@ -137,11 +137,22 @@ def _cross_aggregate_audit(
     short_layer_count = (
         current_layer_count if cycle.side == "short" else opposite_layer_count
     )
-    total_layer_count = long_layer_count + short_layer_count
+    current_batch_count = len(batches)
+    opposite_batch_count = len(opposite_batches)
+    target_side = (
+        cycle.side
+        if current_batch_count > opposite_batch_count
+        else opposite_side
+        if opposite_batch_count > current_batch_count
+        else None
+    )
+    target_batch_count = max(current_batch_count, opposite_batch_count)
     dynamic_counts = {
         "long_layer_count": long_layer_count,
         "short_layer_count": short_layer_count,
-        "total_layer_count": total_layer_count,
+        "total_layer_count": (
+            target_batch_count if target_side is not None else None
+        ),
     }
     if active_group is not None:
         allocations = list(
@@ -221,7 +232,10 @@ def _cross_aggregate_audit(
             group_id=active_group.id,
             group_version=active_group.version,
             group_status=active_group.status,
-            **dynamic_counts,
+            **{
+                **dynamic_counts,
+                "total_layer_count": active_group.total_layer_count,
+            },
             **common,
         )
     if runtime_status == "draining":
@@ -241,10 +255,32 @@ def _cross_aggregate_audit(
             **dynamic_counts,
             **common,
         )
-    if total_layer_count == 0:
+    if target_side is None or target_batch_count < 2:
         return CrossFirstOrderAggregateAuditResponse(
             display_status="not_applicable",
-            opposite_layer_count=opposite_layer_count,
+            opposite_layer_count=(
+                target_batch_count - 1 if target_side is not None else None
+            ),
+            selection_share=None,
+            reference_quantity=_plain(
+                runtime.rolling_base_reference_quantity
+            ),
+            aggregate_quantity=None,
+            net_quantity=None,
+            virtual_price=None,
+            group_id=None,
+            group_version=None,
+            group_status=None,
+            **dynamic_counts,
+            **common,
+        )
+    target_cycle = cycle if target_side == cycle.side else opposite_cycle
+    target_runtime = runtime if target_side == cycle.side else opposite_runtime
+    source_batches = batches if target_side != cycle.side else opposite_batches
+    if cycle.side == target_side:
+        return CrossFirstOrderAggregateAuditResponse(
+            display_status="not_applicable",
+            opposite_layer_count=target_batch_count - 1,
             selection_share=None,
             reference_quantity=_plain(
                 runtime.rolling_base_reference_quantity
@@ -260,25 +296,25 @@ def _cross_aggregate_audit(
         )
     try:
         if (
-            runtime.rolling_base_reference_quantity is None
-            or runtime.rolling_base_reference_average_price is None
-            or opposite_runtime is None
-            or opposite_runtime.rolling_base_reference_average_price is None
-            or not batches
+            target_cycle is None
+            or target_runtime is None
+            or target_runtime.rolling_base_reference_quantity is None
+            or target_runtime.rolling_base_reference_average_price is None
+            or not source_batches
         ):
             raise ValueError("cross aggregate reference is incomplete")
+        source_tail = source_batches[-1]
         plan = plan_cross_aggregate(
             initiator_side=Side(cycle.side),
-            initiator_reference_quantity=(
-                runtime.rolling_base_reference_quantity
-            ),
-            initiator_reference_price=(
-                runtime.rolling_base_reference_average_price
+            initiator_reference_quantity=source_tail.remaining_quantity,
+            initiator_reference_price=source_tail.average_price,
+            opposite_reference_quantity=(
+                target_runtime.rolling_base_reference_quantity
             ),
             opposite_reference_price=(
-                opposite_runtime.rolling_base_reference_average_price
+                target_runtime.rolling_base_reference_average_price
             ),
-            total_layer_count=total_layer_count,
+            target_layer_count=target_batch_count,
             size_step=Decimal("1"),
         )
     except (TypeError, ValueError):
@@ -455,17 +491,17 @@ def current_position_layers(
                 ExecutionRunRuntime.run_id == run.id
             )
         )
-        active_groups = {
-            item.initiator_cycle_id: item
-            for item in db.scalars(
-                select(CrossAggregateGroup).where(
-                    CrossAggregateGroup.run_id == run.id,
-                    CrossAggregateGroup.status.in_(
-                        ("planned", "prepared", "active", "draining")
-                    ),
-                )
+        active_groups = {}
+        for item in db.scalars(
+            select(CrossAggregateGroup).where(
+                CrossAggregateGroup.run_id == run.id,
+                CrossAggregateGroup.status.in_(
+                    ("planned", "prepared", "active", "draining")
+                ),
             )
-        }
+        ):
+            active_groups[item.initiator_cycle_id] = item
+            active_groups[item.opposite_cycle_id] = item
         sides: list[PositionLayerSideResponse] = []
         for cycle in cycles:
             batches = list(
@@ -528,6 +564,15 @@ def current_position_layers(
                     )
             base_id = batches[0].id if batches else None
             tail_id = batches[-1].id if batches else None
+            if (
+                active_groups.get(cycle.id) is not None
+                and active_groups[cycle.id].initiator_cycle_id == cycle.id
+            ):
+                cross_audit_batch_id = tail_id
+            elif cross_audit.display_status == "waiting":
+                cross_audit_batch_id = tail_id
+            else:
+                cross_audit_batch_id = base_id
             layers = []
             for item in batches:
                 if item.id == base_id == tail_id:
@@ -553,7 +598,9 @@ def current_position_layers(
                         virtual_aggregate_average_price=virtual_average,
                         virtual_aggregate_base_quantity=virtual_base,
                         cross_first_order_aggregate=(
-                            cross_audit if item.id == base_id else None
+                            cross_audit
+                            if item.id == cross_audit_batch_id
+                            else None
                         ),
                         opened_at=item.opened_at,
                     )

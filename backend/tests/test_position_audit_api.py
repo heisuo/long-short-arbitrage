@@ -408,6 +408,195 @@ def test_layers_expose_exact_cross_aggregate_on_base_only(test_context):
     ] == "unavailable"
 
 
+def _seed_max_depth_cross_audit(
+    database, *, long_layers: int = 10, short_layers: int = 2, active_group: bool = False
+):
+    """Create literal max-depth layers without using the audit projection."""
+    active_id, _stopped_id = _seed(database)
+    with database.session() as session:
+        run = session.get(StrategyRun, active_id)
+        strategy = session.get(StrategyConfig, run.strategy_id)
+        strategy.cross_first_order_aggregate_enabled = True
+        session.add(
+            ExecutionRunRuntime(
+                run_id=run.id,
+                cross_first_order_aggregate_status="enabled",
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        cycles = {}
+        batches = {}
+        for side, layer_count, quantity, price in (
+            ("long", long_layers, Decimal("19"), Decimal("156")),
+            ("short", short_layers, Decimal("26"), Decimal("113")),
+        ):
+            cycle = SideCycle(
+                run_id=run.id,
+                side=side,
+                cycle_no=1,
+                status="running",
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(cycle)
+            session.flush()
+            cycles[side] = cycle
+            for layer in range(layer_count):
+                batch_quantity = (
+                    Decimal("17")
+                    if side == "short" and layer == 0
+                    else quantity
+                )
+                order = ManagedOrder(
+                    run_id=run.id,
+                    side_cycle_id=cycle.id,
+                    side=side,
+                    source_namespace=run.source_namespace,
+                    purpose="initial" if layer == 0 else "replenishment",
+                    kind="ordinary",
+                    client_tag=f"t-max-depth-audit-{side}-{layer}",
+                    gate_order_id=f"98{len(batches):03d}",
+                    status="filled",
+                    requested_quantity=batch_quantity,
+                    filled_quantity=batch_quantity,
+                    terminal_fill_quantity=batch_quantity,
+                    average_fill_price=price,
+                    reduce_only=False,
+                    layer_no=layer,
+                    attempt_no=1,
+                    created_at=NOW,
+                    updated_at=NOW,
+                )
+                session.add(order)
+                session.flush()
+                batch = VirtualBatch(
+                    side_cycle_id=cycle.id,
+                    sequence_no=layer + 1,
+                    layer_no=layer,
+                    source_order_id=order.id,
+                    original_quantity=batch_quantity,
+                    remaining_quantity=batch_quantity,
+                    average_price=price,
+                    opened_at=NOW,
+                )
+                session.add(batch)
+                session.flush()
+                batches[(side, layer)] = batch
+            base = batches[(side, 0)]
+            session.add(
+                ExecutionCycleRuntime(
+                    side_cycle_id=cycle.id,
+                    rolling_base_batch_id=base.id,
+                    rolling_base_reference_quantity=base.original_quantity,
+                    rolling_base_reference_average_price=price,
+                    created_at=NOW,
+                    updated_at=NOW,
+                )
+            )
+        group_id = None
+        if active_group:
+            group = CrossAggregateGroup(
+                run_id=run.id,
+                initiator_cycle_id=cycles["short"].id,
+                opposite_cycle_id=cycles["long"].id,
+                initiator_side="short",
+                status="active",
+                opposite_layer_count=9,
+                total_layer_count=10,
+                selection_share=Decimal("0.05"),
+                initiator_quantity=Decimal("26"),
+                aggregate_quantity=Decimal("1"),
+                net_quantity=Decimal("25"),
+                initiator_reference_price=Decimal("113"),
+                opposite_reference_price=Decimal("156"),
+                virtual_price=Decimal("111.28"),
+                version=4,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(group)
+            session.flush()
+            session.add_all((
+                CrossAggregateAllocation(
+                    group_id=group.id,
+                    leg="initiator",
+                    batch_id=batches[("short", short_layers - 1)].id,
+                    planned_quantity=Decimal("26"),
+                ),
+                CrossAggregateAllocation(
+                    group_id=group.id,
+                    leg="opposite",
+                    batch_id=batches[("long", 0)].id,
+                    planned_quantity=Decimal("1"),
+                ),
+            ))
+            group_id = group.id
+        session.commit()
+    return group_id
+
+
+def test_cross_preview_uses_unique_max_side_total_layers_and_target_reference(test_context):
+    client, database, _settings = test_context
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    _seed_max_depth_cross_audit(database)
+
+    response = client.get("/api/position-audit/layers")
+
+    sides = response.json()[0]["sides"]
+    long_layers = next(item for item in sides if item["side"] == "long")["layers"]
+    short_layers = next(item for item in sides if item["side"] == "short")["layers"]
+    source_preview = short_layers[-1]["cross_first_order_aggregate"]
+    assert source_preview["display_status"] == "waiting"
+    assert source_preview["opposite_side"] == "long"
+    assert source_preview["opposite_layer_count"] == 9
+    assert source_preview["long_layer_count"] == 9
+    assert source_preview["short_layer_count"] == 1
+    assert source_preview["total_layer_count"] == 10
+    assert source_preview["selection_share"] == "0.05"
+    assert source_preview["reference_quantity"] == "26"
+    assert source_preview["aggregate_quantity"] == "1"
+    assert source_preview["virtual_price"] == "111.28"
+    assert long_layers[0]["cross_first_order_aggregate"]["display_status"] == "not_applicable"
+
+
+def test_active_cross_group_is_visible_on_source_and_target_base_rows(test_context):
+    client, database, _settings = test_context
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    group_id = _seed_max_depth_cross_audit(database, active_group=True)
+
+    response = client.get("/api/position-audit/layers")
+
+    sides = response.json()[0]["sides"]
+    long_layers = next(item for item in sides if item["side"] == "long")["layers"]
+    short_layers = next(item for item in sides if item["side"] == "short")["layers"]
+    source = short_layers[-1]["cross_first_order_aggregate"]
+    target = long_layers[0]["cross_first_order_aggregate"]
+    assert source["display_status"] == target["display_status"] == "active"
+    assert source["group_id"] == target["group_id"] == group_id
+    assert source["selection_share"] == target["selection_share"] == "0.05"
+    assert source["aggregate_quantity"] == target["aggregate_quantity"] == "1"
+    assert source["total_layer_count"] == target["total_layer_count"] == 10
+    assert short_layers[0]["cross_first_order_aggregate"] is None
+    assert all(
+        layer["cross_first_order_aggregate"] is None for layer in long_layers[1:]
+    )
+
+
+def test_equal_depth_cross_preview_is_not_applicable(test_context):
+    client, database, _settings = test_context
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    _seed_max_depth_cross_audit(database, long_layers=2, short_layers=2)
+
+    response = client.get("/api/position-audit/layers")
+
+    for side in response.json()[0]["sides"]:
+        cross = side["layers"][0]["cross_first_order_aggregate"]
+        assert cross["display_status"] == "not_applicable"
+        assert cross["selection_share"] is None
+        assert cross["aggregate_quantity"] is None
+
+
 def test_latest_returns_only_latest_snapshot_for_each_active_run_contract(test_context):
     client, database, _settings = test_context
     client.post("/api/auth/initialize", json={"password": PASSWORD})
