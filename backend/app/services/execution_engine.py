@@ -112,8 +112,11 @@ ExternalAction = (
 )
 
 
-INFEASIBLE_CROSS_AGGREGATE_ERROR = (
-    "aggregate quantity must leave positive net quantity"
+INFEASIBLE_CROSS_AGGREGATE_ERRORS = frozenset(
+    {
+        "aggregate quantity must leave positive net quantity",
+        "cross virtual price must be positive",
+    }
 )
 
 
@@ -227,7 +230,7 @@ class ExecutionEngine:
             try:
                 self._plan_cross_aggregate(state, candidate)
             except ValueError as error:
-                if str(error) != INFEASIBLE_CROSS_AGGREGATE_ERROR:
+                if str(error) not in INFEASIBLE_CROSS_AGGREGATE_ERRORS:
                     raise
                 candidate = None
             if candidate is not None:
@@ -598,7 +601,7 @@ class ExecutionEngine:
         try:
             return cls._plan_cross_aggregate(state, candidate)
         except ValueError as error:
-            if str(error) != INFEASIBLE_CROSS_AGGREGATE_ERROR:
+            if str(error) not in INFEASIBLE_CROSS_AGGREGATE_ERRORS:
                 raise
             return None
 

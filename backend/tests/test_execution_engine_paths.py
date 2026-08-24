@@ -1085,6 +1085,34 @@ def test_infeasible_source_tail_falls_back_to_normal_take_profit_maintenance():
     )
 
 
+def test_nonpositive_cross_virtual_price_falls_back_to_normal_maintenance():
+    long, short = _max_depth_cross_sides()
+    state = _max_depth_cross_state(
+        long,
+        replace(
+            short,
+            rolling_base_reference_average_price=D("50"),
+            batches=(
+                batch(20, 1, "26", "26", "50"),
+                batch(21, 2, "2", "2", "50"),
+            ),
+        ),
+    ).with_market(D("40"), NOW)
+
+    decision = ExecutionEngine().decide(state)
+
+    assert any(
+        isinstance(action, CreatePriceOrderAction)
+        and action.side is Side.SHORT
+        and action.purpose == "take_profit"
+        for action in decision.actions
+    )
+    assert not any(
+        isinstance(action, CreateCrossAggregateGroupAction)
+        for action in decision.actions
+    )
+
+
 def test_untriggered_refill_is_canceled_when_the_other_refill_is_triggered():
     long, short = _max_depth_cross_sides()
     state = _max_depth_cross_state(
