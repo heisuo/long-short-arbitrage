@@ -416,6 +416,7 @@ class ExecutionProjectionLoader:
                                     item.status == "partially_filled"
                                     and item.gate_order_id is not None
                                 ),
+                                is_unknown=item.status == "unknown",
                             )
                             for item in price_orders
                             if item.trigger_price is not None

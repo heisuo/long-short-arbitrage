@@ -47,6 +47,7 @@ class ActivePriceOrder:
     cross_aggregate_group_id: int | None = None
     cross_aggregate_leg: str | None = None
     is_triggered_child: bool = False
+    is_unknown: bool = False
 
 
 @dataclass(frozen=True)

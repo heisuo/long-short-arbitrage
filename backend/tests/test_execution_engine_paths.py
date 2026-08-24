@@ -24,6 +24,12 @@ from app.services.execution_state import (
 from .test_execution_engine import NOW, batch, empty_state
 
 
+def test_active_price_order_defaults_to_known_state():
+    order = ActivePriceOrder(1, "take_profit", D("100"), D("1"))
+
+    assert order.is_unknown is False
+
+
 def test_short_replenishment_is_mirrored() -> None:
     short = SideExecutionState(
         side=Side.SHORT,
@@ -970,6 +976,112 @@ def test_target_base_refill_parent_is_canceled_before_cross_group_creation():
     )
     assert second.actions == (
         CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG),
+    )
+
+
+def test_unknown_base_refill_blocks_cross_group_without_cancellation():
+    long, short = _max_depth_cross_sides()
+    state = _max_depth_cross_state(
+        replace(
+            long,
+            active_price_orders=(
+                ActivePriceOrder(
+                    76,
+                    "base_refill",
+                    D("156"),
+                    D("1"),
+                    is_unknown=True,
+                ),
+            ),
+        ),
+        short,
+    )
+
+    decision = ExecutionEngine().decide(state)
+
+    assert not any(
+        isinstance(action, (CancelPriceOrderAction, CreateCrossAggregateGroupAction))
+        for action in decision.actions
+    )
+
+
+def test_unknown_source_take_profit_blocks_cross_group_without_cancellation():
+    long, short = _max_depth_cross_sides()
+    state = _max_depth_cross_state(
+        long,
+        replace(
+            short,
+            active_price_orders=(
+                ActivePriceOrder(
+                    77,
+                    "take_profit",
+                    D("115"),
+                    D("26"),
+                    is_unknown=True,
+                ),
+            ),
+        ),
+    )
+
+    decision = ExecutionEngine().decide(state)
+
+    assert not any(
+        isinstance(action, (CancelPriceOrderAction, CreateCrossAggregateGroupAction))
+        for action in decision.actions
+    )
+
+
+def test_unknown_target_take_profit_blocks_cross_group_without_cancellation():
+    long, short = _max_depth_cross_sides()
+    state = _max_depth_cross_state(
+        replace(
+            long,
+            active_price_orders=(
+                ActivePriceOrder(
+                    78,
+                    "take_profit",
+                    D("160"),
+                    D("1"),
+                    is_unknown=True,
+                ),
+            ),
+        ),
+        short,
+    )
+
+    decision = ExecutionEngine().decide(state)
+
+    assert not any(
+        isinstance(action, (CancelPriceOrderAction, CreateCrossAggregateGroupAction))
+        for action in decision.actions
+    )
+
+
+def test_infeasible_source_tail_falls_back_to_normal_take_profit_maintenance():
+    long, short = _max_depth_cross_sides()
+    state = _max_depth_cross_state(
+        long,
+        replace(
+            short,
+            rolling_base_reference_average_price=D("200"),
+            batches=(
+                batch(20, 1, "26", "26", "200"),
+                batch(21, 2, "1", "1", "200"),
+            ),
+        ),
+    ).with_market(D("100"), NOW)
+
+    decision = ExecutionEngine().decide(state)
+
+    assert any(
+        isinstance(action, CreatePriceOrderAction)
+        and action.side is Side.SHORT
+        and action.purpose == "take_profit"
+        for action in decision.actions
+    )
+    assert not any(
+        isinstance(action, CreateCrossAggregateGroupAction)
+        for action in decision.actions
     )
 
 

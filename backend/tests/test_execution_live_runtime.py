@@ -1278,6 +1278,78 @@ def test_projection_keeps_only_partial_child_remainder_in_active_slot(tmp_path):
     assert long.active_price_orders[0].is_triggered_child is True
 
 
+def test_projection_marks_unknown_price_parent_as_unknown(tmp_path):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        run = session.get(StrategyRun, run_id)
+        cycle_rows = {
+            item.side: item
+            for item in session.scalars(
+                select(SideCycle).where(SideCycle.run_id == run_id)
+            )
+        }
+    repository.activate_strategy_run(
+        run_id,
+        cycles["long"],
+        cycles["short"],
+        expected_run_version=run.version,
+        expected_cycle_versions={
+            side: row.version for side, row in cycle_rows.items()
+        },
+    )
+    for side, order_id in (("long", 823), ("short", 824)):
+        entry = _filled_entry(
+            database,
+            namespace,
+            run_id,
+            cycles[side],
+            side=side,
+            layer=0,
+            order_id=order_id,
+        )
+        repository.apply_entry_order_completion(cycles[side], entry)
+    with database.session() as session:
+        session.add(
+            ManagedOrder(
+                run_id=run_id,
+                side_cycle_id=cycles["long"],
+                side="long",
+                source_namespace=namespace,
+                purpose="take_profit",
+                kind="price_triggered",
+                client_tag="t-projected-unknown-tp",
+                status="unknown",
+                requested_quantity=Decimal("7"),
+                filled_quantity=Decimal("0"),
+                reduce_only=True,
+                trigger_price=Decimal("101"),
+                layer_no=0,
+                attempt_no=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        session.commit()
+
+    loaded = ExecutionProjectionLoader(database).load(
+        run_id,
+        latest=GateLatestTrade("1", "SOXL_USDT", Decimal("100"), NOW),
+        contract=GateFuturesContract(
+            "SOXL_USDT",
+            "trading",
+            False,
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            market_order_slip_ratio=Decimal("0.05"),
+            order_price_round=Decimal("0.01"),
+        ),
+        now=NOW,
+    )
+    long = next(item for item in loaded.state.sides if item.side is Side.LONG)
+
+    assert long.active_price_orders[0].is_unknown is True
+
+
 @pytest.mark.parametrize(
     (
         "terminal_status",

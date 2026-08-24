@@ -112,6 +112,11 @@ ExternalAction = (
 )
 
 
+INFEASIBLE_CROSS_AGGREGATE_ERROR = (
+    "aggregate quantity must leave positive net quantity"
+)
+
+
 @dataclass(frozen=True)
 class SideProjection:
     side_state: SideExecutionState
@@ -170,7 +175,7 @@ class ExecutionEngine:
             refill_barrier = self._base_refill_barrier(state)
             if refill_barrier is not None:
                 refill_side, refill_order = refill_barrier
-                if not refill_order.is_triggered_child:
+                if not (refill_order.is_triggered_child or refill_order.is_unknown):
                     return self._barrier_decision(
                         state,
                         CancelPriceOrderAction(
@@ -193,7 +198,10 @@ class ExecutionEngine:
                 None,
             )
             if source_take_profit is not None:
-                if source_take_profit.is_triggered_child:
+                if (
+                    source_take_profit.is_triggered_child
+                    or source_take_profit.is_unknown
+                ):
                     candidate = None
                 else:
                     return self._barrier_decision(
@@ -206,7 +214,9 @@ class ExecutionEngine:
                     )
             if candidate is not None:
                 target_exit_blocks_group = any(
-                    order.purpose != "take_profit" or order.is_triggered_child
+                    order.purpose != "take_profit"
+                    or order.is_triggered_child
+                    or order.is_unknown
                     for order in candidate.target.active_price_orders
                     if order.purpose in {"take_profit", "cross_take_profit"}
                 )
@@ -214,16 +224,22 @@ class ExecutionEngine:
                     candidate = None
 
         if candidate is not None:
-            self._plan_cross_aggregate(state, candidate)
-            return ExecutionDecision(
-                (
-                    CreateCrossAggregateGroupAction(
-                        candidate.source.side,
-                        candidate.target.side,
+            try:
+                self._plan_cross_aggregate(state, candidate)
+            except ValueError as error:
+                if str(error) != INFEASIBLE_CROSS_AGGREGATE_ERROR:
+                    raise
+                candidate = None
+            if candidate is not None:
+                return ExecutionDecision(
+                    (
+                        CreateCrossAggregateGroupAction(
+                            candidate.source.side,
+                            candidate.target.side,
+                        ),
                     ),
-                ),
-                self._unchanged_projections(state),
-            )
+                    self._unchanged_projections(state),
+                )
 
         actions: list[ExternalAction] = []
         projections: list[SideProjection] = []
@@ -330,7 +346,7 @@ class ExecutionEngine:
                 None,
             )
             if refill is not None:
-                if not refill.is_triggered_child:
+                if not (refill.is_triggered_child or refill.is_unknown):
                     return side_state, refill
                 triggered_refill = side_state, refill
         return triggered_refill
@@ -435,10 +451,10 @@ class ExecutionEngine:
             if order.purpose == "cross_take_profit"
             and order.cross_aggregate_group_id == group.id
         )
-        has_triggered_child = any(
-            order.is_triggered_child for order in group_orders
+        has_bound_order = any(
+            order.is_triggered_child or order.is_unknown for order in group_orders
         )
-        if group.replan_requested and not has_triggered_child:
+        if group.replan_requested and not has_bound_order:
             if group_orders:
                 return tuple(
                     CancelPriceOrderAction(
@@ -476,7 +492,7 @@ class ExecutionEngine:
             != desired_plan.opposite_reference_price
             or group.virtual_price != desired_plan.virtual_price
         )
-        if plan_changed and not has_triggered_child:
+        if plan_changed and not has_bound_order:
             return (
                 RequestCrossAggregateReplanAction(group.id, group.version),
             ), SideProjection(
@@ -579,7 +595,12 @@ class ExecutionEngine:
         candidate = cls._candidate_for_sides(initiator, opposite)
         if candidate is None:
             return None
-        return cls._plan_cross_aggregate(state, candidate)
+        try:
+            return cls._plan_cross_aggregate(state, candidate)
+        except ValueError as error:
+            if str(error) != INFEASIBLE_CROSS_AGGREGATE_ERROR:
+                raise
+            return None
 
     def _decide_side(
         self,
@@ -615,7 +636,7 @@ class ExecutionEngine:
         )) is not None:
             action: ExternalAction | None = (
                 None
-                if refill_order.is_triggered_child
+                if refill_order.is_triggered_child or refill_order.is_unknown
                 else CancelPriceOrderAction(
                     side_state.side,
                     refill_order.managed_order_id,
@@ -640,7 +661,7 @@ class ExecutionEngine:
             ))
             is not None
         ):
-            if refill_order.is_triggered_child:
+            if refill_order.is_triggered_child or refill_order.is_unknown:
                 return None, SideProjection(
                     side_state,
                     replenishment,
@@ -694,7 +715,10 @@ class ExecutionEngine:
             if refill is None:
                 action: ExternalAction | None = (
                     None
-                    if active_refill_order.is_triggered_child
+                    if (
+                        active_refill_order.is_triggered_child
+                        or active_refill_order.is_unknown
+                    )
                     else CancelPriceOrderAction(
                         side_state.side,
                         active_refill_order.managed_order_id,
@@ -1030,7 +1054,7 @@ class ExecutionEngine:
             None,
         )
         if current is not None:
-            if current.is_triggered_child:
+            if current.is_triggered_child or current.is_unknown:
                 return None
             if current.trigger_price == trigger_price and current.quantity == quantity:
                 return None
