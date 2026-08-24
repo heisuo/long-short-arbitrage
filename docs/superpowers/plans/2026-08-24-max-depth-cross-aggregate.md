@@ -4,7 +4,7 @@
 
 **Goal:** Make the unique maximum-layer side the only cross-aggregate base target while the other side exits only its current tail/base batch, and remove the live `base_refill` build barrier without weakening exact-fill recovery.
 
-**Architecture:** Keep the durable two-leg `CrossAggregateGroup`, but redefine initiator as the profitable source batch and opposite as the unique maximum-layer target base. A pure planner computes `target_reference_quantity × 0.5 / target_total_layers`, while the engine chooses roles and the repository atomically snapshots exactly one source tail allocation plus one target base allocation. Existing Gate pair preparation and fill recovery remain unchanged.
+**Architecture:** Keep the durable two-leg `CrossAggregateGroup`, but redefine initiator as the profitable source batch and opposite as the unique maximum-layer target base. A pure planner computes `target_reference_quantity × 0.5 / target_total_layers`, while the engine chooses roles and the repository atomically snapshots exactly one source tail allocation plus one target base allocation. Existing base-refill parents are safely canceled before grouping, target ordinary take profit may coexist only when its base allocation plus the cross reservation fits, and existing Gate pair preparation/fill recovery remain unchanged.
 
 **Tech Stack:** Python 3.12, SQLAlchemy 2, SQLite, FastAPI, pytest, React/TypeScript/Vitest.
 
@@ -17,6 +17,7 @@
 - Only the unique maximum-layer side's rolling base may be allocated as the target leg.
 - The profitable side allocates only its newest active batch; its rolling base is untouched while a replenishment tail exists.
 - Existing triggered/unknown orders and confirmed fills always win over replanning.
+- An unresolved base-refill binding never coexists with an active cross group; cancel/recover it first and restore refill maintenance after the group ends.
 - No server deployment, restart, Gate create/cancel, or live database mutation is part of this implementation plan.
 
 ---
@@ -98,14 +99,14 @@ Create real state fixtures covering:
 
 ```python
 def test_ten_long_layers_make_short_tail_the_source_and_long_base_the_target(): ...
-def test_target_base_refill_parent_does_not_block_cross_group_creation(): ...
+def test_target_base_refill_parent_is_canceled_before_cross_group_creation(): ...
 def test_source_take_profit_parent_is_canceled_before_group_creation(): ...
 def test_source_triggered_take_profit_is_not_preempted(): ...
 def test_equal_depths_keep_both_sides_on_normal_take_profit(): ...
 def test_target_side_keeps_normal_same_side_aggregate_take_profit_while_bound(): ...
 ```
 
-Assert that a 10-long/2-short state creates `CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG)`, that no ordinary short TP is created in the same decision, and that the long decision still emits its normal `take_profit` when its tracker is active.
+Assert that a 10-long/2-short state creates `CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG)`, that no ordinary short TP is created in the same decision, that an existing base-refill parent is canceled as a barrier on the preceding decision, and that the long decision still emits its normal `take_profit` when its tracker is active.
 
 - [ ] **Step 2: Run RED**
 
@@ -122,7 +123,7 @@ Add a small immutable candidate value containing source side/tail and target sid
 3. create the durable cross group;
 4. otherwise fall through to normal side decisions.
 
-Allow target `base_refill`, replenishment and untriggered normal TP parents to coexist. Change `bound_as_opposite` maintenance to retain target-side normal take profit.
+Prioritize cancellation/recovery of `base_refill` on either side and suppress new refill creation while a cross group exists. Allow replenishment and an untriggered target normal-TP parent to coexist. Change `bound_as_opposite` maintenance to retain target-side normal take profit subject to target-base reservation capacity.
 
 - [ ] **Step 4: Run GREEN**
 
@@ -153,7 +154,9 @@ Add literal database scenarios proving:
 
 ```python
 def test_cross_group_reserves_short_tail_and_only_long_rolling_base(): ...
-def test_cross_group_allows_untriggered_target_base_refill(): ...
+def test_cross_group_rejects_an_unresolved_target_base_refill_binding(): ...
+def test_cross_group_allows_target_take_profit_when_combined_base_reservation_fits(): ...
+def test_cross_group_rejects_target_take_profit_when_combined_base_reservation_exceeds_remaining(): ...
 def test_cross_group_rejects_target_base_shortage_without_spilling_to_next_batch(): ...
 def test_replan_cancels_group_when_depths_tie(): ...
 def test_replan_cancels_group_when_the_target_role_reverses(): ...
@@ -175,7 +178,7 @@ target_base = target_batches[0]
 target_layer_count = len(target_batches)
 ```
 
-Require `len(target_batches) > len(source_batches)`, bind target runtime to `target_base`, and reserve `plan.aggregate_quantity` only from `target_base`. Permit non-exit maintenance parents, but reject source ordinary TP, emergency close, unknown exit state, and any existing active cross group.
+Require `len(target_batches) > len(source_batches)`, bind target runtime to `target_base`, and reserve `plan.aggregate_quantity` only from `target_base`. Reject unresolved base-refill bindings, source ordinary TP, emergency close, unknown exit state, and any existing active cross group. Permit replenishment and an untriggered target ordinary TP only after reading its durable allocation payload and proving `cross reservation + ordinary base allocation <= target base remaining`.
 
 When depths tie or roles reverse after both old parents are proven canceled and zero-fill, delete old allocations and mark the group canceled instead of mutating its roles.
 
