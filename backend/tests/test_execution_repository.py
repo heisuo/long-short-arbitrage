@@ -735,23 +735,39 @@ def _prepare_target_take_profit(
     fixture,
     *,
     base_allocation_quantity: str,
+    cycle_key: str = "long",
+    tag_suffix: str = "",
+    attempt_no: int = 1,
+    allocation_mode: str = "aggregate",
+    requested_quantity: Decimal | None = None,
 ):
     base_allocation = Decimal(base_allocation_quantity)
+    cycle = fixture[cycle_key]
     return repository.prepare_price_order_create(
         strategy_run.id,
-        fixture["long"].id,
+        cycle.id,
         expected_run_version=strategy_run.version,
-        operation="long_take_profit",
+        operation=f"{cycle.side}_take_profit",
         purpose="take_profit",
-        client_tag=f"t-target-tp-{base_allocation_quantity.replace('.', '-')}",
-        requested_quantity=Decimal("2") + base_allocation,
+        client_tag=(
+            f"t-target-tp-{base_allocation_quantity.replace('.', '-')}"
+            f"{tag_suffix}"
+        ),
+        requested_quantity=(
+            Decimal("2") + base_allocation
+            if requested_quantity is None
+            else requested_quantity
+        ),
         trigger_price=Decimal("120"),
         expiration=86400,
         max_trade_age_seconds=300,
         full_close=False,
-        idempotency_key=f"target-tp:{base_allocation_quantity}",
-        layer_no=9,
-        allocation_mode="aggregate",
+        idempotency_key=(
+            f"target-tp:{base_allocation_quantity}:{cycle_key}:{tag_suffix}"
+        ),
+        layer_no=9 if cycle_key == "long" else 1,
+        attempt_no=attempt_no,
+        allocation_mode=allocation_mode,
         base_allocation_quantity=base_allocation,
     )
 
@@ -805,6 +821,96 @@ def _advance_target_take_profit_parent(
     )
 
 
+def _terminalize_locally_crossed_price_create(database, prepared) -> None:
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared.order.id)
+        intent = session.get(ExecutionIntent, prepared.intent.id)
+        order.status = "canceled"
+        order.terminal_fill_quantity = Decimal("0")
+        order.version += 1
+        intent.status = "failed"
+        intent.error_code = repository_module.PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR
+        intent.version += 1
+        session.commit()
+
+
+def _partially_fill_cross_target(
+    database,
+    repository,
+    strategy_run,
+    fixture,
+    group,
+    *,
+    fill_quantity: Decimal,
+):
+    tracked = repository.update_cross_aggregate_tracker(
+        group.id,
+        expected_version=group.version,
+        peak_profit_rate=Decimal("0.02"),
+        active_tier=1,
+        trigger_price=Decimal("120"),
+    )
+    common = {
+        "run_id": strategy_run.id,
+        "expected_run_version": strategy_run.version,
+        "purpose": "cross_take_profit",
+        "trigger_price": Decimal("120"),
+        "expiration": 86400,
+        "max_trade_age_seconds": 300,
+        "full_close": False,
+        "layer_no": 0,
+        "attempt_no": 1,
+        "cross_aggregate_group_id": tracked.id,
+        "cross_aggregate_group_version": tracked.version,
+    }
+    pair = repository.prepare_cross_price_order_pair(
+        (
+            CrossPriceOrderPreparation(
+                side_cycle_id=fixture["short"].id,
+                operation="short_cross_take_profit_lte",
+                client_tag=f"t-g{tracked.id}-partial-i",
+                requested_quantity=tracked.initiator_quantity,
+                idempotency_key=f"cross-partial-capacity:{tracked.id}:i",
+                cross_aggregate_leg="initiator",
+                **common,
+            ),
+            CrossPriceOrderPreparation(
+                side_cycle_id=fixture["long"].id,
+                operation="long_cross_take_profit_lte",
+                client_tag=f"t-g{tracked.id}-partial-o",
+                requested_quantity=tracked.aggregate_quantity,
+                idempotency_key=f"cross-partial-capacity:{tracked.id}:o",
+                cross_aggregate_leg="opposite",
+                **common,
+            ),
+        )
+    )
+    opposite = next(
+        item for item in pair.orders
+        if item.order.cross_aggregate_leg == "opposite"
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, opposite.order.id)
+        intent = session.get(ExecutionIntent, opposite.intent.id)
+        order.status = "partially_filled"
+        order.gate_price_order_id = "7000000000000091"
+        order.gate_order_id = "8000000000000091"
+        order.gate_order_id_format_version = 1
+        order.filled_quantity = fill_quantity
+        order.average_fill_price = Decimal("120")
+        order.version += 1
+        intent.status = "confirmed"
+        intent.gate_order_id = order.gate_price_order_id
+        intent.gate_order_id_format_version = 1
+        intent.version += 1
+        session.commit()
+    return repository.apply_confirmed_cross_aggregate_fill(
+        opposite.order.id,
+        fill_quantity,
+        f"gate-cross:partial-capacity-{tracked.id}",
+    )
+
+
 def test_cross_group_reserves_short_tail_and_only_long_rolling_base(
     database, repository, strategy_run, side_cycle
 ):
@@ -835,6 +941,259 @@ def test_cross_group_reserves_short_tail_and_only_long_rolling_base(
         ("initiator", fixture["short_tail"].id, Decimal("4")),
         ("opposite", fixture["long_batches"][0].id, Decimal("1")),
     ]
+
+
+def test_target_take_profit_create_rejects_combined_cross_base_reservation_over_capacity(
+    database, repository, strategy_run, side_cycle
+):
+    fixture = _max_depth_cross_group_fixture(
+        database,
+        repository,
+        strategy_run,
+        side_cycle,
+        target_base_remaining="1",
+    )
+    _create_max_depth_cross_group(repository, strategy_run, fixture)
+
+    with pytest.raises(StateConflict, match="reservation|capacity|insufficient"):
+        _prepare_target_take_profit(
+            repository,
+            strategy_run,
+            fixture,
+            base_allocation_quantity="1",
+            tag_suffix="-cx-over",
+        )
+
+
+def test_target_take_profit_create_allows_combined_cross_base_reservation_at_capacity(
+    database, repository, strategy_run, side_cycle
+):
+    fixture = _max_depth_cross_group_fixture(
+        database,
+        repository,
+        strategy_run,
+        side_cycle,
+        target_base_remaining="2",
+    )
+    _create_max_depth_cross_group(repository, strategy_run, fixture)
+
+    prepared = _prepare_target_take_profit(
+        repository,
+        strategy_run,
+        fixture,
+        base_allocation_quantity="1",
+        tag_suffix="-cx-exact",
+    )
+
+    assert prepared.order.status == "prepared"
+
+
+def test_target_take_profit_replace_rejects_combined_cross_base_reservation_over_capacity(
+    database, repository, strategy_run, side_cycle
+):
+    fixture = _max_depth_cross_group_fixture(
+        database,
+        repository,
+        strategy_run,
+        side_cycle,
+        target_base_remaining="2",
+    )
+    _create_max_depth_cross_group(repository, strategy_run, fixture)
+    first = _prepare_target_take_profit(
+        repository,
+        strategy_run,
+        fixture,
+        base_allocation_quantity="1",
+        tag_suffix="-rp-o1",
+    )
+    _terminalize_locally_crossed_price_create(database, first)
+
+    with pytest.raises(StateConflict, match="reservation|capacity|insufficient"):
+        _prepare_target_take_profit(
+            repository,
+            strategy_run,
+            fixture,
+            base_allocation_quantity="2",
+            tag_suffix="-rp-o2",
+            attempt_no=2,
+        )
+
+
+def test_target_take_profit_replace_counts_only_new_attempt_at_exact_capacity(
+    database, repository, strategy_run, side_cycle
+):
+    fixture = _max_depth_cross_group_fixture(
+        database,
+        repository,
+        strategy_run,
+        side_cycle,
+        target_base_remaining="2",
+    )
+    _create_max_depth_cross_group(repository, strategy_run, fixture)
+    first = _prepare_target_take_profit(
+        repository,
+        strategy_run,
+        fixture,
+        base_allocation_quantity="1",
+        tag_suffix="-rp-e1",
+    )
+    _terminalize_locally_crossed_price_create(database, first)
+
+    replacement = _prepare_target_take_profit(
+        repository,
+        strategy_run,
+        fixture,
+        base_allocation_quantity="1",
+        tag_suffix="-rp-e2",
+        attempt_no=2,
+    )
+
+    assert replacement.order.attempt_no == 2
+
+
+def test_target_take_profit_create_uses_cross_pending_after_partial_fill_at_capacity(
+    database, repository, strategy_run, side_cycle
+):
+    fixture = _max_depth_cross_group_fixture(
+        database,
+        repository,
+        strategy_run,
+        side_cycle,
+        target_base_remaining="2",
+    )
+    group = _create_max_depth_cross_group(repository, strategy_run, fixture)
+    _partially_fill_cross_target(
+        database,
+        repository,
+        strategy_run,
+        fixture,
+        group,
+        fill_quantity=Decimal("0.5"),
+    )
+    with database.session() as session:
+        allocation = session.scalar(
+            select(CrossAggregateAllocation).where(
+                CrossAggregateAllocation.group_id == group.id,
+                CrossAggregateAllocation.leg == "opposite",
+            )
+        )
+        assert allocation.applied_quantity == Decimal("0.5")
+        assert session.get(
+            VirtualBatch,
+            fixture["long_batches"][0].id,
+        ).remaining_quantity == Decimal("1.5")
+
+    prepared = _prepare_target_take_profit(
+        repository,
+        strategy_run,
+        fixture,
+        base_allocation_quantity="1",
+        tag_suffix="-pf-exact",
+    )
+
+    assert prepared.order.status == "prepared"
+
+
+def test_target_take_profit_create_rejects_over_capacity_after_cross_partial_fill(
+    database, repository, strategy_run, side_cycle
+):
+    fixture = _max_depth_cross_group_fixture(
+        database,
+        repository,
+        strategy_run,
+        side_cycle,
+        target_base_remaining="2",
+    )
+    group = _create_max_depth_cross_group(repository, strategy_run, fixture)
+    _partially_fill_cross_target(
+        database,
+        repository,
+        strategy_run,
+        fixture,
+        group,
+        fill_quantity=Decimal("0.5"),
+    )
+
+    with pytest.raises(StateConflict, match="reservation|capacity|insufficient"):
+        _prepare_target_take_profit(
+            repository,
+            strategy_run,
+            fixture,
+            base_allocation_quantity="1.1",
+            requested_quantity=Decimal("3"),
+            tag_suffix="-pf-over",
+        )
+
+
+def test_cross_capacity_check_does_not_block_source_take_profit(
+    database, repository, strategy_run, side_cycle
+):
+    fixture = _max_depth_cross_group_fixture(
+        database,
+        repository,
+        strategy_run,
+        side_cycle,
+        target_base_remaining="1",
+    )
+    _create_max_depth_cross_group(repository, strategy_run, fixture)
+
+    prepared = _prepare_target_take_profit(
+        repository,
+        strategy_run,
+        fixture,
+        base_allocation_quantity="1",
+        cycle_key="short",
+        requested_quantity=Decimal("3"),
+        tag_suffix="-source",
+    )
+
+    assert prepared.order.side_cycle_id == fixture["short"].id
+
+
+def test_cross_capacity_check_does_not_block_target_tail_only_take_profit(
+    database, repository, strategy_run, side_cycle
+):
+    fixture = _max_depth_cross_group_fixture(
+        database,
+        repository,
+        strategy_run,
+        side_cycle,
+        target_base_remaining="1",
+    )
+    _create_max_depth_cross_group(repository, strategy_run, fixture)
+
+    prepared = _prepare_target_take_profit(
+        repository,
+        strategy_run,
+        fixture,
+        base_allocation_quantity="0",
+        allocation_mode="tail_only",
+        tag_suffix="-tail",
+    )
+
+    assert prepared.order.status == "prepared"
+
+
+def test_cross_capacity_check_does_not_apply_without_an_active_cross_group(
+    database, repository, strategy_run, side_cycle
+):
+    fixture = _max_depth_cross_group_fixture(
+        database,
+        repository,
+        strategy_run,
+        side_cycle,
+        target_base_remaining="1",
+    )
+
+    prepared = _prepare_target_take_profit(
+        repository,
+        strategy_run,
+        fixture,
+        base_allocation_quantity="2",
+        tag_suffix="-none",
+    )
+
+    assert prepared.order.status == "prepared"
 
 
 def test_cross_group_rejects_an_unresolved_target_base_refill_binding(
@@ -1042,7 +1401,7 @@ def test_cross_group_rejects_target_take_profit_when_combined_base_reservation_e
         _create_max_depth_cross_group(repository, strategy_run, fixture)
 
 
-def test_replan_rejects_target_take_profit_when_combined_base_reservation_exceeds_remaining(
+def test_replan_rejects_when_base_falls_below_combined_target_reservation(
     database, repository, strategy_run, side_cycle
 ):
     fixture = _max_depth_cross_group_fixture(
@@ -1050,7 +1409,7 @@ def test_replan_rejects_target_take_profit_when_combined_base_reservation_exceed
         repository,
         strategy_run,
         side_cycle,
-        target_base_remaining="1",
+        target_base_remaining="2",
     )
     group = _create_max_depth_cross_group(repository, strategy_run, fixture)
     _prepare_target_take_profit(
@@ -1059,6 +1418,12 @@ def test_replan_rejects_target_take_profit_when_combined_base_reservation_exceed
         fixture,
         base_allocation_quantity="1",
     )
+    with database.session() as session:
+        session.get(
+            VirtualBatch,
+            fixture["long_batches"][0].id,
+        ).remaining_quantity = Decimal("1")
+        session.commit()
     requested = repository.request_cross_aggregate_replan(
         group.id,
         expected_version=group.version,

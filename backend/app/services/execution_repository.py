@@ -1325,6 +1325,77 @@ def _cross_group_target_exit_reservation(
     return target_base_reservation
 
 
+def _validate_target_take_profit_cross_capacity(
+    session: Session,
+    *,
+    cycle: SideCycle,
+    base_allocation_quantity: Decimal,
+) -> None:
+    """Keep a new target TP within its rolling base's cross reservation."""
+
+    groups = list(
+        session.scalars(
+            select(CrossAggregateGroup).where(
+                CrossAggregateGroup.run_id == cycle.run_id,
+                CrossAggregateGroup.opposite_cycle_id == cycle.id,
+                CrossAggregateGroup.status.in_(
+                    ("planned", "prepared", "active", "draining")
+                ),
+            )
+        )
+    )
+    if not groups:
+        return
+    runtime = session.scalar(
+        select(ExecutionCycleRuntime).where(
+            ExecutionCycleRuntime.side_cycle_id == cycle.id
+        )
+    )
+    base = (
+        None
+        if runtime is None or runtime.rolling_base_batch_id is None
+        else session.get(VirtualBatch, runtime.rolling_base_batch_id)
+    )
+    if base is None or base.side_cycle_id != cycle.id:
+        raise StateConflict(
+            "target take-profit cross reservation reference conflicts"
+        )
+
+    group_ids = {group.id for group in groups}
+    allocations = list(
+        session.scalars(
+            select(CrossAggregateAllocation).where(
+                CrossAggregateAllocation.group_id.in_(group_ids),
+                CrossAggregateAllocation.leg == "opposite",
+            )
+        )
+    )
+    allocation_by_group: dict[int, CrossAggregateAllocation] = {}
+    for allocation in allocations:
+        if allocation.group_id in allocation_by_group:
+            raise StateConflict(
+                "target take-profit cross reservation provenance conflicts"
+            )
+        allocation_by_group[allocation.group_id] = allocation
+    if set(allocation_by_group) != group_ids:
+        raise StateConflict(
+            "target take-profit cross reservation provenance conflicts"
+        )
+
+    cross_reservation = ZERO
+    for allocation in allocation_by_group.values():
+        pending = allocation.planned_quantity - allocation.applied_quantity
+        if pending < ZERO or allocation.batch_id != base.id:
+            raise StateConflict(
+                "target take-profit cross reservation reference conflicts"
+            )
+        cross_reservation += pending
+    if base_allocation_quantity + cross_reservation > base.remaining_quantity:
+        raise StateConflict(
+            "target take-profit combined base reservation is insufficient"
+        )
+
+
 def _validate_specialized_create_intent_candidates(
     order: ManagedOrder,
     candidates: list[ExecutionIntent],
@@ -5085,6 +5156,16 @@ class ExecutionRepository:
                         raise StateConflict(
                             "price-order replacement attempt is not the exact next attempt"
                         )
+                if purpose == "take_profit" and allocation_mode == "aggregate":
+                    if base_allocation_quantity is None:
+                        raise StateConflict(
+                            "take-profit base allocation provenance conflicts"
+                        )
+                    _validate_target_take_profit_cross_capacity(
+                        session,
+                        cycle=cycle,
+                        base_allocation_quantity=base_allocation_quantity,
+                    )
                 order = ManagedOrder(
                     run_id=run.id,
                     side_cycle_id=cycle.id,
