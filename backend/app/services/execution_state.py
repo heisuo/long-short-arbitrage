@@ -84,6 +84,7 @@ class ActiveCrossAggregateGroup:
     initiator_allocations: tuple[CrossAggregateAllocationView, ...]
     opposite_allocations: tuple[CrossAggregateAllocationView, ...]
     opposite_reference_quantity: Decimal | None = None
+    has_nonzero_parent_fill: bool = False
 
 
 @dataclass(frozen=True)

@@ -647,6 +647,30 @@ def _active_cross_group() -> ActiveCrossAggregateGroup:
     )
 
 
+def _cross_group_identity_state(group: ActiveCrossAggregateGroup):
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(batch(1, 1, "24", "24", "100"),),
+        cross_aggregate_group=group,
+    )
+    short = SideExecutionState(
+        side=Side.SHORT,
+        rolling_base_batch_id=2,
+        rolling_base_reference_quantity=D("8"),
+        rolling_base_reference_average_price=D("80"),
+        batches=(
+            batch(2, 1, "8", "8", "80"),
+            batch(3, 2, "8", "8", "90"),
+        ),
+    )
+    return replace(
+        empty_state("100"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, short)
+
+
 def test_cross_group_uses_virtual_price_and_emits_two_shared_trigger_legs():
     group = _active_cross_group()
     long = SideExecutionState(
@@ -918,6 +942,88 @@ def test_legacy_cross_group_without_reference_identity_requests_replan():
     )
 
 
+def test_draining_cross_group_with_legacy_identity_never_requests_replan():
+    group = replace(
+        _active_cross_group(),
+        status="draining",
+        opposite_reference_quantity=None,
+    )
+
+    decision = ExecutionEngine().decide(_cross_group_identity_state(group))
+
+    assert not any(
+        isinstance(action, RequestCrossAggregateReplanAction)
+        for action in decision.actions
+    )
+
+
+def test_cross_group_with_applied_allocation_never_requests_replan():
+    group = replace(
+        _active_cross_group(),
+        status="active",
+        opposite_reference_quantity=None,
+        opposite_allocations=(
+            CrossAggregateAllocationView(2, D("2"), D("1")),
+        ),
+    )
+
+    decision = ExecutionEngine().decide(_cross_group_identity_state(group))
+
+    assert not any(
+        isinstance(action, RequestCrossAggregateReplanAction)
+        for action in decision.actions
+    )
+
+
+def test_cross_group_with_parent_fill_never_requests_replan():
+    group = replace(
+        _active_cross_group(),
+        opposite_reference_quantity=None,
+        has_nonzero_parent_fill=True,
+    )
+
+    decision = ExecutionEngine().decide(_cross_group_identity_state(group))
+
+    assert not any(
+        isinstance(action, RequestCrossAggregateReplanAction)
+        for action in decision.actions
+    )
+
+
+def test_draining_requested_cross_group_never_cancels_or_applies_replan():
+    group = replace(
+        _active_cross_group(),
+        status="draining",
+        replan_requested=True,
+        opposite_reference_quantity=None,
+    )
+
+    decision = ExecutionEngine().decide(_cross_group_identity_state(group))
+
+    assert not any(
+        isinstance(
+            action,
+            (ApplyCrossAggregateReplanAction, CancelPriceOrderAction),
+        )
+        for action in decision.actions
+    )
+
+
+def test_zero_fill_replannable_cross_group_statuses_request_replan():
+    for status in ("planned", "prepared", "active"):
+        group = replace(
+            _active_cross_group(),
+            status=status,
+            opposite_reference_quantity=None,
+        )
+
+        decision = ExecutionEngine().decide(_cross_group_identity_state(group))
+
+        assert decision.actions == (
+            RequestCrossAggregateReplanAction(group.id, group.version),
+        )
+
+
 def test_requested_cross_replan_cancels_both_untriggered_parent_legs():
     group = replace(_active_cross_group(), replan_requested=True, version=2)
     long = SideExecutionState(
@@ -1074,6 +1180,62 @@ def _max_depth_cross_state(
     return replace(
         empty_state("120"), cross_first_order_aggregate_enabled=True
     ).with_sides(long or default_long, short or default_short)
+
+
+def _bound_target_take_profit_state(
+    *,
+    target_orders: tuple[ActivePriceOrder, ...] = (),
+    target_batches=None,
+):
+    long, short = _max_depth_cross_sides()
+    group = ActiveCrossAggregateGroup(
+        id=82,
+        version=1,
+        status="active",
+        initiator_side=Side.SHORT,
+        opposite_side=Side.LONG,
+        opposite_layer_count=9,
+        total_layer_count=10,
+        replan_requested=False,
+        selection_share=D("0.05"),
+        initiator_quantity=D("26"),
+        aggregate_quantity=D("1"),
+        net_quantity=D("25"),
+        initiator_reference_price=D("113"),
+        opposite_reference_price=D("100"),
+        virtual_price=D("111.28"),
+        active_tier=None,
+        peak_profit_rate=D("0"),
+        trigger_price=None,
+        initiator_allocations=(
+            CrossAggregateAllocationView(21, D("26"), D("0")),
+        ),
+        opposite_allocations=(
+            CrossAggregateAllocationView(1, D("1"), D("0")),
+        ),
+        opposite_reference_quantity=D("19"),
+    )
+    source = replace(short, cross_aggregate_group=group)
+    target = replace(
+        long,
+        rolling_base_reference_average_price=D("100"),
+        batches=target_batches
+        or tuple(
+            batch(
+                index,
+                index,
+                "19" if index == 1 else "1",
+                "19" if index == 1 else "1",
+                "100" if index == 1 else "90",
+            )
+            for index in range(1, 11)
+        ),
+        active_price_orders=target_orders,
+    )
+    return replace(
+        _max_depth_cross_state(target, source).with_market(D("105"), NOW),
+        cross_first_order_aggregate_status="disabled",
+    )
 
 
 def test_ten_long_layers_make_short_tail_the_source_and_long_base_the_target():
@@ -1660,6 +1822,88 @@ def test_bound_target_take_profit_keeps_cross_capacity_metadata_when_phase_is_di
 
     assert action.allocation_mode == "tail_only"
     assert action.base_allocation_quantity == D("0")
+
+
+def test_bound_target_take_profit_replaces_known_order_with_invalid_allocation_metadata():
+    baseline = ExecutionEngine().decide(_bound_target_take_profit_state())
+    desired = next(
+        action
+        for action in baseline.actions
+        if isinstance(action, CreatePriceOrderAction)
+        and action.side is Side.LONG
+        and action.purpose == "take_profit"
+    )
+    invalid_orders = (
+        ActivePriceOrder(701, "take_profit", desired.trigger_price, desired.quantity),
+        ActivePriceOrder(
+            702,
+            "take_profit",
+            desired.trigger_price,
+            desired.quantity,
+            allocation_mode="aggregate",
+            base_allocation_quantity=D("1"),
+            allocation_metadata_valid=True,
+        ),
+        ActivePriceOrder(
+            703,
+            "take_profit",
+            desired.trigger_price,
+            desired.quantity,
+            allocation_mode="tail_only",
+            base_allocation_quantity=D("1"),
+            allocation_metadata_valid=True,
+        ),
+    )
+
+    for order in invalid_orders:
+        decision = ExecutionEngine().decide(
+            _bound_target_take_profit_state(target_orders=(order,))
+        )
+
+        assert decision.actions == (
+            CancelPriceOrderAction(Side.LONG, order.managed_order_id, "take_profit"),
+        )
+
+
+def test_bound_target_take_profit_keeps_known_order_with_matching_allocation_metadata():
+    baseline = ExecutionEngine().decide(_bound_target_take_profit_state())
+    desired = next(
+        action
+        for action in baseline.actions
+        if isinstance(action, CreatePriceOrderAction)
+        and action.side is Side.LONG
+        and action.purpose == "take_profit"
+    )
+    order = ActivePriceOrder(
+        704,
+        "take_profit",
+        desired.trigger_price,
+        desired.quantity,
+        allocation_mode="tail_only",
+        base_allocation_quantity=D("0"),
+        allocation_metadata_valid=True,
+    )
+
+    decision = ExecutionEngine().decide(
+        _bound_target_take_profit_state(target_orders=(order,))
+    )
+
+    assert decision.actions == ()
+
+
+def test_bound_target_with_only_rolling_base_does_not_create_unallocated_take_profit():
+    state = _bound_target_take_profit_state(
+        target_batches=(batch(1, 1, "19", "19", "100"),),
+    )
+
+    decision = ExecutionEngine().decide(state)
+
+    assert not any(
+        isinstance(action, CreatePriceOrderAction)
+        and action.side is Side.LONG
+        and action.purpose == "take_profit"
+        for action in decision.actions
+    )
 
 
 def test_waiting_cycle_does_not_retroactively_group_existing_first_order():

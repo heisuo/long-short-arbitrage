@@ -309,6 +309,70 @@ def test_cross_aggregate_revision_defaults_existing_strategy_and_runtime_off(tmp
         assert connection.exec_driver_sql("PRAGMA quick_check").all() == [("ok",)]
 
 
+def test_cross_aggregate_reference_identity_round_trips_revision16_active_and_draining_groups(
+    tmp_path,
+):
+    database = Database(f"sqlite:///{tmp_path / 'cross-aggregate-reference-groups.db'}")
+    config = _alembic_config(str(database.engine.url))
+    with database.engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "20260822_16")
+        insert_execution_order_fixture(connection, status="prepared")
+        connection.exec_driver_sql(
+            "INSERT INTO side_cycles (id, run_id, side, cycle_no) VALUES "
+            "(2, 1, 'short', 1), (3, 1, 'long', 2), (4, 1, 'short', 2)"
+        )
+        group_values = (
+            _canonical_integral(25),
+            _canonical_integral(24),
+            _canonical_integral(2),
+            _canonical_integral(22),
+            _canonical_integral(100),
+            _canonical_integral(80),
+            _canonical_integral(102),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO cross_aggregate_groups "
+            "(id, run_id, initiator_cycle_id, opposite_cycle_id, initiator_side, "
+            "status, opposite_layer_count, selection_share, initiator_quantity, "
+            "aggregate_quantity, net_quantity, initiator_reference_price, "
+            "opposite_reference_price, virtual_price, total_layer_count, "
+            "replan_requested) VALUES "
+            "(11, 1, 1, 2, 'long', 'active', 1, ?, ?, ?, ?, ?, ?, ?, 2, 0), "
+            "(12, 1, 3, 4, 'long', 'draining', 1, ?, ?, ?, ?, ?, ?, ?, 2, 0)",
+            group_values + group_values,
+        )
+
+        command.upgrade(config, "20260825_17")
+
+        assert connection.exec_driver_sql(
+            "SELECT id, status, opposite_reference_quantity "
+            "FROM cross_aggregate_groups ORDER BY id"
+        ).all() == [(11, "active", None), (12, "draining", None)]
+
+        command.downgrade(config, "20260822_16")
+
+        assert "opposite_reference_quantity" not in {
+            row[1]
+            for row in connection.exec_driver_sql(
+                "PRAGMA table_info(cross_aggregate_groups)"
+            )
+        }
+        assert connection.exec_driver_sql(
+            "SELECT id, status FROM cross_aggregate_groups ORDER BY id"
+        ).all() == [(11, "active"), (12, "draining")]
+
+        command.upgrade(config, "20260825_17")
+        command.upgrade(config, "20260825_17")
+
+        assert connection.exec_driver_sql(
+            "SELECT id, status, opposite_reference_quantity "
+            "FROM cross_aggregate_groups ORDER BY id"
+        ).all() == [(11, "active", None), (12, "draining", None)]
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+        assert connection.exec_driver_sql("PRAGMA integrity_check").all() == [("ok",)]
+
+
 def test_cross_aggregate_revision_rebuilds_managed_orders_with_linked_history(tmp_path):
     database = Database(f"sqlite:///{tmp_path / 'cross-aggregate-linked-history.db'}")
     config = _alembic_config(str(database.engine.url))

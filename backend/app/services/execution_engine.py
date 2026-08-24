@@ -510,6 +510,20 @@ class ExecutionEngine:
             )
         )
 
+    @staticmethod
+    def _group_replan_is_safe(group) -> bool:
+        return (
+            group.status in {"planned", "prepared", "active"}
+            and not group.has_nonzero_parent_fill
+            and not any(
+                allocation.applied_quantity > ZERO
+                for allocation in (
+                    *group.initiator_allocations,
+                    *group.opposite_allocations,
+                )
+            )
+        )
+
     def _decide_cross_group(
         self, state: ExecutionState, side_state: SideExecutionState
     ) -> tuple[tuple[ExternalAction, ...], SideProjection]:
@@ -536,7 +550,8 @@ class ExecutionEngine:
         has_bound_order = any(
             order.is_triggered_child or order.is_unknown for order in group_orders
         )
-        if group.replan_requested and not has_bound_order:
+        replan_is_safe = self._group_replan_is_safe(group)
+        if group.replan_requested and replan_is_safe and not has_bound_order:
             if group_orders:
                 return tuple(
                     CancelPriceOrderAction(
@@ -576,7 +591,7 @@ class ExecutionEngine:
             or group.virtual_price != desired_plan.virtual_price
             or not self._group_reference_identity_matches(group, candidate)
         )
-        if plan_changed and not has_bound_order:
+        if plan_changed and replan_is_safe and not has_bound_order:
             return (
                 RequestCrossAggregateReplanAction(group.id, group.version),
             ), SideProjection(
@@ -850,7 +865,14 @@ class ExecutionEngine:
         desired_tp: Decimal | None = None
         updated_tp = side_state.take_profit_tracker
         aggregate = None
-        if active_batches and not suppress_take_profit:
+        if (
+            active_batches
+            and not suppress_take_profit
+            and not (
+                require_target_take_profit_allocation
+                and len(active_batches) == 1
+            )
+        ):
             if len(active_batches) == 1:
                 monitoring_price = active_batches[0].average_price
                 exit_quantity = active_batches[0].remaining_quantity
@@ -968,6 +990,9 @@ class ExecutionEngine:
                     entitlement_carry_after_fill=next_carry,
                     allocation_mode=allocation_mode,
                     base_allocation_quantity=base_allocation_quantity,
+                    require_target_take_profit_allocation=(
+                        require_target_take_profit_allocation
+                    ),
                 )
                 if tp_action is not None:
                     projected = replace(
@@ -1141,6 +1166,7 @@ class ExecutionEngine:
         cross_aggregate_group_id: int | None = None,
         cross_aggregate_leg: str | None = None,
         cross_aggregate_group_version: int | None = None,
+        require_target_take_profit_allocation: bool = False,
     ) -> ExternalAction | None:
         current: ActivePriceOrder | None = next(
             (
@@ -1155,7 +1181,19 @@ class ExecutionEngine:
         if current is not None:
             if current.is_triggered_child or current.is_unknown:
                 return None
-            if current.trigger_price == trigger_price and current.quantity == quantity:
+            if (
+                current.trigger_price == trigger_price
+                and current.quantity == quantity
+                and (
+                    not require_target_take_profit_allocation
+                    or (
+                        current.allocation_metadata_valid
+                        and current.allocation_mode == allocation_mode
+                        and current.base_allocation_quantity
+                        == base_allocation_quantity
+                    )
+                )
+            ):
                 return None
             return CancelPriceOrderAction(
                 side_state.side, current.managed_order_id, purpose

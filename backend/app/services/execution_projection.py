@@ -255,6 +255,20 @@ class ExecutionProjectionLoader:
                     "cross aggregate initiator stream is ambiguous"
                 )
             group_ids = [item.id for item in active_groups]
+            filled_group_ids = (
+                set()
+                if not group_ids
+                else {
+                    item
+                    for item in session.scalars(
+                        select(ManagedOrder.cross_aggregate_group_id).where(
+                            ManagedOrder.cross_aggregate_group_id.in_(group_ids),
+                            ManagedOrder.filled_quantity > Decimal("0"),
+                        )
+                    )
+                    if item is not None
+                }
+            )
             allocation_rows = (
                 []
                 if not group_ids
@@ -346,6 +360,7 @@ class ExecutionProjectionLoader:
                     trigger_price=group.trigger_price,
                     initiator_allocations=tuple(map(to_view, initiator_rows)),
                     opposite_allocations=tuple(map(to_view, opposite_rows)),
+                    has_nonzero_parent_fill=group.id in filled_group_ids,
                 )
             side_states: list[SideExecutionState] = []
             cycle_ids: dict[str, int] = {}

@@ -38,6 +38,7 @@ from app.services.execution_engine import (
     CreatePriceOrderAction,
     ExecutionDecision,
     ExecutionEngine,
+    RequestCrossAggregateReplanAction,
     SideProjection,
 )
 from app.domain.execution.types import ReplenishmentTracker, Side, TakeProfitTracker
@@ -2292,11 +2293,107 @@ def test_projection_exposes_one_exact_active_cross_group(tmp_path):
         long_state.cross_aggregate_group.opposite_reference_quantity
         == Decimal("8")
     )
+    assert long_state.cross_aggregate_group.has_nonzero_parent_fill is False
     assert sum(
         item.planned_quantity
         for item in long_state.cross_aggregate_group.opposite_allocations
     ) == Decimal("2")
 
+    with database.session() as session:
+        group_row = session.get(CrossAggregateGroup, group.id)
+        group_row.status = "draining"
+        group_row.opposite_reference_quantity = None
+        session.commit()
+    draining = ExecutionProjectionLoader(database).load(
+        run_id,
+        latest=GateLatestTrade("1", "SOXL_USDT", Decimal("100"), NOW),
+        contract=GateFuturesContract(
+            "SOXL_USDT", "trading", False,
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            market_order_slip_ratio=Decimal("0.05"),
+            order_price_round=Decimal("0.01"),
+        ),
+        now=NOW,
+    )
+
+    draining_decision = ExecutionEngine().decide(
+        draining.state.with_market(Decimal("102"), NOW)
+    )
+
+    assert not any(
+        isinstance(action, RequestCrossAggregateReplanAction)
+        for action in draining_decision.actions
+    )
+
+    with database.session() as session:
+        group_row = session.get(CrossAggregateGroup, group.id)
+        group_row.status = "active"
+        group_row.opposite_reference_quantity = Decimal("8")
+        session.scalar(
+            select(ExecutionRunRuntime).where(
+                ExecutionRunRuntime.run_id == run_id
+            )
+        ).cross_first_order_aggregate_status = "disabled"
+        session.scalar(
+            select(VirtualBatch).where(VirtualBatch.source_order_id == short_tail)
+        ).remaining_quantity = Decimal("0")
+        session.commit()
+
+    single_base_target = ExecutionProjectionLoader(database).load(
+        run_id,
+        latest=GateLatestTrade("1", "SOXL_USDT", Decimal("100"), NOW),
+        contract=GateFuturesContract(
+            "SOXL_USDT", "trading", False,
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            market_order_slip_ratio=Decimal("0.05"),
+            order_price_round=Decimal("0.01"),
+        ),
+        now=NOW,
+    )
+    single_base_decision = ExecutionEngine().decide(
+        single_base_target.state.with_market(Decimal("102"), NOW)
+    )
+
+    assert not any(
+        isinstance(action, CreatePriceOrderAction)
+        and action.side is Side.SHORT
+        and action.purpose == "take_profit"
+        for action in single_base_decision.actions
+    )
+    asyncio.run(
+        ExecutionActionExecutor(database, repository, object()).execute(
+            single_base_target,
+            single_base_decision,
+            holder_id="cross-single-base-test",
+        )
+    )
+
+    with database.session() as session:
+        session.get(CrossAggregateGroup, group.id).status = "planned"
+        session.scalar(
+            select(ExecutionRunRuntime).where(
+                ExecutionRunRuntime.run_id == run_id
+            )
+        ).cross_first_order_aggregate_status = "enabled"
+        session.scalar(
+            select(VirtualBatch).where(VirtualBatch.source_order_id == short_tail)
+        ).remaining_quantity = Decimal("8")
+        session.commit()
+
+    projected = ExecutionProjectionLoader(database).load(
+        run_id,
+        latest=GateLatestTrade("1", "SOXL_USDT", Decimal("100"), NOW),
+        contract=GateFuturesContract(
+            "SOXL_USDT", "trading", False,
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            market_order_slip_ratio=Decimal("0.05"),
+            order_price_round=Decimal("0.01"),
+        ),
+        now=NOW,
+    )
     decision = ExecutionEngine().decide(
         projected.state.with_market(Decimal("102"), NOW)
     )
@@ -2365,6 +2462,39 @@ def test_projection_exposes_one_exact_active_cross_group(tmp_path):
     assert {item.cross_aggregate_group_id for item in fake.requests} == {
         group.id
     }
+
+    with database.session() as session:
+        parent = session.scalar(
+            select(ManagedOrder)
+            .where(ManagedOrder.cross_aggregate_group_id == group.id)
+            .order_by(ManagedOrder.id)
+        )
+        assert parent is not None
+        parent.status = "partially_filled"
+        parent.filled_quantity = Decimal("1")
+        parent.average_fill_price = Decimal("102")
+        session.commit()
+
+    filled_parent = ExecutionProjectionLoader(database).load(
+        run_id,
+        latest=GateLatestTrade("1", "SOXL_USDT", Decimal("100"), NOW),
+        contract=GateFuturesContract(
+            "SOXL_USDT", "trading", False,
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            market_order_slip_ratio=Decimal("0.05"),
+            order_price_round=Decimal("0.01"),
+        ),
+        now=NOW,
+    )
+    filled_group = next(
+        side.cross_aggregate_group
+        for side in filled_parent.state.sides
+        if side.cross_aggregate_group is not None
+    )
+
+    assert filled_group is not None
+    assert filled_group.has_nonzero_parent_fill is True
 
 
 def test_apply_replan_audits_safe_cancellation_when_depths_tie(tmp_path):
