@@ -33,6 +33,7 @@ from app.services.execution_repository import AllocationConflict, ExecutionRepos
 from app.services.execution_projection import ExecutionProjectionLoader
 from app.services.execution_actions import ExecutionActionExecutor
 from app.services.execution_engine import (
+    ApplyCrossAggregateReplanAction,
     CreatePriceOrderAction,
     ExecutionDecision,
     ExecutionEngine,
@@ -2053,11 +2054,11 @@ def test_projection_exposes_one_exact_active_cross_group(tmp_path):
     assert long_state.cross_aggregate_group is not None
     assert long_state.cross_aggregate_group.id == group.id
     assert long_state.cross_aggregate_group.initiator_quantity == Decimal("24")
-    assert long_state.cross_aggregate_group.aggregate_quantity == Decimal("8")
+    assert long_state.cross_aggregate_group.aggregate_quantity == Decimal("2")
     assert sum(
         item.planned_quantity
         for item in long_state.cross_aggregate_group.opposite_allocations
-    ) == Decimal("8")
+    ) == Decimal("2")
 
     decision = ExecutionEngine().decide(
         projected.state.with_market(Decimal("102"), NOW)
@@ -2127,6 +2128,143 @@ def test_projection_exposes_one_exact_active_cross_group(tmp_path):
     assert {item.cross_aggregate_group_id for item in fake.requests} == {
         group.id
     }
+
+
+def test_apply_replan_audits_safe_cancellation_when_depths_tie(tmp_path):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        run = session.get(StrategyRun, run_id)
+        cycle_rows = {
+            item.side: item
+            for item in session.scalars(
+                select(SideCycle).where(SideCycle.run_id == run_id)
+            )
+        }
+    repository.activate_strategy_run(
+        run_id,
+        cycles["long"],
+        cycles["short"],
+        expected_run_version=run.version,
+        expected_cycle_versions={
+            side: row.version for side, row in cycle_rows.items()
+        },
+    )
+    long_order = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        layer=0,
+        order_id=814,
+        quantity=Decimal("24"),
+    )
+    short_order = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["short"],
+        side="short",
+        layer=0,
+        order_id=815,
+        quantity=Decimal("8"),
+    )
+    repository.apply_entry_order_completion(cycles["long"], long_order)
+    repository.apply_entry_order_completion(cycles["short"], short_order)
+    short_tail_order = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["short"],
+        side="short",
+        layer=1,
+        order_id=816,
+        quantity=Decimal("8"),
+    )
+    repository.apply_entry_order_completion(cycles["short"], short_tail_order)
+    with database.session() as session:
+        current_run_version = session.get(StrategyRun, run_id).version
+        cycle_versions = {
+            item.id: item.version
+            for item in session.scalars(
+                select(SideCycle).where(SideCycle.run_id == run_id)
+            )
+        }
+        runtime_versions = {
+            item.side_cycle_id: item.version
+            for item in session.scalars(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id.in_(cycles.values())
+                )
+            )
+        }
+    group = repository.create_cross_aggregate_group(
+        run_id,
+        cycles["long"],
+        cycles["short"],
+        expected_run_version=current_run_version,
+        expected_cycle_versions=cycle_versions,
+        expected_runtime_versions=runtime_versions,
+        size_step=Decimal("1"),
+    )
+    requested = repository.request_cross_aggregate_replan(
+        group.id,
+        expected_version=group.version,
+    )
+    with database.session() as session:
+        session.scalar(
+            select(VirtualBatch).where(
+                VirtualBatch.source_order_id == short_tail_order
+            )
+        ).remaining_quantity = Decimal("0")
+        session.commit()
+    loaded = ExecutionProjectionLoader(database).load(
+        run_id,
+        latest=GateLatestTrade("1", "SOXL_USDT", Decimal("100"), NOW),
+        contract=GateFuturesContract(
+            "SOXL_USDT",
+            "trading",
+            False,
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            market_order_slip_ratio=Decimal("0.05"),
+            order_price_round=Decimal("0.01"),
+        ),
+        now=NOW,
+    )
+    audit_events = []
+
+    async def audit_event(event_run_id, reason, event_key):
+        audit_events.append((event_run_id, reason, event_key))
+
+    asyncio.run(
+        ExecutionActionExecutor(
+            database,
+            repository,
+            object(),
+            audit_event=audit_event,
+        ).execute(
+            loaded,
+            ExecutionDecision(
+                actions=(
+                    ApplyCrossAggregateReplanAction(
+                        group.id,
+                        requested.version,
+                    ),
+                ),
+                projections=(),
+            ),
+            holder_id="cross-replan-cancel-test",
+        )
+    )
+
+    assert audit_events == [
+        (
+            run_id,
+            "cross_aggregate_canceled",
+            f"cross-group:{group.id}:canceled:{requested.version + 1}",
+        )
+    ]
 
 
 def test_initial_completion_keeps_both_cycles_opening_until_atomic_activation(tmp_path):

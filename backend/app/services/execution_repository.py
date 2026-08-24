@@ -1212,6 +1212,102 @@ def _specialized_create_intent_for_order(
     )
 
 
+def _target_take_profit_base_reservation(
+    session: Session,
+    order: ManagedOrder,
+) -> Decimal:
+    """Return the durable rolling-base reservation of an untriggered target TP."""
+
+    if (
+        order.purpose != "take_profit"
+        or order.kind != "price_triggered"
+        or order.status not in {"prepared", "open"}
+        or order.gate_order_id is not None
+        or order.filled_quantity != ZERO
+        or order.terminal_fill_quantity is not None
+    ):
+        raise StateConflict("target take-profit is triggered or unresolved")
+    intent = _specialized_create_intent_for_order(
+        session,
+        order,
+        required=True,
+    )
+    if intent is None or intent.status not in {"prepared", "confirmed"}:
+        raise StateConflict("target take-profit create state is unresolved")
+    try:
+        payload = json.loads(
+            intent.payload_json,
+            object_pairs_hook=_unique_json_object,
+        )
+        allocation_mode = payload.get("allocation_mode")
+        raw_base_quantity = payload.get("base_allocation_quantity")
+        if not isinstance(raw_base_quantity, str):
+            raise ValueError("base allocation is not text")
+        base_quantity = _canonical_nonnegative_decimal(
+            "base_allocation_quantity",
+            Decimal(raw_base_quantity),
+        )
+    except (AttributeError, ArithmeticError, RepositoryValidationError, ValueError):
+        raise StateConflict(
+            "target take-profit allocation provenance conflicts"
+        ) from None
+    if (
+        allocation_mode not in {"aggregate", "tail_only"}
+        or (allocation_mode == "aggregate" and base_quantity <= ZERO)
+        or (allocation_mode == "tail_only" and base_quantity != ZERO)
+        or base_quantity > order.requested_quantity
+    ):
+        raise StateConflict("target take-profit allocation provenance conflicts")
+    return base_quantity
+
+
+def _cross_group_target_exit_reservation(
+    session: Session,
+    *,
+    cycle_ids: set[int],
+    source_cycle_id: int,
+    target_cycle_id: int,
+) -> Decimal:
+    """Validate active order coexistence and total the target base reservation."""
+
+    active_orders = list(
+        session.scalars(
+            select(ManagedOrder).where(
+                ManagedOrder.side_cycle_id.in_(cycle_ids),
+                ManagedOrder.status.in_(
+                    (
+                        "prepared",
+                        "submitted",
+                        "open",
+                        "partially_filled",
+                        "cancel_pending",
+                        "failed",
+                        "unknown",
+                    )
+                ),
+            )
+        )
+    )
+    target_base_reservation = ZERO
+    for order in active_orders:
+        if order.purpose == "replenishment":
+            continue
+        if order.purpose == "base_refill":
+            raise StateConflict("cross aggregate has an unresolved base refill")
+        if order.purpose == "take_profit" and order.side_cycle_id == target_cycle_id:
+            target_base_reservation += _target_take_profit_base_reservation(
+                session,
+                order,
+            )
+            continue
+        if order.purpose == "take_profit" and order.side_cycle_id == source_cycle_id:
+            raise StateConflict("cross aggregate source has an active take-profit")
+        if order.status == "unknown":
+            raise StateConflict("cross aggregate exit state is unknown")
+        raise StateConflict("cross aggregate cycle has an active order")
+    return target_base_reservation
+
+
 def _validate_specialized_create_intent_candidates(
     order: ManagedOrder,
     candidates: list[ExecutionIntent],
@@ -2420,39 +2516,21 @@ class ExecutionRepository:
                     or runtimes[cycle_id].version != runtime_versions[cycle_id]
                 ):
                     raise StateConflict("cross aggregate version conflicts")
-            active_order = session.scalar(
-                select(ManagedOrder.id)
+            existing = session.scalar(
+                select(CrossAggregateGroup.id)
                 .where(
-                    ManagedOrder.side_cycle_id.in_(expected_ids),
-                    ManagedOrder.status.in_(
-                        (
-                            "prepared",
-                            "submitted",
-                            "open",
-                            "partially_filled",
-                            "cancel_pending",
-                            "failed",
-                            "unknown",
-                        )
+                    CrossAggregateGroup.status.in_(
+                        ("planned", "prepared", "active", "draining")
+                    ),
+                    or_(
+                        CrossAggregateGroup.initiator_cycle_id.in_(expected_ids),
+                        CrossAggregateGroup.opposite_cycle_id.in_(expected_ids),
                     ),
                 )
                 .limit(1)
             )
-            if active_order is not None:
-                raise StateConflict(
-                    "cross aggregate cycle has an active order"
-                )
-            existing = session.scalar(
-                select(CrossAggregateGroup.id).where(
-                    CrossAggregateGroup.initiator_cycle_id
-                    == initiator_cycle_id,
-                    CrossAggregateGroup.status.in_(
-                        ("planned", "prepared", "active", "draining")
-                    ),
-                )
-            )
             if existing is not None:
-                raise StateConflict("cross aggregate initiator already has an active group")
+                raise StateConflict("cross aggregate cycles already have an active group")
 
             batches = list(
                 session.scalars(
@@ -2468,41 +2546,49 @@ class ExecutionRepository:
                     )
                 )
             )
-            initiator_batches = [
+            source_batches = [
                 item for item in batches
                 if item.side_cycle_id == initiator_cycle_id
             ]
-            opposite_batches = [
+            target_batches = [
                 item for item in batches
                 if item.side_cycle_id == opposite_cycle_id
             ]
-            initiator_runtime = runtimes[initiator_cycle_id]
-            opposite_runtime = runtimes[opposite_cycle_id]
+            target_runtime = runtimes[opposite_cycle_id]
             if (
-                len(initiator_batches) != 1
-                or len(opposite_batches) < 2
-                or initiator_runtime.rolling_base_batch_id
-                != initiator_batches[0].id
-                or opposite_runtime.rolling_base_batch_id
-                != opposite_batches[0].id
-                or initiator_runtime.rolling_base_reference_quantity is None
-                or initiator_runtime.rolling_base_reference_average_price is None
-                or opposite_runtime.rolling_base_reference_average_price is None
+                not source_batches
+                or not 2 <= len(target_batches) <= 31
+                or len(target_batches) <= len(source_batches)
+                or target_runtime.rolling_base_batch_id != target_batches[0].id
+                or target_runtime.rolling_base_reference_quantity is None
+                or target_runtime.rolling_base_reference_average_price is None
             ):
                 raise StateConflict("cross aggregate reference state is ineligible")
-            layer_count = len(opposite_batches) - 1
+            if any(
+                runtime.rolling_base_refill_order_id is not None
+                for runtime in runtimes.values()
+            ):
+                raise StateConflict("cross aggregate has an unresolved base refill")
+            target_exit_reservation = _cross_group_target_exit_reservation(
+                session,
+                cycle_ids=expected_ids,
+                source_cycle_id=initiator_cycle_id,
+                target_cycle_id=opposite_cycle_id,
+            )
+            source_tail = source_batches[-1]
+            target_base = target_batches[0]
+            target_layer_count = len(target_batches)
             plan = plan_cross_aggregate(
                 initiator_side=Side(initiator_cycle.side),
-                initiator_reference_quantity=(
-                    initiator_runtime.rolling_base_reference_quantity
-                ),
-                initiator_reference_price=(
-                    initiator_runtime.rolling_base_reference_average_price
+                initiator_reference_quantity=source_tail.remaining_quantity,
+                initiator_reference_price=source_tail.average_price,
+                opposite_reference_quantity=(
+                    target_runtime.rolling_base_reference_quantity
                 ),
                 opposite_reference_price=(
-                    opposite_runtime.rolling_base_reference_average_price
+                    target_runtime.rolling_base_reference_average_price
                 ),
-                total_layer_count=layer_count,
+                target_layer_count=target_layer_count,
                 size_step=size_step,
             )
 
@@ -2531,30 +2617,21 @@ class ExecutionRepository:
                     reserved_by_batch.get(allocation.batch_id, ZERO) + pending
                 )
 
-            initiator_batch = initiator_batches[0]
             if (
-                initiator_batch.remaining_quantity
-                - reserved_by_batch.get(initiator_batch.id, ZERO)
+                source_tail.remaining_quantity
+                - reserved_by_batch.get(source_tail.id, ZERO)
                 < plan.initiator_quantity
             ):
                 raise StateConflict("cross aggregate initiator quantity is reserved")
-            remaining = plan.aggregate_quantity
-            opposite_allocations: list[tuple[VirtualBatch, Decimal]] = []
-            for batch in opposite_batches:
-                available = (
-                    batch.remaining_quantity
-                    - reserved_by_batch.get(batch.id, ZERO)
+            target_available = (
+                target_base.remaining_quantity
+                - reserved_by_batch.get(target_base.id, ZERO)
+                - target_exit_reservation
+            )
+            if target_available < plan.aggregate_quantity:
+                raise StateConflict(
+                    "cross aggregate target base reservation is insufficient"
                 )
-                if available <= ZERO:
-                    continue
-                selected = min(available, remaining)
-                if selected > ZERO:
-                    opposite_allocations.append((batch, selected))
-                    remaining -= selected
-                if remaining == ZERO:
-                    break
-            if remaining != ZERO:
-                raise StateConflict("cross aggregate opposite quantity is insufficient")
 
             group = CrossAggregateGroup(
                 run_id=run_id,
@@ -2562,7 +2639,7 @@ class ExecutionRepository:
                 opposite_cycle_id=opposite_cycle_id,
                 initiator_side=initiator_cycle.side,
                 status="planned",
-                opposite_layer_count=layer_count,
+                opposite_layer_count=target_layer_count - 1,
                 total_layer_count=plan.total_layer_count,
                 replan_requested=False,
                 selection_share=plan.selection_share,
@@ -2585,20 +2662,19 @@ class ExecutionRepository:
                 CrossAggregateAllocation(
                     group_id=group.id,
                     leg="initiator",
-                    batch_id=initiator_batch.id,
+                    batch_id=source_tail.id,
                     planned_quantity=plan.initiator_quantity,
                     applied_quantity=ZERO,
                 )
             )
-            session.add_all(
+            session.add(
                 CrossAggregateAllocation(
                     group_id=group.id,
                     leg="opposite",
-                    batch_id=batch.id,
-                    planned_quantity=quantity,
+                    batch_id=target_base.id,
+                    planned_quantity=plan.aggregate_quantity,
                     applied_quantity=ZERO,
                 )
-                for batch, quantity in opposite_allocations
             )
             for cycle_id in expected_ids:
                 cycles[cycle_id].version += 1
@@ -2727,6 +2803,10 @@ class ExecutionRepository:
                 for item in orders
             ):
                 raise StateConflict("cross aggregate orders are not safely terminal")
+            if orders and {
+                item.cross_aggregate_leg for item in orders
+            } != {"initiator", "opposite"}:
+                raise StateConflict("cross aggregate parent pair is incomplete")
 
             cycle_ids = {group.initiator_cycle_id, group.opposite_cycle_id}
             cycles = {
@@ -2765,10 +2845,18 @@ class ExecutionRepository:
                 ]
                 for cycle_id in cycle_ids
             }
-            total_layer_count = sum(
-                max(len(items) - 1, 0) for items in by_cycle.values()
-            )
-            if total_layer_count == 0:
+            source_batches = by_cycle[group.initiator_cycle_id]
+            target_batches = by_cycle[group.opposite_cycle_id]
+            if (
+                not source_batches
+                or not 2 <= len(target_batches) <= 31
+                or len(target_batches) <= len(source_batches)
+            ):
+                session.execute(
+                    delete(CrossAggregateAllocation).where(
+                        CrossAggregateAllocation.group_id == group.id
+                    )
+                )
                 group.status = "canceled"
                 group.replan_requested = False
                 group.active_tier = None
@@ -2776,56 +2864,56 @@ class ExecutionRepository:
                 group.trigger_price = None
                 group.version += 1
                 group.updated_at = now
+                for cycle_id in cycle_ids:
+                    cycles[cycle_id].version += 1
+                    cycles[cycle_id].updated_at = now
+                    runtimes[cycle_id].version += 1
+                    runtimes[cycle_id].updated_at = now
                 return self._detach(session, group)
 
-            initiator_runtime = runtimes[group.initiator_cycle_id]
-            opposite_runtime = runtimes[group.opposite_cycle_id]
-            initiator_batch = next(
-                (
-                    item
-                    for item in by_cycle[group.initiator_cycle_id]
-                    if item.id == initiator_runtime.rolling_base_batch_id
-                ),
-                None,
-            )
-            opposite_batches = by_cycle[group.opposite_cycle_id]
+            target_runtime = runtimes[group.opposite_cycle_id]
+            source_tail = source_batches[-1]
+            target_base = target_batches[0]
             if (
-                initiator_batch is None
-                or not opposite_batches
-                or opposite_runtime.rolling_base_batch_id
-                != opposite_batches[0].id
-                or initiator_runtime.rolling_base_reference_quantity is None
-                or initiator_runtime.rolling_base_reference_average_price is None
-                or opposite_runtime.rolling_base_reference_average_price is None
+                target_runtime.rolling_base_batch_id != target_base.id
+                or target_runtime.rolling_base_reference_quantity is None
+                or target_runtime.rolling_base_reference_average_price is None
             ):
                 raise StateConflict("cross aggregate reference state is ineligible")
+            if any(
+                runtime.rolling_base_refill_order_id is not None
+                for runtime in runtimes.values()
+            ):
+                raise StateConflict("cross aggregate has an unresolved base refill")
+            target_exit_reservation = _cross_group_target_exit_reservation(
+                session,
+                cycle_ids=cycle_ids,
+                source_cycle_id=group.initiator_cycle_id,
+                target_cycle_id=group.opposite_cycle_id,
+            )
+            target_layer_count = len(target_batches)
             plan = plan_cross_aggregate(
                 initiator_side=Side(group.initiator_side),
-                initiator_reference_quantity=(
-                    initiator_runtime.rolling_base_reference_quantity
-                ),
-                initiator_reference_price=(
-                    initiator_runtime.rolling_base_reference_average_price
+                initiator_reference_quantity=source_tail.remaining_quantity,
+                initiator_reference_price=source_tail.average_price,
+                opposite_reference_quantity=(
+                    target_runtime.rolling_base_reference_quantity
                 ),
                 opposite_reference_price=(
-                    opposite_runtime.rolling_base_reference_average_price
+                    target_runtime.rolling_base_reference_average_price
                 ),
-                total_layer_count=total_layer_count,
+                target_layer_count=target_layer_count,
                 size_step=size_step,
             )
-            if initiator_batch.remaining_quantity < plan.initiator_quantity:
+            if source_tail.remaining_quantity < plan.initiator_quantity:
                 raise StateConflict("cross aggregate initiator quantity is insufficient")
-            remaining = plan.aggregate_quantity
-            opposite_allocations: list[tuple[VirtualBatch, Decimal]] = []
-            for batch in opposite_batches:
-                selected = min(batch.remaining_quantity, remaining)
-                if selected > ZERO:
-                    opposite_allocations.append((batch, selected))
-                    remaining -= selected
-                if remaining == ZERO:
-                    break
-            if remaining != ZERO:
-                raise StateConflict("cross aggregate opposite quantity is insufficient")
+            if (
+                target_base.remaining_quantity - target_exit_reservation
+                < plan.aggregate_quantity
+            ):
+                raise StateConflict(
+                    "cross aggregate target base reservation is insufficient"
+                )
 
             session.execute(
                 delete(CrossAggregateAllocation).where(
@@ -2836,23 +2924,22 @@ class ExecutionRepository:
                 CrossAggregateAllocation(
                     group_id=group.id,
                     leg="initiator",
-                    batch_id=initiator_batch.id,
+                    batch_id=source_tail.id,
                     planned_quantity=plan.initiator_quantity,
                     applied_quantity=ZERO,
                 )
             )
-            session.add_all(
+            session.add(
                 CrossAggregateAllocation(
                     group_id=group.id,
                     leg="opposite",
-                    batch_id=batch.id,
-                    planned_quantity=quantity,
+                    batch_id=target_base.id,
+                    planned_quantity=plan.aggregate_quantity,
                     applied_quantity=ZERO,
                 )
-                for batch, quantity in opposite_allocations
             )
             group.status = "planned"
-            group.opposite_layer_count = max(len(opposite_batches) - 1, 1)
+            group.opposite_layer_count = target_layer_count - 1
             group.total_layer_count = plan.total_layer_count
             group.selection_share = plan.selection_share
             group.initiator_quantity = plan.initiator_quantity

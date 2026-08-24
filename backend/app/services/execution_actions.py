@@ -197,10 +197,13 @@ class ExecutionActionExecutor:
                     size_step=loaded.state.contract_rules.size_step,
                 )
                 if self._audit_event is not None:
+                    outcome = (
+                        "canceled" if group.status == "canceled" else "replanned"
+                    )
                     await self._audit_event(
                         loaded.state.run_id,
-                        "cross_aggregate_replanned",
-                        f"cross-group:{group.id}:replanned:{group.version}",
+                        f"cross_aggregate_{outcome}",
+                        f"cross-group:{group.id}:{outcome}:{group.version}",
                     )
                 return
             if isinstance(action, CreateCrossAggregateGroupAction):
