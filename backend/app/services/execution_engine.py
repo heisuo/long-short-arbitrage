@@ -174,7 +174,7 @@ class ExecutionEngine:
             side_state.cross_aggregate_group is not None
             for side_state in state.sides
         )
-        if candidate is not None or has_cross_group:
+        if has_cross_group:
             refill_barrier = self._base_refill_barrier(state)
             if refill_barrier is not None:
                 refill_side, refill_order = refill_barrier
@@ -189,24 +189,29 @@ class ExecutionEngine:
                     )
                 if has_cross_group:
                     return ExecutionDecision((), self._unchanged_projections(state))
-                candidate = None
 
         if candidate is not None:
-            source_take_profit = next(
-                (
-                    order
-                    for order in candidate.source.active_price_orders
-                    if order.purpose == "take_profit"
-                ),
-                None,
-            )
-            if source_take_profit is not None:
-                if (
-                    source_take_profit.is_triggered_child
-                    or source_take_profit.is_unknown
-                ):
-                    candidate = None
-                else:
+            if self._eligible_cross_aggregate_plan(state, candidate) is not None:
+                refill_barrier = self._base_refill_barrier(state)
+                if refill_barrier is not None:
+                    refill_side, refill_order = refill_barrier
+                    return self._barrier_decision(
+                        state,
+                        CancelPriceOrderAction(
+                            refill_side.side,
+                            refill_order.managed_order_id,
+                            "base_refill",
+                        ),
+                    )
+                source_take_profit = next(
+                    (
+                        order
+                        for order in candidate.source.active_price_orders
+                        if order.purpose == "take_profit"
+                    ),
+                    None,
+                )
+                if source_take_profit is not None:
                     return self._barrier_decision(
                         state,
                         CancelPriceOrderAction(
@@ -215,25 +220,6 @@ class ExecutionEngine:
                             "take_profit",
                         ),
                     )
-            if candidate is not None:
-                target_exit_blocks_group = any(
-                    order.purpose != "take_profit"
-                    or order.is_triggered_child
-                    or order.is_unknown
-                    for order in candidate.target.active_price_orders
-                    if order.purpose in {"take_profit", "cross_take_profit"}
-                )
-                if target_exit_blocks_group:
-                    candidate = None
-
-        if candidate is not None:
-            try:
-                self._plan_cross_aggregate(state, candidate)
-            except ValueError as error:
-                if str(error) not in INFEASIBLE_CROSS_AGGREGATE_ERRORS:
-                    raise
-                candidate = None
-            if candidate is not None:
                 return ExecutionDecision(
                     (
                         CreateCrossAggregateGroupAction(
@@ -280,7 +266,10 @@ class ExecutionEngine:
             )
             if bound_as_opposite:
                 maintenance_action, maintenance = self._decide_side(
-                    state, side_state, suppress_base_refill=True
+                    state,
+                    side_state,
+                    suppress_base_refill=True,
+                    require_target_take_profit_allocation=True,
                 )
                 if maintenance_action is not None:
                     actions.append(maintenance_action)
@@ -431,6 +420,96 @@ class ExecutionEngine:
             size_step=state.contract_rules.size_step,
         )
 
+    @staticmethod
+    def _is_known_cross_infeasibility(error: ValueError) -> bool:
+        return str(error) in INFEASIBLE_CROSS_AGGREGATE_ERRORS
+
+    @classmethod
+    def _eligible_cross_aggregate_plan(
+        cls,
+        state: ExecutionState,
+        candidate: CrossAggregateCandidate,
+    ):
+        """Return a plan only after every non-destructive creation check passes."""
+
+        relevant_orders = tuple(
+            order
+            for side_state in (candidate.source, candidate.target)
+            for order in side_state.active_price_orders
+        )
+        if any(
+            order.is_triggered_child or order.is_unknown
+            for order in relevant_orders
+        ):
+            return None
+        target_take_profits = tuple(
+            order
+            for order in candidate.target.active_price_orders
+            if order.purpose == "take_profit"
+        )
+        if (
+            any(order.purpose == "cross_take_profit" for order in relevant_orders)
+            or any(
+                not order.allocation_metadata_valid
+                or order.allocation_mode not in {"aggregate", "tail_only"}
+                or order.base_allocation_quantity is None
+                for order in target_take_profits
+            )
+        ):
+            return None
+        try:
+            plan = cls._plan_cross_aggregate(state, candidate)
+        except ValueError as error:
+            if not cls._is_known_cross_infeasibility(error):
+                raise
+            return None
+        target_base_reservation = sum(
+            (
+                order.base_allocation_quantity
+                for order in target_take_profits
+                if order.allocation_mode == "aggregate"
+                and order.base_allocation_quantity is not None
+            ),
+            ZERO,
+        )
+        if (
+            target_base_reservation + plan.aggregate_quantity
+            > candidate.target_base.remaining_quantity
+        ):
+            return None
+        return plan
+
+    @staticmethod
+    def _group_allocation_matches_batch(
+        allocations,
+        batch_id: int | None,
+    ) -> bool:
+        return (
+            batch_id is not None
+            and len(allocations) == 1
+            and allocations[0].batch_id == batch_id
+        )
+
+    @classmethod
+    def _group_reference_identity_matches(
+        cls,
+        group,
+        candidate: CrossAggregateCandidate,
+    ) -> bool:
+        return (
+            group.opposite_reference_quantity is not None
+            and group.opposite_reference_quantity
+            == candidate.target.rolling_base_reference_quantity
+            and cls._group_allocation_matches_batch(
+                group.initiator_allocations,
+                candidate.source_tail.id,
+            )
+            and cls._group_allocation_matches_batch(
+                group.opposite_allocations,
+                candidate.target.rolling_base_batch_id,
+            )
+        )
+
     def _decide_cross_group(
         self, state: ExecutionState, side_state: SideExecutionState
     ) -> tuple[tuple[ExternalAction, ...], SideProjection]:
@@ -482,7 +561,8 @@ class ExecutionEngine:
                 ReplenishmentTracker(),
                 side_state.take_profit_tracker or TakeProfitTracker(),
             )
-        desired_plan = self._current_cross_plan(state, group.initiator_side)
+        candidate = self._current_cross_candidate(state, group.initiator_side)
+        desired_plan = self._current_cross_plan(state, group.initiator_side, candidate)
         plan_changed = desired_plan is None or (
             group.total_layer_count != desired_plan.total_layer_count
             or group.selection_share != desired_plan.selection_share
@@ -494,6 +574,7 @@ class ExecutionEngine:
             or group.opposite_reference_price
             != desired_plan.opposite_reference_price
             or group.virtual_price != desired_plan.virtual_price
+            or not self._group_reference_identity_matches(group, candidate)
         )
         if plan_changed and not has_bound_order:
             return (
@@ -582,10 +663,9 @@ class ExecutionEngine:
         return tuple(actions), projection
 
     @classmethod
-    def _current_cross_plan(
-        cls,
-        state: ExecutionState, initiator_side: Side
-    ):
+    def _current_cross_candidate(
+        cls, state: ExecutionState, initiator_side: Side
+    ) -> CrossAggregateCandidate | None:
         initiator = next(
             (item for item in state.sides if item.side is initiator_side), None
         )
@@ -595,13 +675,23 @@ class ExecutionEngine:
         )
         if initiator is None or opposite is None:
             return None
-        candidate = cls._candidate_for_sides(initiator, opposite)
+        return cls._candidate_for_sides(initiator, opposite)
+
+    @classmethod
+    def _current_cross_plan(
+        cls,
+        state: ExecutionState,
+        initiator_side: Side,
+        candidate: CrossAggregateCandidate | None = None,
+    ):
+        if candidate is None:
+            candidate = cls._current_cross_candidate(state, initiator_side)
         if candidate is None:
             return None
         try:
             return cls._plan_cross_aggregate(state, candidate)
         except ValueError as error:
-            if str(error) not in INFEASIBLE_CROSS_AGGREGATE_ERRORS:
+            if not cls._is_known_cross_infeasibility(error):
                 raise
             return None
 
@@ -612,6 +702,7 @@ class ExecutionEngine:
         *,
         suppress_take_profit: bool = False,
         suppress_base_refill: bool = False,
+        require_target_take_profit_allocation: bool = False,
     ) -> tuple[ExternalAction | None, SideProjection]:
         if side_state.replenishment_armed:
             replenishment = restore_replenishment_tracker(
@@ -804,8 +895,13 @@ class ExecutionEngine:
                 base_allocation_quantity: Decimal | None = None
                 if (
                     aggregate is not None
-                    and state.cross_first_order_aggregate_enabled
-                    and state.cross_first_order_aggregate_status == "enabled"
+                    and (
+                        require_target_take_profit_allocation
+                        or (
+                            state.cross_first_order_aggregate_enabled
+                            and state.cross_first_order_aggregate_status == "enabled"
+                        )
+                    )
                 ):
                     tail = active_batches[-1]
                     existing_take_profit = next(

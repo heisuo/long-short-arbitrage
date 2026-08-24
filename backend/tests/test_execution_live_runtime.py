@@ -34,6 +34,7 @@ from app.services.execution_projection import ExecutionProjectionLoader
 from app.services.execution_actions import ExecutionActionExecutor
 from app.services.execution_engine import (
     ApplyCrossAggregateReplanAction,
+    CreateCrossAggregateGroupAction,
     CreatePriceOrderAction,
     ExecutionDecision,
     ExecutionEngine,
@@ -1352,6 +1353,238 @@ def test_projection_marks_unknown_price_parent_as_unknown(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("payload", "expected_mode", "expected_quantity", "expected_valid"),
+    (
+        (
+            {
+                "allocation_mode": "tail_only",
+                "base_allocation_quantity": "0",
+            },
+            "tail_only",
+            Decimal("0"),
+            True,
+        ),
+        (
+            {"allocation_mode": "aggregate"},
+            None,
+            None,
+            False,
+        ),
+    ),
+)
+def test_projection_exposes_target_take_profit_allocation_provenance(
+    tmp_path,
+    payload,
+    expected_mode,
+    expected_quantity,
+    expected_valid,
+):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        run = session.get(StrategyRun, run_id)
+        cycle_rows = {
+            item.side: item
+            for item in session.scalars(
+                select(SideCycle).where(SideCycle.run_id == run_id)
+            )
+        }
+    repository.activate_strategy_run(
+        run_id,
+        cycles["long"],
+        cycles["short"],
+        expected_run_version=run.version,
+        expected_cycle_versions={
+            side: row.version for side, row in cycle_rows.items()
+        },
+    )
+    for side, order_id in (("long", 825), ("short", 826)):
+        entry = _filled_entry(
+            database,
+            namespace,
+            run_id,
+            cycles[side],
+            side=side,
+            layer=0,
+            order_id=order_id,
+        )
+        repository.apply_entry_order_completion(cycles[side], entry)
+    with database.session() as session:
+        order = ManagedOrder(
+            run_id=run_id,
+            side_cycle_id=cycles["long"],
+            side="long",
+            source_namespace=namespace,
+            purpose="take_profit",
+            kind="price_triggered",
+            client_tag="t-projected-tp-allocation",
+            status="prepared",
+            requested_quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+            reduce_only=True,
+            trigger_price=Decimal("101"),
+            layer_no=0,
+            attempt_no=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(order)
+        session.flush()
+        session.add(
+            ExecutionIntent(
+                run_id=run_id,
+                managed_order_id=order.id,
+                side="long",
+                kind="create_price_triggered",
+                idempotency_key=f"projected-tp-allocation-{order.id}",
+                payload_json=json.dumps(payload, sort_keys=True, separators=(",", ":")),
+                status="prepared",
+                attempt_no=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        session.commit()
+
+    loaded = ExecutionProjectionLoader(database).load(
+        run_id,
+        latest=GateLatestTrade("1", "SOXL_USDT", Decimal("100"), NOW),
+        contract=GateFuturesContract(
+            "SOXL_USDT",
+            "trading",
+            False,
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            market_order_slip_ratio=Decimal("0.05"),
+            order_price_round=Decimal("0.01"),
+        ),
+        now=NOW,
+    )
+    long = next(item for item in loaded.state.sides if item.side is Side.LONG)
+    order = long.active_price_orders[0]
+
+    assert order.allocation_mode == expected_mode
+    assert order.base_allocation_quantity == expected_quantity
+    assert order.allocation_metadata_valid is expected_valid
+
+
+def test_target_take_profit_reservation_blocks_cross_create_before_action_execution(
+    tmp_path,
+):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        run = session.get(StrategyRun, run_id)
+        cycle_rows = {
+            item.side: item
+            for item in session.scalars(
+                select(SideCycle).where(SideCycle.run_id == run_id)
+            )
+        }
+    repository.activate_strategy_run(
+        run_id,
+        cycles["long"],
+        cycles["short"],
+        expected_run_version=run.version,
+        expected_cycle_versions={
+            side: row.version for side, row in cycle_rows.items()
+        },
+    )
+    for side, layer_count, quantity, first_order_id in (
+        ("long", 10, Decimal("19"), 830),
+        ("short", 2, Decimal("26"), 840),
+    ):
+        for layer in range(layer_count):
+            entry = _filled_entry(
+                database,
+                namespace,
+                run_id,
+                cycles[side],
+                side=side,
+                layer=layer,
+                order_id=first_order_id + layer,
+                quantity=quantity,
+            )
+            repository.apply_entry_order_completion(cycles[side], entry)
+    with database.session() as session:
+        active_run = session.get(StrategyRun, run_id)
+        snapshot = json.loads(active_run.config_snapshot_json)
+        snapshot["cross_first_order_aggregate_enabled"] = True
+        active_run.config_snapshot_json = json.dumps(
+            snapshot, sort_keys=True, separators=(",", ":")
+        )
+        session.scalar(
+            select(ExecutionRunRuntime).where(
+                ExecutionRunRuntime.run_id == run_id
+            )
+        ).cross_first_order_aggregate_status = "enabled"
+        order = ManagedOrder(
+            run_id=run_id,
+            side_cycle_id=cycles["long"],
+            side="long",
+            source_namespace=namespace,
+            purpose="take_profit",
+            kind="price_triggered",
+            client_tag="t-target-base-reservation",
+            status="prepared",
+            requested_quantity=Decimal("19"),
+            filled_quantity=Decimal("0"),
+            reduce_only=True,
+            trigger_price=Decimal("101"),
+            layer_no=9,
+            attempt_no=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(order)
+        session.flush()
+        session.add(
+            ExecutionIntent(
+                run_id=run_id,
+                managed_order_id=order.id,
+                side="long",
+                kind="create_price_triggered",
+                idempotency_key=f"target-base-reservation-{order.id}",
+                payload_json=(
+                    '{"allocation_mode":"aggregate",'
+                    '"base_allocation_quantity":"19"}'
+                ),
+                status="prepared",
+                attempt_no=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        session.commit()
+
+    loaded = ExecutionProjectionLoader(database).load(
+        run_id,
+        latest=GateLatestTrade("1", "SOXL_USDT", Decimal("100"), NOW),
+        contract=GateFuturesContract(
+            "SOXL_USDT",
+            "trading",
+            False,
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            market_order_slip_ratio=Decimal("0.05"),
+            order_price_round=Decimal("0.01"),
+        ),
+        now=NOW,
+    )
+    decision = ExecutionEngine().decide(loaded.state)
+
+    assert not any(
+        isinstance(action, CreateCrossAggregateGroupAction)
+        for action in decision.actions
+    )
+    asyncio.run(
+        ExecutionActionExecutor(database, repository, object()).execute(
+            loaded,
+            decision,
+            holder_id="target-reservation-test",
+        )
+    )
+
+
+@pytest.mark.parametrize(
     (
         "terminal_status",
         "terminal_fill",
@@ -2055,6 +2288,10 @@ def test_projection_exposes_one_exact_active_cross_group(tmp_path):
     assert long_state.cross_aggregate_group.id == group.id
     assert long_state.cross_aggregate_group.initiator_quantity == Decimal("24")
     assert long_state.cross_aggregate_group.aggregate_quantity == Decimal("2")
+    assert (
+        long_state.cross_aggregate_group.opposite_reference_quantity
+        == Decimal("8")
+    )
     assert sum(
         item.planned_quantity
         for item in long_state.cross_aggregate_group.opposite_allocations

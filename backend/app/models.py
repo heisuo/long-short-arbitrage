@@ -1049,6 +1049,11 @@ class CrossAggregateGroup(Base, ExecutionTimestampMixin):
             name="ck_cross_aggregate_opposite_price_positive",
         ),
         CheckConstraint(
+            "opposite_reference_quantity IS NULL OR "
+            + _positive_decimal_sql("opposite_reference_quantity"),
+            name="ck_cross_aggregate_opposite_quantity_positive",
+        ),
+        CheckConstraint(
             _positive_decimal_sql("virtual_price"),
             name="ck_cross_aggregate_virtual_price_positive",
         ),
@@ -1076,6 +1081,7 @@ class CrossAggregateGroup(Base, ExecutionTimestampMixin):
                 "aggregate_quantity",
                 "net_quantity",
                 "initiator_reference_price",
+                "opposite_reference_quantity",
                 "opposite_reference_price",
                 "virtual_price",
                 "peak_profit_rate",
@@ -1120,6 +1126,9 @@ class CrossAggregateGroup(Base, ExecutionTimestampMixin):
     aggregate_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
     net_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
     initiator_reference_price: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    opposite_reference_quantity: Mapped[Decimal | None] = mapped_column(
+        CanonicalDecimal(), nullable=True
+    )
     opposite_reference_price: Mapped[Decimal] = mapped_column(CanonicalDecimal())
     virtual_price: Mapped[Decimal] = mapped_column(CanonicalDecimal())
     active_tier: Mapped[int | None] = mapped_column(Integer, nullable=True)

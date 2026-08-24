@@ -11,11 +11,13 @@ from sqlalchemy import or_, select
 
 from app.core.database import Database
 from app.domain.execution.take_profit import restore_take_profit_tracker, tiers_from_snapshot
+from app.domain.execution.pricing import validated_execution_decimal
 from app.domain.execution.types import Side, VirtualBatchView
 from app.models import (
     CrossAggregateAllocation,
     CrossAggregateGroup,
     ExecutionCycleRuntime,
+    ExecutionIntent,
     ExecutionRunRuntime,
     ManagedOrder,
     SideCycle,
@@ -58,6 +60,80 @@ def _decimal(name: str, value: object) -> Decimal:
     if not result.is_finite() or result <= 0:
         raise ExecutionProjectionError(f"{name} is invalid")
     return result
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+def _take_profit_allocation_provenance(
+    order: ManagedOrder,
+    intents: tuple[ExecutionIntent, ...],
+) -> tuple[str | None, Decimal | None, bool]:
+    """Expose only the target TP allocation provenance the repository accepts."""
+
+    if order.purpose != "take_profit":
+        return None, None, False
+    if (
+        order.kind != "price_triggered"
+        or order.status not in {"prepared", "open"}
+        or order.gate_order_id is not None
+        or order.filled_quantity != Decimal("0")
+        or order.terminal_fill_quantity is not None
+        or len(intents) != 1
+    ):
+        return None, None, False
+    intent = intents[0]
+    prepared_parent = (
+        order.status == "prepared"
+        and intent.status == "prepared"
+        and order.gate_price_order_id is None
+        and intent.gate_order_id is None
+        and intent.error_code is None
+    )
+    open_parent = (
+        order.status == "open"
+        and intent.status == "submitted"
+        and order.gate_price_order_id is not None
+        and intent.gate_order_id == order.gate_price_order_id
+        and intent.gate_order_id_format_version == 1
+        and intent.error_code is None
+    )
+    if not (prepared_parent or open_parent):
+        return None, None, False
+    try:
+        payload = json.loads(
+            intent.payload_json,
+            object_pairs_hook=_unique_json_object,
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("payload is not an object")
+        allocation_mode = payload.get("allocation_mode")
+        raw_base_quantity = payload.get("base_allocation_quantity")
+        if not isinstance(raw_base_quantity, str):
+            raise ValueError("base allocation is not text")
+        base_quantity = Decimal(raw_base_quantity)
+        if not base_quantity.is_finite() or base_quantity < 0:
+            raise ValueError("base allocation is invalid")
+        if base_quantity:
+            base_quantity = validated_execution_decimal(
+                "base_allocation_quantity", base_quantity
+            )
+    except (ArithmeticError, InvalidOperation, TypeError, ValueError):
+        return None, None, False
+    if (
+        allocation_mode not in {"aggregate", "tail_only"}
+        or (allocation_mode == "aggregate" and base_quantity <= 0)
+        or (allocation_mode == "tail_only" and base_quantity != 0)
+        or base_quantity > order.requested_quantity
+    ):
+        return None, None, False
+    return allocation_mode, base_quantity, True
 
 
 class ExecutionProjectionLoader:
@@ -260,6 +336,9 @@ class ExecutionProjectionLoader:
                     aggregate_quantity=group.aggregate_quantity,
                     net_quantity=group.net_quantity,
                     initiator_reference_price=group.initiator_reference_price,
+                    opposite_reference_quantity=(
+                        group.opposite_reference_quantity
+                    ),
                     opposite_reference_price=group.opposite_reference_price,
                     virtual_price=group.virtual_price,
                     active_tier=group.active_tier,
@@ -312,6 +391,21 @@ class ExecutionProjectionLoader:
                 )
                 if len({item.purpose for item in price_orders}) != len(price_orders):
                     raise ExecutionProjectionError("price-order stream is ambiguous")
+                price_order_ids = [item.id for item in price_orders]
+                price_order_intents: dict[int, list[ExecutionIntent]] = {
+                    order_id: [] for order_id in price_order_ids
+                }
+                if price_order_ids:
+                    for intent in session.scalars(
+                        select(ExecutionIntent).where(
+                            ExecutionIntent.managed_order_id.in_(
+                                price_order_ids
+                            ),
+                            ExecutionIntent.kind == "create_price_triggered",
+                        )
+                    ):
+                        assert intent.managed_order_id is not None
+                        price_order_intents[intent.managed_order_id].append(intent)
                 opening_pending = session.scalar(
                     select(ManagedOrder.id)
                     .where(
@@ -367,6 +461,44 @@ class ExecutionProjectionLoader:
                     raise ExecutionProjectionError(
                         "flat side cannot retain a rolling base binding"
                     )
+                price_order_views: list[ActivePriceOrder] = []
+                for item in price_orders:
+                    if item.trigger_price is None:
+                        continue
+                    (
+                        allocation_mode,
+                        base_allocation_quantity,
+                        allocation_metadata_valid,
+                    ) = _take_profit_allocation_provenance(
+                        item,
+                        tuple(price_order_intents[item.id]),
+                    )
+                    price_order_views.append(
+                        ActivePriceOrder(
+                            managed_order_id=item.id,
+                            purpose=item.purpose,
+                            trigger_price=item.trigger_price,
+                            quantity=(
+                                item.requested_quantity - item.filled_quantity
+                                if item.status == "partially_filled"
+                                else item.requested_quantity
+                            ),
+                            cross_aggregate_group_id=(
+                                item.cross_aggregate_group_id
+                            ),
+                            cross_aggregate_leg=item.cross_aggregate_leg,
+                            is_triggered_child=(
+                                item.status == "partially_filled"
+                                and item.gate_order_id is not None
+                            ),
+                            is_unknown=item.status == "unknown",
+                            allocation_mode=allocation_mode,
+                            base_allocation_quantity=base_allocation_quantity,
+                            allocation_metadata_valid=(
+                                allocation_metadata_valid
+                            ),
+                        )
+                    )
                 side_states.append(
                     SideExecutionState(
                         side=side,
@@ -397,30 +529,7 @@ class ExecutionProjectionLoader:
                             runtime.rolling_base_reference_version
                         ),
                         batches=views,
-                        active_price_orders=tuple(
-                            ActivePriceOrder(
-                                managed_order_id=item.id,
-                                purpose=item.purpose,
-                                trigger_price=item.trigger_price,
-                                quantity=(
-                                    item.requested_quantity
-                                    - item.filled_quantity
-                                    if item.status == "partially_filled"
-                                    else item.requested_quantity
-                                ),
-                                cross_aggregate_group_id=(
-                                    item.cross_aggregate_group_id
-                                ),
-                                cross_aggregate_leg=item.cross_aggregate_leg,
-                                is_triggered_child=(
-                                    item.status == "partially_filled"
-                                    and item.gate_order_id is not None
-                                ),
-                                is_unknown=item.status == "unknown",
-                            )
-                            for item in price_orders
-                            if item.trigger_price is not None
-                        ),
+                        active_price_orders=tuple(price_order_views),
                         opening_pending=opening_pending,
                         cross_aggregate_group=group_views.get(cycle.id),
                     )

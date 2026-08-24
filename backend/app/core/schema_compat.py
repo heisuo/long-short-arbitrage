@@ -2198,6 +2198,7 @@ for _table_name, _column_names in {
         "aggregate_quantity",
         "net_quantity",
         "initiator_reference_price",
+        "opposite_reference_quantity",
         "opposite_reference_price",
         "virtual_price",
         "peak_profit_rate",
@@ -2329,9 +2330,48 @@ def position_audit_execution_reasons_schema_mismatch(
     )
 
 
-trading_connection_schema_mismatch = (
-    position_audit_execution_reasons_schema_mismatch
-)
+REFERENCE_IDENTITY_METADATA = MetaData()
+for _table in POSITION_AUDIT_EXECUTION_REASONS_METADATA.tables.values():
+    _table.to_metadata(REFERENCE_IDENTITY_METADATA)
+_reference_identity_group = REFERENCE_IDENTITY_METADATA.tables[
+    "cross_aggregate_groups"
+]
+_reference_identity_column = _reference_identity_group.c[
+    "opposite_reference_quantity"
+]
+_reference_identity_group._columns.remove(_reference_identity_column)
+_reference_identity_group._columns.add(_reference_identity_column)
+
+
+def _remove_reference_identity_column(metadata: MetaData) -> None:
+    group = metadata.tables["cross_aggregate_groups"]
+    for constraint in tuple(group.constraints):
+        if constraint.name in {
+            "ck_cross_aggregate_opposite_quantity_positive",
+            "ck_cross_aggregate_opposite_reference_quantity_canonical",
+        }:
+            group.constraints.remove(constraint)
+    group._columns.remove(group.c.opposite_reference_quantity)
+
+
+for _legacy_cross_metadata in (
+    CROSS_AGGREGATE_METADATA,
+    DYNAMIC_CROSS_AGGREGATE_METADATA,
+    POSITION_AUDIT_EXECUTION_REASONS_METADATA,
+):
+    _remove_reference_identity_column(_legacy_cross_metadata)
+
+
+def reference_identity_schema_mismatch(connection: Connection) -> str | None:
+    return _frozen_schema_mismatch(
+        connection,
+        REFERENCE_IDENTITY_METADATA,
+        versioned=True,
+        sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
+    )
+
+
+trading_connection_schema_mismatch = reference_identity_schema_mismatch
 
 
 SchemaValidator = Callable[[Connection], str | None]
@@ -2354,4 +2394,5 @@ REVISION_SCHEMA_VALIDATORS: dict[str, SchemaValidator] = {
     "20260821_14": cross_aggregate_schema_mismatch,
     "20260821_15": dynamic_cross_aggregate_schema_mismatch,
     "20260822_16": position_audit_execution_reasons_schema_mismatch,
+    "20260825_17": reference_identity_schema_mismatch,
 }

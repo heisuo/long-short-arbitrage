@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from app.domain.execution.types import (
     Side,
+    TakeProfitAllocationMode,
     TakeProfitTracker,
     VirtualBatchView,
 )
@@ -48,6 +49,9 @@ class ActivePriceOrder:
     cross_aggregate_leg: str | None = None
     is_triggered_child: bool = False
     is_unknown: bool = False
+    allocation_mode: TakeProfitAllocationMode | None = None
+    base_allocation_quantity: Decimal | None = None
+    allocation_metadata_valid: bool = False
 
 
 @dataclass(frozen=True)
@@ -79,6 +83,7 @@ class ActiveCrossAggregateGroup:
     trigger_price: Decimal | None
     initiator_allocations: tuple[CrossAggregateAllocationView, ...]
     opposite_allocations: tuple[CrossAggregateAllocationView, ...]
+    opposite_reference_quantity: Decimal | None = None
 
 
 @dataclass(frozen=True)

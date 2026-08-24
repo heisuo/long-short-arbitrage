@@ -2753,6 +2753,7 @@ class ExecutionRepository:
                 aggregate_quantity=plan.aggregate_quantity,
                 net_quantity=plan.net_quantity,
                 initiator_reference_price=plan.initiator_reference_price,
+                opposite_reference_quantity=plan.opposite_reference_quantity,
                 opposite_reference_price=plan.opposite_reference_price,
                 virtual_price=plan.virtual_price,
                 active_tier=None,
@@ -3052,6 +3053,7 @@ class ExecutionRepository:
             group.aggregate_quantity = plan.aggregate_quantity
             group.net_quantity = plan.net_quantity
             group.initiator_reference_price = plan.initiator_reference_price
+            group.opposite_reference_quantity = plan.opposite_reference_quantity
             group.opposite_reference_price = plan.opposite_reference_price
             group.virtual_price = plan.virtual_price
             group.active_tier = None

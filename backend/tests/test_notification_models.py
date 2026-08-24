@@ -19,7 +19,7 @@ def test_notification_head_creates_settings_and_outbox_tables(tmp_path):
     with database.engine.connect() as connection:
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-        ).scalar_one() == "20260822_16"
+        ).scalar_one() == "20260825_17"
 
 
 def test_notification_settings_defaults_are_safe_and_global(tmp_path):
