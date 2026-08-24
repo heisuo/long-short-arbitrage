@@ -216,6 +216,10 @@ class AllocationConflict(StateConflict):
     """A reduce-only batch allocation cannot be safely applied."""
 
 
+class CrossAggregateReplanUnsafeStateConflict(StateConflict):
+    """A replan barrier observed a parent state that requires recovery."""
+
+
 @dataclass(frozen=True)
 class UpdatedCycleTrackers:
     cycle: SideCycle
@@ -2909,7 +2913,9 @@ class ExecutionRepository:
                 or item.terminal_fill_quantity != ZERO
                 for item in orders
             ):
-                raise StateConflict("cross aggregate orders are not safely terminal")
+                raise CrossAggregateReplanUnsafeStateConflict(
+                    "cross aggregate orders are not safely terminal"
+                )
             if (group.status != "planned" or orders) and {
                 item.cross_aggregate_leg for item in orders
             } != {"initiator", "opposite"}:

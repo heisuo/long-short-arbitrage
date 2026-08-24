@@ -32,6 +32,7 @@ from app.models import (
 )
 from app.services.execution_repository import (
     AllocationConflict,
+    CrossAggregateReplanUnsafeStateConflict,
     CrossPriceOrderPreparation,
     ExecutionRepository,
     ExecutionRepositoryError,
@@ -1575,6 +1576,36 @@ def _terminalize_cross_parents(database, strategy_run, fixture, group):
                 )
             )
         session.commit()
+
+
+def test_replan_apply_rejects_terminal_cap_before_fill_recovery(
+    database, repository, strategy_run, side_cycle
+):
+    fixture = _max_depth_cross_group_fixture(
+        database, repository, strategy_run, side_cycle
+    )
+    group = _create_max_depth_cross_group(repository, strategy_run, fixture)
+    _terminalize_cross_parents(database, strategy_run, fixture, group)
+    requested = repository.request_cross_aggregate_replan(
+        group.id,
+        expected_version=group.version,
+    )
+    with database.session() as session:
+        parent = session.scalar(
+            select(ManagedOrder)
+            .where(ManagedOrder.cross_aggregate_group_id == group.id)
+            .order_by(ManagedOrder.id)
+        )
+        assert parent is not None
+        parent.terminal_fill_quantity = Decimal("1")
+        session.commit()
+
+    with pytest.raises(CrossAggregateReplanUnsafeStateConflict):
+        repository.apply_cross_aggregate_replan(
+            group.id,
+            expected_version=requested.version,
+            size_step=Decimal("1"),
+        )
 
 
 def test_replan_cancels_group_when_depths_tie(

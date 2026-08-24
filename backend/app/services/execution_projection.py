@@ -263,7 +263,11 @@ class ExecutionProjectionLoader:
                     for item in session.scalars(
                         select(ManagedOrder.cross_aggregate_group_id).where(
                             ManagedOrder.cross_aggregate_group_id.in_(group_ids),
-                            ManagedOrder.filled_quantity > Decimal("0"),
+                            or_(
+                                ManagedOrder.filled_quantity > Decimal("0"),
+                                ManagedOrder.terminal_fill_quantity
+                                > Decimal("0"),
+                            ),
                         )
                     )
                     if item is not None

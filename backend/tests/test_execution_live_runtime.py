@@ -34,6 +34,7 @@ from app.services.execution_projection import ExecutionProjectionLoader
 from app.services.execution_actions import ExecutionActionExecutor
 from app.services.execution_engine import (
     ApplyCrossAggregateReplanAction,
+    CancelPriceOrderAction,
     CreateCrossAggregateGroupAction,
     CreatePriceOrderAction,
     ExecutionDecision,
@@ -2464,18 +2465,32 @@ def test_projection_exposes_one_exact_active_cross_group(tmp_path):
     }
 
     with database.session() as session:
-        parent = session.scalar(
-            select(ManagedOrder)
-            .where(ManagedOrder.cross_aggregate_group_id == group.id)
-            .order_by(ManagedOrder.id)
+        current_group = session.get(CrossAggregateGroup, group.id)
+        assert current_group is not None
+        current_group_version = current_group.version
+    requested = repository.request_cross_aggregate_replan(
+        group.id,
+        expected_version=current_group_version,
+    )
+    assert requested.replan_requested is True
+
+    with database.session() as session:
+        parents = list(
+            session.scalars(
+                select(ManagedOrder)
+                .where(ManagedOrder.cross_aggregate_group_id == group.id)
+                .order_by(ManagedOrder.id)
+            )
         )
-        assert parent is not None
-        parent.status = "partially_filled"
-        parent.filled_quantity = Decimal("1")
-        parent.average_fill_price = Decimal("102")
+        assert len(parents) == 2
+        for index, parent in enumerate(parents):
+            parent.status = "canceled"
+            parent.filled_quantity = Decimal("0")
+            parent.terminal_fill_quantity = Decimal("1" if index == 0 else "0")
+            parent.average_fill_price = None
         session.commit()
 
-    filled_parent = ExecutionProjectionLoader(database).load(
+    terminal_cap_projection = ExecutionProjectionLoader(database).load(
         run_id,
         latest=GateLatestTrade("1", "SOXL_USDT", Decimal("100"), NOW),
         contract=GateFuturesContract(
@@ -2487,15 +2502,64 @@ def test_projection_exposes_one_exact_active_cross_group(tmp_path):
         ),
         now=NOW,
     )
-    filled_group = next(
+    terminal_cap_group = next(
         side.cross_aggregate_group
-        for side in filled_parent.state.sides
+        for side in terminal_cap_projection.state.sides
         if side.cross_aggregate_group is not None
     )
 
-    assert filled_group is not None
-    assert filled_group.has_nonzero_parent_fill is True
+    assert terminal_cap_group is not None
+    assert terminal_cap_group.has_nonzero_parent_fill is True
 
+    terminal_cap_decision = ExecutionEngine().decide(
+        terminal_cap_projection.state.with_market(Decimal("100"), NOW)
+    )
+
+    assert not any(
+        isinstance(
+            action,
+            (
+                RequestCrossAggregateReplanAction,
+                ApplyCrossAggregateReplanAction,
+                CancelPriceOrderAction,
+            ),
+        )
+        for action in terminal_cap_decision.actions
+    )
+    asyncio.run(
+        ExecutionActionExecutor(database, repository, object()).execute(
+            terminal_cap_projection,
+            ExecutionDecision(
+                actions=(
+                    ApplyCrossAggregateReplanAction(
+                        group.id,
+                        requested.version,
+                    ),
+                ),
+                projections=(),
+            ),
+            holder_id="cross-replan-terminal-cap-test",
+        )
+    )
+
+    with database.session() as session:
+        persisted_group = session.get(CrossAggregateGroup, group.id)
+        persisted_parents = list(
+            session.scalars(
+                select(ManagedOrder)
+                .where(ManagedOrder.cross_aggregate_group_id == group.id)
+                .order_by(ManagedOrder.id)
+            )
+        )
+    assert persisted_group is not None
+    assert persisted_group.replan_requested is True
+    assert [
+        (parent.status, parent.filled_quantity, parent.terminal_fill_quantity)
+        for parent in persisted_parents
+    ] == [
+        ("canceled", Decimal("0"), Decimal("1")),
+        ("canceled", Decimal("0"), Decimal("0")),
+    ]
 
 def test_apply_replan_audits_safe_cancellation_when_depths_tie(tmp_path):
     database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)

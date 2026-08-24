@@ -952,7 +952,14 @@ def test_draining_cross_group_with_legacy_identity_never_requests_replan():
     decision = ExecutionEngine().decide(_cross_group_identity_state(group))
 
     assert not any(
-        isinstance(action, RequestCrossAggregateReplanAction)
+        isinstance(
+            action,
+            (
+                RequestCrossAggregateReplanAction,
+                ApplyCrossAggregateReplanAction,
+                CancelPriceOrderAction,
+            ),
+        )
         for action in decision.actions
     )
 
@@ -985,7 +992,14 @@ def test_cross_group_with_parent_fill_never_requests_replan():
     decision = ExecutionEngine().decide(_cross_group_identity_state(group))
 
     assert not any(
-        isinstance(action, RequestCrossAggregateReplanAction)
+        isinstance(
+            action,
+            (
+                RequestCrossAggregateReplanAction,
+                ApplyCrossAggregateReplanAction,
+                CancelPriceOrderAction,
+            ),
+        )
         for action in decision.actions
     )
 

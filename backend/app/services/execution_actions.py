@@ -21,6 +21,7 @@ from app.services.execution_engine import (
 )
 from app.services.execution_projection import LoadedExecutionProjection
 from app.services.execution_repository import (
+    CrossAggregateReplanUnsafeStateConflict,
     CrossPriceOrderPreparation,
     ExecutionRepository,
     PRICE_TRIGGER_CROSSED_BEFORE_SEND_ERROR,
@@ -191,11 +192,14 @@ class ExecutionActionExecutor:
                     )
                 return
             if isinstance(action, ApplyCrossAggregateReplanAction):
-                group = self._repository.apply_cross_aggregate_replan(
-                    action.group_id,
-                    expected_version=action.expected_version,
-                    size_step=loaded.state.contract_rules.size_step,
-                )
+                try:
+                    group = self._repository.apply_cross_aggregate_replan(
+                        action.group_id,
+                        expected_version=action.expected_version,
+                        size_step=loaded.state.contract_rules.size_step,
+                    )
+                except CrossAggregateReplanUnsafeStateConflict:
+                    return
                 if self._audit_event is not None:
                     outcome = (
                         "canceled" if group.status == "canceled" else "replanned"
