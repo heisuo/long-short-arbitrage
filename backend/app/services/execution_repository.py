@@ -708,6 +708,41 @@ def _expected_specialized_intent_payload(
         "side": order.side,
         "source_namespace": _source_namespace(run.source_namespace),
     }
+    allocation_mode = payload.get("allocation_mode")
+    base_allocation_text = payload.get("base_allocation_quantity")
+    if allocation_mode is not None or base_allocation_text is not None:
+        if (
+            not intent.kind.startswith("create_")
+            or order.purpose != "take_profit"
+            or allocation_mode not in {"aggregate", "tail_only"}
+            or not isinstance(base_allocation_text, str)
+        ):
+            raise RepositoryValidationError(
+                "take-profit allocation payload conflicts"
+            )
+        try:
+            base_allocation = _canonical_nonnegative_decimal(
+                "base_allocation_quantity",
+                Decimal(base_allocation_text),
+            )
+        except (ArithmeticError, RepositoryValidationError, ValueError):
+            raise RepositoryValidationError(
+                "take-profit allocation payload conflicts"
+            ) from None
+        if (
+            (allocation_mode == "aggregate" and base_allocation <= ZERO)
+            or (allocation_mode == "tail_only" and base_allocation != ZERO)
+            or base_allocation > quantity
+        ):
+            raise RepositoryValidationError(
+                "take-profit allocation payload conflicts"
+            )
+        common.update(
+            {
+                "allocation_mode": allocation_mode,
+                "base_allocation_quantity": str(base_allocation),
+            }
+        )
     if intent.kind in {"create_ordinary", "cancel_ordinary"}:
         operation = payload.get("operation")
         if intent.kind == "cancel_ordinary":
@@ -6365,14 +6400,29 @@ class ExecutionRepository:
             self._assert_execution_scope(
                 environment=run.environment, contract=contract
             )
+            try:
+                expected_payload_json = _expected_specialized_intent_payload(
+                    run,
+                    order,
+                    intent,
+                )
+            except (
+                ArithmeticError,
+                AttributeError,
+                ExecutionRepositoryError,
+                TypeError,
+                ValueError,
+            ):
+                raise StateConflict(
+                    "order reconcile route provenance conflicts"
+                ) from None
             if (
                 connection.environment != run.environment
                 or connection.purpose != "trading"
                 or connection.status != "valid"
                 or run.source_namespace != namespace
                 or order.source_namespace != namespace
-                or intent.payload_json
-                != _expected_specialized_intent_payload(run, order, intent)
+                or intent.payload_json != expected_payload_json
             ):
                 raise StateConflict("order reconcile route provenance conflicts")
             _validate_order_reconcile_lifecycle(intent, order)
@@ -6562,48 +6612,18 @@ class ExecutionRepository:
                 raise StateConflict("ordinary create is not eligible for reconciliation")
             try:
                 payload = json.loads(intent.payload_json)
-                operation = payload.get("operation")
-                sign = _ordinary_operation(
-                    operation,
-                    side=order.side,
-                    purpose=order.purpose,
-                    reduce_only=order.reduce_only,
+                expected_payload_json = _expected_specialized_intent_payload(
+                    run,
+                    order,
+                    intent,
                 )
-                quantity = _ordinary_quantity(order.requested_quantity)
-                expected_payload: dict[str, object] = {
-                    "client_tag": order.client_tag,
-                    "contract": _contract(run.contract),
-                    "managed_order_id": order.id,
-                    "operation": operation,
-                    "order_kind": "ordinary",
-                    "purpose": order.purpose,
-                    "quantity": str(quantity),
-                    "reduce_only": order.reduce_only,
-                    "settle": _settle(run.settle),
-                    "side": order.side,
-                    "signed_size": str(int(quantity) * sign),
-                    "source_namespace": _source_namespace(run.source_namespace),
-                }
-                slip_ratio = payload.get("market_order_slip_ratio")
-                if slip_ratio is not None:
-                    if not isinstance(slip_ratio, str):
-                        raise RepositoryValidationError(
-                            "market_order_slip_ratio is invalid"
-                        )
-                    canonical_slip = _canonical_positive_decimal(
-                        "market_order_slip_ratio", Decimal(slip_ratio)
-                    )
-                    if canonical_slip > Decimal("0.05"):
-                        raise RepositoryValidationError(
-                            "market_order_slip_ratio exceeds the smoke safety bound"
-                        )
-                    expected_payload["market_order_slip_ratio"] = format(
-                        canonical_slip, "f"
-                    )
-                expected_payload_json = _canonical_json_object(
-                    "intent payload", expected_payload
-                )
-            except (AttributeError, RepositoryValidationError, TypeError, ValueError):
+            except (
+                ArithmeticError,
+                AttributeError,
+                ExecutionRepositoryError,
+                TypeError,
+                ValueError,
+            ):
                 raise StateConflict("ordinary create intent payload is invalid") from None
             identity = _account_identity(connection.account_identity)
             namespace = execution_source_namespace(run.environment, identity, _settle(run.settle))
@@ -10571,232 +10591,6 @@ def _install_intent_dispatch_protocol():
         def __new__(cls):
             raise TypeError("ConsumedIntentDispatch cannot be constructed directly")
 
-    def expected_create_payload(
-        run: StrategyRun, order: ManagedOrder, payload: dict[str, object]
-    ) -> str:
-        operation = payload.get("operation")
-        sign = _ordinary_operation(
-            operation,
-            side=order.side,
-            purpose=order.purpose,
-            reduce_only=order.reduce_only,
-        )
-        quantity = _ordinary_quantity(order.requested_quantity)
-        expected_payload: dict[str, object] = {
-            "client_tag": order.client_tag,
-            "contract": _contract(run.contract),
-            "managed_order_id": order.id,
-            "operation": operation,
-            "order_kind": "ordinary",
-            "purpose": order.purpose,
-            "quantity": str(quantity),
-            "reduce_only": order.reduce_only,
-            "settle": _settle(run.settle),
-            "side": order.side,
-            "signed_size": str(int(quantity) * sign),
-            "source_namespace": _source_namespace(run.source_namespace),
-        }
-        slip_ratio = payload.get("market_order_slip_ratio")
-        if slip_ratio is not None:
-            if not isinstance(slip_ratio, str):
-                raise RepositoryValidationError(
-                    "market_order_slip_ratio is invalid"
-                )
-            try:
-                slip_ratio = _canonical_positive_decimal(
-                    "market_order_slip_ratio", Decimal(slip_ratio)
-                )
-            except (ArithmeticError, RepositoryValidationError, ValueError):
-                raise RepositoryValidationError(
-                    "market_order_slip_ratio is invalid"
-                ) from None
-            if slip_ratio > Decimal("0.05"):
-                raise RepositoryValidationError(
-                    "market_order_slip_ratio exceeds the smoke safety bound"
-                )
-            expected_payload["market_order_slip_ratio"] = format(slip_ratio, "f")
-        return _canonical_json_object(
-            "intent payload",
-            expected_payload,
-        )
-
-    def expected_cancel_payload(run: StrategyRun, order: ManagedOrder) -> str:
-        operation = {
-            ("long", False): "long_open",
-            ("short", False): "short_open",
-            ("long", True): "long_close",
-            ("short", True): "short_close",
-        }[(order.side, order.reduce_only)]
-        sign = _ordinary_operation(
-            operation,
-            side=order.side,
-            purpose=order.purpose,
-            reduce_only=order.reduce_only,
-        )
-        quantity = _ordinary_quantity(order.requested_quantity)
-        return _canonical_json_object(
-            "intent payload",
-            {
-                "client_tag": order.client_tag,
-                "contract": _contract(run.contract),
-                "gate_order_id": _gate_order_id(
-                    "gate_order_id", order.gate_order_id
-                ),
-                "managed_order_id": order.id,
-                "operation": "cancel",
-                "order_kind": "ordinary",
-                "purpose": order.purpose,
-                "quantity": str(quantity),
-                "reduce_only": order.reduce_only,
-                "settle": _settle(run.settle),
-                "side": order.side,
-                "signed_size": str(int(quantity) * sign),
-                "source_namespace": _source_namespace(run.source_namespace),
-            },
-        )
-
-    def expected_price_create_payload(
-        run: StrategyRun,
-        order: ManagedOrder,
-        payload: dict[str, object],
-    ) -> str:
-        operation = payload.get("operation")
-        sign, rule = _price_operation(
-            operation,
-            side=order.side,
-            purpose=order.purpose,
-            reduce_only=order.reduce_only,
-        )
-        quantity = _ordinary_quantity(order.requested_quantity)
-        trigger_price = _canonical_positive_decimal(
-            "trigger_price", order.trigger_price
-        )
-        expiration = _price_expiration(payload.get("expiration"))
-        max_trade_age = _max_trade_age(payload.get("max_trade_age_seconds"))
-        full_close = payload.get("full_close")
-        if type(full_close) is not bool or (full_close and not order.reduce_only):
-            raise RepositoryValidationError("price full_close binding conflicts")
-        signed_size = 0 if full_close else int(quantity) * sign
-        auto_size = (
-            ("close_long" if order.side == "long" else "close_short")
-            if full_close
-            else None
-        )
-        order_type = None
-        if order.reduce_only:
-            order_type = (
-                f"close-{order.side}-position"
-                if full_close
-                else f"plan-close-{order.side}-position"
-            )
-        trigger_text = payload.get("trigger_price")
-        if (
-            not isinstance(trigger_text, str)
-            or trigger_text
-            != _plain_positive_decimal_text("trigger_price", order.trigger_price)
-        ):
-            raise RepositoryValidationError("price create trigger price conflicts")
-        return _canonical_json_object(
-            "intent payload",
-            {
-                "auto_size": auto_size,
-                "client_tag": order.client_tag,
-                "contract": _contract(run.contract),
-                "expiration": expiration,
-                "full_close": full_close,
-                "initial_price": "0",
-                "managed_order_id": order.id,
-                "max_trade_age_seconds": max_trade_age,
-                "operation": operation,
-                "order_kind": "price_triggered",
-                "order_type": order_type,
-                "price_type": 0,
-                "purpose": order.purpose,
-                "quantity": str(quantity),
-                "reduce_only": order.reduce_only,
-                "rule": rule,
-                "settle": _settle(run.settle),
-                "side": order.side,
-                "signed_size": str(signed_size),
-                "source_namespace": _source_namespace(run.source_namespace),
-                "strategy_type": 0,
-                "tif": "ioc",
-                "trigger_price": _plain_positive_decimal_text(
-                    "trigger_price", trigger_price
-                ),
-            },
-        )
-
-    def expected_price_cancel_payload(
-        run: StrategyRun,
-        order: ManagedOrder,
-        payload: dict[str, object],
-    ) -> str:
-        operation = _price_cancel_create_operation(
-            side=order.side,
-            purpose=order.purpose,
-            reduce_only=order.reduce_only,
-            rule=payload.get("rule"),
-        )
-        sign, rule = _price_operation(
-            operation,
-            side=order.side,
-            purpose=order.purpose,
-            reduce_only=order.reduce_only,
-        )
-        quantity = _ordinary_quantity(order.requested_quantity)
-        full_close = payload.get("full_close")
-        if type(full_close) is not bool or (full_close and not order.reduce_only):
-            raise RepositoryValidationError("price cancel full_close is invalid")
-        signed_size = 0 if full_close else int(quantity) * sign
-        auto_size = (
-            ("close_long" if order.side == "long" else "close_short")
-            if full_close
-            else None
-        )
-        order_type = None
-        if order.reduce_only:
-            order_type = (
-                f"close-{order.side}-position"
-                if full_close
-                else f"plan-close-{order.side}-position"
-            )
-        trigger_text = payload.get("trigger_price")
-        if (
-            not isinstance(trigger_text, str)
-            or trigger_text
-            != _plain_positive_decimal_text("trigger_price", order.trigger_price)
-        ):
-            raise RepositoryValidationError("price cancel trigger price conflicts")
-        return _canonical_json_object(
-            "intent payload",
-            {
-                "client_tag": order.client_tag,
-                "contract": _contract(run.contract),
-                "auto_size": auto_size,
-                "expiration": _price_expiration(payload.get("expiration")),
-                "full_close": full_close,
-                "gate_price_order_id": _gate_order_id(
-                    "gate_price_order_id", order.gate_price_order_id
-                ),
-                "managed_order_id": order.id,
-                "operation": "cancel",
-                "order_kind": "price_triggered",
-                "order_type": order_type,
-                "price_type": 0,
-                "purpose": order.purpose,
-                "reduce_only": order.reduce_only,
-                "rule": rule,
-                "settle": _settle(run.settle),
-                "side": order.side,
-                "signed_size": str(signed_size),
-                "source_namespace": _source_namespace(run.source_namespace),
-                "strategy_type": 0,
-                "tif": "ioc",
-                "trigger_price": trigger_text,
-            },
-        )
-
     def load_binding(
         repository: ExecutionRepository,
         session: Session,
@@ -10839,15 +10633,18 @@ def _install_intent_dispatch_protocol():
                     "dynamic full-close price create has no dispatch authority"
                 )
             operation = payload.get("operation")
-            if intent.kind == "create_ordinary":
-                expected_payload_json = expected_create_payload(run, order, payload)
-            elif intent.kind == "cancel_ordinary":
-                expected_payload_json = expected_cancel_payload(run, order)
-            elif intent.kind == "create_price_triggered":
-                expected_payload_json = expected_price_create_payload(run, order, payload)
-            else:
-                expected_payload_json = expected_price_cancel_payload(run, order, payload)
-        except (AttributeError, RepositoryValidationError, TypeError, ValueError):
+            expected_payload_json = _expected_specialized_intent_payload(
+                run,
+                order,
+                intent,
+            )
+        except (
+            ArithmeticError,
+            AttributeError,
+            ExecutionRepositoryError,
+            TypeError,
+            ValueError,
+        ):
             raise StateConflict("order intent payload is invalid") from None
         if intent.payload_json != expected_payload_json:
             raise StateConflict("order intent payload conflicts")

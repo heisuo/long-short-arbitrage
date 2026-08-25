@@ -234,6 +234,8 @@ def _prepare(
     cross_aggregate_group_id=None,
     cross_aggregate_leg=None,
     cross_aggregate_group_version=None,
+    allocation_mode=None,
+    base_allocation_quantity=None,
 ):
     _database, repository, _secret_box, _namespace, (_connection_id, run_id, cycles) = price_domain
     return repository.prepare_price_order_create(
@@ -254,6 +256,8 @@ def _prepare(
         cross_aggregate_group_id=cross_aggregate_group_id,
         cross_aggregate_leg=cross_aggregate_leg,
         cross_aggregate_group_version=cross_aggregate_group_version,
+        allocation_mode=allocation_mode,
+        base_allocation_quantity=base_allocation_quantity,
     )
 
 
@@ -303,6 +307,82 @@ def test_prepare_price_order_atomically_freezes_direction_rule_and_reduce_only(
     assert payload["initial_price"] == "0"
     assert payload["tif"] == "ioc"
     assert prepared.intent.managed_order_id == prepared.order.id
+
+
+@pytest.mark.parametrize(
+    ("allocation_mode", "base_allocation_quantity"),
+    (("aggregate", Decimal("13")), ("tail_only", Decimal("0"))),
+)
+def test_take_profit_reconcile_route_accepts_allocation_metadata(
+    price_domain,
+    allocation_mode,
+    base_allocation_quantity,
+):
+    prepared = _prepare(
+        price_domain,
+        operation="short_take_profit",
+        side="short",
+        purpose="take_profit",
+        quantity=Decimal("52"),
+        trigger=Decimal("113.55"),
+        tag="t-short-tp-allocation",
+        key="short-tp-allocation-reconcile",
+        layer_no=0,
+        allocation_mode=allocation_mode,
+        base_allocation_quantity=base_allocation_quantity,
+    )
+    price_domain[1].begin_intent_dispatch(
+        prepared.intent.id,
+        prepared.order.id,
+        "price-worker",
+        expected_intent_version=prepared.intent.version,
+        expected_order_version=prepared.order.version,
+    )
+
+    route = price_domain[1].inspect_order_reconcile_route(
+        prepared.intent.id,
+        prepared.order.id,
+    )
+
+    assert route.intent_id == prepared.intent.id
+    assert route.managed_order_id == prepared.order.id
+    assert route.intent_status == "prepared"
+    assert route.order_status == "prepared"
+
+
+def test_take_profit_reconcile_route_rejects_invalid_allocation_provenance(
+    price_domain,
+):
+    database, repository = price_domain[:2]
+    prepared = _prepare(
+        price_domain,
+        operation="short_take_profit",
+        side="short",
+        purpose="take_profit",
+        quantity=Decimal("52"),
+        trigger=Decimal("113.55"),
+        tag="t-short-tp-invalid-allocation",
+        key="short-tp-invalid-allocation",
+        layer_no=0,
+        allocation_mode="aggregate",
+        base_allocation_quantity=Decimal("13"),
+    )
+    with database.session() as session:
+        intent = session.get(ExecutionIntent, prepared.intent.id)
+        payload = json.loads(intent.payload_json)
+        payload["base_allocation_quantity"] = "53"
+        intent.payload_json = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        session.commit()
+
+    with pytest.raises(StateConflict, match="provenance"):
+        repository.inspect_order_reconcile_route(
+            prepared.intent.id,
+            prepared.order.id,
+        )
 
 
 def test_cross_take_profit_legs_share_trigger_but_keep_exact_side_and_binding(

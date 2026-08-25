@@ -1821,6 +1821,46 @@ def test_ordinary_create_recovery_preserves_the_persisted_slippage_cap(
     assert binding.managed_order_id == prepared.order.id
 
 
+def test_ordinary_take_profit_recovery_preserves_allocation_metadata(
+    order_domain,
+):
+    _database, repository, _secret_box, _identity, _namespace, (
+        _connection_id,
+        run_id,
+        cycles,
+    ) = order_domain
+    prepared = repository.prepare_ordinary_order_create(
+        run_id,
+        cycles["short"],
+        expected_run_version=1,
+        operation="short_close",
+        purpose="take_profit",
+        client_tag="t-short-tp-allocation",
+        requested_quantity=Decimal("52"),
+        reduce_only=True,
+        idempotency_key="short-tp-allocation-recovery",
+        layer_no=0,
+        allocation_mode="aggregate",
+        base_allocation_quantity=Decimal("13"),
+    )
+    repository.begin_intent_dispatch(
+        prepared.intent.id,
+        prepared.order.id,
+        "order-worker",
+        expected_intent_version=prepared.intent.version,
+        expected_order_version=prepared.order.version,
+    )
+
+    binding = repository.inspect_ordinary_create_for_reconcile(
+        prepared.intent.id,
+        prepared.order.id,
+    )
+
+    assert binding.intent_id == prepared.intent.id
+    assert binding.managed_order_id == prepared.order.id
+    assert binding.payload_json == prepared.intent.payload_json
+
+
 def test_terminal_fill_quantity_binding_is_idempotent_and_conflict_safe(
     order_domain,
 ):
