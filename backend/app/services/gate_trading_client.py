@@ -912,6 +912,7 @@ class GateTradingClient:
             raise ValueError("fill and managed-order binding are required")
         expected_reduce_only = binding.purpose in {
             "take_profit",
+            "cross_take_profit",
             "emergency_close",
         }
         if (

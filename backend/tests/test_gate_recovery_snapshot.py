@@ -479,6 +479,24 @@ def _fill(**overrides):
             _managed_binding(side="short", purpose="take_profit", reduce_only=True),
             _fill(signed_size=2, close_size=3),
         ),
+        (
+            _managed_binding(
+                side="long",
+                purpose="cross_take_profit",
+                reduce_only=True,
+                kind="price_triggered",
+            ),
+            _fill(text="ao-price-child", signed_size=-2, close_size=-2),
+        ),
+        (
+            _managed_binding(
+                side="short",
+                purpose="cross_take_profit",
+                reduce_only=True,
+                kind="price_triggered",
+            ),
+            _fill(text="ao-price-child", signed_size=2, close_size=2),
+        ),
     ],
 )
 def test_fill_proof_accepts_only_pure_open_or_reduce(binding, fill):
