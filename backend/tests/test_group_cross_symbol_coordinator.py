@@ -1,0 +1,195 @@
+from __future__ import annotations
+
+from datetime import timedelta
+from decimal import Decimal
+
+import pytest
+
+from app.models import ContractCache
+from app.services.gate_stream_protocol import GateStreamEvent
+from app.services.group_aggregation_repository import GroupAggregationRepository
+from app.services.group_cross_symbol_coordinator import GroupCrossSymbolCoordinator
+from app.services.live_market_hub import LiveMarketHub
+from tests.cross_symbol_fixtures import NOW, cross_symbol_context
+
+
+def market(
+    kind: str,
+    contract: str,
+    *,
+    price: str | None = None,
+    bid: str = "89",
+    ask: str = "90",
+):
+    return GateStreamEvent(
+        kind=kind,
+        channel=("futures.trades" if kind == "trade" else "futures.book_ticker"),
+        event="update",
+        occurred_at=NOW,
+        contract=contract,
+        price=None if price is None else Decimal(price),
+        identifier=f"{kind}-{contract}",
+        payload=(
+            {}
+            if kind == "trade"
+            else {
+                "bid": Decimal(bid),
+                "bid_size": Decimal("1"),
+                "ask": Decimal(ask),
+                "ask_size": Decimal("1"),
+            }
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_coordinator_uses_group_max_loss_target_and_target_layer_share(tmp_path):
+    database, ids = cross_symbol_context(tmp_path)
+    with database.session() as session:
+        for contract, multiplier in (("ETH_USDT", "0.01"), ("BTC_USDT", "0.001")):
+            session.add(
+                ContractCache(
+                    environment="live",
+                    settle="usdt",
+                    symbol=contract,
+                    status="trading",
+                    quanto_multiplier=Decimal(multiplier),
+                    order_size_min=Decimal("1"),
+                    order_size_step=Decimal("1"),
+                    leverage_max=Decimal("100"),
+                    synced_at=NOW,
+                )
+            )
+        # The fixture is structurally a live execution ledger for this focused
+        # coordinator test; only the contract cache environment is consulted.
+        session.commit()
+    hub = LiveMarketHub(
+        {"ETH_USDT", "BTC_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    for contract in ("ETH_USDT", "BTC_USDT"):
+        await hub.publish(market("trade", contract, price="90"))
+        await hub.publish(market("book_ticker", contract))
+    repository = GroupAggregationRepository(database)
+    coordinator = GroupCrossSymbolCoordinator(
+        database=database,
+        repository=repository,
+        market_hub=hub,
+        strategy_group_id=ids["group"],
+    )
+
+    groups = coordinator.refresh()
+
+    assert len(groups) == 1
+    planned = groups[0]
+    assert planned.source_contract == "ETH_USDT"
+    assert planned.source_side == "short"
+    assert planned.target_contract == "BTC_USDT"
+    assert planned.target_side == "long"
+    assert planned.target_loss_layers == 2
+    assert planned.target_active_layers == 2
+    assert planned.selection_share == Decimal("0.25")
+    assert planned.target_quantity == Decimal("5")
+    assert coordinator.active_source_batch_ids() == {ids["ETH_USDT:batch:2"]}
+
+
+def test_tracking_plan_accepts_minimum_one_above_point_nine_five_raw(tmp_path):
+    from dataclasses import replace
+
+    from tests.test_group_aggregation_repository import plan
+
+    _database, ids = cross_symbol_context(tmp_path)
+    result = replace(
+        plan(ids, target_quantity="1"),
+        target_reference_quantity=Decimal("19"),
+        raw_target_quantity=Decimal("0.95"),
+    )
+
+    assert result.target_quantity == Decimal("1")
+
+
+@pytest.mark.asyncio
+async def test_stale_market_keeps_existing_tracking_plan(tmp_path):
+    database, ids = cross_symbol_context(tmp_path)
+    with database.session() as session:
+        for contract, multiplier in (("ETH_USDT", "0.01"), ("BTC_USDT", "0.001")):
+            session.add(
+                ContractCache(
+                    environment="live",
+                    settle="usdt",
+                    symbol=contract,
+                    status="trading",
+                    quanto_multiplier=Decimal(multiplier),
+                    order_size_min=Decimal("1"),
+                    order_size_step=Decimal("1"),
+                    leverage_max=Decimal("100"),
+                    synced_at=NOW,
+                )
+            )
+        session.commit()
+    hub = LiveMarketHub(
+        {"ETH_USDT", "BTC_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    for contract in ("ETH_USDT", "BTC_USDT"):
+        await hub.publish(market("trade", contract, price="90"))
+        await hub.publish(market("book_ticker", contract))
+    repository = GroupAggregationRepository(database)
+    coordinator = GroupCrossSymbolCoordinator(
+        database=database,
+        repository=repository,
+        market_hub=hub,
+        strategy_group_id=ids["group"],
+    )
+    planned = coordinator.refresh()
+    assert len(planned) == 1
+
+    hub.mark_disconnected()
+    retained = coordinator.refresh()
+
+    assert len(retained) == 1
+    assert retained[0].id == planned[0].id
+    assert retained[0].status == "tracking"
+
+
+@pytest.mark.asyncio
+async def test_unsafe_minimum_target_contract_never_blocks_normal_take_profit(
+    tmp_path,
+):
+    database, ids = cross_symbol_context(tmp_path)
+    with database.session() as session:
+        for contract, multiplier in (("ETH_USDT", "0.01"), ("BTC_USDT", "0.1")):
+            session.add(
+                ContractCache(
+                    environment="live",
+                    settle="usdt",
+                    symbol=contract,
+                    status="trading",
+                    quanto_multiplier=Decimal(multiplier),
+                    order_size_min=Decimal("1"),
+                    order_size_step=Decimal("1"),
+                    leverage_max=Decimal("100"),
+                    synced_at=NOW,
+                )
+            )
+        session.commit()
+    hub = LiveMarketHub(
+        {"ETH_USDT", "BTC_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    await hub.publish(market("trade", "ETH_USDT", price="90"))
+    await hub.publish(market("book_ticker", "ETH_USDT"))
+    await hub.publish(market("trade", "BTC_USDT", price="90"))
+    await hub.publish(market("book_ticker", "BTC_USDT"))
+    coordinator = GroupCrossSymbolCoordinator(
+        database=database,
+        repository=GroupAggregationRepository(database),
+        market_hub=hub,
+        strategy_group_id=ids["group"],
+    )
+
+    assert coordinator.refresh() == ()
+    assert coordinator.active_source_batch_ids() == frozenset()

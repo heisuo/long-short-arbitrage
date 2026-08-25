@@ -16,7 +16,14 @@ from app.domain.execution.group_aggregation import (
 )
 from app.domain.execution.pricing import validated_execution_decimal
 from app.domain.execution.types import PnlLeg, Side
-from app.models import ExecutionFill, ManagedOrder, SideCycle, StrategyRun
+from app.models import (
+    CrossSymbolAggregateLeg,
+    ExecutionFill,
+    ExecutionIntent,
+    ManagedOrder,
+    SideCycle,
+    StrategyRun,
+)
 from app.services.group_aggregation_repository import (
     GroupAggregationConflict,
     GroupAggregationRepository,
@@ -192,6 +199,94 @@ class ReconciledCrossSymbolDispatcher:
             fills=fills if terminal else (),
         )
 
+    async def recover(
+        self, aggregate_group_id: int, leg_id: int
+    ) -> CrossSymbolDispatchResult:
+        """Resolve prior attempts by durable client ID without sending a new POST."""
+
+        with self._database.session() as session:
+            leg = session.get(CrossSymbolAggregateLeg, leg_id)
+            if leg is None or leg.aggregate_group_id != aggregate_group_id:
+                raise CrossSymbolExecutionError("aggregate recovery leg is invalid")
+            cycle = session.get(SideCycle, leg.cycle_id)
+            run = session.get(StrategyRun, cycle.run_id) if cycle is not None else None
+            if run is None:
+                raise CrossSymbolExecutionError("aggregate recovery run is invalid")
+            orders = list(
+                session.scalars(
+                    select(ManagedOrder)
+                    .where(
+                        ManagedOrder.source_namespace == run.source_namespace,
+                        ManagedOrder.client_tag.startswith(leg.client_tag),
+                    )
+                    .order_by(ManagedOrder.id)
+                ).all()
+            )
+            pairs = []
+            for order in orders:
+                intent = session.scalar(
+                    select(ExecutionIntent)
+                    .where(
+                        ExecutionIntent.managed_order_id == order.id,
+                        ExecutionIntent.kind == "create_ordinary",
+                    )
+                    .order_by(ExecutionIntent.id.desc())
+                    .limit(1)
+                )
+                if intent is None:
+                    raise CrossSymbolExecutionError(
+                        "aggregate recovery intent is missing"
+                    )
+                pairs.append((intent.id, order.id))
+            contract = leg.contract
+        if not pairs:
+            return CrossSymbolDispatchResult(status="unknown", gate_order_id=None)
+        for intent_id, order_id in pairs:
+            result = await self._reconciler.reconcile_order(intent_id, order_id)
+            if result.status not in {"completed", "manual_recovery"}:
+                return CrossSymbolDispatchResult(
+                    status="unknown", gate_order_id=result.gate_order_id
+                )
+        await self._reconciler.recover_fills(
+            FillRecoveryRequest(settle="usdt", contract=contract)
+        )
+        with self._database.session() as session:
+            refreshed = list(
+                session.scalars(
+                    select(ManagedOrder)
+                    .where(
+                        ManagedOrder.id.in_(tuple(order_id for _intent_id, order_id in pairs))
+                    )
+                    .order_by(ManagedOrder.id)
+                ).all()
+            )
+            fills = tuple(
+                CrossSymbolFill(
+                    fill_id=item.gate_trade_id,
+                    quantity=item.quantity,
+                    price=item.price,
+                )
+                for item in session.scalars(
+                    select(ExecutionFill)
+                    .where(
+                        ExecutionFill.managed_order_id.in_(
+                            tuple(item.id for item in refreshed)
+                        )
+                    )
+                    .order_by(ExecutionFill.id)
+                ).all()
+            )
+            terminal = all(item.status in {"filled", "canceled"} for item in refreshed)
+            gate_order_id = next(
+                (item.gate_order_id for item in reversed(refreshed) if item.gate_order_id),
+                None,
+            )
+        return CrossSymbolDispatchResult(
+            status="terminal" if terminal else "unknown",
+            gate_order_id=gate_order_id,
+            fills=fills if terminal else (),
+        )
+
 
 class CrossSymbolExecutor:
     """Submit source first, target second, and never release unproven locks."""
@@ -336,6 +431,9 @@ class CrossSymbolExecutor:
                 target_contract_multiplier=group.target_contract_multiplier,
                 target_close_price=self._close_price(group.target_side, target_quote),
             ):
+                self._repository.cancel_tracking_group(
+                    group.id, expected_version=group.version
+                )
                 return "normal_take_profit"
             group = self._repository.freeze_and_lock(
                 group.id, expected_version=group.version
@@ -368,6 +466,46 @@ class CrossSymbolExecutor:
             return "completed"
         return "recovery_required"
 
+    async def recover(self, group_id: int) -> str:
+        group = self._repository.group(group_id)
+        if (
+            group.owner_symbol_id != self._owner_symbol_id
+            or group.source_contract != self._owner_contract
+        ):
+            raise CrossSymbolOwnershipError(
+                "aggregate can only be recovered by its source executor"
+            )
+        recover = getattr(self._dispatcher, "recover", None)
+        if not callable(recover):
+            return await self.fire(group.id)
+        for role in ("source", "target"):
+            leg = self._repository.leg(group.id, role)
+            if leg.status in {"filled", "prepared", "pending", "error"}:
+                continue
+            result = recover(group.id, leg.id)
+            if inspect.isawaitable(result):
+                result = await result
+            if not isinstance(result, CrossSymbolDispatchResult):
+                self._repository.mark_leg_submission(leg.id, status="unknown")
+                return "recovery_required"
+            if result.status != "terminal":
+                if leg.status != "unknown":
+                    self._repository.mark_leg_submission(leg.id, status="unknown")
+                return "recovery_required"
+            for fill in result.fills:
+                self._repository.apply_leg_fill(
+                    leg.id,
+                    fill_id=fill.fill_id,
+                    quantity=fill.quantity,
+                    price=fill.price,
+                )
+            current = self._repository.leg(group.id, role)
+            if current.status != "filled":
+                self._repository.prepare_leg_retry(
+                    current.id, expected_version=current.version
+                )
+        return await self.fire(group.id)
+
     async def on_market_change(self, group_id: int, source_run_id: int) -> str:
         group = self._repository.group(group_id)
         if group.source_run_id != source_run_id:
@@ -380,7 +518,7 @@ class CrossSymbolExecutor:
                 "aggregate can only be tracked by its source executor"
             )
         if group.status != "tracking":
-            return await self.fire(group.id)
+            return await self.recover(group.id)
         self._market_hub.assert_fresh(
             (group.source_contract, group.target_contract)
         )

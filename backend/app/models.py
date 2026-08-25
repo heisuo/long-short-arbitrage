@@ -1344,10 +1344,10 @@ class GroupTargetSelection(Base, ExecutionTimestampMixin):
         UniqueConstraint("strategy_group_id", name="uq_group_target_selection_group"),
         CheckConstraint("selected_side IN ('long', 'short')", name="ck_group_target_side"),
         CheckConstraint(
-            "max_loss_layers BETWEEN 1 AND 30", name="ck_group_target_loss_layers"
+            "max_loss_layers BETWEEN 1 AND 31", name="ck_group_target_loss_layers"
         ),
         CheckConstraint(
-            "target_active_layers BETWEEN max_loss_layers AND 30",
+            "target_active_layers BETWEEN max_loss_layers AND 31",
             name="ck_group_target_active_layers",
         ),
         CheckConstraint(
@@ -1408,7 +1408,7 @@ class CrossSymbolAggregateGroup(Base, ExecutionTimestampMixin):
         ),
         CheckConstraint(
             "target_loss_layers BETWEEN 1 AND target_active_layers "
-            "AND target_active_layers BETWEEN 1 AND 30",
+            "AND target_active_layers BETWEEN 1 AND 31",
             name="ck_cross_symbol_target_layers",
         ),
         CheckConstraint(

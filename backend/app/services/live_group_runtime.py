@@ -1,0 +1,608 @@
+"""Production owner for one account-scoped WebSocket strategy group."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from datetime import timedelta
+import re
+from typing import Callable
+from uuid import uuid4
+
+from sqlalchemy import select
+
+from app.core.config import Settings
+from app.core.database import Database
+from app.core.security import SecretBox
+from app.models import ApiConnection, StrategyConfig, StrategyGroup, StrategyGroupSymbol
+from app.services.connections import (
+    gate_account_identity_hash,
+    validate_gate_connection_result,
+)
+from app.services.cross_symbol_executor import CrossSymbolExecutor
+from app.services.execution_authority import ExecutionAuthority
+from app.services.execution_repository import ExecutionRepository
+from app.services.gate_client import GateReadOnlyClient
+from app.services.gate_stream_client import (
+    LIVE_WS_URL,
+    GateStreamClient,
+    GateStreamFailure,
+    reconnect_delay,
+)
+from app.services.gate_stream_protocol import MarketSnapshotStore
+from app.services.group_aggregation_repository import GroupAggregationRepository
+from app.services.group_cross_symbol_coordinator import GroupCrossSymbolCoordinator
+from app.services.live_execution_worker import LiveExecutionError, LiveStrategyWorker
+from app.services.live_group_worker import LiveGroupWorker
+from app.services.live_market_hub import LiveMarketHub
+from app.services.live_symbol_executor import LiveSymbolExecutor
+from app.services.worker_runtime import WorkerRuntimeRepository
+
+
+_GLOBAL_LEASE = "execution-observer"
+_USER_ID_RE = re.compile(r"[1-9][0-9]{0,18}\Z")
+_ACTIVE_SYMBOL_STATES = frozenset(
+    {
+        "start_requested",
+        "running",
+        "exit_only_requested",
+        "exit_only",
+        "close_requested",
+    }
+)
+
+
+@dataclass(slots=True)
+class _Lane:
+    symbol_id: int
+    contract: str
+    lifecycle_state: str
+    worker: LiveStrategyWorker
+    run: object
+    executor: LiveSymbolExecutor
+    cross_executor: CrossSymbolExecutor
+
+
+class LiveGroupExecutionWorker:
+    """Acquire the account lease, recover lanes, then fan one WS into them."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        database: Database,
+        authority: ExecutionAuthority,
+        holder_id: str | None = None,
+        stream_factory: Callable[[], GateStreamClient] | None = None,
+        lane_factory: Callable[..., LiveStrategyWorker] | None = None,
+    ) -> None:
+        if (
+            settings.execution_mode != "live"
+            or not settings.execution_worker_enabled
+            or settings.execution_runtime_mode
+            not in {"group_websocket", "group_shadow"}
+        ):
+            raise ValueError("live group execution worker is not enabled")
+        if not isinstance(database, Database):
+            raise ValueError("live group database is invalid")
+        self._settings = settings
+        self._database = database
+        self._authority = authority
+        self._group_id = settings.live_group_id
+        self._holder = holder_id or f"live-group-{self._group_id}-{uuid4().hex}"
+        self._repository = ExecutionRepository(
+            database, execution_authority=authority
+        )
+        self._aggregation = GroupAggregationRepository(database)
+        self._runtime = WorkerRuntimeRepository(database)
+        self._box = SecretBox(settings.app_master_key)
+        self._stream_factory = stream_factory or (
+            lambda: GateStreamClient(
+                acknowledgement_timeout_seconds=(
+                    settings.execution_worker_ack_timeout_seconds
+                ),
+                stale_after_seconds=settings.execution_worker_stale_seconds,
+                application_ping_interval_seconds=(
+                    settings.execution_worker_ping_interval_seconds
+                ),
+            )
+        )
+        self._lane_factory = lane_factory or (
+            lambda **kwargs: LiveStrategyWorker(**kwargs)
+        )
+
+    async def aclose(self) -> None:
+        """Lanes and stream clients are scoped and closed inside ``run``."""
+
+    def _records(self) -> tuple[StrategyGroup, ApiConnection, tuple[StrategyGroupSymbol, ...]]:
+        with self._database.session() as session:
+            group = session.get(StrategyGroup, self._group_id)
+            connection = (
+                None
+                if group is None
+                else session.get(ApiConnection, group.api_connection_id)
+            )
+            symbols = (
+                []
+                if group is None
+                else list(
+                    session.scalars(
+                        select(StrategyGroupSymbol)
+                        .where(StrategyGroupSymbol.group_id == group.id)
+                        .order_by(StrategyGroupSymbol.id)
+                    ).all()
+                )
+            )
+            if (
+                group is None
+                or connection is None
+                or connection.environment != "live"
+                or connection.purpose != "trading"
+                or connection.status != "valid"
+                or connection.account_identity is None
+                or not symbols
+            ):
+                raise LiveExecutionError("group_configuration_conflicts")
+            for item in (group, connection, *symbols):
+                session.expunge(item)
+        allowed = set(self._settings.live_allowed_contracts.split(","))
+        if any(
+            item.lifecycle_state in _ACTIVE_SYMBOL_STATES
+            and item.contract not in allowed
+            for item in symbols
+        ):
+            raise LiveExecutionError("group_contract_outside_live_authority")
+        return group, connection, tuple(symbols)
+
+    async def _account(
+        self, connection: ApiConnection, contracts: tuple[str, ...]
+    ) -> tuple[str, str, str]:
+        try:
+            api_key = self._box.decrypt(connection.api_key_encrypted)
+            api_secret = self._box.decrypt(connection.api_secret_encrypted)
+        except Exception:
+            raise LiveExecutionError("group_credential_decrypt_failed") from None
+        client = GateReadOnlyClient(
+            api_key,
+            api_secret,
+            "live",
+            timeout_seconds=self._settings.gate_timeout_seconds,
+        )
+        try:
+            result = await client.test_connection(purpose="trading")
+        finally:
+            await client.aclose()
+        verified = validate_gate_connection_result(self._box, "trading", result)
+        account = result.get("account") if isinstance(result, dict) else None
+        raw_user_id = account.get("user_id") if isinstance(account, dict) else None
+        user_id = raw_user_id.lstrip("0") if isinstance(raw_user_id, str) else ""
+        if (
+            _USER_ID_RE.fullmatch(user_id) is None
+            or verified.account_identity != connection.account_identity
+            or gate_account_identity_hash(self._box, user_id)
+            != connection.account_identity
+            or any(item not in verified.allowed_contracts for item in contracts)
+        ):
+            raise LiveExecutionError("group_account_identity_conflicts")
+        return user_id, api_key, api_secret
+
+    def _signature(self) -> tuple[tuple[int, str, int], ...]:
+        _group, _connection, symbols = self._records()
+        return tuple(
+            (item.id, item.lifecycle_state, item.version)
+            for item in symbols
+            if item.lifecycle_state in _ACTIVE_SYMBOL_STATES
+        )
+
+    def _set_symbol_state(self, symbol_id: int, state: str) -> None:
+        with self._database.immediate_session() as session:
+            symbol = session.get(StrategyGroupSymbol, symbol_id)
+            group = session.get(StrategyGroup, self._group_id)
+            if symbol is None or symbol.group_id != self._group_id or group is None:
+                raise LiveExecutionError("group_symbol_state_missing")
+            strategy = session.get(StrategyConfig, symbol.strategy_id)
+            if strategy is None:
+                raise LiveExecutionError("group_strategy_state_missing")
+            symbol.lifecycle_state = state
+            symbol.version += 1
+            if state == "running":
+                strategy.status = "running"
+            elif state == "stopped":
+                strategy.status = "validated"
+            session.flush()
+            has_active_symbol = session.scalar(
+                select(StrategyGroupSymbol.id)
+                .where(
+                    StrategyGroupSymbol.group_id == group.id,
+                    StrategyGroupSymbol.lifecycle_state.in_(
+                        tuple(_ACTIVE_SYMBOL_STATES)
+                    ),
+                )
+                .limit(1)
+            )
+            group.status = "running" if has_active_symbol is not None else "validated"
+            group.version += 1
+
+    async def _build_lanes(
+        self,
+        symbols: tuple[StrategyGroupSymbol, ...],
+        hub: LiveMarketHub,
+    ) -> tuple[_Lane, ...]:
+        coordinator = GroupCrossSymbolCoordinator(
+            database=self._database,
+            repository=self._aggregation,
+            market_hub=hub,
+            strategy_group_id=self._group_id,
+        )
+        rows: list[_Lane] = []
+        for symbol in symbols:
+            if symbol.lifecycle_state not in _ACTIVE_SYMBOL_STATES:
+                continue
+            lane = self._lane_factory(
+                settings=self._settings,
+                database=self._database,
+                authority=self._authority,
+                # Preserve the legacy single-strategy holder identity so an
+                # already-running protected run can transfer to group mode
+                # without mutating or bypassing its execution lease.
+                holder_id=f"live-strategy-{symbol.strategy_id}",
+                strategy_id=symbol.strategy_id,
+                runtime_mode="group_websocket",
+            )
+            run = await lane.prepare_group_lane()
+            if symbol.lifecycle_state == "close_requested":
+                await lane.close_group_lane(run)
+                self._set_symbol_state(symbol.id, "stopped")
+                await lane.aclose()
+                continue
+            cross = CrossSymbolExecutor(
+                database=self._database,
+                repository=self._aggregation,
+                market_hub=hub,
+                owner_symbol_id=symbol.id,
+                owner_contract=symbol.contract,
+                dispatcher=lane.group_cross_symbol_dispatcher(),
+            )
+
+            async def decide(quote, *, current=symbol, worker=lane, active_run=run):
+                coordinator.refresh()
+                await worker.step_group_quote(
+                    active_run,
+                    quote,
+                    blocked_source_batch_ids=(
+                        coordinator.active_source_batch_ids()
+                    ),
+                    allow_new_positions=(
+                        current.lifecycle_state
+                        not in {"exit_only_requested", "exit_only"}
+                    ),
+                    allow_replenishment=current.replenishment_enabled,
+                )
+                return ()
+
+            async def private(event, *, worker=lane, active_run=run):
+                await worker.apply_group_private_event(active_run, event)
+
+            async def cross_change(_quote, *, current=symbol, executor=cross):
+                groups = coordinator.refresh()
+                for aggregate in groups:
+                    if aggregate.owner_symbol_id == current.id:
+                        await executor.on_market_change(
+                            aggregate.id, aggregate.source_run_id
+                        )
+
+            executor = LiveSymbolExecutor(
+                contract=symbol.contract,
+                decide=decide,
+                submit_market=lambda _signal: None,
+                apply_private=private,
+                cross_market_change=cross_change,
+                close_all=lambda worker=lane, active_run=run: worker.close_group_lane(
+                    active_run
+                ),
+            )
+            await executor.start()
+            lifecycle = symbol.lifecycle_state
+            if lifecycle == "start_requested":
+                self._set_symbol_state(symbol.id, "running")
+                lifecycle = "running"
+            elif lifecycle == "exit_only_requested":
+                await executor.request_exit_only()
+                self._set_symbol_state(symbol.id, "exit_only")
+                lifecycle = "exit_only"
+            elif lifecycle == "exit_only":
+                await executor.request_exit_only()
+            rows.append(
+                _Lane(
+                    symbol_id=symbol.id,
+                    contract=symbol.contract,
+                    lifecycle_state=lifecycle,
+                    worker=lane,
+                    run=run,
+                    executor=executor,
+                    cross_executor=cross,
+                )
+            )
+        return tuple(rows)
+
+    async def _close_lanes(self, lanes: tuple[_Lane, ...]) -> None:
+        await asyncio.gather(
+            *(item.worker.aclose() for item in lanes), return_exceptions=True
+        )
+
+    async def _watch_control(
+        self,
+        initial: tuple[tuple[int, str, int], ...],
+        local_stop: asyncio.Event,
+        global_stop: asyncio.Event,
+        lease_lost: asyncio.Event,
+    ) -> None:
+        while not local_stop.is_set():
+            if global_stop.is_set() or lease_lost.is_set():
+                local_stop.set()
+                return
+            waits = (
+                asyncio.create_task(global_stop.wait()),
+                asyncio.create_task(lease_lost.wait()),
+            )
+            _done, pending = await asyncio.wait(
+                waits,
+                timeout=1.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            try:
+                changed = self._signature() != initial
+            except Exception:
+                changed = True
+            if global_stop.is_set() or lease_lost.is_set() or changed:
+                local_stop.set()
+                return
+
+    async def _observe(
+        self,
+        *,
+        contracts: tuple[str, ...],
+        account: tuple[str, str, str],
+        hub: LiveMarketHub,
+        on_event,
+        local_stop: asyncio.Event,
+    ) -> None:
+        user_id, api_key, api_secret = account
+        client = self._stream_factory()
+        store = MarketSnapshotStore(frozenset(contracts))
+
+        def on_ready() -> None:
+            self._runtime.transition(
+                self._holder,
+                "observing",
+                active_runs=len(contracts),
+                active_contracts=len(contracts),
+                rest_failures=0,
+            )
+
+        def on_message(at) -> None:
+            self._runtime.heartbeat(self._holder, last_ws_message_at=at)
+
+        await client.observe(
+            user_id=user_id,
+            api_key=api_key,
+            api_secret=api_secret,
+            contracts=contracts,
+            store=store,
+            on_ready=on_ready,
+            on_message=on_message,
+            on_event=on_event,
+            endpoint=LIVE_WS_URL,
+            stop=local_stop,
+        )
+
+    async def _renew(self, stop: asyncio.Event, lost: asyncio.Event) -> None:
+        while not stop.is_set() and not lost.is_set():
+            try:
+                await asyncio.wait_for(
+                    stop.wait(),
+                    timeout=self._settings.execution_worker_renew_interval_seconds,
+                )
+            except asyncio.TimeoutError:
+                pass
+            if stop.is_set():
+                return
+            try:
+                renewed = self._repository.renew_lease(
+                    _GLOBAL_LEASE,
+                    self._holder,
+                    self._settings.execution_worker_lease_ttl_seconds,
+                )
+                if renewed:
+                    self._runtime.heartbeat(self._holder)
+            except Exception:
+                renewed = False
+            if not renewed:
+                lost.set()
+                return
+
+    async def _renew_lane_leases(
+        self,
+        lanes: tuple[_Lane, ...],
+        local_stop: asyncio.Event,
+        failed: asyncio.Event,
+    ) -> None:
+        while not local_stop.is_set() and not failed.is_set():
+            try:
+                await asyncio.wait_for(
+                    local_stop.wait(),
+                    timeout=(
+                        self._settings.execution_worker_renew_interval_seconds
+                    ),
+                )
+            except asyncio.TimeoutError:
+                pass
+            if local_stop.is_set():
+                return
+            try:
+                for lane in lanes:
+                    lane.worker.renew_group_lane(lane.run)
+            except Exception:
+                failed.set()
+                local_stop.set()
+                return
+
+    async def run(self, stop: asyncio.Event) -> None:
+        if not isinstance(stop, asyncio.Event):
+            raise ValueError("live group stop event is invalid")
+        if not self._repository.acquire_lease(
+            _GLOBAL_LEASE,
+            self._holder,
+            self._settings.execution_worker_lease_ttl_seconds,
+        ):
+            raise LiveExecutionError("global_worker_lease_unavailable")
+        self._runtime.claim_holder(self._holder)
+        lost = asyncio.Event()
+        renewal = asyncio.create_task(self._renew(stop, lost))
+        attempt = 0
+        failed = False
+        try:
+            while not stop.is_set() and not lost.is_set():
+                self._runtime.transition(self._holder, "reconciling")
+                group, connection, all_symbols = self._records()
+                active_symbols = tuple(
+                    item
+                    for item in all_symbols
+                    if item.lifecycle_state in _ACTIVE_SYMBOL_STATES
+                )
+                if not active_symbols:
+                    self._runtime.transition(
+                        self._holder,
+                        "paused",
+                        active_runs=0,
+                        active_contracts=0,
+                    )
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        continue
+                    break
+                contracts = tuple(sorted(item.contract for item in active_symbols))
+                account = await self._account(connection, contracts)
+                hub = LiveMarketHub(
+                    set(contracts),
+                    stale_after=timedelta(
+                        seconds=self._settings.execution_worker_quote_stale_seconds
+                    ),
+                    private_queue_size=(
+                        self._settings.execution_worker_private_queue_size
+                    ),
+                )
+                lanes: tuple[_Lane, ...] = ()
+                local_stop = asyncio.Event()
+                signature = self._signature()
+                watcher = asyncio.create_task(
+                    self._watch_control(signature, local_stop, stop, lost)
+                )
+                lane_renewal: asyncio.Task[None] | None = None
+                lane_lease_failed = asyncio.Event()
+                try:
+                    if self._settings.execution_runtime_mode == "group_shadow":
+                        coordinator = GroupCrossSymbolCoordinator(
+                            database=self._database,
+                            repository=self._aggregation,
+                            market_hub=hub,
+                            strategy_group_id=self._group_id,
+                        )
+
+                        async def shadow_event(event):
+                            if event.kind == "private":
+                                return
+                            quote = await hub.publish(event)
+                            if quote is not None:
+                                coordinator.refresh()
+
+                        await self._observe(
+                            contracts=contracts,
+                            account=account,
+                            hub=hub,
+                            on_event=shadow_event,
+                            local_stop=local_stop,
+                        )
+                    else:
+                        lanes = await self._build_lanes(active_symbols, hub)
+                        if not lanes:
+                            local_stop.set()
+                            continue
+                        lane_renewal = asyncio.create_task(
+                            self._renew_lane_leases(
+                                lanes, local_stop, lane_lease_failed
+                            )
+                        )
+
+                        async def observe(handler, observed_stop):
+                            await self._observe(
+                                contracts=contracts,
+                                account=account,
+                                hub=hub,
+                                on_event=handler,
+                                local_stop=observed_stop,
+                            )
+
+                        worker = LiveGroupWorker(
+                            group_id=group.id,
+                            hub=hub,
+                            executors=tuple(item.executor for item in lanes),
+                            reconcile=lambda: None,
+                            observe=observe,
+                        )
+                        await worker.run(local_stop)
+                        if lane_lease_failed.is_set():
+                            raise LiveExecutionError("execution_lease_lost")
+                    attempt = 0
+                except GateStreamFailure as error:
+                    self._runtime.transition(
+                        self._holder,
+                        "paused",
+                        active_runs=len(lanes),
+                        active_contracts=len(contracts),
+                        error_code=error.code,
+                    )
+                    attempt += 1
+                finally:
+                    local_stop.set()
+                    watcher.cancel()
+                    if lane_renewal is not None:
+                        lane_renewal.cancel()
+                    cleanup_tasks = [watcher]
+                    if lane_renewal is not None:
+                        cleanup_tasks.append(lane_renewal)
+                    await asyncio.gather(*cleanup_tasks, return_exceptions=True)
+                    await self._close_lanes(lanes)
+                if not stop.is_set() and not lost.is_set() and attempt:
+                    try:
+                        await asyncio.wait_for(
+                            stop.wait(), timeout=reconnect_delay(attempt - 1)
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+            if lost.is_set():
+                raise LiveExecutionError("global_worker_lease_lost")
+        except Exception:
+            failed = True
+            try:
+                self._runtime.transition(
+                    self._holder, "error", error_code="GROUP_RUNTIME_FAILED"
+                )
+            except Exception:
+                pass
+            raise
+        finally:
+            renewal.cancel()
+            await asyncio.gather(renewal, return_exceptions=True)
+            try:
+                self._repository.release_lease(_GLOBAL_LEASE, self._holder)
+            finally:
+                if not failed:
+                    self._runtime.release_holder(self._holder)
+
+
+__all__ = ["LiveGroupExecutionWorker"]

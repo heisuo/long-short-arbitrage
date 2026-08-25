@@ -4,7 +4,7 @@ import re
 from typing import Literal
 
 from cryptography.fernet import Fernet
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -69,7 +69,9 @@ class Settings(BaseSettings):
         "legacy_polling", "group_websocket", "group_shadow"
     ] = Field(
         default="legacy_polling",
-        validation_alias="EXECUTION_RUNTIME_MODE",
+        validation_alias=AliasChoices(
+            "LIVE_RUNTIME_MODE", "EXECUTION_RUNTIME_MODE"
+        ),
     )
     live_trading_ack: str = Field(default="", validation_alias="LIVE_TRADING_ACK")
     live_allowed_contracts: str = Field(

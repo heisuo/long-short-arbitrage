@@ -239,6 +239,17 @@ def test_worker_settings_are_disabled_by_default_and_fail_closed() -> None:
             _settings(**changes)
 
 
+def test_live_runtime_mode_environment_alias_is_supported(monkeypatch) -> None:
+    monkeypatch.setenv("LIVE_RUNTIME_MODE", "group_shadow")
+
+    settings = Settings(
+        app_master_key=Fernet.generate_key().decode(),
+        database_url="sqlite:///:memory:",
+    )
+
+    assert settings.execution_runtime_mode == "group_shadow"
+
+
 @pytest.mark.asyncio
 async def test_disabled_worker_does_not_acquire_lease_or_recover() -> None:
     lease = FakeLeaseRepository()

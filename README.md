@@ -22,6 +22,9 @@
 - PushPlus APP 通道设置、加密 Token、持久通知出站箱、静默期去重、后台发送与失败重试
 - 单实例执行 Worker：启动先恢复订单、成交、条件单和本地批次账本，再按唯一租约持续执行；网页显示脱敏心跳和故障状态
 - 网页启动、运行中首单保证金更新、跨方向首仓聚合热切换、一键平仓、逐层仓位审计与多空合并套利统计
+- 同一 Gate 账户可建立多币种策略组：补仓/止盈参数共用，杠杆与首单保证金逐币种配置，币种可独立启动、仅退出、平仓和后续添加
+- 分组模式由一个账户级 WebSocket 汇集成交价、最优买卖价和私有成交；补仓与平仓在本地触发后仅提交 reduce-only/普通市价 IOC，不新建 Gate 条件平仓单
+- 跨币种首仓聚合：全组只选择实际浮亏层数最多的一侧，平局稳定随机；盈利币种执行器按目标侧层数计算份额并依次提交盈利尾仓与目标首仓减仓
 
 默认补仓总量为 `105B`，不开仓加倍时单边为 `105B + 1B = 106B`；开启后多空两侧首单均由 `1B` 增至 `2B`，后续补仓倍数不变，因此单边最大为 `105B + 2B = 107B`。默认四档止盈为 `1.5%/15%`、`2.2%/10%`、`3.5%/10%`、`4%/10%`（激活收益率 / 峰值回撤比例）。
 
@@ -58,20 +61,21 @@ Smoke CLI 只用于最小化 TestNet 连通性与订单生命周期检查，不�
 
 ## 执行 Worker
 
-Compose 包含独立的 `worker` 服务，默认 `EXECUTION_WORKER_ENABLED=false`。TestNet 或正式环境均需先配置明确的执行模式和安全边界，再启用 Worker；正式环境还必须设置实盘确认口令、唯一策略 ID、允许合约及各项硬上限。
+Compose 包含独立的 `worker` 服务，默认 `EXECUTION_WORKER_ENABLED=false`。正式环境需先配置明确的执行模式和安全边界，再启用 Worker。`legacy_polling` 使用唯一策略 ID；`group_shadow` 和 `group_websocket` 使用唯一策略组 ID。
 
 ```bash
 EXECUTION_WORKER_ENABLED=true
 EXECUTION_MODE=live
 LIVE_TRADING_ACK=GATE_LIVE_REAL_FUNDS
-LIVE_ALLOWED_CONTRACTS=SOXL_USDT
-LIVE_STRATEGY_ID=1
+LIVE_ALLOWED_CONTRACTS=BTC_USDT,ETH_USDT,SOL_USDT
+LIVE_RUNTIME_MODE=group_websocket
+LIVE_GROUP_ID=1
 # 同时设置 LIVE_MAX_LEVERAGE、LIVE_MAX_BASE_MARGIN_USDT、
 # LIVE_MAX_ORDER_CONTRACTS、LIVE_MAX_STRATEGY_MARGIN_USDT
 docker compose up --build -d api worker web
 ```
 
-Worker 启动后先核对连接身份、权限、双向全仓模式、合约白名单、杠杆和资金上限，再恢复普通订单、条件订单、逐笔成交、本地批次、循环状态和未完成意图。任何身份不一致、未知订单、成交数量无法证明、仓位账本不一致或唯一租约丢失都会停止写入，不会盲目重发不确定请求。
+分组 Worker 启动后先核对连接身份、权限、合约白名单、杠杆和资金上限，再逐币种恢复普通订单、逐笔成交、本地批次、循环状态和未完成意图；启动边界若仍有活动的旧条件单会拒绝切换。任何身份不一致、未知订单、成交数量无法证明、仓位账本不一致、行情过期或唯一租约丢失都会停止写入，不会盲目重发不确定请求。
 
 首页 Worker 卡片区分未启用、离线、启动、恢复核对、运行、暂停和异常。在线状态同时要求数据库心跳新鲜且唯一租约未过期。仓位变化、身份/范围/模式异常、连续 REST 失败、订单冲突、连接恢复和租约丢失等事件会经过脱敏后进入 PushPlus 出站箱。
 
@@ -84,6 +88,16 @@ Worker 启动后先核对连接身份、权限、双向全仓模式、合约白�
 例如多仓 10 层、空仓 2 层时，多仓是目标侧，比例为 `50% ÷ 10 = 5%`。价格下跌时，先由空仓尾单跨方向聚合多仓首仓，不再聚合空仓首仓；空仓尾单完成、只剩首仓后，空仓首仓止盈仍跨方向聚合多仓首仓，比例继续按多仓当时的总层数重算。价格上涨时，多仓尾单照常执行同方向聚合止盈。
 
 运行中打开时状态先进入“等待下一轮首仓”，不会把已有首仓追溯组合；关闭时若存在已建立的聚合组或相关订单，则进入“关闭收口中”，完成既有两腿后再彻底关闭。仓位审计页显示本次聚合的目标侧、目标侧参考总层数、比例、聚合张数、净张数、虚拟价和活动组版本；后续补仓行不重复显示。
+
+## 跨币种聚合与共享 WebSocket
+
+跨币种聚合只在同一个 Gate 交易账户、同一个策略组内工作。系统对所有已运行或仅退出币种的多空两侧按最优可成交价计算实际浮亏层数，不看方向，只选择浮亏层数最大的一侧作为目标；并列时随机选择一次并持久化，在候选集合不变时保持稳定。目标改变时，仍处于追踪阶段的组合立即切换并从零重新计算收益率；已经准备或开始提交的两腿冻结，不再改目标。
+
+目标聚合份额固定为 `50% ÷ 目标侧当前活动层数 N`，按目标侧滚动首仓固定参考张数计算，依合约步长四舍五入且最低 1 张。份额与盈利币种的方向、层数无关。若目标币种最小 1 张的名义价值大于或等于盈利尾仓名义价值，该尾仓不进入跨币种追踪，继续走普通止盈。
+
+组合收益按“盈利币种尾仓的真实浮动盈亏 + 目标币种首仓份额的虚拟参考盈亏”计算，分母只使用盈利尾仓入场名义价值。多仓平仓价取 bid，空仓平仓价取 ask。达到策略组四档止盈后，由盈利币种执行器先提交盈利尾仓 reduce-only 市价 IOC，再提交目标币种份额 reduce-only 市价 IOC；实际成交按目标币种现有批次从旧到新扣减。网页只显示跨币种组合盈亏、目标、参考层数、份额和张数，不显示跨币种虚拟聚合价。
+
+共享 WebSocket 只负责账户行情和私有成交汇集，各币种仍由独立串行执行器处理。暂停补仓不会阻止该币种空仓后的新首仓；“仅退出”会阻止所有新开仓但继续止盈和平仓。断线恢复时，本地补仓触发若已经严重越价会等待价格回穿后再触发，防止重连瞬间追单。
 
 ## 一键启动
 
@@ -215,7 +229,7 @@ with database.engine.connect() as connection:
     revision = connection.exec_driver_sql(
         "SELECT version_num FROM alembic_version"
     ).scalar_one()
-if revision != "20260822_16":
+if revision != "20260825_19":
     raise SystemExit(f"unexpected database revision: {revision}")
 print(f"database revision: {revision}")
 PY
@@ -337,7 +351,7 @@ with database.engine.connect() as connection:
     revision = connection.exec_driver_sql(
         "SELECT version_num FROM alembic_version"
     ).scalar_one()
-if revision != "20260822_16":
+if revision != "20260825_19":
     raise SystemExit(f"unexpected database revision: {revision}")
 print(f"database revision: {revision}")
 PY
@@ -377,6 +391,21 @@ PY
 ```
 
 `HOST_BACKUP`、`OFFSITE_BACKUP` 和恢复演练文件不得在验收完成前删除。`docker compose down` 会保留命名卷；`docker compose down -v` 会删除数据库卷。**没有通过 SQLite 完整性检查、恢复演练和异地副本核对时，禁止执行 `docker compose down -v`。**
+
+### 从旧条件单模式切换到策略组 WebSocket
+
+该切换会改变实盘订单触发方式，必须使用上面的在线备份流程，不能在运行中的数据库上直接拉代码重启：
+
+1. 记录当前 Git SHA、容器镜像 ID、Compose 状态、Worker 心跳、Gate 与本地多空持仓、普通委托、条件委托和状态未知的执行意图。
+2. 停止 `worker` 和所有会写数据库的 API 进程；完成 SQLite `integrity_check`、独立恢复演练和异地副本逐字节核对。
+3. 拉取指定已审核提交并构建镜像；使用应用 `Database.migrate()` 升级，确认唯一 Alembic 版本为 `20260825_19`，不要裸跑 Alembic。
+4. 核对迁移生成的策略组及币种。先将 `LIVE_RUNTIME_MODE=group_shadow`、`LIVE_GROUP_ID=<目标组>`，保持旧 Worker 停止，启动新 Worker 进行只读 WS 演练；影子模式会记录目标选择与追踪计算，但不会建立执行通道或向 Gate 写订单。
+5. 对照 Gate 检查行情时效、浮亏层数、目标币种、目标层数、比例、张数和预计收益率。然后停止影子 Worker。
+6. 逐一证明旧条件单属于本策略，查询其子订单与成交后再撤销；任何归属或终态不明的订单都必须人工处理。确认数据库中没有活动的 `price_triggered` 委托，否则分组 Worker 会拒绝启动。
+7. 将目标组/币种置为启动请求，设置 `LIVE_RUNTIME_MODE=group_websocket`，启动 Worker。核对共享 WS 心跳、各币种状态、Gate/本地多空仓一致、没有无法解释的普通委托、没有新建 Gate 条件单，并在网页检查分组仓位与审计。
+8. 至少完成一次受控 Worker 重启，确认未完成的两腿按持久化 client tag 与成交恢复且不会重复 POST。安全条件允许时，再用最小张数验证一次本地触发路径。
+
+回滚时先停止新 Worker，恢复切换前 Git SHA/镜像和 `.env`，再从已经验证的迁移前备份恢复数据库；复查 `integrity_check` 后才启动旧版服务。保留旧镜像、配置和异地备份直至观察期结束。**回滚不得使用 `docker compose down -v`，也不得手工修改持仓账本、订单状态或 Alembic 版本号。**
 
 ## Gate API Key 要求
 

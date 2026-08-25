@@ -19,7 +19,10 @@ from app.domain.execution.types import Side
 from app.models import (
     ApiConnection,
     CrossAggregateGroup,
+    CrossSymbolAggregateGroup,
+    CrossSymbolAggregateLeg,
     ExecutionCycleRuntime,
+    ExecutionRunRuntime,
     ExecutionFill,
     ExecutionIntent,
     ManagedOrder,
@@ -34,6 +37,7 @@ from app.services.dual_initial_open import DualInitialOpenCoordinator
 from app.services.execution_actions import ExecutionActionExecutor
 from app.services.execution_authority import ExecutionAuthority
 from app.services.execution_engine import ExecutionEngine
+from app.services.execution_engine import CreateOrdinaryAction, ExecutionDecision
 from app.services.execution_projection import ExecutionProjectionLoader
 from app.services.execution_repository import (
     PRICE_PARENT_FAILED_UNTRIGGERED_ERROR,
@@ -47,6 +51,7 @@ from app.services.gate_trading_client import (
     GatePriceOrderCoordinator,
     GatePreflightBlocked,
     GateTradingPreflight,
+    GateLatestTrade,
     build_gate_trading_client,
 )
 from app.services.notifications import NotificationEvent, enqueue_notification
@@ -59,6 +64,10 @@ from app.services.order_reconciler import (
 )
 from app.services.worker_runtime import WorkerRuntimeRepository
 from app.services.position_audit import AuditedGateSide, PositionAuditService
+from app.services.live_market_hub import ExecutableQuote
+from app.services.local_trigger_engine import LocalTriggerEngine
+from app.services.cross_symbol_executor import ReconciledCrossSymbolDispatcher
+from app.services.gate_stream_protocol import GateStreamEvent
 
 
 _GLOBAL_LEASE = "execution-observer"
@@ -211,12 +220,19 @@ class LiveStrategyWorker:
         database: Database,
         authority: ExecutionAuthority,
         holder_id: str | None = None,
+        strategy_id: int | None = None,
+        runtime_mode: str = "legacy_polling",
         sleep: Callable[[float], object] = asyncio.sleep,
     ) -> None:
         if settings.execution_mode != "live" or not settings.execution_worker_enabled:
             raise ValueError("live execution worker is not enabled")
         self._settings = settings
-        self._strategy_id = settings.live_strategy_id
+        resolved_strategy_id = settings.live_strategy_id if strategy_id is None else strategy_id
+        if type(resolved_strategy_id) is not int or resolved_strategy_id < 1:
+            raise ValueError("live strategy identity is invalid")
+        if runtime_mode not in {"legacy_polling", "group_websocket"}:
+            raise ValueError("live strategy runtime mode is invalid")
+        self._strategy_id = resolved_strategy_id
         self._database = database
         self._authority = authority
         self._holder = holder_id or f"live-strategy-{self._strategy_id}"
@@ -246,7 +262,14 @@ class LiveStrategyWorker:
             preflight=self._preflight,
             fill_recovery=self._fill_recovery,
         )
-        self._engine = ExecutionEngine(max_market_age=timedelta(seconds=300))
+        self._engine = ExecutionEngine(
+            max_market_age=timedelta(seconds=300), runtime_mode=runtime_mode
+        )
+        self._runtime_mode = runtime_mode
+        self._local_trigger = LocalTriggerEngine()
+        self._group_contract = None
+        self._group_restore_next_quote = True
+        self._group_local_trigger_states = {}
         self._projection = ExecutionProjectionLoader(database)
         self._audit = PositionAuditService(database)
         self._actions = ExecutionActionExecutor(
@@ -260,7 +283,7 @@ class LiveStrategyWorker:
 
     def _connection_id(self) -> int:
         with self._database.session() as session:
-            strategy = session.get(StrategyConfig, self._settings.live_strategy_id)
+            strategy = session.get(StrategyConfig, self._strategy_id)
             if strategy is None:
                 raise LiveExecutionError("strategy_not_found")
             return strategy.api_connection_id
@@ -1008,6 +1031,264 @@ class LiveStrategyWorker:
         ):
             raise LiveExecutionError("execution_lease_lost")
 
+    def renew_group_lane(self, run: StrategyRun) -> None:
+        """Renew only this symbol lease; the group owner holds the global lease."""
+
+        if self._runtime_mode != "group_websocket" or not isinstance(
+            run, StrategyRun
+        ):
+            raise LiveExecutionError("group_runtime_mode_required")
+        with self._database.session() as session:
+            connection = session.get(ApiConnection, run.api_connection_id)
+        if connection is None or connection.account_identity is None:
+            raise LiveExecutionError("group_connection_identity_missing")
+        if not self._repository.renew_execution_lease(
+            run.environment,
+            connection.account_identity,
+            "usdt",
+            run.contract,
+            self._holder,
+            60,
+        ):
+            raise LiveExecutionError("execution_lease_lost")
+
+    def _disable_legacy_cross_for_group_run(self, run_id: int) -> None:
+        with self._database.immediate_session() as session:
+            run = session.get(StrategyRun, run_id)
+            if run is None:
+                raise LiveExecutionError("group_run_missing")
+            try:
+                snapshot = json.loads(run.config_snapshot_json)
+            except (TypeError, ValueError):
+                raise LiveExecutionError("group_run_snapshot_invalid") from None
+            if not isinstance(snapshot, dict):
+                raise LiveExecutionError("group_run_snapshot_invalid")
+            if snapshot.get("cross_first_order_aggregate_enabled") is not False:
+                snapshot["cross_first_order_aggregate_enabled"] = False
+                run.config_snapshot_json = json.dumps(
+                    snapshot, sort_keys=True, separators=(",", ":")
+                )
+            runtime = session.scalar(
+                select(ExecutionRunRuntime).where(
+                    ExecutionRunRuntime.run_id == run.id
+                )
+            )
+            if runtime is not None:
+                runtime.cross_first_order_aggregate_status = "disabled"
+
+    def _assert_group_has_no_live_price_orders(self, run_id: int) -> None:
+        with self._database.session() as session:
+            conflict = session.scalar(
+                select(ManagedOrder.id)
+                .where(
+                    ManagedOrder.run_id == run_id,
+                    ManagedOrder.kind == "price_triggered",
+                    ManagedOrder.status.in_(
+                        (
+                            "prepared",
+                            "submitted",
+                            "open",
+                            "partially_filled",
+                            "cancel_pending",
+                            "unknown",
+                        )
+                    ),
+                )
+                .limit(1)
+            )
+        if conflict is not None:
+            raise LiveExecutionError("legacy_price_order_present")
+
+    async def prepare_group_lane(self) -> StrategyRun:
+        """Recover one compatibility run before the account WS starts writing."""
+
+        if self._runtime_mode != "group_websocket":
+            raise LiveExecutionError("group_runtime_mode_required")
+        status = self._strategy_status()
+        if status not in {"start_requested", "running", "close_requested"}:
+            raise LiveExecutionError("group_symbol_not_requested")
+        run = await self._load_or_bootstrap_run()
+        self._disable_legacy_cross_for_group_run(run.id)
+        self._assert_group_has_no_live_price_orders(run.id)
+        await self._resume_prepared_orders(run.id)
+        await self._process_completed_orders(run.id)
+        await self._assert_position_ledger_match(run.id)
+        self._group_contract = await self._client.get_contract("usdt", run.contract)
+        self._group_restore_next_quote = True
+        self._group_local_trigger_states = {}
+        if status == "start_requested":
+            self._set_strategy_status("running")
+        with self._database.session() as session:
+            refreshed = session.get(StrategyRun, run.id)
+            if refreshed is None:
+                raise LiveExecutionError("group_run_missing")
+            session.expunge(refreshed)
+        return refreshed
+
+    async def step_group_quote(
+        self,
+        run: StrategyRun,
+        quote: ExecutableQuote,
+        *,
+        blocked_source_batch_ids: frozenset[int] = frozenset(),
+        allow_new_positions: bool = True,
+        allow_replenishment: bool = True,
+    ) -> None:
+        """Advance one symbol solely from a fresh WS quote and market IOC actions."""
+
+        if (
+            self._runtime_mode != "group_websocket"
+            or not isinstance(run, StrategyRun)
+            or not isinstance(quote, ExecutableQuote)
+            or quote.contract != run.contract
+            or not isinstance(blocked_source_batch_ids, frozenset)
+            or type(allow_new_positions) is not bool
+            or type(allow_replenishment) is not bool
+        ):
+            raise ValueError("group symbol quote context is invalid")
+        if self._group_contract is None:
+            raise LiveExecutionError("group_contract_rules_missing")
+        self._assert_group_has_no_live_price_orders(run.id)
+        await self._resume_prepared_orders(run.id)
+        await self._process_completed_orders(run.id)
+        loaded = self._projection.load(
+            run.id,
+            latest=GateLatestTrade(
+                trade_id=f"ws-{quote.sequence}",
+                contract=quote.contract,
+                price=quote.last,
+                occurred_at=quote.exchange_at,
+                observed_at=quote.received_at,
+            ),
+            contract=self._group_contract,
+            now=_utc_now(),
+        )
+        decision = self._engine.decide(loaded.state)
+        actions = []
+        for action in decision.actions:
+            if (
+                isinstance(action, CreateOrdinaryAction)
+                and not allow_new_positions
+                and not action.reduce_only
+            ):
+                continue
+            if (
+                isinstance(action, CreateOrdinaryAction)
+                and not allow_replenishment
+                and action.purpose in {"replenishment", "base_refill"}
+            ):
+                continue
+            actions.append(action)
+        retained_trigger_states = {}
+        for trigger in decision.local_triggers:
+            signal = trigger.signal
+            side_state = next(
+                item for item in loaded.state.sides if item.side is signal.side
+            )
+            active_batches = side_state.active_batches()
+            source_batch_id = None if not active_batches else active_batches[-1].id
+            if (
+                signal.purpose == "take_profit"
+                and source_batch_id in blocked_source_batch_ids
+            ):
+                continue
+            if not allow_new_positions and not signal.reduce_only:
+                continue
+            if (
+                not allow_replenishment
+                and signal.purpose in {"replenishment", "base_refill"}
+            ):
+                continue
+            trigger_key = (
+                signal.side.value,
+                signal.purpose,
+                signal.layer_no,
+                signal.cross_aggregate_group_id,
+                signal.cross_aggregate_leg,
+            )
+            prior = self._group_local_trigger_states.get(trigger_key)
+            trigger_state = (
+                prior
+                if prior is not None
+                and prior.trigger_price == trigger.trigger_price
+                and prior.trigger_rule == trigger.trigger_rule
+                and prior.signal == trigger.signal
+                else trigger
+            )
+            local = (
+                self._local_trigger.restore(trigger_state, quote)
+                if self._group_restore_next_quote
+                else self._local_trigger.advance(trigger_state, quote)
+            )
+            if local.market_signal is None:
+                retained_trigger_states[trigger_key] = local.state
+                continue
+            fired = local.market_signal
+            actions.append(
+                CreateOrdinaryAction(
+                    side=fired.side,
+                    quantity=fired.quantity,
+                    purpose=fired.purpose,
+                    reduce_only=fired.reduce_only,
+                    layer_no=fired.layer_no,
+                    entitlement_carry_after_fill=(
+                        fired.entitlement_carry_after_fill
+                    ),
+                    allocation_mode=fired.allocation_mode,
+                    base_allocation_quantity=fired.base_allocation_quantity,
+                    reference_version=fired.reference_version,
+                    cross_aggregate_group_id=fired.cross_aggregate_group_id,
+                    cross_aggregate_leg=fired.cross_aggregate_leg,
+                    cross_aggregate_group_version=(
+                        fired.cross_aggregate_group_version
+                    ),
+                )
+            )
+        self._group_local_trigger_states = retained_trigger_states
+        self._group_restore_next_quote = False
+        await self._actions.execute(
+            loaded,
+            ExecutionDecision(
+                actions=tuple(actions),
+                projections=decision.projections,
+                pause_reason=decision.pause_reason,
+            ),
+            holder_id=self._holder,
+        )
+        await self._process_completed_orders(run.id)
+
+    async def close_group_lane(self, run: StrategyRun) -> None:
+        if self._runtime_mode != "group_websocket":
+            raise LiveExecutionError("group_runtime_mode_required")
+        await self._close_run(run)
+        self._set_strategy_status("validated")
+
+    def group_cross_symbol_dispatcher(self) -> ReconciledCrossSymbolDispatcher:
+        if self._runtime_mode != "group_websocket":
+            raise LiveExecutionError("group_runtime_mode_required")
+        return ReconciledCrossSymbolDispatcher(
+            database=self._database,
+            execution_repository=self._repository,
+            reconciler=self._reconciler,
+            holder_id=self._holder,
+        )
+
+    async def apply_group_private_event(
+        self, run: StrategyRun, event: GateStreamEvent
+    ) -> None:
+        if (
+            self._runtime_mode != "group_websocket"
+            or not isinstance(event, GateStreamEvent)
+            or event.kind != "private"
+            or event.contract not in {None, run.contract}
+        ):
+            raise ValueError("group private event context is invalid")
+        if event.channel == "futures.usertrades":
+            await self._reconciler.recover_fills(
+                FillRecoveryRequest("usdt", run.contract)
+            )
+            await self._process_completed_orders(run.id)
+
     async def _step(self, run: StrategyRun) -> None:
         await self._resume_prepared_orders(run.id)
         await self._reconcile_price_orders(run)
@@ -1729,8 +2010,40 @@ class LiveStrategyWorker:
                     .order_by(ManagedOrder.id)
                 ).all()
             )
+            cross_symbol_tag_prefixes = tuple(
+                session.scalars(
+                    select(CrossSymbolAggregateLeg.client_tag)
+                    .join(
+                        CrossSymbolAggregateGroup,
+                        CrossSymbolAggregateGroup.id
+                        == CrossSymbolAggregateLeg.aggregate_group_id,
+                    )
+                    .where(
+                        CrossSymbolAggregateGroup.source_run_id == run_id
+                    )
+                ).all()
+            )
+            # Target-leg orders belong to another run but share the same
+            # account namespace.  Include every known cross-symbol leg prefix;
+            # client tags are globally unique and bounded by schema.
+            cross_symbol_tag_prefixes += tuple(
+                session.scalars(
+                    select(CrossSymbolAggregateLeg.client_tag).where(
+                        CrossSymbolAggregateLeg.cycle_id.in_(
+                            select(SideCycle.id).where(
+                                SideCycle.run_id == run_id
+                            )
+                        )
+                    )
+                ).all()
+            )
         emergency_orders: list[ManagedOrder] = []
         for order in orders:
+            if any(
+                order.client_tag.startswith(prefix)
+                for prefix in cross_symbol_tag_prefixes
+            ):
+                continue
             reason = {
                 "initial": "initial_fill",
                 "replenishment": "replenishment_fill",

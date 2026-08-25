@@ -150,6 +150,54 @@ async def test_unknown_result_is_not_blindly_retried(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_restart_recovers_unknown_source_by_durable_leg_without_duplicate_post(
+    tmp_path,
+):
+    database, ids, repo, group, hub, gate, executor = build(tmp_path)
+    gate.results["source"].append(
+        CrossSymbolDispatchResult(status="unknown", gate_order_id="source-unknown")
+    )
+    assert await executor.fire(group.id) == "recovery_required"
+    assert [item.role for item in gate.orders] == ["source", "target"]
+
+    class RecoveringDispatcher(Dispatcher):
+        def __init__(self):
+            super().__init__()
+            self.recoveries = []
+
+        async def recover(self, aggregate_group_id, leg_id):
+            self.recoveries.append((aggregate_group_id, leg_id))
+            leg = repo.leg(aggregate_group_id, "source")
+            assert leg.id == leg_id
+            return CrossSymbolDispatchResult(
+                status="terminal",
+                gate_order_id="source-recovered",
+                fills=(
+                    CrossSymbolFill(
+                        "source-recovered-fill",
+                        leg.planned_quantity,
+                        Decimal("99"),
+                    ),
+                ),
+            )
+
+    recovery = RecoveringDispatcher()
+    restarted = CrossSymbolExecutor(
+        database=database,
+        repository=repo,
+        market_hub=hub,
+        owner_symbol_id=ids["ETH_USDT:symbol"],
+        owner_contract="ETH_USDT",
+        dispatcher=recovery,
+    )
+
+    assert await restarted.recover(group.id) == "completed"
+    assert len(recovery.recoveries) == 1
+    assert recovery.orders == []
+    assert repo.group(group.id).status == "completed"
+
+
+@pytest.mark.asyncio
 async def test_stale_either_quote_rejects_before_freeze_or_send(tmp_path):
     _database, ids, repo, group, hub, gate, executor = build(tmp_path)
     hub.fresh = False
@@ -189,7 +237,7 @@ async def test_minimum_target_contract_falls_back_before_locking(tmp_path):
     hub.quotes["BTC_USDT"] = Quote("3000", "3001")
 
     assert await executor.fire(group.id) == "normal_take_profit"
-    assert repo.group(group.id).status == "tracking"
+    assert repo.group(group.id).status == "canceled"
     assert repo.target_locked_quantity(ids["BTC_USDT:cycle"]) == Decimal("0")
     assert gate.orders == []
 

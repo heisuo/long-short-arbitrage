@@ -1,0 +1,327 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from cryptography.fernet import Fernet
+import pytest
+from sqlalchemy import select
+
+from app.core.config import Settings
+from app.models import (
+    ApiConnection,
+    ContractCache,
+    ExecutionIntent,
+    GroupTargetSelection,
+    StrategyConfig,
+    StrategyGroup,
+    StrategyGroupSymbol,
+    StrategyRun,
+)
+from app.services.execution_authority import build_execution_authority
+from app.services.gate_stream_protocol import GateStreamEvent
+from app.services.live_group_runtime import LiveGroupExecutionWorker
+from tests.cross_symbol_fixtures import cross_symbol_context
+
+
+def _settings(database_url: str, group_id: int, runtime_mode: str) -> Settings:
+    return Settings(
+        app_master_key=Fernet.generate_key().decode(),
+        database_url=database_url,
+        notification_dispatch_enabled=False,
+        execution_worker_enabled=True,
+        execution_mode="live",
+        execution_runtime_mode=runtime_mode,
+        live_trading_ack="GATE_LIVE_REAL_FUNDS",
+        live_allowed_contracts="BTC_USDT,ETH_USDT",
+        live_max_leverage=Decimal("100"),
+        live_max_base_margin_usdt=Decimal("100"),
+        live_max_order_contracts=100_000,
+        live_max_strategy_margin_usdt=Decimal("1000000"),
+        live_group_id=group_id,
+    )
+
+
+def _prepare_live_group(tmp_path, runtime_mode: str):
+    database, ids = cross_symbol_context(
+        tmp_path,
+        environment="live",
+        allowed_contracts_json='["BTC_USDT","ETH_USDT","SOL_USDT"]',
+    )
+    with database.session() as session:
+        connection = session.get(ApiConnection, ids["connection"])
+        for contract, multiplier in (("ETH_USDT", "0.01"), ("BTC_USDT", "0.001")):
+            session.add(
+                ContractCache(
+                    environment="live",
+                    settle="usdt",
+                    symbol=contract,
+                    status="trading",
+                    quanto_multiplier=Decimal(multiplier),
+                    order_size_min=Decimal("1"),
+                    order_size_step=Decimal("1"),
+                    leverage_max=Decimal("100"),
+                    synced_at=datetime.now(timezone.utc),
+                )
+            )
+        group = session.get(StrategyGroup, ids["group"])
+        stopped_strategy = StrategyConfig(
+            name="SOL_USDT",
+            connection=connection,
+            symbol="SOL_USDT",
+            settle="usdt",
+            direction="both",
+            cycle_mode="cycle",
+            leverage=Decimal("10"),
+            base_margin_usdt=Decimal("1"),
+            status="validated",
+        )
+        session.add(
+            StrategyGroupSymbol(
+                group=group,
+                strategy=stopped_strategy,
+                contract="SOL_USDT",
+                leverage=Decimal("10"),
+                base_margin_usdt=Decimal("1"),
+                lifecycle_state="stopped",
+            )
+        )
+        session.commit()
+    settings = _settings(str(database.engine.url), ids["group"], runtime_mode)
+    return database, ids, settings
+
+
+def _event(kind: str, contract: str, now: datetime) -> GateStreamEvent:
+    return GateStreamEvent(
+        kind=kind,
+        channel="futures.trades" if kind == "trade" else "futures.book_ticker",
+        event="update",
+        occurred_at=now,
+        contract=contract,
+        price=Decimal("90") if kind == "trade" else None,
+        identifier=f"{kind}-{contract}",
+        payload=(
+            {}
+            if kind == "trade"
+            else {
+                "bid": Decimal("89"),
+                "bid_size": Decimal("1"),
+                "ask": Decimal("90"),
+                "ask_size": Decimal("1"),
+            }
+        ),
+    )
+
+
+class _Stream:
+    def __init__(self, global_stop: asyncio.Event):
+        self._global_stop = global_stop
+
+    async def observe(self, *, contracts, on_ready, on_message, on_event, stop, **_kwargs):
+        on_ready()
+        now = datetime.now(timezone.utc)
+        for contract in contracts:
+            for kind in ("trade", "book_ticker"):
+                await on_event(_event(kind, contract, now))
+                on_message(now)
+        self._global_stop.set()
+        stop.set()
+
+
+class _Dispatcher:
+    async def submit(self, *_args, **_kwargs):
+        raise AssertionError("tracking must not submit during wiring test")
+
+
+class _Lane:
+    steps: list[tuple[str, bool, bool]] = []
+    holders: list[str] = []
+
+    def __init__(self, **kwargs):
+        self._database = kwargs["database"]
+        self._strategy_id = kwargs["strategy_id"]
+        self.holders.append(kwargs["holder_id"])
+
+    async def prepare_group_lane(self):
+        with self._database.session() as session:
+            run = session.scalar(
+                select(StrategyRun).where(StrategyRun.strategy_id == self._strategy_id)
+            )
+            session.expunge(run)
+            return run
+
+    async def step_group_quote(
+        self,
+        run,
+        quote,
+        *,
+        blocked_source_batch_ids,
+        allow_new_positions,
+        allow_replenishment,
+    ):
+        self.steps.append((run.contract, allow_new_positions, allow_replenishment))
+
+    async def apply_group_private_event(self, _run, _event):
+        return None
+
+    async def close_group_lane(self, _run):
+        return None
+
+    def group_cross_symbol_dispatcher(self):
+        return _Dispatcher()
+
+    async def aclose(self):
+        return None
+
+    def renew_group_lane(self, _run):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_group_runtime_fans_one_ws_into_active_symbols_and_ignores_stopped_future_symbol(
+    tmp_path,
+) -> None:
+    database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    stop = asyncio.Event()
+    _Lane.steps = []
+    _Lane.holders = []
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        holder_id="group-runtime-test",
+        stream_factory=lambda: _Stream(stop),
+        lane_factory=lambda **kwargs: _Lane(**kwargs),
+    )
+
+    async def account(_connection, contracts):
+        assert contracts == ("BTC_USDT", "ETH_USDT")
+        return "1", "key", "secret"
+
+    worker._account = account
+    await worker.run(stop)
+
+    assert sorted(item[0] for item in _Lane.steps) == ["BTC_USDT", "ETH_USDT"]
+    assert sorted(_Lane.holders) == sorted(
+        [
+            f"live-strategy-{ids['BTC_USDT:strategy']}",
+            f"live-strategy-{ids['ETH_USDT:strategy']}",
+        ]
+    )
+    assert all(item[1:] == (True, True) for item in _Lane.steps)
+    with database.session() as session:
+        assert session.scalar(
+            select(ExecutionIntent).where(
+                ExecutionIntent.kind == "create_price_triggered"
+            )
+        ) is None
+
+
+@pytest.mark.asyncio
+async def test_group_shadow_computes_selection_without_opening_execution_lanes(tmp_path):
+    database, ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+    with database.session() as session:
+        group = session.get(StrategyGroup, ids["group"])
+        group.status = "start_requested"
+        for symbol in session.scalars(
+            select(StrategyGroupSymbol).where(
+                StrategyGroupSymbol.group_id == ids["group"],
+                StrategyGroupSymbol.lifecycle_state == "running",
+            )
+        ):
+            symbol.lifecycle_state = "start_requested"
+        session.commit()
+    stop = asyncio.Event()
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        holder_id="group-shadow-test",
+        stream_factory=lambda: _Stream(stop),
+        lane_factory=lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("shadow mode must not open execution lanes")
+        ),
+    )
+
+    async def account(_connection, _contracts):
+        return "1", "key", "secret"
+
+    worker._account = account
+    await worker.run(stop)
+
+    with database.session() as session:
+        selection = session.scalar(
+            select(GroupTargetSelection).where(
+                GroupTargetSelection.strategy_group_id == ids["group"]
+            )
+        )
+    assert selection is not None
+    assert selection.selected_contract == "BTC_USDT"
+
+
+@pytest.mark.asyncio
+async def test_control_watcher_stops_stream_immediately_when_global_lease_is_lost() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._signature = lambda: ((1, "running", 1),)
+    local_stop = asyncio.Event()
+    global_stop = asyncio.Event()
+    lost = asyncio.Event()
+    task = asyncio.create_task(
+        worker._watch_control(
+            ((1, "running", 1),), local_stop, global_stop, lost
+        )
+    )
+
+    lost.set()
+    await asyncio.wait_for(task, timeout=0.2)
+
+    assert local_stop.is_set()
+
+
+@pytest.mark.asyncio
+async def test_lane_lease_failure_stops_the_shared_stream() -> None:
+    class FailedWorker:
+        def renew_group_lane(self, _run):
+            raise RuntimeError("lease lost")
+
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._settings = type(
+        "Settings",
+        (),
+        {"execution_worker_renew_interval_seconds": 0.01},
+    )()
+    local_stop = asyncio.Event()
+    failed = asyncio.Event()
+    lane = type("Lane", (), {"worker": FailedWorker(), "run": object()})()
+
+    await asyncio.wait_for(
+        worker._renew_lane_leases((lane,), local_stop, failed), timeout=0.2
+    )
+
+    assert failed.is_set()
+    assert local_stop.is_set()
+
+
+def test_group_returns_to_validated_after_last_active_symbol_stops(tmp_path) -> None:
+    database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+    )
+    with database.session() as session:
+        symbols = list(
+            session.scalars(
+                select(StrategyGroupSymbol).where(
+                    StrategyGroupSymbol.group_id == ids["group"],
+                    StrategyGroupSymbol.lifecycle_state == "running",
+                )
+            )
+        )
+    for symbol in symbols:
+        worker._set_symbol_state(symbol.id, "stopped")
+
+    with database.session() as session:
+        group = session.get(StrategyGroup, ids["group"])
+        assert group.status == "validated"

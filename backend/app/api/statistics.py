@@ -19,6 +19,7 @@ from app.models import (
     CrossAggregateGroup,
     CrossSymbolAggregateGroup,
     CrossSymbolAggregateLeg,
+    CrossSymbolBatchAllocation,
     CrossSymbolLegFill,
     ExecutionFill,
     ExecutionIntent,
@@ -300,6 +301,7 @@ def _realized_cross_symbol_event(
         raise ValueError("cross-symbol source run is unavailable")
 
     fills_by_role: dict[str, tuple[tuple[Decimal, Decimal, Decimal], ...]] = {}
+    lots_by_role: dict[str, tuple[tuple[Decimal, Decimal], ...]] = {}
     completed_at: datetime | None = None
     managed_order_ids: set[int] = set()
     for role, leg in legs_by_role.items():
@@ -348,6 +350,28 @@ def _realized_cross_symbol_event(
                 occurred_at if completed_at is None else max(completed_at, occurred_at)
             )
         fills_by_role[role] = tuple(resolved)
+        allocation_rows = list(
+            db.execute(
+                select(CrossSymbolBatchAllocation, VirtualBatch)
+                .join(
+                    VirtualBatch,
+                    VirtualBatch.id == CrossSymbolBatchAllocation.batch_id,
+                )
+                .where(CrossSymbolBatchAllocation.leg_id == leg.id)
+                .order_by(VirtualBatch.sequence_no, VirtualBatch.id)
+            ).all()
+        )
+        lots = tuple(
+            (allocation.applied_quantity, batch.average_price)
+            for allocation, batch in allocation_rows
+        )
+        if (
+            not lots
+            or sum((quantity for quantity, _price in lots), Decimal("0"))
+            != leg.planned_quantity
+        ):
+            raise ValueError("cross-symbol allocation evidence is incomplete")
+        lots_by_role[role] = lots
 
     realized = calculate_cross_symbol_aggregate_exit(
         source_side=group.source_side,
@@ -356,8 +380,8 @@ def _realized_cross_symbol_event(
         target_multiplier=group.target_contract_multiplier,
         source_fills=fills_by_role["source"],
         target_fills=fills_by_role["target"],
-        source_lots=((group.source_quantity, group.source_entry_price),),
-        target_lots=((group.target_quantity, group.target_reference_price),),
+        source_lots=lots_by_role["source"],
+        target_lots=lots_by_role["target"],
     )
     if completed_at is None:
         raise ValueError("cross-symbol completion time is unavailable")

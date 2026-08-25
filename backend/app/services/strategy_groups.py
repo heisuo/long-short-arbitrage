@@ -175,7 +175,10 @@ def _add_symbol(
         leverage=payload.leverage,
         base_margin_usdt=payload.base_margin_usdt,
         opening_double_enabled=True,
-        cross_first_order_aggregate_enabled=group.cross_symbol_aggregate_enabled,
+        # Group WebSocket mode owns cross-symbol aggregation.  The compatibility
+        # strategy must not also create the legacy same-contract cross-direction
+        # aggregate for the same source batch.
+        cross_first_order_aggregate_enabled=False,
         max_layers=len(rules),
         risk_warning_layer=min(10, len(rules)),
         status="draft",
@@ -323,8 +326,6 @@ def update_strategy_group(
         legacy = session.get(StrategyConfig, group_symbol.strategy_id)
         if "name" in changed:
             legacy.name = f"{group.name} · {group_symbol.contract}"
-        if "cross_symbol_aggregate_enabled" in changed:
-            legacy.cross_first_order_aggregate_enabled = group.cross_symbol_aggregate_enabled
         if "replenishment_rules" in changed:
             for item in list(legacy.replenishment_rules):
                 session.delete(item)
@@ -384,6 +385,13 @@ def request_symbol_state(
     else:
         raise StrategyGroupError("币种命令无效")
     symbol.lifecycle_state = requested_state
+    legacy = session.get(StrategyConfig, symbol.strategy_id)
+    if legacy is None:
+        raise StrategyGroupConflict("币种兼容策略不存在")
+    if requested_state == "start_requested":
+        legacy.status = "start_requested"
+    elif requested_state == "close_requested":
+        legacy.status = "close_requested"
     symbol.version += 1
     group.version += 1
     session.flush()

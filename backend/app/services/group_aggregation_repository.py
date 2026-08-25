@@ -127,7 +127,7 @@ class CrossSymbolTrackingPlan:
             raise GroupAggregationValidationError("aggregate contract is invalid")
         if self.source_contract == self.target_contract:
             raise GroupAggregationValidationError("source and target contracts must differ")
-        if not 1 <= self.target_loss_layers <= self.target_active_layers <= 30:
+        if not 1 <= self.target_loss_layers <= self.target_active_layers <= 31:
             raise GroupAggregationValidationError("target layers are invalid")
         expected_share = (Decimal(1) / (2 * self.target_active_layers)).quantize(
             _PRICE_QUANTUM, rounding=ROUND_HALF_EVEN
@@ -136,8 +136,6 @@ class CrossSymbolTrackingPlan:
             raise GroupAggregationValidationError(
                 "selection share must be derived from target active layers"
             )
-        if self.target_quantity > self.raw_target_quantity:
-            raise GroupAggregationValidationError("rounded target quantity exceeds raw quantity")
 
 
 class GroupAggregationRepository:
@@ -171,7 +169,7 @@ class GroupAggregationRepository:
             or selected_side not in {"long", "short"}
             or type(max_loss_layers) is not int
             or type(target_active_layers) is not int
-            or not 1 <= max_loss_layers <= target_active_layers <= 30
+            or not 1 <= max_loss_layers <= target_active_layers <= 31
             or not isinstance(candidate_digest, str)
             or re.fullmatch(r"[0-9a-f]{64}", candidate_digest) is None
             or type(target_reference_version) is not int
@@ -319,7 +317,7 @@ class GroupAggregationRepository:
         strategy_group = session.get(StrategyGroup, plan.strategy_group_id)
         if strategy_group is None or not strategy_group.cross_symbol_aggregate_enabled:
             raise GroupAggregationConflict("strategy group does not allow aggregation")
-        if strategy_group.status not in {"running", "exit_only"}:
+        if strategy_group.status not in {"start_requested", "running"}:
             raise GroupAggregationConflict("strategy group is not executable")
 
         owner = session.get(StrategyGroupSymbol, plan.owner_symbol_id)
@@ -468,6 +466,13 @@ class GroupAggregationRepository:
                     if expected_version is None or group.version != expected_version:
                         raise GroupAggregationConflict("aggregate group version conflict")
                     self._assign_plan(group, plan, reference_version=reference_version)
+                    group.source_projected_pnl_usdt = ZERO
+                    group.target_projected_pnl_usdt = ZERO
+                    group.combined_projected_pnl_usdt = ZERO
+                    group.current_profit_rate = ZERO
+                    group.active_tier = None
+                    group.peak_profit_rate = ZERO
+                    group.trigger_profit_rate = None
                     for leg in group.legs:
                         if leg.role == "source":
                             leg.contract = plan.source_contract
@@ -514,6 +519,13 @@ class GroupAggregationRepository:
                     raise GroupAggregationConflict("aggregate group is frozen")
                 if group.version != expected_version:
                     raise GroupAggregationConflict("aggregate group version conflict")
+                strategy_group = session.get(
+                    StrategyGroup, group.strategy_group_id
+                )
+                if strategy_group is None or strategy_group.status != "running":
+                    raise GroupAggregationConflict(
+                        "strategy group is not executable"
+                    )
                 runtime = session.scalar(
                     select(ExecutionCycleRuntime).where(
                         ExecutionCycleRuntime.side_cycle_id == group.target_cycle_id
@@ -571,6 +583,27 @@ class GroupAggregationRepository:
     def target_locked_quantity(self, cycle_id: int) -> Decimal:
         with self._database.session() as session:
             return self._locked_quantity(session, cycle_id)
+
+    def cancel_tracking_group(
+        self, group_id: int, *, expected_version: int
+    ) -> CrossSymbolAggregateGroup:
+        """Cancel only a plan that has never frozen or consumed quantity."""
+
+        with self._database.immediate_session() as session:
+            group = self._group(session, group_id)
+            if group.status == "canceled":
+                return group
+            if group.status != "tracking" or group.version != expected_version:
+                raise GroupAggregationConflict("aggregate tracking cancellation conflicts")
+            for leg in group.legs:
+                if leg.status != "pending" or leg.filled_quantity != ZERO:
+                    raise GroupAggregationConflict("aggregate tracking leg is not cancelable")
+                leg.status = "canceled"
+                leg.version += 1
+            group.status = "canceled"
+            group.version += 1
+            session.flush()
+            return group
 
     def leg(self, group_id: int, role: str) -> CrossSymbolAggregateLeg:
         if role not in {"source", "target"}:
@@ -814,5 +847,23 @@ class GroupAggregationRepository:
                         )
                     )
                     .order_by(CrossSymbolAggregateGroup.id.asc())
+                )
+            )
+
+    def active_groups(
+        self, strategy_group_id: int | None = None
+    ) -> tuple[CrossSymbolAggregateGroup, ...]:
+        with self._database.session() as session:
+            query = select(CrossSymbolAggregateGroup).where(
+                CrossSymbolAggregateGroup.status.in_(_ACTIVE_GROUP_STATUSES)
+            )
+            if strategy_group_id is not None:
+                query = query.where(
+                    CrossSymbolAggregateGroup.strategy_group_id
+                    == strategy_group_id
+                )
+            return tuple(
+                session.scalars(
+                    query.order_by(CrossSymbolAggregateGroup.id.asc())
                 )
             )

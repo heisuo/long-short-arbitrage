@@ -10,6 +10,7 @@ from app.models import (
     ContractCache,
     CrossAggregateAllocation,
     CrossAggregateGroup,
+    CrossSymbolBatchAllocation,
     ExecutionFill,
     ExecutionIntent,
     ManagedOrder,
@@ -125,9 +126,18 @@ def test_cross_symbol_group_is_counted_once_and_not_as_two_ordinary_exits(
 
     assert complete is True
     assert len(events) == 1
-    assert events[0].gross_pnl == Decimal("0.036")
+    with database.session() as session:
+        allocations = list(
+            session.scalars(
+                select(CrossSymbolBatchAllocation).where(
+                    CrossSymbolBatchAllocation.aggregate_group_id == group.id
+                )
+            )
+        )
+    assert sum((item.applied_quantity for item in allocations), Decimal("0")) == Decimal("4")
+    assert events[0].gross_pnl == Decimal("0.055")
     assert events[0].fees == Decimal("-0.03")
-    assert events[0].net_pnl == Decimal("0.006")
+    assert events[0].net_pnl == Decimal("0.025")
 
 
 def test_tail_only_receipt_has_complete_realized_basis() -> None:

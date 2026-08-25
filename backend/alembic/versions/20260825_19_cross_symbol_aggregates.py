@@ -102,9 +102,9 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["selected_symbol_id"], ["strategy_group_symbols.id"], ondelete="RESTRICT"),
         sa.UniqueConstraint("strategy_group_id", name="uq_group_target_selection_group"),
         sa.CheckConstraint("selected_side IN ('long', 'short')", name="ck_group_target_side"),
-        sa.CheckConstraint("max_loss_layers BETWEEN 1 AND 30", name="ck_group_target_loss_layers"),
+        sa.CheckConstraint("max_loss_layers BETWEEN 1 AND 31", name="ck_group_target_loss_layers"),
         sa.CheckConstraint(
-            "target_active_layers BETWEEN max_loss_layers AND 30",
+            "target_active_layers BETWEEN max_loss_layers AND 31",
             name="ck_group_target_active_layers",
         ),
         sa.CheckConstraint(
@@ -180,7 +180,7 @@ def upgrade() -> None:
             name="ck_cross_symbol_status",
         ),
         sa.CheckConstraint(
-            "target_loss_layers BETWEEN 1 AND target_active_layers AND target_active_layers BETWEEN 1 AND 30",
+            "target_loss_layers BETWEEN 1 AND target_active_layers AND target_active_layers BETWEEN 1 AND 31",
             name="ck_cross_symbol_target_layers",
         ),
         sa.CheckConstraint("target_reference_version >= 1", name="ck_cross_symbol_reference_version"),

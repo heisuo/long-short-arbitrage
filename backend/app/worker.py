@@ -25,6 +25,7 @@ from app.services.notifications import (
     enqueue_notification,
 )
 from app.services.live_execution_worker import LiveStrategyWorker
+from app.services.live_group_runtime import LiveGroupExecutionWorker
 from app.services.observer_recovery import (
     ObserverAccount,
     ObserverRecoveryError,
@@ -506,10 +507,18 @@ async def run_worker(settings: Settings | None = None) -> int:
         except (NotImplementedError, RuntimeError):
             pass
     if configured.execution_mode == "live":
-        worker = LiveStrategyWorker(
-            settings=configured,
-            database=database,
-            authority=build_execution_authority(configured),
+        worker = (
+            LiveStrategyWorker(
+                settings=configured,
+                database=database,
+                authority=build_execution_authority(configured),
+            )
+            if configured.execution_runtime_mode == "legacy_polling"
+            else LiveGroupExecutionWorker(
+                settings=configured,
+                database=database,
+                authority=build_execution_authority(configured),
+            )
         )
         try:
             await worker.run(stop)

@@ -54,9 +54,168 @@ from app.services.live_execution_worker import (
     _opening_contract_quantity,
     _maximum_planned_order_contracts,
 )
+from app.services.live_market_hub import ExecutableQuote
+from app.services.local_trigger_engine import (
+    LocalTriggerEngine,
+    LocalTriggerState,
+    MarketSignal,
+)
 
 
 NOW = datetime(2026, 8, 11, 0, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_group_quote_can_pause_replenishment_without_blocking_initial() -> None:
+    worker = object.__new__(LiveStrategyWorker)
+    worker._runtime_mode = "group_websocket"
+    worker._group_contract = object()
+    worker._group_restore_next_quote = False
+    worker._holder = "group-lane-test"
+    worker._assert_group_has_no_live_price_orders = lambda _run_id: None
+
+    async def no_op(_run_id):
+        return None
+
+    worker._resume_prepared_orders = no_op
+    worker._process_completed_orders = no_op
+    loaded = SimpleNamespace(state=SimpleNamespace(sides=()))
+    worker._projection = SimpleNamespace(load=lambda *_args, **_kwargs: loaded)
+    worker._engine = SimpleNamespace(
+        decide=lambda _state: ExecutionDecision(
+            actions=(
+                CreateOrdinaryAction(Side.LONG, Decimal("1"), "initial", False, 0),
+                CreateOrdinaryAction(
+                    Side.LONG, Decimal("2"), "replenishment", False, 1
+                ),
+            ),
+            projections=(),
+        )
+    )
+    captured = []
+
+    async def execute(_loaded, decision, *, holder_id):
+        captured.extend(decision.actions)
+        assert holder_id == "group-lane-test"
+
+    worker._actions = SimpleNamespace(execute=execute)
+    run = StrategyRun(id=7, contract="BTC_USDT")
+    quote = ExecutableQuote(
+        contract="BTC_USDT",
+        last=Decimal("100"),
+        bid=Decimal("99"),
+        ask=Decimal("101"),
+        exchange_at=NOW,
+        received_at=NOW,
+        sequence=1,
+    )
+
+    await worker.step_group_quote(
+        run,
+        quote,
+        allow_new_positions=True,
+        allow_replenishment=False,
+    )
+
+    assert [item.purpose for item in captured] == ["initial"]
+
+
+def test_group_lane_resolves_connection_from_strategy_override(tmp_path) -> None:
+    database, _repository, _namespace, (first_run_id, _cycles) = _runtime_fixture(
+        tmp_path
+    )
+    with database.session() as session:
+        first = session.get(StrategyRun, first_run_id)
+        second_connection = ApiConnection(
+            name="override-connection",
+            environment="live",
+            purpose="trading",
+            account_identity="e" * 64,
+            allowed_contracts_json='["BTC_USDT"]',
+            api_key_masked="OVER••••KEY",
+            api_key_encrypted="encrypted-key",
+            api_secret_encrypted="encrypted-secret",
+            status="valid",
+        )
+        second = StrategyConfig(
+            name="override-strategy",
+            connection=second_connection,
+            symbol="BTC_USDT",
+            status="running",
+        )
+        session.add(second)
+        session.commit()
+        first_strategy_id = first.strategy_id
+        second_strategy_id = second.id
+        second_connection_id = second_connection.id
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    worker._strategy_id = second_strategy_id
+    worker._settings = SimpleNamespace(live_strategy_id=first_strategy_id)
+
+    assert worker._connection_id() == second_connection_id
+
+
+@pytest.mark.asyncio
+async def test_group_reconnect_wait_for_recross_persists_across_quotes() -> None:
+    worker = object.__new__(LiveStrategyWorker)
+    worker._runtime_mode = "group_websocket"
+    worker._group_contract = object()
+    worker._group_restore_next_quote = True
+    worker._group_local_trigger_states = {}
+    worker._holder = "group-recross-test"
+    worker._assert_group_has_no_live_price_orders = lambda _run_id: None
+
+    async def no_op(_run_id):
+        return None
+
+    worker._resume_prepared_orders = no_op
+    worker._process_completed_orders = no_op
+    side_state = SimpleNamespace(side=Side.LONG, active_batches=lambda: ())
+    loaded = SimpleNamespace(state=SimpleNamespace(sides=(side_state,)))
+    worker._projection = SimpleNamespace(load=lambda *_args, **_kwargs: loaded)
+    trigger = LocalTriggerState(
+        trigger_price=Decimal("100"),
+        trigger_rule="gte",
+        signal=MarketSignal(
+            purpose="replenishment",
+            side=Side.LONG,
+            quantity=Decimal("1"),
+            reduce_only=False,
+            layer_no=1,
+        ),
+    )
+    worker._engine = SimpleNamespace(
+        decide=lambda _state: ExecutionDecision(
+            actions=(), projections=(), local_triggers=(trigger,)
+        )
+    )
+    worker._local_trigger = LocalTriggerEngine()
+    captured = []
+
+    async def execute(_loaded, decision, *, holder_id):
+        captured.extend(decision.actions)
+        assert holder_id == "group-recross-test"
+
+    worker._actions = SimpleNamespace(execute=execute)
+    run = StrategyRun(id=8, contract="BTC_USDT")
+
+    def quote(sequence):
+        return ExecutableQuote(
+            contract="BTC_USDT",
+            last=Decimal("110"),
+            bid=Decimal("109"),
+            ask=Decimal("110"),
+            exchange_at=NOW,
+            received_at=NOW,
+            sequence=sequence,
+        )
+
+    await worker.step_group_quote(run, quote(1))
+    await worker.step_group_quote(run, quote(2))
+
+    assert captured == []
+    assert next(iter(worker._group_local_trigger_states.values())).waiting_for_recross
 
 
 def test_worker_snapshot_includes_cross_first_order_option():

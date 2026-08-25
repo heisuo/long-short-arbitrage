@@ -35,17 +35,25 @@ def _snapshot(contract: str) -> str:
     )
 
 
-def cross_symbol_context(tmp_path):
+def cross_symbol_context(
+    tmp_path,
+    *,
+    environment: str = "testnet",
+    allowed_contracts_json: str = '["BTC_USDT","ETH_USDT"]',
+):
     database = Database(f"sqlite:///{tmp_path / 'cross-symbol.db'}")
     database.migrate()
-    namespace = "testnet:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:usdt"
+    namespace = (
+        f"{environment}:"
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:usdt"
+    )
     with database.session() as session:
         connection = ApiConnection(
             name="cross-symbol",
-            environment="testnet",
+            environment=environment,
             purpose="trading",
             account_identity="a" * 64,
-            allowed_contracts_json='["BTC_USDT","ETH_USDT"]',
+            allowed_contracts_json=allowed_contracts_json,
             api_key_masked="FIXT••••KEY",
             api_key_encrypted="encrypted-key",
             api_secret_encrypted="encrypted-secret",
@@ -104,7 +112,7 @@ def cross_symbol_context(tmp_path):
             run = StrategyRun(
                 strategy_id=strategy.id,
                 api_connection_id=connection.id,
-                environment="testnet",
+                environment=environment,
                 source_namespace=namespace,
                 settle="usdt",
                 contract=contract,
@@ -142,6 +150,7 @@ def cross_symbol_context(tmp_path):
             )
             session.flush()
             ids[f"{contract}:symbol"] = symbol.id
+            ids[f"{contract}:strategy"] = strategy.id
             ids[f"{contract}:run"] = run.id
             ids[f"{contract}:cycle"] = cycle.id
 

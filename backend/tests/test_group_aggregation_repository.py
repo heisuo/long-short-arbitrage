@@ -5,7 +5,12 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import select
 
-from app.models import ExecutionCycleRuntime, ExecutionQuantityLock, VirtualBatch
+from app.models import (
+    ExecutionCycleRuntime,
+    ExecutionQuantityLock,
+    StrategyGroup,
+    VirtualBatch,
+)
 from app.services.group_aggregation_repository import (
     CrossSymbolTrackingPlan,
     GroupAggregationConflict,
@@ -66,6 +71,21 @@ def test_tracking_group_does_not_lock_target_but_freeze_does(tmp_path) -> None:
         ("source", Decimal("2")),
         ("target", Decimal("2")),
     }
+
+
+def test_shadow_tracking_cannot_freeze_before_group_is_running(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    with database.session() as session:
+        session.get(StrategyGroup, ids["group"]).status = "start_requested"
+        session.commit()
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids))
+
+    with pytest.raises(GroupAggregationConflict, match="not executable"):
+        repo.freeze_and_lock(group.id, expected_version=group.version)
+
+    assert repo.group(group.id).status == "tracking"
+    assert repo.target_locked_quantity(ids["BTC_USDT:cycle"]) == Decimal("0")
 
 
 def test_target_selection_snapshot_is_versioned_and_stable(tmp_path) -> None:
