@@ -201,6 +201,7 @@ class GateStreamClient:
         loop = asyncio.get_running_loop()
         last_valid = loop.time()
         next_ping = last_valid + self._ping_interval
+        latest_event_at: datetime | None = None
         while not stop.is_set():
             now = loop.time()
             timeout = min(
@@ -239,9 +240,10 @@ class GateStreamClient:
                                 await event_result
                             elif event_result is not None:
                                 raise GateStreamFailure("STREAM_CALLBACK")
-                    callback_result = on_message(
-                        max(event.occurred_at for event in events)
-                    )
+                    message_at = max(event.occurred_at for event in events)
+                    if latest_event_at is None or message_at > latest_event_at:
+                        latest_event_at = message_at
+                    callback_result = on_message(latest_event_at)
                     if callback_result is not None:
                         raise GateStreamFailure("STREAM_CALLBACK")
                 continue

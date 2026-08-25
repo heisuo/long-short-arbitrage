@@ -251,6 +251,48 @@ async def test_applies_updates_after_all_acknowledgements_and_reports_message_ti
 
 
 @pytest.mark.asyncio
+async def test_reports_monotonic_message_time_across_out_of_order_channels() -> None:
+    def bbo(timestamp_ms: int, update_id: int) -> str:
+        return _message(
+            "futures.book_ticker",
+            "update",
+            {
+                "t": timestamp_ms,
+                "u": update_id,
+                "s": "BTC_USDT",
+                "b": "68000",
+                "B": "1",
+                "a": "68001",
+                "A": "2",
+            },
+        )
+
+    newest_ms = NOW_MS + 500
+    socket = FakeSocket(
+        _acks(include_book_ticker=True)
+        + [bbo(newest_ms, 2), bbo(NOW_MS + 200, 1)]
+    )
+    client, _connector = _client(socket)
+    stop = asyncio.Event()
+    seen: list[datetime] = []
+
+    def on_message(at: datetime) -> None:
+        seen.append(at)
+        if len(seen) == 2:
+            stop.set()
+
+    await _observe(
+        client,
+        stop,
+        endpoint=LIVE_WS_URL,
+        on_message=on_message,
+    )
+
+    newest = datetime.fromtimestamp(newest_ms / 1_000, tz=timezone.utc)
+    assert seen == [newest, newest]
+
+
+@pytest.mark.asyncio
 async def test_same_timestamp_private_orders_are_all_forwarded() -> None:
     orders = [
         _message(
