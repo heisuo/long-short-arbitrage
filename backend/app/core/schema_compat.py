@@ -2371,7 +2371,158 @@ def reference_identity_schema_mismatch(connection: Connection) -> str | None:
     )
 
 
-trading_connection_schema_mismatch = reference_identity_schema_mismatch
+STRATEGY_GROUP_METADATA = MetaData()
+for _table in REFERENCE_IDENTITY_METADATA.tables.values():
+    _table.to_metadata(STRATEGY_GROUP_METADATA)
+
+_strategy_groups = Table(
+    "strategy_groups",
+    STRATEGY_GROUP_METADATA,
+    Column("id", Integer(), primary_key=True),
+    Column("name", String(160), nullable=False),
+    Column(
+        "api_connection_id",
+        Integer(),
+        ForeignKey("api_connections.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    Column(
+        "cross_symbol_aggregate_enabled",
+        Boolean(),
+        nullable=False,
+        server_default=text("false"),
+    ),
+    Column("config_version", Integer(), nullable=False, server_default=text("1")),
+    Column("status", String(24), nullable=False, server_default=text("'draft'")),
+    Column("version", Integer(), nullable=False, server_default=text("1")),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint(
+        "status IN ('draft', 'validated', 'start_requested', 'running', "
+        "'paused', 'error', 'disabled')",
+        name="ck_strategy_groups_status",
+    ),
+    CheckConstraint(
+        "config_version >= 1", name="ck_strategy_groups_config_version"
+    ),
+    CheckConstraint("version >= 1", name="ck_strategy_groups_version"),
+)
+Index("ix_strategy_groups_api_connection_id", _strategy_groups.c.api_connection_id)
+Index(
+    "uq_strategy_groups_active_connection",
+    _strategy_groups.c.api_connection_id,
+    unique=True,
+    sqlite_where=text("status IN ('start_requested', 'running', 'paused')"),
+)
+
+_strategy_group_symbols = Table(
+    "strategy_group_symbols",
+    STRATEGY_GROUP_METADATA,
+    Column("id", Integer(), primary_key=True),
+    Column(
+        "group_id",
+        Integer(),
+        ForeignKey("strategy_groups.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column(
+        "strategy_id",
+        Integer(),
+        ForeignKey("strategy_configs.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    Column("contract", String(48), nullable=False),
+    Column("leverage", Numeric(18, 8), nullable=False),
+    Column("base_margin_usdt", Numeric(24, 8), nullable=False),
+    Column(
+        "lifecycle_state",
+        String(32),
+        nullable=False,
+        server_default=text("'stopped'"),
+    ),
+    Column(
+        "replenishment_enabled", Boolean(), nullable=False, server_default=text("true")
+    ),
+    Column("source_enabled", Boolean(), nullable=False, server_default=text("true")),
+    Column("target_enabled", Boolean(), nullable=False, server_default=text("true")),
+    Column("version", Integer(), nullable=False, server_default=text("1")),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("group_id", "contract", name="uq_strategy_group_contract"),
+    UniqueConstraint("strategy_id", name="uq_strategy_group_symbol_strategy"),
+    CheckConstraint(
+        _contract_sql("contract"), name="ck_strategy_group_symbols_contract"
+    ),
+    CheckConstraint("leverage > 0", name="ck_strategy_group_symbols_leverage"),
+    CheckConstraint(
+        "base_margin_usdt > 0", name="ck_strategy_group_symbols_base_margin"
+    ),
+    CheckConstraint(
+        "lifecycle_state IN ('stopped', 'start_requested', 'running', "
+        "'exit_only_requested', 'exit_only', 'close_requested', "
+        "'isolated', 'error')",
+        name="ck_strategy_group_symbols_lifecycle",
+    ),
+    CheckConstraint("version >= 1", name="ck_strategy_group_symbols_version"),
+)
+Index("ix_strategy_group_symbols_group_id", _strategy_group_symbols.c.group_id)
+
+_strategy_group_replenishment_rules = Table(
+    "strategy_group_replenishment_rules",
+    STRATEGY_GROUP_METADATA,
+    Column("id", Integer(), primary_key=True),
+    Column(
+        "group_id",
+        Integer(),
+        ForeignKey("strategy_groups.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("layer_no", Integer(), nullable=False),
+    Column("quantity_multiple", Numeric(18, 8), nullable=False),
+    Column("price_gap_rate", Numeric(18, 8), nullable=False),
+    Column("callback_rate", Numeric(18, 8), nullable=False),
+    UniqueConstraint("group_id", "layer_no", name="uq_strategy_group_layer"),
+    CheckConstraint(
+        "layer_no BETWEEN 1 AND 30", name="ck_strategy_group_layer_no"
+    ),
+)
+Index(
+    "ix_strategy_group_replenishment_rules_group_id",
+    _strategy_group_replenishment_rules.c.group_id,
+)
+
+_strategy_group_take_profit_tiers = Table(
+    "strategy_group_take_profit_tiers",
+    STRATEGY_GROUP_METADATA,
+    Column("id", Integer(), primary_key=True),
+    Column(
+        "group_id",
+        Integer(),
+        ForeignKey("strategy_groups.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("tier_no", Integer(), nullable=False),
+    Column("activation_profit_rate", Numeric(18, 8), nullable=False),
+    Column("peak_drawdown_rate", Numeric(18, 8), nullable=False),
+    UniqueConstraint("group_id", "tier_no", name="uq_strategy_group_tier"),
+    CheckConstraint("tier_no BETWEEN 1 AND 4", name="ck_strategy_group_tier_no"),
+)
+Index(
+    "ix_strategy_group_take_profit_tiers_group_id",
+    _strategy_group_take_profit_tiers.c.group_id,
+)
+
+
+def strategy_group_schema_mismatch(connection: Connection) -> str | None:
+    return _frozen_schema_mismatch(
+        connection,
+        STRATEGY_GROUP_METADATA,
+        versioned=True,
+        sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
+    )
+
+
+trading_connection_schema_mismatch = strategy_group_schema_mismatch
 
 
 SchemaValidator = Callable[[Connection], str | None]
@@ -2395,4 +2546,5 @@ REVISION_SCHEMA_VALIDATORS: dict[str, SchemaValidator] = {
     "20260821_15": dynamic_cross_aggregate_schema_mismatch,
     "20260822_16": position_audit_execution_reasons_schema_mismatch,
     "20260825_17": reference_identity_schema_mismatch,
+    "20260825_18": strategy_group_schema_mismatch,
 }

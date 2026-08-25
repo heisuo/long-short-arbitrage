@@ -78,6 +78,10 @@ EXECUTION_TABLE_NAMES = {
     "position_audit_snapshots",
     "cross_aggregate_groups",
     "cross_aggregate_allocations",
+    "strategy_groups",
+    "strategy_group_symbols",
+    "strategy_group_replenishment_rules",
+    "strategy_group_take_profit_tiers",
 }
 
 STRATEGY_RUN_IDENTITY_TRIGGER = "trg_strategy_runs_execution_identity_immutable"
@@ -226,7 +230,7 @@ def test_execution_head_migrates_empty_database_with_frozen_schema_and_metadata_
         BASELINE_TABLE_NAMES | EXECUTION_TABLE_NAMES | {"alembic_version"}
     )
     with database.engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "20260825_17"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "20260825_18"
         assert connection.exec_driver_sql(
             "SELECT count(*) FROM strategy_configs "
             "WHERE cross_first_order_aggregate_enabled <> 0"
@@ -373,6 +377,59 @@ def test_cross_aggregate_reference_identity_round_trips_revision16_active_and_dr
         assert connection.exec_driver_sql("PRAGMA integrity_check").all() == [("ok",)]
 
 
+def test_strategy_group_revision_backfills_rules_and_preserves_active_run(tmp_path):
+    database = Database(f"sqlite:///{tmp_path / 'strategy-group-backfill.db'}")
+    config = _alembic_config(str(database.engine.url))
+    with database.engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "20260825_17")
+        insert_execution_order_fixture(connection, status="prepared")
+        connection.exec_driver_sql(
+            "UPDATE strategy_configs SET status='running', "
+            "cross_first_order_aggregate_enabled=1 WHERE id=1"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO replenishment_rules "
+            "(strategy_id, layer_no, quantity_multiple, price_gap_rate, callback_rate) "
+            "VALUES (1, 1, 2, 0.01, 0.001)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO take_profit_tiers "
+            "(strategy_id, tier_no, activation_profit_rate, peak_drawdown_rate) "
+            "VALUES (1, 1, 0.01, 0.001)"
+        )
+
+        command.upgrade(config, "20260825_18")
+
+        assert connection.exec_driver_sql(
+            "SELECT id, api_connection_id, status, cross_symbol_aggregate_enabled "
+            "FROM strategy_groups"
+        ).one() == (1, 1, "validated", 1)
+        assert connection.exec_driver_sql(
+            "SELECT group_id, strategy_id, contract, lifecycle_state "
+            "FROM strategy_group_symbols"
+        ).one() == (1, 1, "BTC_USDT", "stopped")
+        assert connection.exec_driver_sql(
+            "SELECT group_id, layer_no, quantity_multiple, price_gap_rate, callback_rate "
+            "FROM strategy_group_replenishment_rules"
+        ).one() == (1, 1, 2, 0.01, 0.001)
+        assert connection.exec_driver_sql(
+            "SELECT group_id, tier_no, activation_profit_rate, peak_drawdown_rate "
+            "FROM strategy_group_take_profit_tiers"
+        ).one() == (1, 1, 0.01, 0.001)
+        assert connection.exec_driver_sql(
+            "SELECT id, strategy_id, status FROM strategy_runs"
+        ).one() == (1, 1, "starting")
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+        command.downgrade(config, "20260825_17")
+
+        assert "strategy_groups" not in inspect(connection).get_table_names()
+        assert connection.exec_driver_sql(
+            "SELECT id, strategy_id, status FROM strategy_runs"
+        ).one() == (1, 1, "starting")
+
+
 def test_cross_aggregate_revision_rebuilds_managed_orders_with_linked_history(tmp_path):
     database = Database(f"sqlite:///{tmp_path / 'cross-aggregate-linked-history.db'}")
     config = _alembic_config(str(database.engine.url))
@@ -509,7 +566,7 @@ def test_terminal_fill_guard_upgrade_accepts_revision_03_without_terminal_histor
         command.upgrade(config, "head")
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-            ).scalar_one() == "20260825_17"
+            ).scalar_one() == "20260825_18"
         assert "terminal_fill_guard" in {
             row[1]
             for row in connection.exec_driver_sql("PRAGMA table_info(managed_orders)")
@@ -2051,6 +2108,7 @@ def test_sqlite_migration_failure_rolls_back_all_ddl_and_retries(tmp_path):
         "20260821_15_dynamic_cross_aggregate.py",
         "20260822_16_position_audit_execution_reasons.py",
         "20260825_17_cross_aggregate_reference_identity.py",
+        "20260825_18_strategy_groups.py",
     ],
 )
 def test_execution_revision_is_self_contained_and_does_not_import_application_schema(revision_name):
@@ -2132,7 +2190,7 @@ def test_documented_settings_migration_command_upgrades_unversioned_legacy_datab
     with database.engine.connect() as connection:
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-        ).scalar_one() == "20260825_17"
+        ).scalar_one() == "20260825_18"
 
 
 def test_sqlite_online_backup_captures_committed_uncheckpointed_wal(tmp_path):
@@ -2270,7 +2328,7 @@ def test_migrate_is_idempotent(tmp_path):
 
     with database.engine.connect() as connection:
         revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-    assert revision == "20260825_17"
+    assert revision == "20260825_18"
 
 
 def test_migrate_rejects_versioned_database_with_a_missing_baseline_table(tmp_path):
@@ -2480,7 +2538,7 @@ def test_alembic_cli_uses_database_url_from_an_arbitrary_working_directory(tmp_p
     )
 
     assert upgrade.returncode == 0
-    assert "20260825_17" in current.stdout
+    assert "20260825_18" in current.stdout
     assert "No new upgrade operations detected." in check.stdout
 
 

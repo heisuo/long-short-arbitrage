@@ -191,6 +191,9 @@ class ApiConnection(Base, TimestampMixin):
     last_error_code: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
     strategies: Mapped[list[StrategyConfig]] = relationship(back_populates="connection")
+    strategy_groups: Mapped[list[StrategyGroup]] = relationship(
+        back_populates="connection", passive_deletes="all"
+    )
     strategy_runs: Mapped[list[StrategyRun]] = relationship(
         back_populates="connection", passive_deletes="all", overlaps="runs,strategy"
     )
@@ -289,6 +292,150 @@ class TakeProfitTierModel(Base):
     peak_drawdown_rate: Mapped[Decimal] = mapped_column(Numeric(18, 8))
 
     strategy: Mapped[StrategyConfig] = relationship(back_populates="take_profit_tiers")
+
+
+class StrategyGroup(Base, TimestampMixin):
+    __tablename__ = "strategy_groups"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('draft', 'validated', 'start_requested', 'running', "
+            "'paused', 'error', 'disabled')",
+            name="ck_strategy_groups_status",
+        ),
+        CheckConstraint(
+            "config_version >= 1", name="ck_strategy_groups_config_version"
+        ),
+        CheckConstraint("version >= 1", name="ck_strategy_groups_version"),
+        Index(
+            "uq_strategy_groups_active_connection",
+            "api_connection_id",
+            unique=True,
+            sqlite_where=text(
+                "status IN ('start_requested', 'running', 'paused')"
+            ),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(160))
+    api_connection_id: Mapped[int] = mapped_column(
+        ForeignKey("api_connections.id", ondelete="RESTRICT"), index=True
+    )
+    cross_symbol_aggregate_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
+    config_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default=text("1")
+    )
+    status: Mapped[str] = mapped_column(
+        String(24), default="draft", server_default=text("'draft'")
+    )
+    version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default=text("1")
+    )
+
+    connection: Mapped[ApiConnection] = relationship(back_populates="strategy_groups")
+    symbols: Mapped[list[StrategyGroupSymbol]] = relationship(
+        back_populates="group", cascade="all, delete-orphan", order_by="StrategyGroupSymbol.id"
+    )
+    replenishment_rules: Mapped[list[StrategyGroupReplenishmentRule]] = relationship(
+        back_populates="group",
+        cascade="all, delete-orphan",
+        order_by="StrategyGroupReplenishmentRule.layer_no",
+    )
+    take_profit_tiers: Mapped[list[StrategyGroupTakeProfitTier]] = relationship(
+        back_populates="group",
+        cascade="all, delete-orphan",
+        order_by="StrategyGroupTakeProfitTier.tier_no",
+    )
+
+
+class StrategyGroupSymbol(Base, TimestampMixin):
+    __tablename__ = "strategy_group_symbols"
+    __table_args__ = (
+        UniqueConstraint("group_id", "contract", name="uq_strategy_group_contract"),
+        UniqueConstraint("strategy_id", name="uq_strategy_group_symbol_strategy"),
+        CheckConstraint(
+            _contract_sql("contract"), name="ck_strategy_group_symbols_contract"
+        ),
+        CheckConstraint("leverage > 0", name="ck_strategy_group_symbols_leverage"),
+        CheckConstraint(
+            "base_margin_usdt > 0", name="ck_strategy_group_symbols_base_margin"
+        ),
+        CheckConstraint(
+            "lifecycle_state IN ('stopped', 'start_requested', 'running', "
+            "'exit_only_requested', 'exit_only', 'close_requested', "
+            "'isolated', 'error')",
+            name="ck_strategy_group_symbols_lifecycle",
+        ),
+        CheckConstraint("version >= 1", name="ck_strategy_group_symbols_version"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    group_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_groups.id", ondelete="CASCADE"), index=True
+    )
+    strategy_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_configs.id", ondelete="RESTRICT")
+    )
+    contract: Mapped[str] = mapped_column(String(48))
+    leverage: Mapped[Decimal] = mapped_column(Numeric(18, 8))
+    base_margin_usdt: Mapped[Decimal] = mapped_column(Numeric(24, 8))
+    lifecycle_state: Mapped[str] = mapped_column(
+        String(32), default="stopped", server_default=text("'stopped'")
+    )
+    replenishment_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true")
+    )
+    source_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true")
+    )
+    target_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true")
+    )
+    version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default=text("1")
+    )
+
+    group: Mapped[StrategyGroup] = relationship(back_populates="symbols")
+    strategy: Mapped[StrategyConfig] = relationship()
+
+
+class StrategyGroupReplenishmentRule(Base):
+    __tablename__ = "strategy_group_replenishment_rules"
+    __table_args__ = (
+        UniqueConstraint("group_id", "layer_no", name="uq_strategy_group_layer"),
+        CheckConstraint("layer_no BETWEEN 1 AND 30", name="ck_strategy_group_layer_no"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    group_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_groups.id", ondelete="CASCADE"), index=True
+    )
+    layer_no: Mapped[int] = mapped_column(Integer)
+    quantity_multiple: Mapped[Decimal] = mapped_column(Numeric(18, 8))
+    price_gap_rate: Mapped[Decimal] = mapped_column(Numeric(18, 8))
+    callback_rate: Mapped[Decimal] = mapped_column(Numeric(18, 8))
+
+    group: Mapped[StrategyGroup] = relationship(back_populates="replenishment_rules")
+
+
+class StrategyGroupTakeProfitTier(Base):
+    __tablename__ = "strategy_group_take_profit_tiers"
+    __table_args__ = (
+        UniqueConstraint("group_id", "tier_no", name="uq_strategy_group_tier"),
+        CheckConstraint("tier_no BETWEEN 1 AND 4", name="ck_strategy_group_tier_no"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    group_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_groups.id", ondelete="CASCADE"), index=True
+    )
+    tier_no: Mapped[int] = mapped_column(Integer)
+    activation_profit_rate: Mapped[Decimal] = mapped_column(Numeric(18, 8))
+    peak_drawdown_rate: Mapped[Decimal] = mapped_column(Numeric(18, 8))
+
+    group: Mapped[StrategyGroup] = relationship(back_populates="take_profit_tiers")
 
 
 class AuditLog(Base):
