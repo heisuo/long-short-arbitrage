@@ -9,6 +9,7 @@ import { ConnectionsPage } from './pages/ConnectionsPage'
 import { ContractsPage } from './pages/ContractsPage'
 import { StrategiesPage } from './pages/StrategiesPage'
 import { StrategyEditorPage } from './pages/StrategyEditorPage'
+import { StrategyGroupEditorPage } from './pages/StrategyGroupEditorPage'
 import { AuditLogsPage } from './pages/AuditLogsPage'
 import { NotificationSettingsPage } from './pages/NotificationSettingsPage'
 import { ArbitrageStatisticsPage } from './pages/ArbitrageStatisticsPage'
@@ -33,6 +34,8 @@ function AppContent() {
         <Route path="position-records" element={<PositionRecordsPage />} />
         <Route path="strategies/new" element={<StrategyEditorPage />} />
         <Route path="strategies/:strategyId" element={<StrategyEditorPage />} />
+        <Route path="strategy-groups/new" element={<StrategyGroupEditorPage />} />
+        <Route path="strategy-groups/:groupId" element={<StrategyGroupEditorPage />} />
         <Route path="logs" element={<AuditLogsPage />} />
         <Route path="notifications" element={<NotificationSettingsPage />} />
         <Route path="security" element={<SecuritySettingsPage />} />

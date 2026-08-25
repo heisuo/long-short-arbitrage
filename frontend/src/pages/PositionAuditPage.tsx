@@ -64,7 +64,30 @@ type Layer = {
   cross_first_order_aggregate: CrossFirstOrderAggregateAudit | null
   opened_at: string
 }
-type LayerRun = { strategy_id: number; strategy_name: string; run_id: number; contract: string; run_status: string; updated_at: string; sides: Array<{ side: 'long' | 'short'; total_remaining: string; layers: Layer[] }> }
+type CrossSymbolAggregate = {
+  group_id: number
+  owner_contract: string
+  source_contract: string
+  source_side: 'long' | 'short'
+  target_contract: string
+  target_side: 'long' | 'short'
+  target_loss_layers: number
+  target_layer_count: number
+  selection_share: string
+  target_quantity: string
+  projected_source_pnl_usdt: string
+  projected_target_pnl_usdt: string
+  projected_combined_pnl_usdt: string
+  current_profit_rate: string
+  peak_profit_rate: string
+  trigger_profit_rate: string | null
+  active_tier: number | null
+  realized_combined_pnl_usdt: string | null
+  realized_profit_rate: string | null
+  status: string
+  version: number
+}
+type LayerRun = { strategy_id: number; strategy_name: string; run_id: number; contract: string; run_status: string; updated_at: string; strategy_group_id?: number | null; strategy_group_name?: string | null; cross_symbol_aggregate?: CrossSymbolAggregate | null; sides: Array<{ side: 'long' | 'short'; total_remaining: string; layers: Layer[] }> }
 
 function roundDecimalToTwo(value: string) {
   const match = /^(\d+)(?:\.(\d+))?$/.exec(value)
@@ -87,6 +110,19 @@ function percentageText(value: string) {
   const percentage = Number(value) * 100
   if (!Number.isFinite(percentage) || percentage <= 0) return null
   return `${percentage.toFixed(2).replace(/\.00$/, '').replace(/(\.\d)0$/, '$1')}%`
+}
+
+function rateText(value: string) {
+  const rate = Number(value)
+  if (!Number.isFinite(rate)) return '不可计算'
+  return `${rate.toFixed(2).replace(/\.00$/, '').replace(/(\.\d)0$/, '$1')}%`
+}
+
+function crossSymbolText(item: CrossSymbolAggregate) {
+  const side = item.target_side === 'long' ? '多仓' : '空仓'
+  const numericShare = Number(item.selection_share) * 100
+  const share = Number.isFinite(numericShare) && numericShare > 0 ? `${numericShare.toFixed(2)}%` : '不可计算'
+  return `目标 ${item.target_contract} ${side} · 参考${item.target_layer_count}层 · 比例${share} · 聚合${item.target_quantity}张`
 }
 
 function crossAggregateText(layer: Layer, side: 'long' | 'short') {
@@ -261,7 +297,7 @@ export function PositionAuditPage() {
     {error && <div className="form-error page-error" role="alert">{error}</div>}
 
     <section className="layer-audit-grid" aria-label="实时逐层仓位">
-      {layers.map((run) => <article className="panel layer-audit-card" key={run.run_id}><div className="panel__heading"><div><span className="eyebrow">运行 #{run.run_id}</span><h2>{run.contract}</h2><p>{run.strategy_name}</p></div><StatusBadge tone="success">实时账本</StatusBadge></div>{run.sides.map((side) => <section className="layer-side" key={side.side}><h3>{side.side === 'long' ? '多仓' : '空仓'} <small>剩余 {side.total_remaining} 张</small></h3><div className="data-table-wrap"><table className="data-table layer-table"><thead><tr><th>批次</th><th>层级</th><th>角色</th><th>原始</th><th>剩余</th><th>均价</th><th>虚拟聚合均价</th><th>跨方向首仓聚合</th></tr></thead><tbody>{side.layers.map((layer) => <tr key={layer.batch_id}><td>#{layer.sequence_no}</td><td>{layer.layer_no === 0 ? '首单' : `第 ${layer.layer_no} 层`}</td><td>{({ base: '滚动首单', tail: '当前尾单', base_tail: '首尾同仓', middle: '中间层' } as const)[layer.role]}</td><td>{layer.original_quantity}</td><td>{layer.remaining_quantity}</td><td>{layer.average_price}</td><td>{virtualAggregateText(layer)}</td><td>{crossAggregateText(layer, side.side)}</td></tr>)}</tbody></table></div></section>)}</article>)}
+      {layers.map((run) => <article className="panel layer-audit-card" key={run.run_id}><div className="panel__heading"><div><span className="eyebrow">{run.strategy_group_id ? `策略组 #${run.strategy_group_id}` : `运行 #${run.run_id}`}</span><h2>{run.contract}</h2><p>{run.strategy_group_name ?? run.strategy_name} · 运行 #{run.run_id}</p></div><StatusBadge tone="success">实时账本</StatusBadge></div>{run.cross_symbol_aggregate && <div className="cross-symbol-audit"><div><strong>{crossSymbolText(run.cross_symbol_aggregate)}</strong><small>盈利源 {run.cross_symbol_aggregate.source_contract} {run.cross_symbol_aggregate.source_side === 'long' ? '多仓' : '空仓'} · 浮亏层 {run.cross_symbol_aggregate.target_loss_layers} · 状态 {run.cross_symbol_aggregate.status}</small></div><div><b>跨币种聚合盈亏 {rateText(run.cross_symbol_aggregate.current_profit_rate)}</b><small>预计 {run.cross_symbol_aggregate.projected_combined_pnl_usdt} U · 峰值 {rateText(run.cross_symbol_aggregate.peak_profit_rate)}{run.cross_symbol_aggregate.realized_profit_rate !== null ? ` · 实际 ${rateText(run.cross_symbol_aggregate.realized_profit_rate)}` : ''}</small></div></div>}{run.sides.map((side) => <section className="layer-side" key={side.side}><h3>{side.side === 'long' ? '多仓' : '空仓'} <small>剩余 {side.total_remaining} 张</small></h3><div className="data-table-wrap"><table className="data-table layer-table"><thead><tr><th>批次</th><th>层级</th><th>角色</th><th>原始</th><th>剩余</th><th>均价</th><th>虚拟聚合均价</th><th>跨方向首仓聚合</th></tr></thead><tbody>{side.layers.map((layer) => <tr key={layer.batch_id}><td>#{layer.sequence_no}</td><td>{layer.layer_no === 0 ? '首单' : `第 ${layer.layer_no} 层`}</td><td>{({ base: '滚动首单', tail: '当前尾单', base_tail: '首尾同仓', middle: '中间层' } as const)[layer.role]}</td><td>{layer.original_quantity}</td><td>{layer.remaining_quantity}</td><td>{layer.average_price}</td><td>{virtualAggregateText(layer)}</td><td>{crossAggregateText(layer, side.side)}</td></tr>)}</tbody></table></div></section>)}</article>)}
       {layers.length === 0 && <div className="empty-state panel"><div className="empty-state__icon"><Database /></div><h3>当前没有运行中的策略仓位</h3><p>策略启动并完成多空首单后，这里会实时展示每一层。</p></div>}
     </section>
 

@@ -94,6 +94,30 @@ class PositionLayerSideResponse(BaseModel):
     layers: list[PositionLayerResponse]
 
 
+class CrossSymbolAggregateAuditResponse(BaseModel):
+    group_id: int
+    owner_contract: str
+    source_contract: str
+    source_side: Literal["long", "short"]
+    target_contract: str
+    target_side: Literal["long", "short"]
+    target_loss_layers: int
+    target_layer_count: int
+    selection_share: str
+    target_quantity: str
+    projected_source_pnl_usdt: str
+    projected_target_pnl_usdt: str
+    projected_combined_pnl_usdt: str
+    current_profit_rate: str
+    peak_profit_rate: str
+    trigger_profit_rate: str | None
+    active_tier: int | None
+    realized_combined_pnl_usdt: str | None
+    realized_profit_rate: str | None
+    status: str
+    version: int
+
+
 class PositionLayerRunResponse(BaseModel):
     strategy_id: int
     strategy_name: str
@@ -102,3 +126,6 @@ class PositionLayerRunResponse(BaseModel):
     run_status: str
     updated_at: datetime
     sides: list[PositionLayerSideResponse]
+    strategy_group_id: int | None = None
+    strategy_group_name: str | None = None
+    cross_symbol_aggregate: CrossSymbolAggregateAuditResponse | None = None

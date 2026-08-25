@@ -97,6 +97,42 @@ def calculate_cross_aggregate_exit(
     return RealizedExit(_exact(gross), _exact(fees), _exact(gross + fees))
 
 
+def calculate_cross_symbol_aggregate_exit(
+    *,
+    source_side: str,
+    target_side: str,
+    source_multiplier: Decimal,
+    target_multiplier: Decimal,
+    source_fills: tuple[tuple[Decimal, Decimal, Decimal], ...],
+    target_fills: tuple[tuple[Decimal, Decimal, Decimal], ...],
+    source_lots: tuple[tuple[Decimal, Decimal], ...],
+    target_lots: tuple[tuple[Decimal, Decimal], ...],
+) -> RealizedExit:
+    """Realize unlike contracts using each contract's own multiplier."""
+
+    if source_side not in {"long", "short"} or target_side not in {"long", "short"}:
+        raise ValueError("side is invalid")
+    source_factor = Fraction(source_multiplier)
+    target_factor = Fraction(target_multiplier)
+    if source_factor <= 0 or target_factor <= 0:
+        raise ValueError("multiplier is invalid")
+    source_gross, source_fees = _cross_leg(
+        side=source_side,
+        multiplier=source_factor,
+        fills=source_fills,
+        lots=source_lots,
+    )
+    target_gross, target_fees = _cross_leg(
+        side=target_side,
+        multiplier=target_factor,
+        fills=target_fills,
+        lots=target_lots,
+    )
+    gross = source_gross + target_gross
+    fees = source_fees + target_fees
+    return RealizedExit(_exact(gross), _exact(fees), _exact(gross + fees))
+
+
 def calculate_realized_exit(
     *,
     side: str,

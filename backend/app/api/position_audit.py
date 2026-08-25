@@ -15,11 +15,16 @@ from app.domain.execution.types import Side, VirtualBatchView
 from app.models import (
     CrossAggregateAllocation,
     CrossAggregateGroup,
+    CrossSymbolAggregateGroup,
+    CrossSymbolAggregateLeg,
+    CrossSymbolBatchAllocation,
     ExecutionCycleRuntime,
     ExecutionRunRuntime,
     PositionAuditSnapshot,
     SideCycle,
     StrategyConfig,
+    StrategyGroup,
+    StrategyGroupSymbol,
     StrategyRun,
     UserSession,
     VirtualBatch,
@@ -32,6 +37,7 @@ from app.schemas.position_audit import (
     PositionAuditHistoryResponse,
     PositionLayerResponse,
     CrossFirstOrderAggregateAuditResponse,
+    CrossSymbolAggregateAuditResponse,
     PositionLayerRunResponse,
     PositionLayerSideResponse,
     PositionAuditSnapshotResponse,
@@ -47,6 +53,99 @@ def _plain(value: Decimal | None) -> str | None:
         return None
     rendered = format(value, "f")
     return rendered.rstrip("0").rstrip(".") if "." in rendered else rendered
+
+
+def _cross_symbol_aggregate_audit(
+    db: Session,
+    *,
+    run: StrategyRun,
+    group_symbol: StrategyGroupSymbol | None,
+) -> CrossSymbolAggregateAuditResponse | None:
+    if group_symbol is None:
+        return None
+    aggregate = db.scalar(
+        select(CrossSymbolAggregateGroup)
+        .where(
+            CrossSymbolAggregateGroup.strategy_group_id == group_symbol.group_id,
+            CrossSymbolAggregateGroup.source_run_id == run.id,
+        )
+        .order_by(CrossSymbolAggregateGroup.id.desc())
+        .limit(1)
+    )
+    if aggregate is None:
+        return None
+    legs = {
+        item.role: item
+        for item in db.scalars(
+            select(CrossSymbolAggregateLeg).where(
+                CrossSymbolAggregateLeg.aggregate_group_id == aggregate.id
+            )
+        )
+    }
+    allocations = list(
+        db.scalars(
+            select(CrossSymbolBatchAllocation).where(
+                CrossSymbolBatchAllocation.aggregate_group_id == aggregate.id
+            )
+        )
+    )
+    batches = {
+        item.id: item
+        for item in db.scalars(
+            select(VirtualBatch).where(
+                VirtualBatch.id.in_([item.batch_id for item in allocations])
+            )
+        )
+    } if allocations else {}
+    realized: Decimal | None = Decimal("0") if allocations else None
+    for allocation in allocations:
+        leg = next(
+            (item for item in legs.values() if item.id == allocation.leg_id), None
+        )
+        batch = batches.get(allocation.batch_id)
+        if leg is None or leg.average_fill_price is None or batch is None:
+            realized = None
+            break
+        direction = Decimal("1") if leg.side == "long" else Decimal("-1")
+        multiplier = (
+            aggregate.source_contract_multiplier
+            if leg.role == "source"
+            else aggregate.target_contract_multiplier
+        )
+        realized += (
+            direction
+            * allocation.applied_quantity
+            * multiplier
+            * (leg.average_fill_price - batch.average_price)
+        )
+    realized_rate = (
+        None
+        if realized is None
+        else realized / aggregate.source_notional_usdt * Decimal("100")
+    )
+    return CrossSymbolAggregateAuditResponse(
+        group_id=aggregate.id,
+        owner_contract=aggregate.source_contract,
+        source_contract=aggregate.source_contract,
+        source_side=aggregate.source_side,
+        target_contract=aggregate.target_contract,
+        target_side=aggregate.target_side,
+        target_loss_layers=aggregate.target_loss_layers,
+        target_layer_count=aggregate.target_active_layers,
+        selection_share=_plain(aggregate.selection_share),
+        target_quantity=_plain(aggregate.target_quantity),
+        projected_source_pnl_usdt=_plain(aggregate.source_projected_pnl_usdt),
+        projected_target_pnl_usdt=_plain(aggregate.target_projected_pnl_usdt),
+        projected_combined_pnl_usdt=_plain(aggregate.combined_projected_pnl_usdt),
+        current_profit_rate=_plain(aggregate.current_profit_rate),
+        peak_profit_rate=_plain(aggregate.peak_profit_rate),
+        trigger_profit_rate=_plain(aggregate.trigger_profit_rate),
+        active_tier=aggregate.active_tier,
+        realized_combined_pnl_usdt=_plain(realized),
+        realized_profit_rate=_plain(realized_rate),
+        status=aggregate.status,
+        version=aggregate.version,
+    )
 
 
 def _cross_aggregate_audit(
@@ -479,6 +578,13 @@ def current_position_layers(
     )
     result: list[PositionLayerRunResponse] = []
     for run, strategy in runs:
+        group_row = db.execute(
+            select(StrategyGroupSymbol, StrategyGroup)
+            .join(StrategyGroup, StrategyGroup.id == StrategyGroupSymbol.group_id)
+            .where(StrategyGroupSymbol.strategy_id == strategy.id)
+        ).one_or_none()
+        group_symbol = None if group_row is None else group_row[0]
+        strategy_group = None if group_row is None else group_row[1]
         cycles = list(
             db.scalars(
                 select(SideCycle)
@@ -628,6 +734,15 @@ def current_position_layers(
                     [run.updated_at, *(item.updated_at for item in cycles)]
                 ),
                 sides=sides,
+                strategy_group_id=(
+                    None if strategy_group is None else strategy_group.id
+                ),
+                strategy_group_name=(
+                    None if strategy_group is None else strategy_group.name
+                ),
+                cross_symbol_aggregate=_cross_symbol_aggregate_audit(
+                    db, run=run, group_symbol=group_symbol
+                ),
             )
         )
     return result

@@ -17,17 +17,23 @@ from app.models import (
     ContractCache,
     CrossAggregateAllocation,
     CrossAggregateGroup,
+    CrossSymbolAggregateGroup,
+    CrossSymbolAggregateLeg,
+    CrossSymbolLegFill,
     ExecutionFill,
     ExecutionIntent,
     ManagedOrder,
     SideCycle,
     StrategyConfig,
+    StrategyGroup,
+    StrategyGroupSymbol,
     StrategyRun,
     UserSession,
     VirtualBatch,
 )
 from app.services.arbitrage_statistics import (
     calculate_cross_aggregate_exit,
+    calculate_cross_symbol_aggregate_exit,
     calculate_realized_exit,
     calculate_realized_exit_lots,
 )
@@ -48,6 +54,12 @@ class _ArbitrageEvent:
     @property
     def net_pnl(self) -> Decimal:
         return self.gross_pnl + self.fees
+
+
+@dataclass(frozen=True)
+class _CrossSymbolEvidence:
+    event: _ArbitrageEvent
+    managed_order_ids: frozenset[int]
 
 
 def _plain(value: Decimal) -> str:
@@ -266,6 +278,99 @@ def _realized_cross_event(
     )
 
 
+def _realized_cross_symbol_event(
+    db: Session,
+    *,
+    group: CrossSymbolAggregateGroup,
+) -> _CrossSymbolEvidence:
+    """Prove both unlike-contract legs from durable leg and Gate fill evidence."""
+
+    legs = list(
+        db.scalars(
+            select(CrossSymbolAggregateLeg)
+            .where(CrossSymbolAggregateLeg.aggregate_group_id == group.id)
+            .order_by(CrossSymbolAggregateLeg.id)
+        ).all()
+    )
+    legs_by_role = {item.role: item for item in legs}
+    if set(legs_by_role) != {"source", "target"} or len(legs) != 2:
+        raise ValueError("cross-symbol aggregate legs are incomplete")
+    source_run = db.get(StrategyRun, group.source_run_id)
+    if source_run is None:
+        raise ValueError("cross-symbol source run is unavailable")
+
+    fills_by_role: dict[str, tuple[tuple[Decimal, Decimal, Decimal], ...]] = {}
+    completed_at: datetime | None = None
+    managed_order_ids: set[int] = set()
+    for role, leg in legs_by_role.items():
+        if leg.status != "filled" or leg.filled_quantity != leg.planned_quantity:
+            raise ValueError("cross-symbol aggregate leg is not complete")
+        leg_fills = list(
+            db.scalars(
+                select(CrossSymbolLegFill)
+                .where(CrossSymbolLegFill.leg_id == leg.id)
+                .order_by(CrossSymbolLegFill.id)
+            ).all()
+        )
+        if not leg_fills:
+            raise ValueError("cross-symbol aggregate fills are missing")
+        resolved: list[tuple[Decimal, Decimal, Decimal]] = []
+        for leg_fill in leg_fills:
+            matches = list(
+                db.execute(
+                    select(ExecutionFill, ManagedOrder)
+                    .join(
+                        ManagedOrder,
+                        ManagedOrder.id == ExecutionFill.managed_order_id,
+                    )
+                    .where(
+                        ExecutionFill.gate_trade_id == leg_fill.fill_id,
+                        ManagedOrder.source_namespace == source_run.source_namespace,
+                    )
+                ).all()
+            )
+            if len(matches) != 1:
+                raise ValueError("cross-symbol Gate fill evidence is ambiguous")
+            execution_fill, managed_order = matches[0]
+            if (
+                execution_fill.quantity != leg_fill.quantity
+                or execution_fill.price != leg_fill.price
+                or not managed_order.reduce_only
+                or managed_order.client_tag[: len(leg.client_tag)] != leg.client_tag
+            ):
+                raise ValueError("cross-symbol Gate fill evidence conflicts")
+            resolved.append(
+                (execution_fill.quantity, execution_fill.price, execution_fill.fee)
+            )
+            managed_order_ids.add(managed_order.id)
+            occurred_at = _aware_utc(execution_fill.occurred_at)
+            completed_at = (
+                occurred_at if completed_at is None else max(completed_at, occurred_at)
+            )
+        fills_by_role[role] = tuple(resolved)
+
+    realized = calculate_cross_symbol_aggregate_exit(
+        source_side=group.source_side,
+        target_side=group.target_side,
+        source_multiplier=group.source_contract_multiplier,
+        target_multiplier=group.target_contract_multiplier,
+        source_fills=fills_by_role["source"],
+        target_fills=fills_by_role["target"],
+        source_lots=((group.source_quantity, group.source_entry_price),),
+        target_lots=((group.target_quantity, group.target_reference_price),),
+    )
+    if completed_at is None:
+        raise ValueError("cross-symbol completion time is unavailable")
+    return _CrossSymbolEvidence(
+        event=_ArbitrageEvent(
+            completed_at=completed_at,
+            gross_pnl=realized.gross_pnl,
+            fees=realized.fees,
+        ),
+        managed_order_ids=frozenset(managed_order_ids),
+    )
+
+
 def _all_realized_arbitrage_events(
     db: Session,
     *,
@@ -342,6 +447,26 @@ def _all_realized_arbitrage_events(
     cross_fill_tuples = {
         order_id: tuple(items) for order_id, items in cross_fills_by_order.items()
     }
+    cross_symbol_groups = list(
+        db.scalars(
+            select(CrossSymbolAggregateGroup).where(
+                CrossSymbolAggregateGroup.source_run_id.in_(tuple(run_by_id)),
+                CrossSymbolAggregateGroup.status == "completed",
+            )
+        ).all()
+    )
+    cross_symbol_evidence: list[_CrossSymbolEvidence] = []
+    cross_symbol_order_ids: set[int] = set()
+    for group in cross_symbol_groups:
+        try:
+            evidence = _realized_cross_symbol_event(db, group=group)
+            cross_symbol_evidence.append(evidence)
+            cross_symbol_order_ids.update(evidence.managed_order_ids)
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            calculation_complete = False
+    if cross_symbol_order_ids:
+        orders = [item for item in orders if item.id not in cross_symbol_order_ids]
+        order_by_id = {item.id: item for item in orders}
     relevant_run_ids = {item.run_id for item in orders}
     relevant_run_ids.update(item.run_id for item in cross_groups)
     multipliers: dict[int, Decimal] = {}
@@ -433,6 +558,7 @@ def _all_realized_arbitrage_events(
             )
         except (KeyError, TypeError, ValueError, ArithmeticError):
             calculation_complete = False
+    events.extend(item.event for item in cross_symbol_evidence)
     return events, calculation_complete
 
 
@@ -565,8 +691,32 @@ def arbitrage_statistics(
     if cycle_ids is not None:
         order_query = order_query.where(ManagedOrder.side_cycle_id.in_(cycle_ids or {-1}))
     orders = list(db.scalars(order_query).all())
-    order_by_id = {item.id: item for item in orders}
     cutoff = _cutoff(period)
+    cross_symbol_groups = list(
+        db.scalars(
+            select(CrossSymbolAggregateGroup).where(
+                CrossSymbolAggregateGroup.source_run_id.in_(tuple(run_by_id)),
+                CrossSymbolAggregateGroup.status == "completed",
+            )
+        ).all()
+    )
+    cross_symbol_evidence: list[tuple[CrossSymbolAggregateGroup, _CrossSymbolEvidence]] = []
+    cross_symbol_order_ids: set[int] = set()
+    for group in cross_symbol_groups:
+        run = run_by_id[group.source_run_id]
+        target = rows[run.strategy_id]
+        try:
+            if cycle_ids is not None and group.source_cycle_id not in cycle_ids:
+                continue
+            evidence = _realized_cross_symbol_event(db, group=group)
+            cross_symbol_order_ids.update(evidence.managed_order_ids)
+            if cutoff is None or evidence.event.completed_at >= cutoff:
+                cross_symbol_evidence.append((group, evidence))
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            target["calculation_complete"] = False
+    if cross_symbol_order_ids:
+        orders = [item for item in orders if item.id not in cross_symbol_order_ids]
+    order_by_id = {item.id: item for item in orders}
     fills_by_order: dict[int, list[ExecutionFill]] = defaultdict(list)
     if order_by_id:
         fills_query = select(ExecutionFill).where(
@@ -660,6 +810,13 @@ def arbitrage_statistics(
         except (KeyError, TypeError, ValueError, ArithmeticError):
             strategy_id = run_by_id.get(receipt.run_id).strategy_id
             rows[strategy_id]["calculation_complete"] = False
+
+    for group, evidence in cross_symbol_evidence:
+        run = run_by_id[group.source_run_id]
+        target = rows[run.strategy_id]
+        target["gross_realized_pnl"] += evidence.event.gross_pnl
+        target["fees"] += evidence.event.fees
+        target["aggregate_exit_count"] += 1
 
     cross_groups = list(
         db.scalars(
@@ -791,18 +948,56 @@ def position_records(
     )
     if strategy_id is not None:
         query = query.where(StrategyConfig.id == strategy_id)
-    records = []
-    for fill, order, run, strategy in db.execute(
+    rows = list(db.execute(
         query.order_by(ExecutionFill.occurred_at.desc(), ExecutionFill.id.desc()).limit(limit)
-    ).all():
+    ).all())
+    strategy_ids = {strategy.id for _fill, _order, _run, strategy in rows}
+    memberships = {
+        symbol.strategy_id: (group.id, group.name)
+        for symbol, group in db.execute(
+            select(StrategyGroupSymbol, StrategyGroup)
+            .join(StrategyGroup, StrategyGroup.id == StrategyGroupSymbol.group_id)
+            .where(StrategyGroupSymbol.strategy_id.in_(strategy_ids or {-1}))
+        ).all()
+    }
+    cross_legs = list(
+        db.execute(
+            select(CrossSymbolAggregateLeg, CrossSymbolAggregateGroup).join(
+                CrossSymbolAggregateGroup,
+                CrossSymbolAggregateGroup.id
+                == CrossSymbolAggregateLeg.aggregate_group_id,
+            )
+        ).all()
+    )
+    records = []
+    for fill, order, run, strategy in rows:
         closing = order.purpose in {
             "take_profit", "cross_take_profit", "emergency_close"
         }
+        membership = memberships.get(strategy.id)
+        cross = next(
+            (
+                (leg, group)
+                for leg, group in cross_legs
+                if order.client_tag.startswith(leg.client_tag)
+            ),
+            None,
+        )
+        peer_contract = None
+        if cross is not None:
+            leg, aggregate_group = cross
+            peer_contract = (
+                aggregate_group.target_contract
+                if leg.role == "source"
+                else aggregate_group.source_contract
+            )
         records.append(
             {
                 "id": fill.id,
                 "strategy_id": strategy.id,
                 "strategy_name": strategy.name,
+                "strategy_group_id": None if membership is None else membership[0],
+                "strategy_group_name": None if membership is None else membership[1],
                 "run_id": run.id,
                 "symbol": run.contract,
                 "side": order.side,
@@ -812,6 +1007,11 @@ def position_records(
                 "price": _plain(fill.price),
                 "fee": _plain(-abs(fill.fee)),
                 "occurred_at": fill.occurred_at,
+                "cross_symbol_aggregate_group_id": (
+                    None if cross is None else cross[1].id
+                ),
+                "cross_symbol_role": None if cross is None else cross[0].role,
+                "cross_symbol_peer_contract": peer_contract,
             }
         )
     return {"items": records}

@@ -20,6 +20,7 @@ from app.models import (
 from app.schemas.strategy_groups import (
     StrategyGroupCreate,
     StrategyGroupSymbolCreate,
+    StrategyGroupSymbolUpdate,
     StrategyGroupUpdate,
 )
 from app.schemas.strategies import ReplenishmentRuleSchema, TakeProfitTierSchema
@@ -188,6 +189,9 @@ def _add_symbol(
         leverage=payload.leverage,
         base_margin_usdt=payload.base_margin_usdt,
         lifecycle_state="stopped",
+        replenishment_enabled=payload.replenishment_enabled,
+        source_enabled=payload.source_enabled,
+        target_enabled=payload.target_enabled,
     )
     session.add(symbol)
     session.flush()
@@ -230,6 +234,58 @@ def add_strategy_group_symbol(
     ]
     tiers = [TakeProfitTierSchema.model_validate(item) for item in group.take_profit_tiers]
     return _add_symbol(session, group, connection, payload, rules, tiers)
+
+
+def update_strategy_group_symbol(
+    session: Session,
+    group_id: int,
+    symbol_id: int,
+    payload: StrategyGroupSymbolUpdate,
+) -> StrategyGroupSymbol:
+    if not payload.model_fields_set:
+        raise StrategyGroupError("币种配置没有需要修改的字段")
+    group = load_strategy_group(session, group_id)
+    symbol = next((item for item in group.symbols if item.id == symbol_id), None)
+    if symbol is None:
+        raise StrategyGroupError("策略组币种不存在")
+    connection = _connection(session, group.api_connection_id)
+    leverage = payload.leverage if payload.leverage is not None else symbol.leverage
+    margin = (
+        payload.base_margin_usdt
+        if payload.base_margin_usdt is not None
+        else symbol.base_margin_usdt
+    )
+    _validate_symbol(
+        session,
+        connection,
+        StrategyGroupSymbolCreate(
+            contract=symbol.contract,
+            leverage=leverage,
+            base_margin_usdt=margin,
+            replenishment_enabled=symbol.replenishment_enabled,
+            source_enabled=symbol.source_enabled,
+            target_enabled=symbol.target_enabled,
+        ),
+    )
+    if (
+        "leverage" in payload.model_fields_set
+        and symbol.lifecycle_state not in {"stopped", "error"}
+    ):
+        raise StrategyGroupConflict("运行中的币种不能直接修改杠杆")
+    symbol.leverage = leverage
+    symbol.base_margin_usdt = margin
+    for field in ("replenishment_enabled", "source_enabled", "target_enabled"):
+        if field in payload.model_fields_set:
+            setattr(symbol, field, getattr(payload, field))
+    legacy = session.get(StrategyConfig, symbol.strategy_id)
+    if legacy is None:
+        raise StrategyGroupConflict("币种兼容策略不存在")
+    legacy.leverage = leverage
+    legacy.base_margin_usdt = margin
+    symbol.version += 1
+    group.version += 1
+    session.flush()
+    return symbol
 
 
 def update_strategy_group(

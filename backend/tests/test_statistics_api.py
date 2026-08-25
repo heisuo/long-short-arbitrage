@@ -2,7 +2,9 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 
-from app.api.statistics import _executable_receipt_basis
+from sqlalchemy import select
+
+from app.api.statistics import _all_realized_arbitrage_events, _executable_receipt_basis
 from app.models import (
     ApiConnection,
     ContractCache,
@@ -16,10 +18,116 @@ from app.models import (
     StrategyRun,
     VirtualBatch,
 )
+from app.services.arbitrage_statistics import calculate_cross_symbol_aggregate_exit
+from app.services.group_aggregation_repository import GroupAggregationRepository
+from tests.cross_symbol_fixtures import cross_symbol_context
+from tests.test_group_aggregation_repository import plan
 from tests.test_connections_api import authenticated_client
 
 
 NOW = datetime(2026, 8, 14, 0, 0, tzinfo=timezone.utc)
+
+
+def test_cross_symbol_realized_pnl_uses_each_contract_multiplier() -> None:
+    result = calculate_cross_symbol_aggregate_exit(
+        source_side="short",
+        target_side="long",
+        source_multiplier=Decimal("0.01"),
+        target_multiplier=Decimal("0.001"),
+        source_fills=((Decimal("2"), Decimal("1900"), Decimal("0.02")),),
+        target_fills=((Decimal("1"), Decimal("68000"), Decimal("0.03")),),
+        source_lots=((Decimal("2"), Decimal("2000")),),
+        target_lots=((Decimal("1"), Decimal("70000")),),
+    )
+
+    assert result.gross_pnl == Decimal("0")
+    assert result.fees == Decimal("-0.05")
+    assert result.net_pnl == Decimal("-0.05")
+
+
+def test_cross_symbol_group_is_counted_once_and_not_as_two_ordinary_exits(
+    tmp_path,
+) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repository = GroupAggregationRepository(database)
+    group = repository.upsert_tracking_group(plan(ids))
+    group = repository.freeze_and_lock(group.id, expected_version=group.version)
+
+    with database.session() as session:
+        legs = {
+            leg.role: leg
+            for leg in group.legs
+        }
+        for role, fee in (("source", Decimal("0.01")), ("target", Decimal("0.02"))):
+            leg = legs[role]
+            run_id = (
+                ids["ETH_USDT:run"] if role == "source" else ids["BTC_USDT:run"]
+            )
+            order = ManagedOrder(
+                run_id=run_id,
+                side_cycle_id=leg.cycle_id,
+                side=leg.side,
+                source_namespace=(
+                    session.get(StrategyRun, ids["ETH_USDT:run"]).source_namespace
+                ),
+                purpose="take_profit",
+                kind="ordinary",
+                client_tag=f"{leg.client_tag}-a{leg.version}",
+                gate_order_id=f"9{leg.id}",
+                status="filled",
+                requested_quantity=leg.planned_quantity,
+                filled_quantity=leg.planned_quantity,
+                terminal_fill_quantity=leg.planned_quantity,
+                average_fill_price=Decimal("99"),
+                reduce_only=True,
+                layer_no=0,
+                attempt_no=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(order)
+            session.flush()
+            session.add(
+                ExecutionFill(
+                    managed_order_id=order.id,
+                    source_namespace=order.source_namespace,
+                    gate_trade_id="8101" if role == "source" else "8102",
+                    quantity=leg.planned_quantity,
+                    price=Decimal("99"),
+                    fee=fee,
+                    occurred_at=NOW,
+                    created_at=NOW,
+                )
+            )
+        session.commit()
+
+    for role in ("source", "target"):
+        leg = repository.leg(group.id, role)
+        repository.mark_leg_submission(leg.id, status="submitted")
+        repository.apply_leg_fill(
+            leg.id,
+            fill_id="8101" if role == "source" else "8102",
+            quantity=leg.planned_quantity,
+            price=Decimal("99"),
+        )
+    repository.complete_group(group.id)
+
+    with database.session() as session:
+        runs = {
+            run.id: run
+            for run in session.scalars(
+                select(StrategyRun).where(
+                    StrategyRun.id.in_((ids["ETH_USDT:run"], ids["BTC_USDT:run"]))
+                )
+            )
+        }
+        events, complete = _all_realized_arbitrage_events(session, run_by_id=runs)
+
+    assert complete is True
+    assert len(events) == 1
+    assert events[0].gross_pnl == Decimal("0.036")
+    assert events[0].fees == Decimal("-0.03")
+    assert events[0].net_pnl == Decimal("0.006")
 
 
 def test_tail_only_receipt_has_complete_realized_basis() -> None:

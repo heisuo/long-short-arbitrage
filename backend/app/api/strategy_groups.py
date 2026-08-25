@@ -10,6 +10,7 @@ from app.schemas.strategy_groups import (
     StrategyGroupResponse,
     StrategyGroupSymbolCreate,
     StrategyGroupSymbolResponse,
+    StrategyGroupSymbolUpdate,
     StrategyGroupUpdate,
 )
 from app.services.audit import add_audit_log
@@ -21,6 +22,7 @@ from app.services.strategy_groups import (
     load_strategy_group,
     request_symbol_state,
     update_strategy_group,
+    update_strategy_group_symbol,
 )
 
 
@@ -142,6 +144,36 @@ def add_symbol(
         resource_type="strategy_group_symbol",
         resource_id=symbol.id,
         detail={"group_id": group_id, "contract": symbol.contract},
+    )
+    _commit(db)
+    return symbol
+
+
+@router.patch(
+    "/{group_id}/symbols/{symbol_id}",
+    response_model=StrategyGroupSymbolResponse,
+)
+def update_symbol(
+    group_id: int,
+    symbol_id: int,
+    payload: StrategyGroupSymbolUpdate,
+    current: UserSession = Depends(require_csrf),
+    db: Session = Depends(get_db_session),
+):
+    try:
+        symbol = update_strategy_group_symbol(
+            db, group_id, symbol_id, payload
+        )
+    except StrategyGroupError as error:
+        raise _error(error) from error
+    add_audit_log(
+        db,
+        event_type="strategy_group.symbol.update",
+        result="success",
+        actor_user_id=current.user_id,
+        resource_type="strategy_group_symbol",
+        resource_id=symbol.id,
+        detail={"group_id": group_id, "fields": sorted(payload.model_fields_set)},
     )
     _commit(db)
     return symbol

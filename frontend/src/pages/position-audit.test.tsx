@@ -241,3 +241,58 @@ test('position audit has a clear empty state', async () => {
   expect(await screen.findByText('还没有仓位事件')).toBeInTheDocument()
   expect(screen.getByText('开仓、成交、撤单、恢复或异常发生后，这里会追加记录。')).toBeInTheDocument()
 })
+
+
+test('position audit shows cross-symbol profit without a virtual cross-symbol price', async () => {
+  window.history.pushState({}, '', '/position-audit')
+  const groupedLayers = [{
+    strategy_id: 2,
+    strategy_name: 'ETH_USDT',
+    strategy_group_id: 7,
+    strategy_group_name: '主套利组',
+    run_id: 22,
+    contract: 'ETH_USDT',
+    run_status: 'running',
+    updated_at: '2026-08-25T05:00:00Z',
+    cross_symbol_aggregate: {
+      group_id: 31,
+      owner_contract: 'ETH_USDT',
+      source_contract: 'ETH_USDT',
+      source_side: 'short',
+      target_contract: 'BTC_USDT',
+      target_side: 'long',
+      target_loss_layers: 9,
+      target_layer_count: 10,
+      selection_share: '0.05',
+      target_quantity: '1',
+      projected_source_pnl_usdt: '2',
+      projected_target_pnl_usdt: '-0.75',
+      projected_combined_pnl_usdt: '1.25',
+      current_profit_rate: '1.25',
+      peak_profit_rate: '1.4',
+      trigger_profit_rate: '1.19',
+      active_tier: 1,
+      realized_combined_pnl_usdt: null,
+      realized_profit_rate: null,
+      status: 'tracking',
+      version: 2,
+    },
+    sides: [],
+  }]
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+    const path = String(input)
+    if (path.endsWith('/api/auth/status')) return json({ initialized: true, authenticated: true })
+    if (path.endsWith('/api/auth/session')) return json({ authenticated: true, csrf_token: 'csrf' })
+    if (path.endsWith('/api/worker/status')) return json({ enabled: true, phase: 'observing', online: true, environment: 'live', observer_only: false })
+    if (path.endsWith('/api/position-audit/latest')) return json([])
+    if (path.endsWith('/api/position-audit/layers')) return json(groupedLayers)
+    if (path.includes('/api/position-audit/history')) return json({ items: [], next_cursor: null })
+    return json({})
+  }))
+
+  render(<App />)
+
+  expect(await screen.findByText('目标 BTC_USDT 多仓 · 参考10层 · 比例5.00% · 聚合1张')).toBeInTheDocument()
+  expect(screen.getByText('跨币种聚合盈亏 1.25%')).toBeInTheDocument()
+  expect(screen.queryByText(/虚拟聚合价/)).not.toBeInTheDocument()
+})

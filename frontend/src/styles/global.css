@@ -241,6 +241,20 @@ input:focus, select:focus { border-color: var(--teal); box-shadow: 0 0 0 3px rgb
 .preview-card > small { color: #607b80; font-size: 8px; line-height: 1.5; }
 .strategy-table td:first-child { min-width: 190px; }
 .strategy-actions { display: flex; align-items: center; gap: 8px; min-width: 150px; }
+.heading-actions, .strategy-group-card__status { display: flex; align-items: center; gap: 9px; }
+.strategy-group-list { display: grid; gap: 16px; margin-bottom: 18px; }
+.strategy-group-card { padding: 22px; }
+.strategy-group-card > .panel__heading { margin-bottom: 14px; }
+.strategy-group-card .panel__heading p { margin: 4px 0 0; color: var(--muted); }
+.strategy-group-table td:first-child { min-width: 150px; }
+.legacy-strategy-list { margin-top: 18px; padding: 22px; }
+.contract-picker { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 9px; margin-top: 15px; }
+.contract-picker label { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 3px 9px; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: #f8faf8; cursor: pointer; }
+.contract-picker label input { grid-row: span 2; width: auto; }
+.contract-picker label span { color: #29423e; font-weight: 800; }
+.contract-picker label small { color: var(--muted); }
+.strategy-group-table input[type='number'] { min-width: 90px; padding: 8px 9px; }
+.strategy-group-table input[type='checkbox'] { width: auto; }
 .positive { color: #098978 !important; }
 .negative { color: #c75353 !important; }
 .position-table-wrap { margin-top: 17px; }
@@ -312,6 +326,10 @@ input:focus, select:focus { border-color: var(--teal); box-shadow: 0 0 0 3px rgb
 .layer-audit-card > .panel__heading { margin-bottom: 14px; }
 .layer-audit-card .panel__heading h2 { margin: 2px 0; font-size: 20px; }
 .layer-audit-card .panel__heading p { margin: 0; color: var(--muted); font-size: 10px; }
+.cross-symbol-audit { display: grid; grid-template-columns: 1.5fr 1fr; gap: 12px; margin: 0 0 15px; padding: 13px 15px; border: 1px solid #bcded8; border-radius: 11px; background: #eff9f7; }
+.cross-symbol-audit > div { display: grid; gap: 4px; }
+.cross-symbol-audit b, .cross-symbol-audit strong { color: #176f63; }
+.cross-symbol-audit small { color: #63817c; }
 .layer-side + .layer-side { margin-top: 18px; }
 .layer-side h3 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 9px; color: #31514d; font-size: 13px; }
 .layer-side h3 small { color: #84928f; font-size: 10px; font-weight: 500; }

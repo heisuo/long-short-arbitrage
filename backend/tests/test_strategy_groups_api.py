@@ -85,6 +85,36 @@ def test_create_group_uses_shared_rules_and_per_symbol_risk(test_context):
         assert session.scalar(select(func.count()).select_from(StrategyGroupSymbol)) == 2
 
 
+def test_create_group_persists_each_symbol_cross_roles(test_context):
+    client, _database, headers, connection = setup_group_context(test_context)
+
+    response = client.post(
+        "/api/strategy-groups",
+        headers=headers,
+        json={
+            "name": "role-controls",
+            "api_connection_id": connection["id"],
+            "cross_symbol_aggregate_enabled": True,
+            "symbols": [
+                {
+                    "contract": "BTC_USDT",
+                    "leverage": "10",
+                    "base_margin_usdt": "5",
+                    "replenishment_enabled": False,
+                    "source_enabled": True,
+                    "target_enabled": False,
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 201
+    symbol = response.json()["symbols"][0]
+    assert symbol["replenishment_enabled"] is False
+    assert symbol["source_enabled"] is True
+    assert symbol["target_enabled"] is False
+
+
 def test_symbol_exit_only_and_close_all_are_distinct_commands(test_context):
     client, database, headers, connection = setup_group_context(test_context)
     group = create_group(client, headers, connection["id"]).json()
@@ -170,6 +200,35 @@ def test_running_group_accepts_new_symbol_without_starting_it(test_context):
             .select_from(StrategyGroupSymbol)
             .where(StrategyGroupSymbol.group_id == group["id"])
         ) == 2
+
+
+def test_symbol_risk_and_cross_roles_can_be_updated_independently(test_context):
+    client, database, headers, connection = setup_group_context(test_context)
+    group = create_group(client, headers, connection["id"]).json()
+    symbol = group["symbols"][0]
+
+    response = client.patch(
+        f"/api/strategy-groups/{group['id']}/symbols/{symbol['id']}",
+        headers=headers,
+        json={
+            "leverage": "12",
+            "base_margin_usdt": "6.5",
+            "replenishment_enabled": False,
+            "source_enabled": True,
+            "target_enabled": False,
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["leverage"] == "12.00000000"
+    assert payload["base_margin_usdt"] == "6.50000000"
+    assert payload["replenishment_enabled"] is False
+    assert payload["target_enabled"] is False
+    with database.session() as session:
+        legacy = session.get(StrategyConfig, payload["strategy_id"])
+        assert legacy.leverage == Decimal("12.00000000")
+        assert legacy.base_margin_usdt == Decimal("6.50000000")
 
 
 def test_shared_rule_update_versions_group_and_syncs_legacy_strategies(test_context):

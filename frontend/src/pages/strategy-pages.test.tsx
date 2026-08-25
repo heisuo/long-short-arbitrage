@@ -223,3 +223,52 @@ function defaultRulesForTest() {
     callback_rate: '0.5',
   }))
 }
+
+
+test('new strategy group sends multiple symbols with independent risk and roles', async () => {
+  const user = userEvent.setup()
+  const submission: { value: Record<string, unknown> | null } = { value: null }
+  const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input)
+    if (path.endsWith('/api/auth/status')) return json({ initialized: true, authenticated: true })
+    if (path.endsWith('/api/auth/session')) return json({ authenticated: true, csrf_token: 'csrf' })
+    if (path.endsWith('/api/connections')) return json([{ id: 2, name: 'Gate Live', environment: 'live', status: 'valid' }])
+    if (path.includes('/api/gate/contracts')) return json({
+      is_stale: false,
+      synced_at: null,
+      items: [
+        { symbol: 'BTC_USDT', status: 'trading', leverage_max: '100' },
+        { symbol: 'ETH_USDT', status: 'trading', leverage_max: '100' },
+      ],
+    })
+    if (path.endsWith('/api/strategy-groups') && init?.method === 'POST') {
+      submission.value = JSON.parse(String(init.body))
+      return json({ id: 9 })
+    }
+    return json([])
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  window.history.pushState({}, '', '/strategy-groups/new')
+
+  render(<App />)
+
+  expect(await screen.findByRole('heading', { name: '新建多币种策略组' })).toBeInTheDocument()
+  await user.click(await screen.findByRole('checkbox', { name: '选择 BTC_USDT' }))
+  await user.click(screen.getByRole('checkbox', { name: '选择 ETH_USDT' }))
+  await user.clear(screen.getByLabelText('ETH_USDT 杠杆'))
+  await user.type(screen.getByLabelText('ETH_USDT 杠杆'), '12')
+  await user.clear(screen.getByLabelText('ETH_USDT 首单保证金'))
+  await user.type(screen.getByLabelText('ETH_USDT 首单保证金'), '3.5')
+  await user.click(screen.getByLabelText('BTC_USDT 可作聚合目标'))
+  fireEvent.submit(document.getElementById('strategy-group-form') as HTMLFormElement)
+
+  await waitFor(() => expect(submission.value).not.toBeNull())
+  const submitted = submission.value as Record<string, unknown>
+  const symbols = submitted.symbols as Array<Record<string, unknown>>
+  expect(symbols).toEqual([
+    expect.objectContaining({ contract: 'BTC_USDT', leverage: 20, base_margin_usdt: 2.5, target_enabled: false }),
+    expect.objectContaining({ contract: 'ETH_USDT', leverage: 12, base_margin_usdt: 3.5, target_enabled: true }),
+  ])
+  expect((submitted.replenishment_rules as unknown[])).toHaveLength(30)
+  expect((submitted.take_profit_tiers as unknown[])).toHaveLength(4)
+})

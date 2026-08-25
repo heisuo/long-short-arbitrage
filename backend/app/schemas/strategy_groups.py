@@ -9,11 +9,22 @@ class StrategyGroupSymbolCreate(BaseModel):
     contract: str = Field(min_length=5, max_length=48)
     leverage: Decimal = Field(gt=0)
     base_margin_usdt: Decimal = Field(gt=0)
+    replenishment_enabled: bool = True
+    source_enabled: bool = True
+    target_enabled: bool = True
 
     @field_validator("contract")
     @classmethod
     def normalize_contract(cls, value: str) -> str:
         return value.strip().upper()
+
+
+class StrategyGroupSymbolUpdate(BaseModel):
+    leverage: Decimal | None = Field(default=None, gt=0)
+    base_margin_usdt: Decimal | None = Field(default=None, gt=0)
+    replenishment_enabled: bool | None = None
+    source_enabled: bool | None = None
+    target_enabled: bool | None = None
 
 
 class StrategyGroupCreate(BaseModel):
