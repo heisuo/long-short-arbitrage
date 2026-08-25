@@ -8,7 +8,7 @@ import inspect
 from typing import Literal
 
 from app.services.gate_stream_protocol import GateStreamEvent
-from app.services.live_market_hub import LiveMarketHub
+from app.services.live_market_hub import LiveMarketHub, MarketDataUnavailable
 from app.services.live_symbol_executor import LiveSymbolExecutor
 
 
@@ -100,12 +100,19 @@ class LiveGroupWorker:
             return
         if result is None:
             return
-        self._hub.assert_fresh((result.contract,))
-        executor = self._executors.get(result.contract)
-        if executor is not None:
-            await executor.on_quote(result)
-        for source_executor in tuple(self._executors.values()):
-            await source_executor.on_cross_quote(result)
+        try:
+            self._hub.assert_fresh((result.contract,))
+            executor = self._executors.get(result.contract)
+            if executor is not None:
+                await executor.on_quote(result)
+            for source_executor in tuple(self._executors.values()):
+                await source_executor.on_cross_quote(result)
+        except MarketDataUnavailable:
+            # A thinly traded contract can have a fresh BBO while its latest
+            # trade is older than the execution window (or become stale while
+            # a decision is being built).  That is a skipped tick, not a WS or
+            # private-account stream failure.
+            return
 
     async def _dispatch_private(self) -> None:
         stream = self._hub.account_events()

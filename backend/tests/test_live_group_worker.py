@@ -8,7 +8,7 @@ import pytest
 
 from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.live_group_worker import LiveGroupWorker
-from app.services.live_market_hub import LiveMarketHub
+from app.services.live_market_hub import LiveMarketHub, MarketDataUnavailable
 from app.services.live_symbol_executor import LiveSymbolExecutor
 
 
@@ -71,6 +71,51 @@ async def test_group_routes_eth_quote_only_to_eth_executor() -> None:
 
     assert eth.quote_sequences == [2]
     assert btc.quote_sequences == []
+
+
+@pytest.mark.asyncio
+async def test_partial_stale_quote_is_skipped_without_dropping_stream() -> None:
+    current = [NOW]
+    btc = executor("BTC_USDT")
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: current[0],
+    )
+    worker = LiveGroupWorker(group_id=1, hub=hub, executors=(btc,))
+
+    await worker.handle_event(trade("BTC_USDT"))
+    current[0] += timedelta(seconds=4)
+    await worker.handle_event(book("BTC_USDT", 2))
+
+    assert btc.quote_sequences == []
+    assert hub.connected is True
+
+
+@pytest.mark.asyncio
+async def test_executor_freshness_gate_skips_quote_without_dropping_stream() -> None:
+    def stale_decision(_quote):
+        raise MarketDataUnavailable("quote became stale during decision")
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=stale_decision,
+        submit_market=lambda _signal: None,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    worker = LiveGroupWorker(group_id=1, hub=hub, executors=(btc,))
+
+    await worker.handle_event(trade("BTC_USDT"))
+    await worker.handle_event(book("BTC_USDT"))
+
+    assert btc.quote_sequences == []
+    assert hub.connected is True
 
 
 @pytest.mark.asyncio
