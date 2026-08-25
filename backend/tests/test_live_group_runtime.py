@@ -229,6 +229,45 @@ class _Stream:
         stop.set()
 
 
+@pytest.mark.asyncio
+async def test_group_stream_persists_local_receipt_time_when_gate_clock_is_ahead() -> None:
+    gate_time = datetime.now(timezone.utc) + timedelta(minutes=1)
+    local_stop = asyncio.Event()
+
+    class Runtime:
+        seen: list[datetime] = []
+
+        def transition(self, *_args, **_kwargs):
+            return None
+
+        def heartbeat(self, _holder, *, last_ws_message_at):
+            self.seen.append(last_ws_message_at)
+
+    class FutureClockStream:
+        async def observe(self, *, on_ready, on_message, stop, **_kwargs):
+            on_ready()
+            on_message(gate_time)
+            stop.set()
+
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._stream_factory = FutureClockStream
+    worker._runtime = Runtime()
+    worker._holder = "future-clock-test"
+
+    await worker._observe(
+        contracts=("BTC_USDT",),
+        account=("1", "key", "secret"),
+        hub=object(),
+        on_event=lambda _event: None,
+        local_stop=local_stop,
+    )
+
+    assert len(worker._runtime.seen) == 1
+    persisted = worker._runtime.seen[0]
+    assert persisted < gate_time
+    assert datetime.now(timezone.utc) - persisted < timedelta(seconds=2)
+
+
 class _Dispatcher:
     async def submit(self, *_args, **_kwargs):
         raise AssertionError("tracking must not submit during wiring test")

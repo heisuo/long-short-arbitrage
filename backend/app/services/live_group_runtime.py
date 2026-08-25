@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Callable
 from uuid import uuid4
@@ -428,8 +428,15 @@ class LiveGroupExecutionWorker:
                 rest_failures=0,
             )
 
-        def on_message(at) -> None:
-            self._runtime.heartbeat(self._holder, last_ws_message_at=at)
+        def on_message(_at) -> None:
+            # Runtime health is about local receipt freshness. Gate channel
+            # clocks can be slightly ahead of this host and messages can be
+            # interleaved across channels, so exchange timestamps are not a
+            # valid persistence clock for the singleton runtime row.
+            self._runtime.heartbeat(
+                self._holder,
+                last_ws_message_at=datetime.now(timezone.utc),
+            )
 
         await client.observe(
             user_id=user_id,
