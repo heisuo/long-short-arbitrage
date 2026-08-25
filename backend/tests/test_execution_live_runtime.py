@@ -53,6 +53,7 @@ from app.services.live_execution_worker import (
     LiveExecutionNotificationSink,
     LiveStrategyWorker,
     _bootstrap_action_prefix,
+    _initial_fill_recovery_request,
     _opening_contract_quantity,
     _maximum_planned_order_contracts,
 )
@@ -65,6 +66,14 @@ from app.services.local_trigger_engine import (
 
 
 NOW = datetime(2026, 8, 11, 0, 0, tzinfo=timezone.utc)
+
+
+def test_initial_fill_recovery_request_uses_maximum_bounded_lookback() -> None:
+    request = _initial_fill_recovery_request("POL_USDT")
+
+    assert request.settle == "usdt"
+    assert request.contract == "POL_USDT"
+    assert request.max_lookback_seconds == 2_592_000
 
 
 @pytest.mark.asyncio

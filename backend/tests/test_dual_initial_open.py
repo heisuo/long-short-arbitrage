@@ -33,12 +33,14 @@ class FakeReconciler:
     def __init__(self, results):
         self.results = list(results)
         self.requests = []
+        self.recovery_requests = []
 
     async def submit_ordinary_create(self, request):
         self.requests.append(request)
         return self.results.pop(0)
 
     async def recover_fills(self, request):
+        self.recovery_requests.append(request)
         return CoordinationResult("completed", "recover_fills", "fills_ingested")
 
 
@@ -64,6 +66,38 @@ async def test_both_initial_sides_observed_equal_runs() -> None:
     assert result.long_quantity == D("7")
     assert result.short_quantity == D("7")
     assert len(reconciler.requests) == 2
+    assert len(reconciler.recovery_requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_initial_pair_refuses_to_submit_when_prefill_recovery_is_unconfirmed() -> None:
+    class StaleRecovery(FakeReconciler):
+        async def recover_fills(self, fill_request):
+            self.recovery_requests.append(fill_request)
+            return CoordinationResult(
+                "pause_required",
+                "recover_fills",
+                "fill_snapshot_incomplete",
+            )
+
+    reconciler = StaleRecovery([])
+
+    async def positions():
+        raise AssertionError("positions must not be observed before safe recovery")
+
+    fill_request = FillRecoveryRequest(
+        "usdt", "SOXL_USDT", max_lookback_seconds=2_592_000
+    )
+    result = await DualInitialOpenCoordinator(reconciler, positions).open(
+        request(Side.LONG),
+        request(Side.SHORT),
+        fill_request,
+    )
+
+    assert result.status == "manual_recovery"
+    assert result.code == "initial_pair_prefill_recovery_unconfirmed"
+    assert reconciler.requests == []
+    assert reconciler.recovery_requests == [fill_request]
 
 
 @pytest.mark.asyncio

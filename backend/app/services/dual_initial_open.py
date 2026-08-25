@@ -41,6 +41,14 @@ class DualInitialOpenCoordinator:
         fill_recovery: FillRecoveryRequest,
     ) -> DualOpenResult:
         self._validate_pair(long_request, short_request)
+        prefill_recovery = await self._reconciler.recover_fills(fill_recovery)
+        if prefill_recovery.status != "completed":
+            return DualOpenResult(
+                "manual_recovery",
+                "initial_pair_prefill_recovery_unconfirmed",
+                Decimal("0"),
+                Decimal("0"),
+            )
         open_results = await asyncio.gather(
             self._reconciler.submit_ordinary_create(long_request),
             self._reconciler.submit_ordinary_create(short_request),

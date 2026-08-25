@@ -142,6 +142,14 @@ def _opening_contract_quantity(
     return base_quantity * (2 if opening_double_enabled else 1)
 
 
+def _initial_fill_recovery_request(contract: str) -> FillRecoveryRequest:
+    return FillRecoveryRequest(
+        "usdt",
+        contract,
+        max_lookback_seconds=2_592_000,
+    )
+
+
 def _runtime_error_code(value: object) -> str:
     rendered = "".join(
         character if character.isalnum() or character in "_.:-" else "_"
@@ -832,7 +840,7 @@ class LiveStrategyWorker:
         result = await coordinator.open(
             request("long"),
             request("short"),
-            FillRecoveryRequest("usdt", strategy.symbol),
+            _initial_fill_recovery_request(strategy.symbol),
         )
         if result.status != "running":
             raise LiveExecutionError(result.code)
