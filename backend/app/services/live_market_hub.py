@@ -28,6 +28,10 @@ class ExecutableQuote:
     exchange_at: datetime
     received_at: datetime
     sequence: int
+    trade_exchange_at: datetime | None = None
+    book_exchange_at: datetime | None = None
+    trade_received_at: datetime | None = None
+    book_received_at: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -90,6 +94,10 @@ class LiveMarketHub:
     def contracts(self) -> frozenset[str]:
         return self._contracts
 
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
     def add_contract(self, contract: str) -> None:
         if not isinstance(contract, str) or _CONTRACT_RE.fullmatch(contract) is None:
             raise ValueError("market hub contract is invalid")
@@ -129,9 +137,16 @@ class LiveMarketHub:
             last=state.last,
             bid=state.bid,
             ask=state.ask,
-            exchange_at=max(state.trade_exchange_at, state.book_exchange_at),
-            received_at=max(state.trade_received_at, state.book_received_at),
+            # The conservative combined timestamp prevents either component
+            # from making a half-stale quote look newer than it is.  Keep the
+            # component proofs as well so execution gates can validate both.
+            exchange_at=min(state.trade_exchange_at, state.book_exchange_at),
+            received_at=min(state.trade_received_at, state.book_received_at),
             sequence=state.sequence,
+            trade_exchange_at=state.trade_exchange_at,
+            book_exchange_at=state.book_exchange_at,
+            trade_received_at=state.trade_received_at,
+            book_received_at=state.book_received_at,
         )
 
     async def publish(self, event: GateStreamEvent) -> ExecutableQuote | None:

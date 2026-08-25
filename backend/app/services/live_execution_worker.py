@@ -1131,8 +1131,10 @@ class LiveStrategyWorker:
         quote: ExecutableQuote,
         *,
         blocked_source_batch_ids: frozenset[int] = frozenset(),
+        blocked_cycle_sides: frozenset[str] = frozenset(),
         allow_new_positions: bool = True,
         allow_replenishment: bool = True,
+        freshness_guard=None,
     ) -> None:
         """Advance one symbol solely from a fresh WS quote and market IOC actions."""
 
@@ -1142,10 +1144,15 @@ class LiveStrategyWorker:
             or not isinstance(quote, ExecutableQuote)
             or quote.contract != run.contract
             or not isinstance(blocked_source_batch_ids, frozenset)
+            or not isinstance(blocked_cycle_sides, frozenset)
+            or not blocked_cycle_sides <= {"long", "short"}
             or type(allow_new_positions) is not bool
             or type(allow_replenishment) is not bool
+            or (freshness_guard is not None and not callable(freshness_guard))
         ):
             raise ValueError("group symbol quote context is invalid")
+        if freshness_guard is not None:
+            freshness_guard()
         if self._group_contract is None:
             raise LiveExecutionError("group_contract_rules_missing")
         self._assert_group_has_no_live_price_orders(run.id)
@@ -1166,6 +1173,12 @@ class LiveStrategyWorker:
         decision = self._engine.decide(loaded.state)
         actions = []
         for action in decision.actions:
+            if (
+                isinstance(action, CreateOrdinaryAction)
+                and action.reduce_only
+                and action.side.value in blocked_cycle_sides
+            ):
+                continue
             if (
                 isinstance(action, CreateOrdinaryAction)
                 and not allow_new_positions
@@ -1191,6 +1204,8 @@ class LiveStrategyWorker:
                 signal.purpose == "take_profit"
                 and source_batch_id in blocked_source_batch_ids
             ):
+                continue
+            if signal.reduce_only and signal.side.value in blocked_cycle_sides:
                 continue
             if not allow_new_positions and not signal.reduce_only:
                 continue
@@ -1246,6 +1261,8 @@ class LiveStrategyWorker:
             )
         self._group_local_trigger_states = retained_trigger_states
         self._group_restore_next_quote = False
+        if freshness_guard is not None:
+            freshness_guard()
         await self._actions.execute(
             loaded,
             ExecutionDecision(
@@ -1263,6 +1280,38 @@ class LiveStrategyWorker:
         await self._close_run(run)
         self._set_strategy_status("validated")
 
+    def group_lane_is_locally_flat(self, run_id: int) -> bool:
+        if type(run_id) is not int or run_id < 1:
+            raise ValueError("group run identity is invalid")
+        with self._database.session() as session:
+            inventory = session.scalar(
+                select(VirtualBatch.id)
+                .join(SideCycle, SideCycle.id == VirtualBatch.side_cycle_id)
+                .where(
+                    SideCycle.run_id == run_id,
+                    VirtualBatch.remaining_quantity > 0,
+                )
+                .limit(1)
+            )
+            active_order = session.scalar(
+                select(ManagedOrder.id)
+                .where(
+                    ManagedOrder.run_id == run_id,
+                    ManagedOrder.status.in_(
+                        (
+                            "prepared",
+                            "submitted",
+                            "open",
+                            "partially_filled",
+                            "cancel_pending",
+                            "unknown",
+                        )
+                    ),
+                )
+                .limit(1)
+            )
+        return inventory is None and active_order is None
+
     def group_cross_symbol_dispatcher(self) -> ReconciledCrossSymbolDispatcher:
         if self._runtime_mode != "group_websocket":
             raise LiveExecutionError("group_runtime_mode_required")
@@ -1272,6 +1321,53 @@ class LiveStrategyWorker:
             reconciler=self._reconciler,
             holder_id=self._holder,
         )
+
+    def _assert_group_private_order_identity(
+        self, run_id: int, event: GateStreamEvent
+    ) -> None:
+        if event.channel not in {"futures.orders", "futures.usertrades"}:
+            return
+        order_id = event.payload.get("order_id")
+        client_tag = event.payload.get("text")
+        if order_id is not None and not isinstance(order_id, str):
+            raise LiveExecutionError("private_order_identity_invalid")
+        if client_tag is not None and not isinstance(client_tag, str):
+            raise LiveExecutionError("private_order_identity_invalid")
+        if order_id is None and client_tag is None:
+            raise LiveExecutionError("private_order_identity_missing")
+        with self._database.session() as session:
+            by_order_id = (
+                None
+                if order_id is None
+                else session.scalar(
+                    select(ManagedOrder).where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.gate_order_id == order_id,
+                    )
+                )
+            )
+            by_client_tag = (
+                None
+                if client_tag is None
+                else session.scalar(
+                    select(ManagedOrder).where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.client_tag == client_tag,
+                    )
+                )
+            )
+        # A WebSocket update may race the REST response that persists the Gate
+        # order id, but its client tag was durably prepared before submission.
+        if client_tag is not None and by_client_tag is None:
+            raise LiveExecutionError("private_order_identity_conflict")
+        if client_tag is None and by_order_id is None:
+            raise LiveExecutionError("private_order_identity_conflict")
+        if (
+            by_order_id is not None
+            and by_client_tag is not None
+            and by_order_id.id != by_client_tag.id
+        ):
+            raise LiveExecutionError("private_order_identity_conflict")
 
     async def apply_group_private_event(
         self, run: StrategyRun, event: GateStreamEvent
@@ -1283,11 +1379,29 @@ class LiveStrategyWorker:
             or event.contract not in {None, run.contract}
         ):
             raise ValueError("group private event context is invalid")
-        if event.channel == "futures.usertrades":
-            await self._reconciler.recover_fills(
-                FillRecoveryRequest("usdt", run.contract)
+        if event.channel not in {
+            "futures.orders",
+            "futures.usertrades",
+            "futures.positions",
+            "futures.autoorders",
+            "futures.balances",
+        }:
+            raise LiveExecutionError("private_channel_unsupported")
+        # Group WebSocket mode never owns Gate price-triggered orders.  Seeing
+        # an auto-order update after startup means account state is no longer
+        # proven and must pause the whole group.
+        if event.channel == "futures.autoorders":
+            raise LiveExecutionError("private_autoorder_conflict")
+        self._assert_group_private_order_identity(run.id, event)
+        recovery = await self._reconciler.recover_fills(
+            FillRecoveryRequest("usdt", run.contract)
+        )
+        if recovery.status != "completed":
+            raise LiveExecutionError(
+                f"private_fill_recovery_{recovery.status}"
             )
-            await self._process_completed_orders(run.id)
+        await self._process_completed_orders(run.id)
+        await self._assert_position_ledger_match(run.id)
 
     async def _step(self, run: StrategyRun) -> None:
         await self._resume_prepared_orders(run.id)

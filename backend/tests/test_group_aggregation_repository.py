@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -158,8 +159,93 @@ def test_active_target_lock_rejects_oversubscription(tmp_path) -> None:
     second = repo.upsert_tracking_group(
         plan(ids, source_batch=ids["ETH_USDT:batch:1"], target_quantity="2")
     )
-    with pytest.raises(GroupAggregationConflict, match="target quantity"):
+    with pytest.raises(GroupAggregationConflict, match="quantity"):
         repo.freeze_and_lock(second.id, expected_version=second.version)
+
+
+def test_target_lock_blocks_overlapping_source_reservation(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    reverse = replace(
+        plan(ids),
+        owner_symbol_id=ids["BTC_USDT:symbol"],
+        source_run_id=ids["BTC_USDT:run"],
+        source_cycle_id=ids["BTC_USDT:cycle"],
+        source_batch_id=ids["BTC_USDT:batch:2"],
+        source_contract="BTC_USDT",
+        source_side="long",
+        source_entry_price=Decimal("102"),
+        source_contract_multiplier=Decimal("0.001"),
+        target_symbol_id=ids["ETH_USDT:symbol"],
+        target_cycle_id=ids["ETH_USDT:cycle"],
+        target_contract="ETH_USDT",
+        target_side="short",
+        target_reference_quantity=Decimal("20"),
+        target_contract_multiplier=Decimal("0.01"),
+    )
+    first = repo.upsert_tracking_group(reverse)
+    repo.freeze_and_lock(first.id, expected_version=first.version)
+
+    overlapping = repo.upsert_tracking_group(
+        plan(ids, source_batch=ids["ETH_USDT:batch:1"])
+    )
+    with pytest.raises(GroupAggregationConflict, match="source quantity"):
+        repo.freeze_and_lock(overlapping.id, expected_version=overlapping.version)
+
+
+def test_target_allocation_skips_quantity_reserved_by_source_batch(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    source = replace(
+        plan(ids, source_batch=ids["ETH_USDT:batch:1"]),
+        source_quantity=Decimal("1"),
+        raw_target_quantity=Decimal("1"),
+        target_quantity=Decimal("1"),
+    )
+    first = repo.upsert_tracking_group(source)
+    first = repo.freeze_and_lock(first.id, expected_version=first.version)
+
+    reverse = replace(
+        plan(ids),
+        owner_symbol_id=ids["BTC_USDT:symbol"],
+        source_run_id=ids["BTC_USDT:run"],
+        source_cycle_id=ids["BTC_USDT:cycle"],
+        source_batch_id=ids["BTC_USDT:batch:2"],
+        source_contract="BTC_USDT",
+        source_side="long",
+        source_quantity=Decimal("1"),
+        source_entry_price=Decimal("102"),
+        source_contract_multiplier=Decimal("0.001"),
+        target_symbol_id=ids["ETH_USDT:symbol"],
+        target_cycle_id=ids["ETH_USDT:cycle"],
+        target_contract="ETH_USDT",
+        target_side="short",
+        target_reference_quantity=Decimal("20"),
+        target_contract_multiplier=Decimal("0.01"),
+    )
+    second = repo.upsert_tracking_group(reverse)
+    second = repo.freeze_and_lock(second.id, expected_version=second.version)
+
+    target_leg = repo.leg(second.id, "target")
+    repo.apply_leg_fill(
+        target_leg.id,
+        fill_id="target-before-source",
+        quantity=Decimal("2"),
+        price=Decimal("99"),
+    )
+    source_leg = repo.leg(first.id, "source")
+    repo.apply_leg_fill(
+        source_leg.id,
+        fill_id="source-after-target",
+        quantity=Decimal("1"),
+        price=Decimal("99"),
+    )
+
+    with database.session() as session:
+        first_batch = session.get(VirtualBatch, ids["ETH_USDT:batch:1"])
+        second_batch = session.get(VirtualBatch, ids["ETH_USDT:batch:2"])
+        assert first_batch.remaining_quantity == Decimal("0")
+        assert second_batch.remaining_quantity == Decimal("1")
 
 
 def test_target_fill_allocates_oldest_first_and_replay_is_idempotent(tmp_path) -> None:
@@ -188,6 +274,29 @@ def test_target_fill_allocates_oldest_first_and_replay_is_idempotent(tmp_path) -
         assert first.remaining_quantity == Decimal("0")
         assert second.remaining_quantity == Decimal("1")
     assert repo.leg(group.id, "target").filled_quantity == Decimal("2")
+
+
+def test_same_symbol_same_side_uses_distinct_source_and_target_batches(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    same_symbol = replace(
+        plan(ids),
+        target_symbol_id=ids["ETH_USDT:symbol"],
+        target_cycle_id=ids["ETH_USDT:cycle"],
+        target_contract="ETH_USDT",
+        target_side="short",
+        target_reference_quantity=Decimal("8"),
+        target_reference_price=Decimal("101"),
+        target_contract_multiplier=Decimal("0.01"),
+        raw_target_quantity=Decimal("2"),
+        target_quantity=Decimal("2"),
+    )
+
+    group = repo.upsert_tracking_group(same_symbol)
+    frozen = repo.freeze_and_lock(group.id, expected_version=group.version)
+
+    assert frozen.source_symbol_id == frozen.target_symbol_id
+    assert frozen.source_contract == frozen.target_contract == "ETH_USDT"
 
 
 def test_reference_version_change_blocks_prepare_and_prepared_group_cannot_retarget(
@@ -245,3 +354,33 @@ def test_lock_releases_only_after_both_leg_quantities_are_confirmed(tmp_path) ->
     completed = repo.complete_group(group.id)
     assert completed.status == "completed"
     assert repo.target_locked_quantity(ids["BTC_USDT:cycle"]) == Decimal("0")
+
+
+def test_gate_order_and_trade_identity_cannot_bind_to_two_aggregate_legs(
+    tmp_path,
+) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids))
+    group = repo.freeze_and_lock(group.id, expected_version=group.version)
+    source = repo.leg(group.id, "source")
+    target = repo.leg(group.id, "target")
+    repo.mark_leg_submission(source.id, status="submitted", gate_order_id="777")
+    with pytest.raises(GroupAggregationConflict):
+        repo.mark_leg_submission(target.id, status="submitted", gate_order_id="777")
+
+    repo.apply_leg_fill(
+        source.id,
+        source_namespace="live:account:usdt",
+        fill_id="trade-777",
+        quantity=Decimal("1"),
+        price=Decimal("99"),
+    )
+    with pytest.raises(GroupAggregationConflict, match="identity"):
+        repo.apply_leg_fill(
+            target.id,
+            source_namespace="live:account:usdt",
+            fill_id="trade-777",
+            quantity=Decimal("1"),
+            price=Decimal("99"),
+        )

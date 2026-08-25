@@ -164,6 +164,8 @@ def _add_symbol(
     rules: list[ReplenishmentRuleSchema],
     tiers: list[TakeProfitTierSchema],
 ) -> StrategyGroupSymbol:
+    if len(group.symbols) >= 30:
+        raise StrategyGroupConflict("一个策略组最多包含 30 个币种")
     if any(item.contract == payload.contract for item in group.symbols):
         raise StrategyGroupConflict("策略组已包含该合约")
     _validate_symbol(session, connection, payload)
@@ -271,10 +273,10 @@ def update_strategy_group_symbol(
         ),
     )
     if (
-        "leverage" in payload.model_fields_set
+        {"leverage", "base_margin_usdt"} & payload.model_fields_set
         and symbol.lifecycle_state not in {"stopped", "error"}
     ):
-        raise StrategyGroupConflict("运行中的币种不能直接修改杠杆")
+        raise StrategyGroupConflict("运行中的币种不能直接修改杠杆或首单")
     symbol.leverage = leverage
     symbol.base_margin_usdt = margin
     for field in ("replenishment_enabled", "source_enabled", "target_enabled"):
@@ -307,6 +309,14 @@ def update_strategy_group(
     )
     _validate_shared_rules(rules, tiers)
     changed = payload.model_fields_set
+    if (
+        {"replenishment_rules", "take_profit_tiers"} & changed
+        and any(
+            item.lifecycle_state not in {"stopped", "error"}
+            for item in group.symbols
+        )
+    ):
+        raise StrategyGroupConflict("运行中的策略组不能直接修改补仓或止盈参数")
     if "name" in changed:
         group.name = payload.name
     if "cross_symbol_aggregate_enabled" in changed:

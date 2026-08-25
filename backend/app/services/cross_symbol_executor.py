@@ -45,12 +45,19 @@ class CrossSymbolFill:
     fill_id: str
     quantity: Decimal
     price: Decimal
+    source_namespace: str = "cross-symbol"
 
     def __post_init__(self) -> None:
         if not isinstance(self.fill_id, str) or not 1 <= len(self.fill_id) <= 80:
             raise ValueError("cross-symbol fill id is invalid")
         validated_execution_decimal("fill quantity", self.quantity)
         validated_execution_decimal("fill price", self.price)
+        if (
+            not isinstance(self.source_namespace, str)
+            or not 1 <= len(self.source_namespace) <= 80
+            or not self.source_namespace.isascii()
+        ):
+            raise ValueError("cross-symbol fill namespace is invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +122,49 @@ class ReconciledCrossSymbolDispatcher:
         self._reconciler = reconciler
         self._holder_id = holder_id
 
+    @staticmethod
+    def _terminal_dispatch_result(
+        managed_orders,
+        execution_fills,
+        *,
+        fallback_gate_order_id: str | None,
+    ) -> CrossSymbolDispatchResult:
+        orders = tuple(managed_orders)
+        raw_fills = tuple(execution_fills)
+        gate_order_id = next(
+            (
+                item.gate_order_id
+                for item in reversed(orders)
+                if item.gate_order_id is not None
+            ),
+            fallback_gate_order_id,
+        )
+        if not orders or any(
+            item.status not in {"filled", "canceled"}
+            or item.terminal_fill_quantity is None
+            or item.filled_quantity != item.terminal_fill_quantity
+            for item in orders
+        ):
+            return CrossSymbolDispatchResult("unknown", gate_order_id)
+        expected = sum(
+            (item.terminal_fill_quantity for item in orders), Decimal("0")
+        )
+        actual = sum((item.quantity for item in raw_fills), Decimal("0"))
+        if actual != expected:
+            return CrossSymbolDispatchResult("unknown", gate_order_id)
+        fills = tuple(
+            CrossSymbolFill(
+                fill_id=item.gate_trade_id,
+                quantity=item.quantity,
+                price=item.price,
+                source_namespace=getattr(
+                    item, "source_namespace", "cross-symbol"
+                ),
+            )
+            for item in raw_fills
+        )
+        return CrossSymbolDispatchResult("terminal", gate_order_id, fills)
+
     def _request(self, order: CrossSymbolMarketOrder) -> OrdinaryCreateRequest:
         with self._database.session() as session:
             run = session.get(StrategyRun, order.run_id)
@@ -168,9 +218,13 @@ class ReconciledCrossSymbolDispatcher:
                 status="unknown" if result.status == "pause_required" else "rejected",
                 gate_order_id=result.gate_order_id,
             )
-        await self._reconciler.recover_fills(
+        recovery = await self._reconciler.recover_fills(
             FillRecoveryRequest(settle="usdt", contract=order.contract)
         )
+        if recovery.status != "completed":
+            return CrossSymbolDispatchResult(
+                status="unknown", gate_order_id=result.gate_order_id
+            )
         with self._database.session() as session:
             managed = session.scalar(
                 select(ManagedOrder).where(ManagedOrder.client_tag == order.client_tag)
@@ -180,23 +234,15 @@ class ReconciledCrossSymbolDispatcher:
                     status="unknown", gate_order_id=result.gate_order_id
                 )
             fills = tuple(
-                CrossSymbolFill(
-                    fill_id=item.gate_trade_id,
-                    quantity=item.quantity,
-                    price=item.price,
-                )
-                for item in session.scalars(
+                session.scalars(
                     select(ExecutionFill)
                     .where(ExecutionFill.managed_order_id == managed.id)
                     .order_by(ExecutionFill.id.asc())
                 )
             )
-            terminal = managed.status in {"filled", "canceled"}
             gate_order_id = managed.gate_order_id or result.gate_order_id
-        return CrossSymbolDispatchResult(
-            status="terminal" if terminal else "unknown",
-            gate_order_id=gate_order_id,
-            fills=fills if terminal else (),
+        return self._terminal_dispatch_result(
+            (managed,), fills, fallback_gate_order_id=gate_order_id
         )
 
     async def recover(
@@ -243,13 +289,15 @@ class ReconciledCrossSymbolDispatcher:
             return CrossSymbolDispatchResult(status="unknown", gate_order_id=None)
         for intent_id, order_id in pairs:
             result = await self._reconciler.reconcile_order(intent_id, order_id)
-            if result.status not in {"completed", "manual_recovery"}:
+            if result.status != "completed":
                 return CrossSymbolDispatchResult(
                     status="unknown", gate_order_id=result.gate_order_id
                 )
-        await self._reconciler.recover_fills(
+        recovery = await self._reconciler.recover_fills(
             FillRecoveryRequest(settle="usdt", contract=contract)
         )
+        if recovery.status != "completed":
+            return CrossSymbolDispatchResult(status="unknown", gate_order_id=None)
         with self._database.session() as session:
             refreshed = list(
                 session.scalars(
@@ -261,12 +309,7 @@ class ReconciledCrossSymbolDispatcher:
                 ).all()
             )
             fills = tuple(
-                CrossSymbolFill(
-                    fill_id=item.gate_trade_id,
-                    quantity=item.quantity,
-                    price=item.price,
-                )
-                for item in session.scalars(
+                session.scalars(
                     select(ExecutionFill)
                     .where(
                         ExecutionFill.managed_order_id.in_(
@@ -276,15 +319,12 @@ class ReconciledCrossSymbolDispatcher:
                     .order_by(ExecutionFill.id)
                 ).all()
             )
-            terminal = all(item.status in {"filled", "canceled"} for item in refreshed)
             gate_order_id = next(
                 (item.gate_order_id for item in reversed(refreshed) if item.gate_order_id),
                 None,
             )
-        return CrossSymbolDispatchResult(
-            status="terminal" if terminal else "unknown",
-            gate_order_id=gate_order_id,
-            fills=fills if terminal else (),
+        return self._terminal_dispatch_result(
+            refreshed, fills, fallback_gate_order_id=gate_order_id
         )
 
 
@@ -370,6 +410,9 @@ class CrossSymbolExecutor:
             return True
         if order is None:
             return False
+        self._market_hub.assert_fresh(
+            (group.source_contract, group.target_contract)
+        )
         submitted = self._repository.mark_leg_submission(
             leg.id, status="submitted"
         )
@@ -401,6 +444,7 @@ class CrossSymbolExecutor:
                 fill_id=fill.fill_id,
                 quantity=fill.quantity,
                 price=fill.price,
+                source_namespace=fill.source_namespace,
             )
         current = self._repository.leg(group.id, role)
         if current.status == "filled":
@@ -419,10 +463,15 @@ class CrossSymbolExecutor:
             raise CrossSymbolOwnershipError(
                 "aggregate can only be submitted by its source executor"
             )
+        source_leg = self._repository.leg(group.id, "source")
+        target_leg = self._repository.leg(group.id, "target")
+        if source_leg.status == "filled" and target_leg.status == "filled":
+            self._repository.complete_group(group.id)
+            return "completed"
         contracts = (group.source_contract, group.target_contract)
-        self._market_hub.assert_fresh(contracts)
 
         if group.status == "tracking":
+            self._market_hub.assert_fresh(contracts)
             target_quote = self._market_hub.quote(group.target_contract)
             if target_quote is None:
                 raise CrossSymbolExecutionError("target quote is unavailable")
@@ -498,6 +547,7 @@ class CrossSymbolExecutor:
                     fill_id=fill.fill_id,
                     quantity=fill.quantity,
                     price=fill.price,
+                    source_namespace=fill.source_namespace,
                 )
             current = self._repository.leg(group.id, role)
             if current.status != "filled":

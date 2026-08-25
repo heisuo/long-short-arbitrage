@@ -1,6 +1,13 @@
 from decimal import Decimal
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from app.schemas.strategies import ReplenishmentRuleSchema, TakeProfitTierSchema
 
@@ -26,12 +33,18 @@ class StrategyGroupSymbolUpdate(BaseModel):
     source_enabled: bool | None = None
     target_enabled: bool | None = None
 
+    @model_validator(mode="after")
+    def reject_explicit_nulls(self):
+        if any(getattr(self, field) is None for field in self.model_fields_set):
+            raise ValueError("币种配置字段不能为 null")
+        return self
+
 
 class StrategyGroupCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     api_connection_id: int = Field(gt=0)
     cross_symbol_aggregate_enabled: bool = False
-    symbols: list[StrategyGroupSymbolCreate] = Field(min_length=1)
+    symbols: list[StrategyGroupSymbolCreate] = Field(min_length=1, max_length=30)
     replenishment_rules: list[ReplenishmentRuleSchema] | None = None
     take_profit_tiers: list[TakeProfitTierSchema] | None = None
 
@@ -46,6 +59,12 @@ class StrategyGroupUpdate(BaseModel):
     cross_symbol_aggregate_enabled: bool | None = None
     replenishment_rules: list[ReplenishmentRuleSchema] | None = None
     take_profit_tiers: list[TakeProfitTierSchema] | None = None
+
+    @model_validator(mode="after")
+    def reject_explicit_nulls(self):
+        if any(getattr(self, field) is None for field in self.model_fields_set):
+            raise ValueError("策略组配置字段不能为 null")
+        return self
 
 
 class StrategyGroupSymbolResponse(BaseModel):

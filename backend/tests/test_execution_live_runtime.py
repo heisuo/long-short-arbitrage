@@ -47,7 +47,9 @@ from app.domain.execution.types import ReplenishmentTracker, Side, TakeProfitTra
 from app.services.order_reconciler import CoordinationResult
 from app.services.gate_client import GateApiError
 from app.services.gate_trading_client import GateFuturesContract, GateLatestTrade
+from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.live_execution_worker import (
+    LiveExecutionError,
     LiveExecutionNotificationSink,
     LiveStrategyWorker,
     _bootstrap_action_prefix,
@@ -63,6 +65,56 @@ from app.services.local_trigger_engine import (
 
 
 NOW = datetime(2026, 8, 11, 0, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_group_private_recovery_uncertainty_pauses_before_further_trading() -> None:
+    worker = object.__new__(LiveStrategyWorker)
+    worker._runtime_mode = "group_websocket"
+
+    class Reconciler:
+        async def recover_fills(self, _request):
+            return CoordinationResult(
+                "pause_required", "recover_fills", "fill_snapshot_incomplete"
+            )
+
+    worker._reconciler = Reconciler()
+    run = StrategyRun(id=7, contract="BTC_USDT")
+    event = GateStreamEvent(
+        kind="private",
+        channel="futures.positions",
+        event="update",
+        occurred_at=NOW,
+        contract="BTC_USDT",
+        identifier="position-1",
+    )
+
+    with pytest.raises(LiveExecutionError, match="private_fill_recovery"):
+        await worker.apply_group_private_event(run, event)
+
+
+@pytest.mark.asyncio
+async def test_group_private_manual_order_is_rejected_before_recovery(tmp_path) -> None:
+    database, _repository, _namespace, (run_id, _cycles) = _runtime_fixture(
+        tmp_path
+    )
+    worker = object.__new__(LiveStrategyWorker)
+    worker._runtime_mode = "group_websocket"
+    worker._database = database
+    event = GateStreamEvent(
+        kind="private",
+        channel="futures.orders",
+        event="update",
+        occurred_at=NOW,
+        contract="SOXL_USDT",
+        identifier="98123",
+        payload={"order_id": "98123", "text": "web-manual-order"},
+    )
+
+    with database.session() as session:
+        run = session.get(StrategyRun, run_id)
+        with pytest.raises(LiveExecutionError, match="private_order_identity_conflict"):
+            await worker.apply_group_private_event(run, event)
 
 
 @pytest.mark.asyncio
@@ -118,6 +170,56 @@ async def test_group_quote_can_pause_replenishment_without_blocking_initial() ->
     )
 
     assert [item.purpose for item in captured] == ["initial"]
+
+
+@pytest.mark.asyncio
+async def test_group_quote_blocks_normal_close_on_quantity_locked_side() -> None:
+    worker = object.__new__(LiveStrategyWorker)
+    worker._runtime_mode = "group_websocket"
+    worker._group_contract = object()
+    worker._group_restore_next_quote = False
+    worker._holder = "group-lock-test"
+    worker._assert_group_has_no_live_price_orders = lambda _run_id: None
+
+    async def no_op(_run_id):
+        return None
+
+    worker._resume_prepared_orders = no_op
+    worker._process_completed_orders = no_op
+    loaded = SimpleNamespace(state=SimpleNamespace(sides=()))
+    worker._projection = SimpleNamespace(load=lambda *_args, **_kwargs: loaded)
+    worker._engine = SimpleNamespace(
+        decide=lambda _state: ExecutionDecision(
+            actions=(
+                CreateOrdinaryAction(
+                    Side.LONG, Decimal("2"), "take_profit", True, 2
+                ),
+            ),
+            projections=(),
+        )
+    )
+    captured = []
+
+    async def execute(_loaded, decision, *, holder_id):
+        captured.extend(decision.actions)
+
+    worker._actions = SimpleNamespace(execute=execute)
+    run = StrategyRun(id=9, contract="BTC_USDT")
+    market = ExecutableQuote(
+        contract="BTC_USDT",
+        last=Decimal("100"),
+        bid=Decimal("99"),
+        ask=Decimal("101"),
+        exchange_at=NOW,
+        received_at=NOW,
+        sequence=1,
+    )
+
+    await worker.step_group_quote(
+        run, market, blocked_cycle_sides=frozenset({"long"})
+    )
+
+    assert captured == []
 
 
 def test_group_lane_resolves_connection_from_strategy_override(tmp_path) -> None:
@@ -2059,6 +2161,16 @@ def _runtime_fixture(tmp_path):
         session.commit()
         ids = run.id, cycles
     return database, ExecutionRepository(database, clock=lambda: NOW), namespace, ids
+
+
+def test_group_lane_detects_flat_local_inventory_before_exit_settlement(tmp_path):
+    database, _repository, _namespace, (run_id, _cycles) = _runtime_fixture(
+        tmp_path
+    )
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+
+    assert worker.group_lane_is_locally_flat(run_id) is True
 
 
 def _filled_entry(

@@ -157,9 +157,13 @@ class _Lane:
         quote,
         *,
         blocked_source_batch_ids,
+        blocked_cycle_sides,
         allow_new_positions,
         allow_replenishment,
+        freshness_guard,
     ):
+        freshness_guard()
+        assert blocked_cycle_sides == frozenset()
         self.steps.append((run.contract, allow_new_positions, allow_replenishment))
 
     async def apply_group_private_event(self, _run, _event):
@@ -325,3 +329,19 @@ def test_group_returns_to_validated_after_last_active_symbol_stops(tmp_path) -> 
     with database.session() as session:
         group = session.get(StrategyGroup, ids["group"])
         assert group.status == "validated"
+
+
+def test_group_runtime_rejects_mismatched_compatibility_strategy(tmp_path) -> None:
+    database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    with database.session() as session:
+        strategy = session.get(StrategyConfig, ids["ETH_USDT:strategy"])
+        strategy.symbol = "SOL_USDT"
+        session.commit()
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+    )
+
+    with pytest.raises(Exception, match="group_configuration_conflicts"):
+        worker._records()

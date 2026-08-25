@@ -52,6 +52,7 @@ class _SideContext:
     tail_batch_id: int
     tail_quantity: Decimal
     tail_price: Decimal
+    reference_batch_id: int
     reference_version: int
     reference_quantity: Decimal
     reference_price: Decimal
@@ -170,6 +171,7 @@ class GroupCrossSymbolCoordinator:
                         not batches
                         or len(batches) > 31
                         or runtime is None
+                        or runtime.rolling_base_batch_id is None
                         or runtime.rolling_base_reference_quantity is None
                         or runtime.rolling_base_reference_average_price is None
                     ):
@@ -195,6 +197,7 @@ class GroupCrossSymbolCoordinator:
                             tail_batch_id=tail.id,
                             tail_quantity=tail.remaining_quantity,
                             tail_price=tail.average_price,
+                            reference_batch_id=runtime.rolling_base_batch_id,
                             reference_version=runtime.rolling_base_reference_version,
                             reference_quantity=runtime.rolling_base_reference_quantity,
                             reference_price=runtime.rolling_base_reference_average_price,
@@ -208,13 +211,17 @@ class GroupCrossSymbolCoordinator:
     def _selection(
         self, contexts: tuple[_SideContext, ...]
     ) -> tuple[_SideContext, int, str, int] | None:
-        contracts = {item.contract for item in contexts if item.target_enabled}
-        if not contracts:
+        if not self._hub.connected:
+            raise MarketDataUnavailable("market stream is disconnected")
+        if not any(item.target_enabled for item in contexts):
             return None
-        self._hub.assert_fresh(contracts)
         candidates: list[tuple[_SideContext, TargetCandidate]] = []
         for context in contexts:
             if not context.target_enabled:
+                continue
+            try:
+                self._hub.assert_fresh((context.contract,))
+            except MarketDataUnavailable:
                 continue
             quote = self._hub.quote(context.contract)
             if quote is None:
@@ -356,9 +363,12 @@ class GroupCrossSymbolCoordinator:
             for source in contexts:
                 if (
                     not source.source_enabled
-                    or source.contract == target.contract
-                    or source.tail_batch_id == target.tail_batch_id
+                    or source.tail_batch_id == target.reference_batch_id
                 ):
+                    continue
+                try:
+                    self._hub.assert_fresh((source.contract,))
+                except MarketDataUnavailable:
                     continue
                 quote = self._hub.quote(source.contract)
                 if quote is None:
@@ -437,6 +447,9 @@ class GroupCrossSymbolCoordinator:
             for item in self._repository.active_groups(self._group_id)
             if item.status in _ACTIVE_GROUP_STATES
         )
+
+    def locked_cycle_sides(self, run_id: int) -> frozenset[str]:
+        return self._repository.locked_cycle_sides(run_id)
 
 
 __all__ = ["GroupCrossSymbolCoordinator"]

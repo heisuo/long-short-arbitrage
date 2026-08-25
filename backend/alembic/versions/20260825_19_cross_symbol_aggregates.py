@@ -172,8 +172,6 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["source_cycle_id"], ["side_cycles.id"], ondelete="RESTRICT"),
         sa.ForeignKeyConstraint(["source_batch_id"], ["virtual_batches.id"], ondelete="RESTRICT"),
         sa.ForeignKeyConstraint(["target_cycle_id"], ["side_cycles.id"], ondelete="RESTRICT"),
-        sa.CheckConstraint("source_symbol_id <> target_symbol_id", name="ck_cross_symbol_distinct_symbols"),
-        sa.CheckConstraint("source_contract <> target_contract", name="ck_cross_symbol_distinct_contracts"),
         sa.CheckConstraint("source_side IN ('long', 'short') AND target_side IN ('long', 'short')", name="ck_cross_symbol_sides"),
         sa.CheckConstraint(
             "status IN ('tracking', 'prepared', 'submitting', 'draining', 'completed', 'canceled', 'error')",
@@ -287,6 +285,13 @@ def upgrade() -> None:
         sa.CheckConstraint(_utc("updated_at"), name="ck_cross_symbol_leg_updated_utc"),
     )
     op.create_index("ix_cross_symbol_aggregate_legs_aggregate_group_id", "cross_symbol_aggregate_legs", ["aggregate_group_id"])
+    op.create_index(
+        "uq_cross_symbol_leg_gate_order",
+        "cross_symbol_aggregate_legs",
+        ["gate_order_id"],
+        unique=True,
+        sqlite_where=sa.text("gate_order_id IS NOT NULL"),
+    )
 
     op.create_table(
         "execution_quantity_locks",
@@ -349,13 +354,14 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer(), primary_key=True),
         sa.Column("aggregate_group_id", sa.Integer(), nullable=False),
         sa.Column("leg_id", sa.Integer(), nullable=False),
+        sa.Column("source_namespace", sa.String(80), nullable=False),
         sa.Column("fill_id", sa.String(80), nullable=False),
         sa.Column("quantity", sa.String(38), nullable=False),
         sa.Column("price", sa.String(38), nullable=False),
         *_timestamps(),
         sa.ForeignKeyConstraint(["aggregate_group_id"], ["cross_symbol_aggregate_groups.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["leg_id"], ["cross_symbol_aggregate_legs.id"], ondelete="CASCADE"),
-        sa.UniqueConstraint("leg_id", "fill_id", name="uq_cross_symbol_leg_fill"),
+        sa.UniqueConstraint("source_namespace", "fill_id", name="uq_cross_symbol_leg_fill"),
         sa.CheckConstraint(_positive("quantity"), name="ck_cross_symbol_leg_fill_quantity_positive"),
         sa.CheckConstraint(_positive("price"), name="ck_cross_symbol_leg_fill_price_positive"),
         sa.CheckConstraint(_canonical("quantity"), name="ck_cross_symbol_leg_fill_quantity_canonical"),

@@ -142,4 +142,3 @@ async def test_private_events_share_the_symbol_serialization_lock() -> None:
     )
 
     assert seen == ["quote-start", "quote-end", "private"]
-

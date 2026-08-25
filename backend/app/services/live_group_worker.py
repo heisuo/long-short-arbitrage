@@ -100,6 +100,7 @@ class LiveGroupWorker:
             return
         if result is None:
             return
+        self._hub.assert_fresh((result.contract,))
         executor = self._executors.get(result.contract)
         if executor is not None:
             await executor.on_quote(result)
@@ -138,10 +139,22 @@ class LiveGroupWorker:
         await _await_result(self._reconcile())
         self._hub.mark_connected()
         self._private_task = asyncio.create_task(self._dispatch_private())
+        observe_task = asyncio.create_task(
+            _await_result(self._observe(self.handle_event, stop))
+        )
         self._lifecycle_state = "running"
         failed = False
         try:
-            await _await_result(self._observe(self.handle_event, stop))
+            done, _pending = await asyncio.wait(
+                (observe_task, self._private_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if self._private_task in done:
+                error = self._private_task.exception()
+                if error is not None:
+                    raise error
+                raise RuntimeError("private account stream consumer stopped")
+            await observe_task
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -149,13 +162,15 @@ class LiveGroupWorker:
             await self.fail_account_private_stream("private_stream_disconnected")
             raise
         finally:
+            observe_task.cancel()
             if self._private_task is not None:
                 self._private_task.cancel()
-                try:
-                    await self._private_task
-                except asyncio.CancelledError:
-                    pass
+                await asyncio.gather(
+                    observe_task, self._private_task, return_exceptions=True
+                )
                 self._private_task = None
+            else:
+                await asyncio.gather(observe_task, return_exceptions=True)
             if not failed:
                 self._hub.mark_disconnected()
                 self._lifecycle_state = "stopped"

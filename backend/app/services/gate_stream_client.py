@@ -224,8 +224,8 @@ class GateStreamClient:
                 last_valid = loop.time()
                 if events:
                     for event in events:
-                        store.apply(event)
-                        if on_event is not None:
+                        accepted = store.apply(event)
+                        if accepted and on_event is not None:
                             event_result = on_event(event)
                             if inspect.isawaitable(event_result):
                                 await event_result

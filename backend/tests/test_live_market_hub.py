@@ -141,6 +141,33 @@ async def test_freshness_requires_both_trade_and_bbo_and_connected_stream() -> N
         hub.assert_fresh({"BTC_USDT"}, now=now)
 
 
+@pytest.mark.asyncio
+async def test_fresh_trade_cannot_mask_stale_book_component() -> None:
+    now = T0
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: now
+    )
+    await hub.publish(event("trade", at=T0, price=Decimal("10")))
+    quote = await hub.publish(
+        event(
+            "book_ticker",
+            at=T0,
+            bid=Decimal("9"),
+            ask=Decimal("11"),
+        )
+    )
+    now = T0 + timedelta(seconds=4)
+    quote = await hub.publish(
+        event("trade", at=now, price=Decimal("12"), identifier="fresh-trade")
+    )
+
+    assert quote.trade_received_at == now
+    assert quote.book_received_at == T0
+    assert quote.received_at == T0
+    with pytest.raises(MarketDataUnavailable, match="stale"):
+        hub.assert_fresh({"BTC_USDT"}, now=now)
+
+
 def test_hub_rejects_unsafe_bounds() -> None:
     with pytest.raises(ValueError):
         LiveMarketHub(set(), stale_after=timedelta(seconds=3))

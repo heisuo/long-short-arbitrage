@@ -4,7 +4,11 @@ import json
 
 from sqlalchemy import select
 
-from app.api.statistics import _all_realized_arbitrage_events, _executable_receipt_basis
+from app.api.statistics import (
+    _all_realized_arbitrage_events,
+    _executable_receipt_basis,
+    arbitrage_statistics,
+)
 from app.models import (
     ApiConnection,
     ContractCache,
@@ -138,6 +142,19 @@ def test_cross_symbol_group_is_counted_once_and_not_as_two_ordinary_exits(
     assert events[0].gross_pnl == Decimal("0.055")
     assert events[0].fees == Decimal("-0.03")
     assert events[0].net_pnl == Decimal("0.025")
+    with database.session() as session:
+        payload = arbitrage_statistics(
+            connection_id=None,
+            period="all_time",
+            _current=None,
+            db=session,
+        )
+    rows = {item["symbol"]: item for item in payload["rows"]}
+    assert rows["ETH_USDT"]["net_arbitrage_pnl"] == "0.05"
+    assert rows["ETH_USDT"]["cross_symbol_source_exit_count"] == 1
+    assert rows["BTC_USDT"]["net_arbitrage_pnl"] == "-0.025"
+    assert rows["BTC_USDT"]["cross_symbol_target_exit_count"] == 1
+    assert payload["cross_symbol_rows"][0]["net_arbitrage_pnl"] == "0.025"
 
 
 def test_tail_only_receipt_has_complete_realized_basis() -> None:

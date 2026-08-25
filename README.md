@@ -384,7 +384,7 @@ with database.engine.connect() as connection:
     revision = connection.exec_driver_sql(
         "SELECT version_num FROM alembic_version"
     ).scalar_one()
-if revision != "20260822_16":
+if revision != "20260825_19":
     raise SystemExit(f"post-start revision check failed: {revision}")
 print(f"post-start database revision: {revision}")
 PY

@@ -34,7 +34,7 @@ from app.models import (
 )
 from app.services.arbitrage_statistics import (
     calculate_cross_aggregate_exit,
-    calculate_cross_symbol_aggregate_exit,
+    calculate_cross_symbol_aggregate_legs,
     calculate_realized_exit,
     calculate_realized_exit_lots,
 )
@@ -60,6 +60,8 @@ class _ArbitrageEvent:
 @dataclass(frozen=True)
 class _CrossSymbolEvidence:
     event: _ArbitrageEvent
+    source_event: _ArbitrageEvent
+    target_event: _ArbitrageEvent
     managed_order_ids: frozenset[int]
 
 
@@ -373,7 +375,7 @@ def _realized_cross_symbol_event(
             raise ValueError("cross-symbol allocation evidence is incomplete")
         lots_by_role[role] = lots
 
-    realized = calculate_cross_symbol_aggregate_exit(
+    realized = calculate_cross_symbol_aggregate_legs(
         source_side=group.source_side,
         target_side=group.target_side,
         source_multiplier=group.source_contract_multiplier,
@@ -388,8 +390,18 @@ def _realized_cross_symbol_event(
     return _CrossSymbolEvidence(
         event=_ArbitrageEvent(
             completed_at=completed_at,
-            gross_pnl=realized.gross_pnl,
-            fees=realized.fees,
+            gross_pnl=realized.combined.gross_pnl,
+            fees=realized.combined.fees,
+        ),
+        source_event=_ArbitrageEvent(
+            completed_at=completed_at,
+            gross_pnl=realized.source.gross_pnl,
+            fees=realized.source.fees,
+        ),
+        target_event=_ArbitrageEvent(
+            completed_at=completed_at,
+            gross_pnl=realized.target.gross_pnl,
+            fees=realized.target.fees,
         ),
         managed_order_ids=frozenset(managed_order_ids),
     )
@@ -672,6 +684,15 @@ def arbitrage_statistics(
     db: Session = Depends(get_db_session),
 ) -> dict:
     strategies = _strategies(db, connection_id)
+    strategy_ids = tuple(item.id for item in strategies)
+    memberships = {
+        symbol.strategy_id: (group.id, group.name)
+        for symbol, group in db.execute(
+            select(StrategyGroupSymbol, StrategyGroup)
+            .join(StrategyGroup, StrategyGroup.id == StrategyGroupSymbol.group_id)
+            .where(StrategyGroupSymbol.strategy_id.in_(strategy_ids or (-1,)))
+        ).all()
+    }
     rows = {
         item.id: {
             "strategy_id": item.id,
@@ -680,12 +701,20 @@ def arbitrage_statistics(
             "gross_realized_pnl": Decimal("0"),
             "fees": Decimal("0"),
             "aggregate_exit_count": 0,
+            "cross_symbol_source_exit_count": 0,
+            "cross_symbol_target_exit_count": 0,
             "calculation_complete": True,
+            "strategy_group_id": (
+                None if item.id not in memberships else memberships[item.id][0]
+            ),
+            "strategy_group_name": (
+                None if item.id not in memberships else memberships[item.id][1]
+            ),
         }
         for item in strategies
     }
     if not rows:
-        return {"period": period, "rows": []}
+        return {"period": period, "rows": [], "cross_symbol_rows": []}
 
     runs = list(
         db.scalars(
@@ -694,7 +723,11 @@ def arbitrage_statistics(
     )
     run_by_id = {item.id: item for item in runs}
     if not run_by_id:
-        return {"period": period, "rows": [_stat_response(value) for value in rows.values()]}
+        return {
+            "period": period,
+            "rows": [_stat_response(value) for value in rows.values()],
+            "cross_symbol_rows": [],
+        }
 
     cycle_ids: set[int] | None = None
     if period == "current_cycle":
@@ -725,6 +758,7 @@ def arbitrage_statistics(
         ).all()
     )
     cross_symbol_evidence: list[tuple[CrossSymbolAggregateGroup, _CrossSymbolEvidence]] = []
+    cross_symbol_rows: list[dict] = []
     cross_symbol_order_ids: set[int] = set()
     for group in cross_symbol_groups:
         run = run_by_id[group.source_run_id]
@@ -836,11 +870,40 @@ def arbitrage_statistics(
             rows[strategy_id]["calculation_complete"] = False
 
     for group, evidence in cross_symbol_evidence:
-        run = run_by_id[group.source_run_id]
-        target = rows[run.strategy_id]
-        target["gross_realized_pnl"] += evidence.event.gross_pnl
-        target["fees"] += evidence.event.fees
-        target["aggregate_exit_count"] += 1
+        source_run = run_by_id[group.source_run_id]
+        target_cycle = db.get(SideCycle, group.target_cycle_id)
+        target_run = (
+            None if target_cycle is None else run_by_id.get(target_cycle.run_id)
+        )
+        if target_run is None:
+            rows[source_run.strategy_id]["calculation_complete"] = False
+            continue
+        source_row = rows[source_run.strategy_id]
+        target_row = rows[target_run.strategy_id]
+        source_row["gross_realized_pnl"] += evidence.source_event.gross_pnl
+        source_row["fees"] += evidence.source_event.fees
+        source_row["aggregate_exit_count"] += 1
+        source_row["cross_symbol_source_exit_count"] += 1
+        target_row["gross_realized_pnl"] += evidence.target_event.gross_pnl
+        target_row["fees"] += evidence.target_event.fees
+        target_row["aggregate_exit_count"] += 1
+        target_row["cross_symbol_target_exit_count"] += 1
+        cross_symbol_rows.append(
+            {
+                "aggregate_group_id": group.id,
+                "strategy_group_id": group.strategy_group_id,
+                "source_strategy_id": source_run.strategy_id,
+                "source_contract": group.source_contract,
+                "source_side": group.source_side,
+                "target_strategy_id": target_run.strategy_id,
+                "target_contract": group.target_contract,
+                "target_side": group.target_side,
+                "gross_realized_pnl": _plain(evidence.event.gross_pnl),
+                "fees": _plain(evidence.event.fees),
+                "net_arbitrage_pnl": _plain(evidence.event.net_pnl),
+                "completed_at": evidence.event.completed_at,
+            }
+        )
 
     cross_groups = list(
         db.scalars(
@@ -939,7 +1002,11 @@ def arbitrage_statistics(
         except (KeyError, TypeError, ValueError, ArithmeticError):
             target["calculation_complete"] = False
 
-    return {"period": period, "rows": [_stat_response(value) for value in rows.values()]}
+    return {
+        "period": period,
+        "rows": [_stat_response(value) for value in rows.values()],
+        "cross_symbol_rows": cross_symbol_rows,
+    }
 
 
 def _stat_response(value: dict) -> dict:
@@ -949,10 +1016,14 @@ def _stat_response(value: dict) -> dict:
         "strategy_id": value["strategy_id"],
         "strategy_name": value["strategy_name"],
         "symbol": value["symbol"],
+        "strategy_group_id": value["strategy_group_id"],
+        "strategy_group_name": value["strategy_group_name"],
         "gross_realized_pnl": _plain(gross),
         "fees": _plain(fees),
         "net_arbitrage_pnl": _plain(gross + fees),
         "aggregate_exit_count": value["aggregate_exit_count"],
+        "cross_symbol_source_exit_count": value["cross_symbol_source_exit_count"],
+        "cross_symbol_target_exit_count": value["cross_symbol_target_exit_count"],
         "calculation_complete": value["calculation_complete"],
     }
 

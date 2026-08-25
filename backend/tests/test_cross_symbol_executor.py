@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,6 +11,7 @@ from app.services.cross_symbol_executor import (
     CrossSymbolExecutor,
     CrossSymbolFill,
     CrossSymbolOwnershipError,
+    ReconciledCrossSymbolDispatcher,
 )
 from app.services.group_aggregation_repository import GroupAggregationRepository
 from app.services.live_market_hub import MarketDataUnavailable
@@ -60,6 +62,27 @@ class Dispatcher:
                 ),
             ),
         )
+
+
+def test_terminal_dispatch_requires_exact_recovered_fill_quantity() -> None:
+    managed = SimpleNamespace(
+        status="filled",
+        gate_order_id="11",
+        terminal_fill_quantity=Decimal("2"),
+        filled_quantity=Decimal("1"),
+    )
+    fill = SimpleNamespace(
+        gate_trade_id="trade-1",
+        quantity=Decimal("1"),
+        price=Decimal("99"),
+    )
+
+    result = ReconciledCrossSymbolDispatcher._terminal_dispatch_result(
+        (managed,), (fill,), fallback_gate_order_id="11"
+    )
+
+    assert result.status == "unknown"
+    assert result.fills == ()
 
 
 def build(tmp_path, *, owner_contract="ETH_USDT"):
@@ -206,6 +229,27 @@ async def test_stale_either_quote_rejects_before_freeze_or_send(tmp_path):
         await executor.fire(group.id)
 
     assert repo.group(group.id).status == "tracking"
+    assert repo.target_locked_quantity(ids["BTC_USDT:cycle"]) == Decimal("0")
+    assert gate.orders == []
+
+
+@pytest.mark.asyncio
+async def test_fully_proven_fills_complete_and_release_locks_while_quotes_are_stale(
+    tmp_path,
+):
+    _database, ids, repo, group, hub, gate, executor = build(tmp_path)
+    frozen = repo.freeze_and_lock(group.id, expected_version=group.version)
+    for role in ("source", "target"):
+        leg = repo.leg(group.id, role)
+        repo.apply_leg_fill(
+            leg.id,
+            fill_id=f"{role}-offline-fill",
+            quantity=leg.planned_quantity,
+            price=Decimal("99"),
+        )
+    hub.fresh = False
+
+    assert await executor.fire(frozen.id) == "completed"
     assert repo.target_locked_quantity(ids["BTC_USDT:cycle"]) == Decimal("0")
     assert gate.orders == []
 

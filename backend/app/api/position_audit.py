@@ -60,20 +60,50 @@ def _cross_symbol_aggregate_audit(
     *,
     run: StrategyRun,
     group_symbol: StrategyGroupSymbol | None,
-) -> CrossSymbolAggregateAuditResponse | None:
+) -> list[CrossSymbolAggregateAuditResponse]:
     if group_symbol is None:
-        return None
-    aggregate = db.scalar(
-        select(CrossSymbolAggregateGroup)
-        .where(
-            CrossSymbolAggregateGroup.strategy_group_id == group_symbol.group_id,
-            CrossSymbolAggregateGroup.source_run_id == run.id,
-        )
-        .order_by(CrossSymbolAggregateGroup.id.desc())
-        .limit(1)
+        return []
+    cycle_ids = tuple(
+        db.scalars(select(SideCycle.id).where(SideCycle.run_id == run.id)).all()
     )
-    if aggregate is None:
-        return None
+    involved = or_(
+        CrossSymbolAggregateGroup.source_run_id == run.id,
+        CrossSymbolAggregateGroup.target_cycle_id.in_(cycle_ids or (-1,)),
+    )
+    active_statuses = ("tracking", "prepared", "submitting", "draining")
+    aggregates = list(
+        db.scalars(
+            select(CrossSymbolAggregateGroup)
+            .where(
+                CrossSymbolAggregateGroup.strategy_group_id == group_symbol.group_id,
+                involved,
+                CrossSymbolAggregateGroup.status.in_(active_statuses),
+            )
+            .order_by(CrossSymbolAggregateGroup.id.desc())
+        ).all()
+    )
+    if not aggregates:
+        latest = db.scalar(
+            select(CrossSymbolAggregateGroup)
+            .where(
+                CrossSymbolAggregateGroup.strategy_group_id == group_symbol.group_id,
+                involved,
+            )
+            .order_by(CrossSymbolAggregateGroup.id.desc())
+            .limit(1)
+        )
+        aggregates = [] if latest is None else [latest]
+    return [
+        _cross_symbol_aggregate_response(db, aggregate=aggregate)
+        for aggregate in aggregates
+    ]
+
+
+def _cross_symbol_aggregate_response(
+    db: Session,
+    *,
+    aggregate: CrossSymbolAggregateGroup,
+) -> CrossSymbolAggregateAuditResponse:
     legs = {
         item.role: item
         for item in db.scalars(
@@ -740,7 +770,7 @@ def current_position_layers(
                 strategy_group_name=(
                     None if strategy_group is None else strategy_group.name
                 ),
-                cross_symbol_aggregate=_cross_symbol_aggregate_audit(
+                cross_symbol_aggregates=_cross_symbol_aggregate_audit(
                     db, run=run, group_symbol=group_symbol
                 ),
             )

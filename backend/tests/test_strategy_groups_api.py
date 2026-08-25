@@ -231,6 +231,40 @@ def test_symbol_risk_and_cross_roles_can_be_updated_independently(test_context):
         assert legacy.base_margin_usdt == Decimal("6.50000000")
 
 
+def test_group_updates_reject_explicit_nulls(test_context):
+    client, _database, headers, connection = setup_group_context(test_context)
+    group = create_group(client, headers, connection["id"]).json()
+
+    group_response = client.patch(
+        f"/api/strategy-groups/{group['id']}",
+        headers=headers,
+        json={"name": None},
+    )
+    symbol_response = client.patch(
+        f"/api/strategy-groups/{group['id']}/symbols/{group['symbols'][0]['id']}",
+        headers=headers,
+        json={"source_enabled": None},
+    )
+
+    assert group_response.status_code == 422
+    assert symbol_response.status_code == 422
+
+
+def test_group_owned_compatibility_strategy_rejects_legacy_patch(test_context):
+    client, _database, headers, connection = setup_group_context(test_context)
+    group = create_group(client, headers, connection["id"]).json()
+    strategy_id = group["symbols"][0]["strategy_id"]
+
+    response = client.patch(
+        f"/api/strategies/{strategy_id}",
+        headers=headers,
+        json={"symbol": "ETH_USDT"},
+    )
+
+    assert response.status_code == 409
+    assert "策略组" in response.json()["detail"]
+
+
 def test_shared_rule_update_versions_group_and_syncs_legacy_strategies(test_context):
     client, database, headers, connection = setup_group_context(test_context)
     group = create_group(client, headers, connection["id"]).json()
@@ -299,3 +333,29 @@ def test_shared_rule_update_versions_group_and_syncs_legacy_strategies(test_cont
                 Decimal("4.40000000"),
             )
         }
+
+
+def test_running_group_rejects_snapshot_backed_rule_and_margin_changes(test_context):
+    client, database, headers, connection = setup_group_context(test_context)
+    group = create_group(client, headers, connection["id"]).json()
+    with database.session() as session:
+        stored = session.get(StrategyGroup, group["id"])
+        stored.status = "running"
+        stored.symbols[0].lifecycle_state = "running"
+        session.commit()
+
+    margin = client.patch(
+        f"/api/strategy-groups/{group['id']}/symbols/{group['symbols'][0]['id']}",
+        headers=headers,
+        json={"base_margin_usdt": "9"},
+    )
+    rules = client.patch(
+        f"/api/strategy-groups/{group['id']}",
+        headers=headers,
+        json={"replenishment_rules": group["replenishment_rules"][:2]},
+    )
+
+    assert margin.status_code == 409
+    assert rules.status_code == 409
+    assert "运行" in margin.json()["detail"]
+    assert "运行" in rules.json()["detail"]

@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class GateAuditSideResponse(BaseModel):
@@ -128,4 +128,6 @@ class PositionLayerRunResponse(BaseModel):
     sides: list[PositionLayerSideResponse]
     strategy_group_id: int | None = None
     strategy_group_name: str | None = None
-    cross_symbol_aggregate: CrossSymbolAggregateAuditResponse | None = None
+    cross_symbol_aggregates: list[CrossSymbolAggregateAuditResponse] = Field(
+        default_factory=list
+    )

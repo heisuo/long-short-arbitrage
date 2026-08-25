@@ -22,4 +22,3 @@ def test_cross_symbol_tables_and_active_lock_index_are_migrated(tmp_path) -> Non
         for item in inspector.get_indexes("execution_quantity_locks")
     }
     assert "ix_execution_quantity_locks_active_target" in indexes
-

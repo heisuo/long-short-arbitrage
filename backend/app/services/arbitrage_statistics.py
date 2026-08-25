@@ -14,6 +14,18 @@ class RealizedExit:
     net_pnl: Decimal
 
 
+@dataclass(frozen=True)
+class CrossSymbolRealizedExit:
+    source: RealizedExit
+    target: RealizedExit
+
+    @property
+    def combined(self) -> RealizedExit:
+        gross = self.source.gross_pnl + self.target.gross_pnl
+        fees = self.source.fees + self.target.fees
+        return RealizedExit(gross, fees, gross + fees)
+
+
 def _cross_leg(
     *,
     side: str,
@@ -110,6 +122,31 @@ def calculate_cross_symbol_aggregate_exit(
 ) -> RealizedExit:
     """Realize unlike contracts using each contract's own multiplier."""
 
+    return calculate_cross_symbol_aggregate_legs(
+        source_side=source_side,
+        target_side=target_side,
+        source_multiplier=source_multiplier,
+        target_multiplier=target_multiplier,
+        source_fills=source_fills,
+        target_fills=target_fills,
+        source_lots=source_lots,
+        target_lots=target_lots,
+    ).combined
+
+
+def calculate_cross_symbol_aggregate_legs(
+    *,
+    source_side: str,
+    target_side: str,
+    source_multiplier: Decimal,
+    target_multiplier: Decimal,
+    source_fills: tuple[tuple[Decimal, Decimal, Decimal], ...],
+    target_fills: tuple[tuple[Decimal, Decimal, Decimal], ...],
+    source_lots: tuple[tuple[Decimal, Decimal], ...],
+    target_lots: tuple[tuple[Decimal, Decimal], ...],
+) -> CrossSymbolRealizedExit:
+    """Realize and retain each unlike-contract leg's attribution."""
+
     if source_side not in {"long", "short"} or target_side not in {"long", "short"}:
         raise ValueError("side is invalid")
     source_factor = Fraction(source_multiplier)
@@ -128,9 +165,22 @@ def calculate_cross_symbol_aggregate_exit(
         fills=target_fills,
         lots=target_lots,
     )
-    gross = source_gross + target_gross
-    fees = source_fees + target_fees
-    return RealizedExit(_exact(gross), _exact(fees), _exact(gross + fees))
+    source_gross_decimal = _exact(source_gross)
+    source_fees_decimal = _exact(source_fees)
+    target_gross_decimal = _exact(target_gross)
+    target_fees_decimal = _exact(target_fees)
+    return CrossSymbolRealizedExit(
+        source=RealizedExit(
+            source_gross_decimal,
+            source_fees_decimal,
+            source_gross_decimal + source_fees_decimal,
+        ),
+        target=RealizedExit(
+            target_gross_decimal,
+            target_fees_decimal,
+            target_gross_decimal + target_fees_decimal,
+        ),
+    )
 
 
 def calculate_realized_exit(

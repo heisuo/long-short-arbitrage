@@ -1392,12 +1392,6 @@ class CrossSymbolAggregateGroup(Base, ExecutionTimestampMixin):
             ),
         ),
         CheckConstraint(
-            "source_symbol_id <> target_symbol_id", name="ck_cross_symbol_distinct_symbols"
-        ),
-        CheckConstraint(
-            "source_contract <> target_contract", name="ck_cross_symbol_distinct_contracts"
-        ),
-        CheckConstraint(
             "source_side IN ('long', 'short') AND target_side IN ('long', 'short')",
             name="ck_cross_symbol_sides",
         ),
@@ -1568,6 +1562,12 @@ class CrossSymbolAggregateLeg(Base, ExecutionTimestampMixin):
     __table_args__ = (
         UniqueConstraint("aggregate_group_id", "role", name="uq_cross_symbol_leg_role"),
         UniqueConstraint("client_tag", name="uq_cross_symbol_leg_client_tag"),
+        Index(
+            "uq_cross_symbol_leg_gate_order",
+            "gate_order_id",
+            unique=True,
+            sqlite_where=text("gate_order_id IS NOT NULL"),
+        ),
         CheckConstraint("role IN ('source', 'target')", name="ck_cross_symbol_leg_role"),
         CheckConstraint("side IN ('long', 'short')", name="ck_cross_symbol_leg_side"),
         CheckConstraint(
@@ -1696,7 +1696,9 @@ class CrossSymbolBatchAllocation(Base):
 class CrossSymbolLegFill(Base, ExecutionTimestampMixin):
     __tablename__ = "cross_symbol_leg_fills"
     __table_args__ = (
-        UniqueConstraint("leg_id", "fill_id", name="uq_cross_symbol_leg_fill"),
+        UniqueConstraint(
+            "source_namespace", "fill_id", name="uq_cross_symbol_leg_fill"
+        ),
         CheckConstraint(_positive_decimal_sql("quantity"), name="ck_cross_symbol_leg_fill_quantity_positive"),
         CheckConstraint(_positive_decimal_sql("price"), name="ck_cross_symbol_leg_fill_price_positive"),
         CheckConstraint(_canonical_decimal_sql("quantity"), name="ck_cross_symbol_leg_fill_quantity_canonical"),
@@ -1712,6 +1714,7 @@ class CrossSymbolLegFill(Base, ExecutionTimestampMixin):
     leg_id: Mapped[int] = mapped_column(
         ForeignKey("cross_symbol_aggregate_legs.id", ondelete="CASCADE"), index=True
     )
+    source_namespace: Mapped[str] = mapped_column(String(80))
     fill_id: Mapped[str] = mapped_column(String(80))
     quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
     price: Mapped[Decimal] = mapped_column(CanonicalDecimal())

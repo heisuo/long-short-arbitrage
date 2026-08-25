@@ -15,6 +15,7 @@ from app.models import (
     ManagedOrder,
     ReplenishmentRuleModel,
     StrategyConfig,
+    StrategyGroupSymbol,
     StrategyRun,
     TakeProfitTierModel,
     UserSession,
@@ -139,6 +140,15 @@ def update_strategy(
     db: Session = Depends(get_db_session),
 ) -> StrategyConfig:
     strategy = _strategy(db, strategy_id)
+    if db.scalar(
+        select(StrategyGroupSymbol.id)
+        .where(StrategyGroupSymbol.strategy_id == strategy.id)
+        .limit(1)
+    ) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="策略组成员必须通过策略组接口修改",
+        )
     if db.scalar(
         select(StrategyRun.id)
         .where(

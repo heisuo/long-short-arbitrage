@@ -124,6 +124,23 @@ def test_trigger_does_not_submit_when_executable_bbo_exceeds_slippage_limit() ->
     assert decision.state.triggered is False
 
 
+def test_live_replenishment_jump_respects_chase_limit_before_fire() -> None:
+    state = LocalTriggerState(
+        trigger_price=Decimal("91"),
+        trigger_rule="gte",
+        signal=signal(
+            purpose="replenishment", side=Side.LONG, reduce_only=False
+        ),
+    )
+
+    decision = LocalTriggerEngine(max_reconnect_overshoot=Decimal("0.01")).advance(
+        state, quote(last="100", bid="99", ask="100")
+    )
+
+    assert decision.market_signal is None
+    assert decision.state.triggered is False
+
+
 def test_trigger_is_one_shot_and_invalid_open_close_combinations_are_rejected() -> None:
     state = LocalTriggerState(
         trigger_price=Decimal("91"),

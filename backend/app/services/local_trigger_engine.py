@@ -159,6 +159,16 @@ class LocalTriggerEngine:
         deviation = abs(executable - quote.last) / quote.last
         return deviation <= self._max_execution_slippage
 
+    def _chase_safe(
+        self, state: LocalTriggerState, quote: ExecutableQuote
+    ) -> bool:
+        if state.signal.reduce_only:
+            return True
+        executable = quote.ask if state.signal.side is Side.LONG else quote.bid
+        return self._qualified(state, executable) and self._overshoot(
+            state, executable
+        ) <= self._max_reconnect_overshoot
+
     @staticmethod
     def _fire(state: LocalTriggerState) -> LocalTriggerDecision:
         fired = replace(
@@ -183,10 +193,18 @@ class LocalTriggerEngine:
                 if qualified:
                     return LocalTriggerDecision(state)
                 return LocalTriggerDecision(replace(state, recross_ready=True))
-            if qualified and self._slippage_safe(state, quote):
+            if (
+                qualified
+                and self._slippage_safe(state, quote)
+                and self._chase_safe(state, quote)
+            ):
                 return self._fire(state)
             return LocalTriggerDecision(state)
-        if qualified and self._slippage_safe(state, quote):
+        if (
+            qualified
+            and self._slippage_safe(state, quote)
+            and self._chase_safe(state, quote)
+        ):
             return self._fire(state)
         return LocalTriggerDecision(state)
 
@@ -208,7 +226,7 @@ class LocalTriggerEngine:
             return LocalTriggerDecision(
                 replace(state, waiting_for_recross=True, recross_ready=False)
             )
-        if not self._slippage_safe(state, quote):
+        if not self._slippage_safe(state, quote) or not self._chase_safe(state, quote):
             return LocalTriggerDecision(state)
         return self._fire(state)
 

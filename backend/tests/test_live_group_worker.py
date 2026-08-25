@@ -176,3 +176,48 @@ async def test_startup_reconciliation_finishes_before_stream_subscription() -> N
 
     assert order == ["reconcile", "subscribe"]
     assert worker.lifecycle_state == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_private_consumer_failure_is_supervised_and_pauses_group() -> None:
+    stop = asyncio.Event()
+
+    async def fail_private(_event: GateStreamEvent) -> None:
+        raise RuntimeError("private ledger failed")
+
+    async def observe(on_event, observed_stop: asyncio.Event) -> None:
+        await on_event(
+            GateStreamEvent(
+                kind="private",
+                channel="futures.positions",
+                event="update",
+                occurred_at=NOW,
+                contract="BTC_USDT",
+                identifier="position-1",
+            )
+        )
+        await observed_stop.wait()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=lambda _quote: (),
+        submit_market=lambda _signal: None,
+        apply_private=fail_private,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: NOW
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        reconcile=lambda: None,
+        observe=observe,
+    )
+
+    with pytest.raises(RuntimeError, match="private ledger failed"):
+        await asyncio.wait_for(worker.run(stop), timeout=0.2)
+
+    assert worker.lifecycle_state == "paused"
+    assert btc.lifecycle_state == "isolated"

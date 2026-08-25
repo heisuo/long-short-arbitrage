@@ -6,6 +6,8 @@ from decimal import Decimal
 import pytest
 
 from app.models import ContractCache
+from app.models import GroupTargetSelection
+from sqlalchemy import select
 from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.group_aggregation_repository import GroupAggregationRepository
 from app.services.group_cross_symbol_coordinator import GroupCrossSymbolCoordinator
@@ -20,12 +22,13 @@ def market(
     price: str | None = None,
     bid: str = "89",
     ask: str = "90",
+    at=NOW,
 ):
     return GateStreamEvent(
         kind=kind,
         channel=("futures.trades" if kind == "trade" else "futures.book_ticker"),
         event="update",
-        occurred_at=NOW,
+        occurred_at=at,
         contract=contract,
         price=None if price is None else Decimal(price),
         identifier=f"{kind}-{contract}",
@@ -152,6 +155,62 @@ async def test_stale_market_keeps_existing_tracking_plan(tmp_path):
     assert len(retained) == 1
     assert retained[0].id == planned[0].id
     assert retained[0].status == "tracking"
+
+
+@pytest.mark.asyncio
+async def test_one_stale_symbol_is_excluded_while_fresh_target_keeps_refreshing(
+    tmp_path,
+):
+    database, ids = cross_symbol_context(tmp_path)
+    with database.session() as session:
+        for contract, multiplier in (("ETH_USDT", "0.01"), ("BTC_USDT", "0.001")):
+            session.add(
+                ContractCache(
+                    environment="live",
+                    settle="usdt",
+                    symbol=contract,
+                    status="trading",
+                    quanto_multiplier=Decimal(multiplier),
+                    order_size_min=Decimal("1"),
+                    order_size_step=Decimal("1"),
+                    leverage_max=Decimal("100"),
+                    synced_at=NOW,
+                )
+            )
+        session.commit()
+    now = NOW
+    hub = LiveMarketHub(
+        {"ETH_USDT", "BTC_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: now,
+    )
+    for contract in ("ETH_USDT", "BTC_USDT"):
+        await hub.publish(market("trade", contract, price="90"))
+        await hub.publish(market("book_ticker", contract))
+    coordinator = GroupCrossSymbolCoordinator(
+        database=database,
+        repository=GroupAggregationRepository(database),
+        market_hub=hub,
+        strategy_group_id=ids["group"],
+    )
+    coordinator.refresh()
+
+    now = NOW + timedelta(seconds=4)
+    await hub.publish(
+        market("trade", "ETH_USDT", price="110", at=now)
+    )
+    await hub.publish(
+        market("book_ticker", "ETH_USDT", bid="109", ask="110", at=now)
+    )
+    coordinator.refresh()
+
+    with database.session() as session:
+        selection = session.scalar(
+            select(GroupTargetSelection).where(
+                GroupTargetSelection.strategy_group_id == ids["group"]
+            )
+        )
+    assert selection.selected_contract == "ETH_USDT"
 
 
 @pytest.mark.asyncio

@@ -254,7 +254,7 @@ test('position audit shows cross-symbol profit without a virtual cross-symbol pr
     contract: 'ETH_USDT',
     run_status: 'running',
     updated_at: '2026-08-25T05:00:00Z',
-    cross_symbol_aggregate: {
+    cross_symbol_aggregates: [{
       group_id: 31,
       owner_contract: 'ETH_USDT',
       source_contract: 'ETH_USDT',
@@ -276,7 +276,7 @@ test('position audit shows cross-symbol profit without a virtual cross-symbol pr
       realized_profit_rate: null,
       status: 'tracking',
       version: 2,
-    },
+    }],
     sides: [],
   }]
   vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {

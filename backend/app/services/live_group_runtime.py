@@ -143,6 +143,15 @@ class LiveGroupExecutionWorker:
                 or not symbols
             ):
                 raise LiveExecutionError("group_configuration_conflicts")
+            for symbol in symbols:
+                strategy = session.get(StrategyConfig, symbol.strategy_id)
+                if (
+                    strategy is None
+                    or strategy.api_connection_id != group.api_connection_id
+                    or strategy.symbol != symbol.contract
+                    or strategy.settle != "usdt"
+                ):
+                    raise LiveExecutionError("group_configuration_conflicts")
             for item in (group, connection, *symbols):
                 session.expunge(item)
         allowed = set(self._settings.live_allowed_contracts.split(","))
@@ -264,7 +273,16 @@ class LiveGroupExecutionWorker:
                 dispatcher=lane.group_cross_symbol_dispatcher(),
             )
 
-            async def decide(quote, *, current=symbol, worker=lane, active_run=run):
+            exit_state = {"settled": False}
+
+            async def decide(
+                quote,
+                *,
+                current=symbol,
+                worker=lane,
+                active_run=run,
+                settlement=exit_state,
+            ):
                 coordinator.refresh()
                 await worker.step_group_quote(
                     active_run,
@@ -272,12 +290,27 @@ class LiveGroupExecutionWorker:
                     blocked_source_batch_ids=(
                         coordinator.active_source_batch_ids()
                     ),
+                    blocked_cycle_sides=coordinator.locked_cycle_sides(
+                        active_run.id
+                    ),
                     allow_new_positions=(
                         current.lifecycle_state
                         not in {"exit_only_requested", "exit_only"}
                     ),
                     allow_replenishment=current.replenishment_enabled,
+                    freshness_guard=lambda contract=current.contract: hub.assert_fresh(
+                        (contract,)
+                    ),
                 )
+                if (
+                    current.lifecycle_state
+                    in {"exit_only_requested", "exit_only"}
+                    and not settlement["settled"]
+                    and worker.group_lane_is_locally_flat(active_run.id)
+                ):
+                    settlement["settled"] = True
+                    await worker.close_group_lane(active_run)
+                    self._set_symbol_state(current.id, "stopped")
                 return ()
 
             async def private(event, *, worker=lane, active_run=run):

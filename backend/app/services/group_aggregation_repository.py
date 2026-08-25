@@ -29,6 +29,7 @@ from app.models import (
     StrategyGroup,
     StrategyGroupSymbol,
     StrategyGroupTakeProfitTier,
+    StrategyConfig,
     StrategyRun,
     VirtualBatch,
 )
@@ -125,8 +126,6 @@ class CrossSymbolTrackingPlan:
             self.target_contract
         ):
             raise GroupAggregationValidationError("aggregate contract is invalid")
-        if self.source_contract == self.target_contract:
-            raise GroupAggregationValidationError("source and target contracts must differ")
         if not 1 <= self.target_loss_layers <= self.target_active_layers <= 31:
             raise GroupAggregationValidationError("target layers are invalid")
         expected_share = (Decimal(1) / (2 * self.target_active_layers)).quantize(
@@ -326,12 +325,27 @@ class GroupAggregationRepository:
             raise GroupAggregationConflict("aggregate symbol was not found")
         if owner.group_id != plan.strategy_group_id or target.group_id != plan.strategy_group_id:
             raise GroupAggregationConflict("aggregate symbols do not belong to the group")
-        if owner.id == target.id or owner.contract != plan.source_contract:
+        if owner.contract != plan.source_contract:
             raise GroupAggregationConflict("source symbol ownership is invalid")
         if target.contract != plan.target_contract:
             raise GroupAggregationConflict("target symbol ownership is invalid")
         if not owner.source_enabled or not target.target_enabled:
             raise GroupAggregationConflict("aggregate symbol role is disabled")
+        owner_strategy = session.get(StrategyConfig, owner.strategy_id)
+        target_strategy = session.get(StrategyConfig, target.strategy_id)
+        if (
+            owner_strategy is None
+            or target_strategy is None
+            or owner_strategy.api_connection_id != strategy_group.api_connection_id
+            or target_strategy.api_connection_id != strategy_group.api_connection_id
+            or owner_strategy.symbol != owner.contract
+            or target_strategy.symbol != target.contract
+            or owner_strategy.settle != "usdt"
+            or target_strategy.settle != "usdt"
+        ):
+            raise GroupAggregationConflict(
+                "aggregate compatibility strategy ownership conflicts"
+            )
 
         source_run = session.get(StrategyRun, plan.source_run_id)
         source_cycle = session.get(SideCycle, plan.source_cycle_id)
@@ -367,6 +381,13 @@ class GroupAggregationRepository:
         )
         if target_runtime is None:
             raise GroupAggregationConflict("target runtime was not found")
+        if (
+            source_batch.side_cycle_id == target_cycle.id
+            and source_batch.id == target_runtime.rolling_base_batch_id
+        ):
+            raise GroupAggregationConflict(
+                "one batch cannot be both aggregate source and target"
+            )
         return source_batch, target_runtime
 
     @staticmethod
@@ -509,6 +530,42 @@ class GroupAggregationRepository:
         ).all()
         return sum((lock.quantity for lock in locks), ZERO)
 
+    @staticmethod
+    def _reserved_quantity(session: Session, cycle_id: int) -> Decimal:
+        locks = session.scalars(
+            select(ExecutionQuantityLock).where(
+                ExecutionQuantityLock.cycle_id == cycle_id,
+                ExecutionQuantityLock.status == "active",
+            )
+        ).all()
+        return sum(
+            (lock.quantity - lock.consumed_quantity for lock in locks), ZERO
+        )
+
+    @staticmethod
+    def _source_reservations_by_batch(
+        session: Session, cycle_id: int
+    ) -> dict[int, Decimal]:
+        rows = session.execute(
+            select(ExecutionQuantityLock, CrossSymbolAggregateGroup)
+            .join(
+                CrossSymbolAggregateGroup,
+                CrossSymbolAggregateGroup.id
+                == ExecutionQuantityLock.aggregate_group_id,
+            )
+            .where(
+                ExecutionQuantityLock.cycle_id == cycle_id,
+                ExecutionQuantityLock.role == "source",
+                ExecutionQuantityLock.status == "active",
+            )
+        ).all()
+        reserved: dict[int, Decimal] = {}
+        for lock, aggregate in rows:
+            reserved[aggregate.source_batch_id] = reserved.get(
+                aggregate.source_batch_id, ZERO
+            ) + (lock.quantity - lock.consumed_quantity)
+        return reserved
+
     def freeze_and_lock(
         self, group_id: int, *, expected_version: int
     ) -> CrossSymbolAggregateGroup:
@@ -538,12 +595,25 @@ class GroupAggregationRepository:
                 ):
                     raise GroupAggregationConflict("target reference version changed")
                 source_batch = session.get(VirtualBatch, group.source_batch_id)
-                if source_batch is None or source_batch.remaining_quantity < group.source_quantity:
+                source_reserved = self._reserved_quantity(
+                    session, group.source_cycle_id
+                )
+                if (
+                    source_batch is None
+                    or source_batch.remaining_quantity - source_reserved
+                    < group.source_quantity
+                ):
                     raise GroupAggregationConflict("source quantity is unavailable")
                 available = self._target_available_quantity(session, group.target_cycle_id)
-                locked = self._locked_quantity(session, group.target_cycle_id)
+                locked = self._reserved_quantity(session, group.target_cycle_id)
                 if available - locked < group.target_quantity:
                     raise GroupAggregationConflict("target quantity is unavailable")
+                if (
+                    group.source_cycle_id == group.target_cycle_id
+                    and available - locked
+                    < group.source_quantity + group.target_quantity
+                ):
+                    raise GroupAggregationConflict("combined quantity is unavailable")
                 session.add_all(
                     (
                         ExecutionQuantityLock(
@@ -583,6 +653,25 @@ class GroupAggregationRepository:
     def target_locked_quantity(self, cycle_id: int) -> Decimal:
         with self._database.session() as session:
             return self._locked_quantity(session, cycle_id)
+
+    def locked_cycle_sides(self, run_id: int) -> frozenset[str]:
+        if type(run_id) is not int or run_id < 1:
+            raise GroupAggregationValidationError("run id is invalid")
+        with self._database.session() as session:
+            return frozenset(
+                session.scalars(
+                    select(SideCycle.side)
+                    .join(
+                        ExecutionQuantityLock,
+                        ExecutionQuantityLock.cycle_id == SideCycle.id,
+                    )
+                    .where(
+                        SideCycle.run_id == run_id,
+                        ExecutionQuantityLock.status == "active",
+                    )
+                    .distinct()
+                ).all()
+            )
 
     def cancel_tracking_group(
         self, group_id: int, *, expected_version: int
@@ -639,11 +728,23 @@ class GroupAggregationRepository:
                     .order_by(VirtualBatch.sequence_no.asc(), VirtualBatch.id.asc())
                 )
             )
+        source_reservations = (
+            {}
+            if leg.role == "source"
+            else GroupAggregationRepository._source_reservations_by_batch(
+                session, group.target_cycle_id
+            )
+        )
         remaining = quantity
         for batch in batches:
             if batch is None or remaining <= ZERO:
                 continue
-            applied = min(batch.remaining_quantity, remaining)
+            available = max(
+                ZERO,
+                batch.remaining_quantity
+                - source_reservations.get(batch.id, ZERO),
+            )
+            applied = min(available, remaining)
             if applied <= ZERO:
                 continue
             allocation = session.scalar(
@@ -674,9 +775,16 @@ class GroupAggregationRepository:
         fill_id: str,
         quantity: Decimal,
         price: Decimal,
+        source_namespace: str = "cross-symbol",
     ) -> CrossSymbolAggregateLeg:
         if not isinstance(fill_id, str) or not 1 <= len(fill_id) <= 80 or not fill_id.isascii():
             raise GroupAggregationValidationError("fill id is invalid")
+        if (
+            not isinstance(source_namespace, str)
+            or not 1 <= len(source_namespace) <= 80
+            or not source_namespace.isascii()
+        ):
+            raise GroupAggregationValidationError("fill namespace is invalid")
         try:
             quantity = validated_execution_decimal("fill quantity", quantity)
             price = validated_execution_decimal("fill price", price)
@@ -688,12 +796,16 @@ class GroupAggregationRepository:
                 group = self._group(session, leg.aggregate_group_id)
                 replay = session.scalar(
                     select(CrossSymbolLegFill).where(
-                        CrossSymbolLegFill.leg_id == leg.id,
+                        CrossSymbolLegFill.source_namespace == source_namespace,
                         CrossSymbolLegFill.fill_id == fill_id,
                     )
                 )
                 if replay is not None:
-                    if replay.quantity != quantity or replay.price != price:
+                    if (
+                        replay.leg_id != leg.id
+                        or replay.quantity != quantity
+                        or replay.price != price
+                    ):
                         raise GroupAggregationConflict("fill identity was reused")
                     return leg
                 if group.status not in {"prepared", "submitting", "draining"}:
@@ -727,6 +839,7 @@ class GroupAggregationRepository:
                     CrossSymbolLegFill(
                         aggregate_group_id=group.id,
                         leg_id=leg.id,
+                        source_namespace=source_namespace,
                         fill_id=fill_id,
                         quantity=quantity,
                         price=price,
@@ -801,6 +914,18 @@ class GroupAggregationRepository:
                 raise GroupAggregationConflict("aggregate group is not dispatchable")
             leg.status = status
             if gate_order_id is not None:
+                conflict = session.scalar(
+                    select(CrossSymbolAggregateLeg.id)
+                    .where(
+                        CrossSymbolAggregateLeg.gate_order_id == gate_order_id,
+                        CrossSymbolAggregateLeg.id != leg.id,
+                    )
+                    .limit(1)
+                )
+                if conflict is not None:
+                    raise GroupAggregationConflict(
+                        "Gate order identity was reused"
+                    )
                 leg.gate_order_id = gate_order_id
             leg.version += 1
             group.status = "submitting" if status == "submitted" else "draining"
