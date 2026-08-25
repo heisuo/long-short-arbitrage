@@ -53,7 +53,9 @@ async def test_cross_symbol_crash_recovers_exact_unknown_leg_without_new_post(
             )
         )
         target_runtime.rolling_base_reference_quantity = Decimal("8")
-        for contract, multiplier in (("ETH_USDT", "0.01"), ("BTC_USDT", "0.001")):
+        # The target fixture has exactly three available contracts.  A 0.002
+        # target multiplier converts the fixed source-tail value share to three.
+        for contract, multiplier in (("ETH_USDT", "0.01"), ("BTC_USDT", "0.002")):
             session.add(
                 ContractCache(
                     environment="live",

@@ -351,11 +351,6 @@ class GroupCrossSymbolCoordinator:
         desired_batches: set[int] = set()
         if selected is not None:
             target, target_losses, _digest, selection_version = selected
-            target_plan = plan_cross_symbol_quantity(
-                target.reference_quantity,
-                target.active_layers,
-                target.size_step,
-            )
             target_quote = self._hub.quote(target.contract)
             if target_quote is None:
                 return tuple(active.values())
@@ -394,6 +389,15 @@ class GroupCrossSymbolCoordinator:
                 current = active.get(source.tail_batch_id)
                 if source_pnl <= ZERO and current is None:
                     continue
+                target_plan = plan_cross_symbol_quantity(
+                    source_quantity=source.tail_quantity,
+                    source_contract_multiplier=source.multiplier,
+                    source_entry_price=source.tail_price,
+                    target_contract_multiplier=target.multiplier,
+                    target_reference_price=target.reference_price,
+                    target_active_layers=target.active_layers,
+                    size_step=target.size_step,
+                )
                 desired_batches.add(source.tail_batch_id)
                 plan = CrossSymbolTrackingPlan(
                     strategy_group_id=self._group_id,

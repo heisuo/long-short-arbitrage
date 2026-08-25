@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from app.models import ContractCache
+from app.models import ContractCache, ExecutionCycleRuntime
 from app.models import GroupTargetSelection
 from sqlalchemy import select
 from app.services.gate_stream_protocol import GateStreamEvent
@@ -63,6 +63,14 @@ async def test_coordinator_uses_group_max_loss_target_and_target_layer_share(tmp
                     synced_at=NOW,
                 )
             )
+        target_runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == ids["BTC_USDT:cycle"]
+            )
+        )
+        # Target first-order size must not drive the cross-symbol amount.
+        # Deliberately make it very different from the source tail notional.
+        target_runtime.rolling_base_reference_quantity = Decimal("100")
         # The fixture is structurally a live execution ledger for this focused
         # coordinator test; only the contract cache environment is consulted.
         session.commit()
@@ -93,8 +101,21 @@ async def test_coordinator_uses_group_max_loss_target_and_target_layer_share(tmp
     assert planned.target_loss_layers == 2
     assert planned.target_active_layers == 2
     assert planned.selection_share == Decimal("0.25")
+    # ETH tail entry notional is 2 * 0.01 * 102 = 2.04 USDT.  The BTC target
+    # has two active layers, so 25% is converted at the fixed BTC rolling-base
+    # entry value of 101 * 0.001 USDT per contract and half-up rounded.
     assert planned.target_quantity == Decimal("5")
     assert coordinator.active_source_batch_ids() == {ids["ETH_USDT:batch:2"]}
+
+    await hub.publish(market("trade", "ETH_USDT", price="80"))
+    await hub.publish(
+        market("book_ticker", "ETH_USDT", bid="79", ask="80")
+    )
+    refreshed = coordinator.refresh()
+
+    assert len(refreshed) == 1
+    assert refreshed[0].id == planned.id
+    assert refreshed[0].target_quantity == Decimal("5")
 
 
 def test_tracking_plan_accepts_minimum_one_above_point_nine_five_raw(tmp_path):

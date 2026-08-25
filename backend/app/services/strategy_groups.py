@@ -176,7 +176,7 @@ def _add_symbol(
         cycle_mode="cycle",
         leverage=payload.leverage,
         base_margin_usdt=payload.base_margin_usdt,
-        opening_double_enabled=True,
+        opening_double_enabled=False,
         # Group WebSocket mode owns cross-symbol aggregation.  The compatibility
         # strategy must not also create the legacy same-contract cross-direction
         # aggregate for the same source batch.

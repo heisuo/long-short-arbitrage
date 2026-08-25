@@ -117,27 +117,66 @@ def test_new_unique_maximum_switches_target_immediately():
     )
 
 
-def test_target_ten_layers_nineteen_reference_contracts_aggregates_one():
+def test_target_quantity_uses_source_tail_entry_notional_and_target_contract_value():
     plan = plan_cross_symbol_quantity(
-        target_reference_quantity=D("19"),
+        source_quantity=D("3"),
+        source_contract_multiplier=D("0.001"),
+        source_entry_price=D("10000"),
+        target_contract_multiplier=D("0.01"),
+        target_reference_price=D("50"),
         target_active_layers=10,
         size_step=D("1"),
     )
 
     assert plan.selection_share == D("0.05")
-    assert plan.raw_target_quantity == D("0.95")
-    assert plan.target_quantity == D("1")
+    assert plan.raw_target_quantity == D("3")
+    assert plan.target_quantity == D("3")
 
 
-def test_target_eleven_layers_preserves_execution_precision():
+def test_target_quantity_half_up_rounds_after_cross_contract_value_conversion():
     plan = plan_cross_symbol_quantity(
-        target_reference_quantity=D("19"),
-        target_active_layers=11,
+        source_quantity=D("3"),
+        source_contract_multiplier=D("0.001"),
+        source_entry_price=D("10000"),
+        target_contract_multiplier=D("0.01"),
+        target_reference_price=D("100"),
+        target_active_layers=10,
         size_step=D("1"),
     )
 
-    assert plan.selection_share == D("0.045454545454545455")
+    assert plan.selection_share == D("0.05")
+    assert plan.raw_target_quantity == D("1.5")
+    assert plan.target_quantity == D("2")
+
+
+def test_target_quantity_enforces_one_contract_with_decimal_size_step():
+    plan = plan_cross_symbol_quantity(
+        source_quantity=D("1"),
+        source_contract_multiplier=D("0.01"),
+        source_entry_price=D("40"),
+        target_contract_multiplier=D("0.01"),
+        target_reference_price=D("100"),
+        target_active_layers=5,
+        size_step=D("0.1"),
+    )
+
+    assert plan.raw_target_quantity == D("0.04")
     assert plan.target_quantity == D("1")
+
+
+def test_target_quantity_half_up_rounds_on_decimal_size_step():
+    plan = plan_cross_symbol_quantity(
+        source_quantity=D("21"),
+        source_contract_multiplier=D("0.01"),
+        source_entry_price=D("50"),
+        target_contract_multiplier=D("0.01"),
+        target_reference_price=D("100"),
+        target_active_layers=5,
+        size_step=D("0.1"),
+    )
+
+    assert plan.raw_target_quantity == D("1.05")
+    assert plan.target_quantity == D("1.1")
 
 
 def test_short_source_profit_minus_long_target_loss_uses_source_notional():
@@ -181,7 +220,15 @@ def test_minimum_target_contract_notional_must_be_below_source_notional():
 @pytest.mark.parametrize("target_active_layers", [0, 32, True])
 def test_target_active_layers_are_bounded_integers(target_active_layers):
     with pytest.raises((TypeError, ValueError)):
-        plan_cross_symbol_quantity(D("19"), target_active_layers, D("1"))
+        plan_cross_symbol_quantity(
+            source_quantity=D("3"),
+            source_contract_multiplier=D("0.001"),
+            source_entry_price=D("10000"),
+            target_contract_multiplier=D("0.01"),
+            target_reference_price=D("100"),
+            target_active_layers=target_active_layers,
+            size_step=D("1"),
+        )
 
 
 def test_target_candidate_rejects_loss_layers_above_active_layers():

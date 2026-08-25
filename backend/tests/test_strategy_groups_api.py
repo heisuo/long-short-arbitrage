@@ -83,6 +83,10 @@ def test_create_group_uses_shared_rules_and_per_symbol_risk(test_context):
     with database.session() as session:
         assert session.scalar(select(func.count()).select_from(StrategyConfig)) == 2
         assert session.scalar(select(func.count()).select_from(StrategyGroupSymbol)) == 2
+        assert all(
+            strategy.opening_double_enabled is False
+            for strategy in session.scalars(select(StrategyConfig))
+        )
 
 
 def test_create_group_persists_each_symbol_cross_roles(test_context):
@@ -179,6 +183,8 @@ def test_running_group_accepts_new_symbol_without_starting_it(test_context):
     ).json()
     with database.session() as session:
         session.get(StrategyGroup, group["id"]).status = "running"
+        existing = session.get(StrategyConfig, group["symbols"][0]["strategy_id"])
+        existing.opening_double_enabled = True
         session.commit()
 
     response = client.post(
@@ -200,6 +206,20 @@ def test_running_group_accepts_new_symbol_without_starting_it(test_context):
             .select_from(StrategyGroupSymbol)
             .where(StrategyGroupSymbol.group_id == group["id"])
         ) == 2
+        opening_double_by_contract = {
+            strategy.symbol: strategy.opening_double_enabled
+            for strategy in session.scalars(
+                select(StrategyConfig).where(
+                    StrategyConfig.id.in_(
+                        [group["symbols"][0]["strategy_id"], response.json()["strategy_id"]]
+                    )
+                )
+            )
+        }
+        assert opening_double_by_contract == {
+            "BTC_USDT": True,
+            "ETH_USDT": False,
+        }
 
 
 def test_symbol_risk_and_cross_roles_can_be_updated_independently(test_context):

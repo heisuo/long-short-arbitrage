@@ -17,7 +17,7 @@
 - A stable persisted random choice breaks equal maximum `L_loss` ties; an unchanged tie set keeps its prior target.
 - Aggregate share is exactly `0.5 / N_target`, where `N_target` is the selected target side's total active layer count including its rolling base.
 - Source/profit symbol layer count never enters the aggregate-share calculation.
-- Target quantity is rolling-base fixed reference quantity times the share, half-up to target size step, minimum one contract.
+- Target quantity converts the source tail's fixed entry notional times the target-layer share through the target rolling-base fixed price and contract multiplier, half-up to target size step, minimum one contract.
 - Target rolling-base shortage does not change the virtual reference; confirmed target fills allocate oldest-to-newest across real batches.
 - Tracking creates no long-term target reservation. Frozen order preparation requires a short-lived exact quantity lock.
 - The source symbol executor owns the group and submits both reduce-only market IOC close legs.
@@ -98,13 +98,19 @@ def select_group_target(
 - [ ] **Step 4: Write failing quantity and PnL tests**
 
 ```python
-def test_target_ten_layers_nineteen_reference_contracts_aggregates_one():
+def test_source_tail_value_share_converts_to_target_contracts():
     plan = plan_cross_symbol_quantity(
-        target_reference_quantity=D("19"), target_active_layers=10, size_step=D("1")
+        source_quantity=D("3"),
+        source_contract_multiplier=D("0.001"),
+        source_entry_price=D("10000"),
+        target_contract_multiplier=D("0.01"),
+        target_reference_price=D("50"),
+        target_active_layers=10,
+        size_step=D("1"),
     )
     assert plan.selection_share == D("0.05")
-    assert plan.raw_target_quantity == D("0.95")
-    assert plan.target_quantity == D("1")
+    assert plan.raw_target_quantity == D("3")
+    assert plan.target_quantity == D("3")
 
 
 def test_short_eth_profit_minus_long_btc_loss_uses_source_notional_denominator():

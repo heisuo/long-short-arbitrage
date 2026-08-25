@@ -114,24 +114,45 @@ def _ceil_steps(value: Decimal, step: Decimal) -> int:
 
 
 def plan_cross_symbol_quantity(
-    target_reference_quantity: Decimal,
+    *,
+    source_quantity: Decimal,
+    source_contract_multiplier: Decimal,
+    source_entry_price: Decimal,
+    target_contract_multiplier: Decimal,
+    target_reference_price: Decimal,
     target_active_layers: int,
     size_step: Decimal,
 ) -> CrossSymbolQuantityPlan:
-    """Plan target contracts from target-side layers and rolling-base reference."""
+    """Convert a source-tail value share into target contracts at its base price."""
     if type(target_active_layers) is not int:
         raise TypeError("target_active_layers must be an integer")
     if not 1 <= target_active_layers <= 31:
         raise ValueError("target_active_layers must be from 1 to 31")
-    reference = validated_execution_decimal(
-        "target_reference_quantity", target_reference_quantity
+    source_contracts = validated_execution_decimal(
+        "source_quantity", source_quantity
+    )
+    source_multiplier = validated_execution_decimal(
+        "source_contract_multiplier", source_contract_multiplier
+    )
+    source_price = validated_execution_decimal(
+        "source_entry_price", source_entry_price
+    )
+    target_multiplier = validated_execution_decimal(
+        "target_contract_multiplier", target_contract_multiplier
+    )
+    target_price = validated_execution_decimal(
+        "target_reference_price", target_reference_price
     )
     step = validated_execution_decimal("size_step", size_step)
-    if (Fraction(reference) / Fraction(step)).denominator != 1:
-        raise ValueError("target_reference_quantity must be aligned to size_step")
 
     share = Fraction(1, 2 * target_active_layers)
-    raw = Fraction(reference) * share
+    source_notional = (
+        Fraction(source_contracts)
+        * Fraction(source_multiplier)
+        * Fraction(source_price)
+    )
+    target_contract_value = Fraction(target_multiplier) * Fraction(target_price)
+    raw = source_notional * share / target_contract_value
     rounded_steps = _half_up_steps(raw, step)
     minimum_steps = _ceil_steps(ONE, step)
     target = Fraction(step) * max(rounded_steps, minimum_steps)
