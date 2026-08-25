@@ -149,6 +149,82 @@ class CrossAggregatePlan:
 
 
 @dataclass(frozen=True)
+class BatchQuote:
+    batch_id: int
+    remaining_quantity: Decimal
+    average_price: Decimal
+
+    def __post_init__(self) -> None:
+        if type(self.batch_id) is not int or self.batch_id <= 0:
+            raise ValueError("batch_id must be a positive integer")
+        if (
+            not isinstance(self.remaining_quantity, Decimal)
+            or not self.remaining_quantity.is_finite()
+            or self.remaining_quantity < 0
+        ):
+            raise ValueError("remaining_quantity must be finite and nonnegative")
+        if (
+            not isinstance(self.average_price, Decimal)
+            or not self.average_price.is_finite()
+            or self.average_price <= 0
+        ):
+            raise ValueError("average_price must be positive and finite")
+
+
+@dataclass(frozen=True)
+class TargetCandidate:
+    symbol: str
+    side: Side
+    loss_layers: int
+    active_layers: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.side, Side):
+            raise TypeError("side must be a Side")
+        if type(self.active_layers) is not int or not 1 <= self.active_layers <= 31:
+            raise ValueError("active_layers must be from 1 to 31")
+        if (
+            type(self.loss_layers) is not int
+            or not 0 <= self.loss_layers <= self.active_layers
+        ):
+            raise ValueError("loss_layers must be from 0 to active_layers")
+
+
+@dataclass(frozen=True)
+class TargetSelection:
+    symbol: str
+    side: Side
+    loss_layers: int
+    candidate_digest: str
+
+
+@dataclass(frozen=True)
+class CrossSymbolQuantityPlan:
+    target_active_layers: int
+    selection_share: Decimal
+    raw_target_quantity: Decimal
+    target_quantity: Decimal
+
+
+@dataclass(frozen=True)
+class PnlLeg:
+    side: Side
+    quantity: Decimal
+    contract_multiplier: Decimal
+    entry_price: Decimal
+    close_price: Decimal
+
+
+@dataclass(frozen=True)
+class CombinedProfitRate:
+    source_pnl_usdt: Decimal
+    target_pnl_usdt: Decimal
+    combined_pnl_usdt: Decimal
+    source_notional_usdt: Decimal
+    rate: Decimal
+
+
+@dataclass(frozen=True)
 class BaseRefillPlan:
     side: Side
     reference_quantity: Decimal
