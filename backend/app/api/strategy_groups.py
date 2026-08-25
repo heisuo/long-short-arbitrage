@@ -1,0 +1,180 @@
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, selectinload
+
+from app.api.dependencies import get_current_session, get_db_session, require_csrf
+from app.models import StrategyGroup, UserSession
+from app.schemas.strategy_groups import (
+    StrategyGroupCreate,
+    StrategyGroupResponse,
+    StrategyGroupSymbolCreate,
+    StrategyGroupSymbolResponse,
+    StrategyGroupUpdate,
+)
+from app.services.audit import add_audit_log
+from app.services.strategy_groups import (
+    StrategyGroupConflict,
+    StrategyGroupError,
+    add_strategy_group_symbol,
+    create_strategy_group,
+    load_strategy_group,
+    request_symbol_state,
+    update_strategy_group,
+)
+
+
+router = APIRouter(prefix="/strategy-groups", tags=["strategy groups"])
+
+
+def _error(error: StrategyGroupError) -> HTTPException:
+    code = 409 if isinstance(error, StrategyGroupConflict) else 422
+    if str(error) == "策略组不存在":
+        code = 404
+    return HTTPException(status_code=code, detail=str(error))
+
+
+def _commit(session: Session) -> None:
+    try:
+        session.commit()
+    except IntegrityError as error:
+        session.rollback()
+        raise HTTPException(status_code=409, detail="策略组状态或币种发生冲突") from error
+
+
+@router.get("", response_model=list[StrategyGroupResponse])
+def list_groups(
+    _current: UserSession = Depends(get_current_session),
+    db: Session = Depends(get_db_session),
+) -> list[StrategyGroup]:
+    return list(
+        db.scalars(
+            select(StrategyGroup)
+            .options(
+                selectinload(StrategyGroup.symbols),
+                selectinload(StrategyGroup.replenishment_rules),
+                selectinload(StrategyGroup.take_profit_tiers),
+            )
+            .order_by(StrategyGroup.created_at.desc(), StrategyGroup.id.desc())
+        ).all()
+    )
+
+
+@router.post("", response_model=StrategyGroupResponse, status_code=status.HTTP_201_CREATED)
+def create_group(
+    payload: StrategyGroupCreate,
+    current: UserSession = Depends(require_csrf),
+    db: Session = Depends(get_db_session),
+) -> StrategyGroup:
+    try:
+        group = create_strategy_group(db, payload)
+    except StrategyGroupError as error:
+        raise _error(error) from error
+    add_audit_log(
+        db,
+        event_type="strategy_group.create",
+        result="success",
+        actor_user_id=current.user_id,
+        resource_type="strategy_group",
+        resource_id=group.id,
+        detail={"name": group.name, "symbols": [item.contract for item in group.symbols]},
+    )
+    _commit(db)
+    return load_strategy_group(db, group.id)
+
+
+@router.get("/{group_id}", response_model=StrategyGroupResponse)
+def get_group(
+    group_id: int,
+    _current: UserSession = Depends(get_current_session),
+    db: Session = Depends(get_db_session),
+) -> StrategyGroup:
+    try:
+        return load_strategy_group(db, group_id)
+    except StrategyGroupError as error:
+        raise _error(error) from error
+
+
+@router.patch("/{group_id}", response_model=StrategyGroupResponse)
+def update_group(
+    group_id: int,
+    payload: StrategyGroupUpdate,
+    current: UserSession = Depends(require_csrf),
+    db: Session = Depends(get_db_session),
+) -> StrategyGroup:
+    try:
+        group = update_strategy_group(db, group_id, payload)
+    except StrategyGroupError as error:
+        raise _error(error) from error
+    add_audit_log(
+        db,
+        event_type="strategy_group.update",
+        result="success",
+        actor_user_id=current.user_id,
+        resource_type="strategy_group",
+        resource_id=group.id,
+        detail={"fields": sorted(payload.model_fields_set)},
+    )
+    _commit(db)
+    return load_strategy_group(db, group.id)
+
+
+@router.post(
+    "/{group_id}/symbols",
+    response_model=StrategyGroupSymbolResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def add_symbol(
+    group_id: int,
+    payload: StrategyGroupSymbolCreate,
+    current: UserSession = Depends(require_csrf),
+    db: Session = Depends(get_db_session),
+):
+    try:
+        symbol = add_strategy_group_symbol(db, group_id, payload)
+    except StrategyGroupError as error:
+        raise _error(error) from error
+    add_audit_log(
+        db,
+        event_type="strategy_group.symbol.add",
+        result="success",
+        actor_user_id=current.user_id,
+        resource_type="strategy_group_symbol",
+        resource_id=symbol.id,
+        detail={"group_id": group_id, "contract": symbol.contract},
+    )
+    _commit(db)
+    return symbol
+
+
+def _command(group_id: int, symbol_id: int, state: str, current, db):
+    try:
+        symbol = request_symbol_state(db, group_id, symbol_id, state)
+    except StrategyGroupError as error:
+        raise _error(error) from error
+    add_audit_log(
+        db,
+        event_type=f"strategy_group.symbol.{state}",
+        result="success",
+        actor_user_id=current.user_id,
+        resource_type="strategy_group_symbol",
+        resource_id=symbol.id,
+        detail={"group_id": group_id, "state": state},
+    )
+    _commit(db)
+    return symbol
+
+
+@router.post("/{group_id}/symbols/{symbol_id}/start", response_model=StrategyGroupSymbolResponse)
+def start_symbol(group_id: int, symbol_id: int, current=Depends(require_csrf), db: Session = Depends(get_db_session)):
+    return _command(group_id, symbol_id, "start_requested", current, db)
+
+
+@router.post("/{group_id}/symbols/{symbol_id}/exit-only", response_model=StrategyGroupSymbolResponse)
+def exit_only_symbol(group_id: int, symbol_id: int, current=Depends(require_csrf), db: Session = Depends(get_db_session)):
+    return _command(group_id, symbol_id, "exit_only_requested", current, db)
+
+
+@router.post("/{group_id}/symbols/{symbol_id}/close", response_model=StrategyGroupSymbolResponse)
+def close_symbol(group_id: int, symbol_id: int, current=Depends(require_csrf), db: Session = Depends(get_db_session)):
+    return _command(group_id, symbol_id, "close_requested", current, db)

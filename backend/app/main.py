@@ -14,6 +14,7 @@ from app.api.health import router as health_router
 from app.api.notifications import router as notifications_router
 from app.api.position_audit import router as position_audit_router
 from app.api.strategies import router as strategies_router
+from app.api.strategy_groups import router as strategy_groups_router
 from app.api.statistics import router as statistics_router
 from app.api.worker import router as worker_router
 from app.core.config import Settings, get_settings
@@ -112,6 +113,7 @@ def create_app(
     app.include_router(connections_router, prefix="/api")
     app.include_router(gate_router, prefix="/api")
     app.include_router(strategies_router, prefix="/api")
+    app.include_router(strategy_groups_router, prefix="/api")
     app.include_router(statistics_router, prefix="/api")
     app.include_router(health_router, prefix="/api")
     app.include_router(notifications_router, prefix="/api")
