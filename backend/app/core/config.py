@@ -42,6 +42,14 @@ class Settings(BaseSettings):
     execution_worker_stale_seconds: float = Field(
         default=5.0, validation_alias="EXECUTION_WORKER_STALE_SECONDS"
     )
+    execution_worker_quote_stale_seconds: float = Field(
+        default=3.0,
+        validation_alias="EXECUTION_WORKER_QUOTE_STALE_SECONDS",
+    )
+    execution_worker_private_queue_size: int = Field(
+        default=4_096,
+        validation_alias="EXECUTION_WORKER_PRIVATE_QUEUE_SIZE",
+    )
     execution_worker_ack_timeout_seconds: float = Field(
         default=5.0,
         validation_alias="EXECUTION_WORKER_ACK_TIMEOUT_SECONDS",
@@ -88,12 +96,22 @@ class Settings(BaseSettings):
             raise ValueError("execution worker renewal must be positive and at most half the TTL")
         for name, value, maximum in (
             ("stale timeout", self.execution_worker_stale_seconds, 60.0),
+            (
+                "quote stale timeout",
+                self.execution_worker_quote_stale_seconds,
+                60.0,
+            ),
             ("acknowledgement timeout", self.execution_worker_ack_timeout_seconds, 30.0),
             ("ping interval", self.execution_worker_ping_interval_seconds, 300.0),
             ("recovery poll", self.execution_worker_recovery_poll_seconds, 300.0),
         ):
             if not 0.01 <= value <= maximum:
                 raise ValueError(f"execution worker {name} is outside bounds")
+        if (
+            type(self.execution_worker_private_queue_size) is not int
+            or not 1 <= self.execution_worker_private_queue_size <= 100_000
+        ):
+            raise ValueError("execution worker private queue size is outside bounds")
         return self
 
     @model_validator(mode="after")

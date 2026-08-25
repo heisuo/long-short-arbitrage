@@ -1,0 +1,230 @@
+"""Lossless private-event and coalescing public-quote hub for one Gate account."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Callable, Iterable
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import re
+
+from app.services.gate_stream_protocol import GateStreamEvent
+
+
+_CONTRACT_RE = re.compile(r"[A-Z0-9]{2,20}_[A-Z0-9]{2,20}\Z")
+
+
+class MarketDataUnavailable(RuntimeError):
+    """A quote cannot safely be used for an execution decision."""
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutableQuote:
+    contract: str
+    last: Decimal
+    bid: Decimal
+    ask: Decimal
+    exchange_at: datetime
+    received_at: datetime
+    sequence: int
+
+
+@dataclass(slots=True)
+class _QuoteState:
+    last: Decimal | None = None
+    bid: Decimal | None = None
+    ask: Decimal | None = None
+    trade_exchange_at: datetime | None = None
+    book_exchange_at: datetime | None = None
+    trade_received_at: datetime | None = None
+    book_received_at: datetime | None = None
+    sequence: int = 0
+
+
+def _utc_now() -> datetime:
+    return datetime.now(tz=timezone.utc)
+
+
+class LiveMarketHub:
+    """Fan in strict stream events and fan out safe per-contract quote snapshots."""
+
+    def __init__(
+        self,
+        contracts: set[str] | frozenset[str],
+        *,
+        stale_after: timedelta,
+        private_queue_size: int = 4_096,
+        clock: Callable[[], datetime] = _utc_now,
+    ) -> None:
+        if (
+            not isinstance(contracts, (set, frozenset))
+            or not 1 <= len(contracts) <= 1_000
+            or any(
+                not isinstance(item, str) or _CONTRACT_RE.fullmatch(item) is None
+                for item in contracts
+            )
+        ):
+            raise ValueError("market hub contracts are invalid")
+        if (
+            not isinstance(stale_after, timedelta)
+            or not timedelta(0) < stale_after <= timedelta(seconds=60)
+        ):
+            raise ValueError("market hub stale interval is invalid")
+        if type(private_queue_size) is not int or not 1 <= private_queue_size <= 100_000:
+            raise ValueError("market hub private queue size is invalid")
+        if not callable(clock):
+            raise ValueError("market hub clock is invalid")
+        self._contracts = frozenset(contracts)
+        self._stale_after = stale_after
+        self._clock = clock
+        self._states = {item: _QuoteState() for item in self._contracts}
+        self._conditions = {item: asyncio.Condition() for item in self._contracts}
+        self._private: asyncio.Queue[GateStreamEvent] = asyncio.Queue(
+            maxsize=private_queue_size
+        )
+        self._sequence = 0
+        self._connected = True
+
+    def _contract(self, contract: str | None) -> str:
+        if contract is None or contract not in self._contracts:
+            raise MarketDataUnavailable("event contract is not subscribed")
+        return contract
+
+    def _now(self) -> datetime:
+        result = self._clock()
+        if not isinstance(result, datetime) or result.tzinfo is None:
+            raise MarketDataUnavailable("market clock is invalid")
+        return result.astimezone(timezone.utc)
+
+    @staticmethod
+    def _quote(contract: str, state: _QuoteState) -> ExecutableQuote | None:
+        if (
+            state.last is None
+            or state.bid is None
+            or state.ask is None
+            or state.trade_exchange_at is None
+            or state.book_exchange_at is None
+            or state.trade_received_at is None
+            or state.book_received_at is None
+        ):
+            return None
+        return ExecutableQuote(
+            contract=contract,
+            last=state.last,
+            bid=state.bid,
+            ask=state.ask,
+            exchange_at=max(state.trade_exchange_at, state.book_exchange_at),
+            received_at=max(state.trade_received_at, state.book_received_at),
+            sequence=state.sequence,
+        )
+
+    async def publish(self, event: GateStreamEvent) -> ExecutableQuote | None:
+        if not isinstance(event, GateStreamEvent):
+            raise MarketDataUnavailable("stream event is invalid")
+        if event.kind == "private":
+            if event.contract is not None:
+                self._contract(event.contract)
+            await self._private.put(event)
+            return None
+        if event.kind not in {"trade", "book_ticker"}:
+            return None
+
+        contract = self._contract(event.contract)
+        condition = self._conditions[contract]
+        async with condition:
+            state = self._states[contract]
+            received_at = self._now()
+            if event.kind == "trade":
+                if event.price is None or event.price <= 0:
+                    raise MarketDataUnavailable("trade event is not executable")
+                if (
+                    state.trade_exchange_at is not None
+                    and event.occurred_at <= state.trade_exchange_at
+                ):
+                    return None
+                state.last = event.price
+                state.trade_exchange_at = event.occurred_at
+                state.trade_received_at = received_at
+            else:
+                try:
+                    bid = event.payload["bid"]
+                    ask = event.payload["ask"]
+                except KeyError:
+                    raise MarketDataUnavailable("book event is incomplete") from None
+                if (
+                    not isinstance(bid, Decimal)
+                    or not isinstance(ask, Decimal)
+                    or bid <= 0
+                    or ask <= 0
+                    or bid > ask
+                ):
+                    raise MarketDataUnavailable("book event is not executable")
+                if (
+                    state.book_exchange_at is not None
+                    and event.occurred_at <= state.book_exchange_at
+                ):
+                    return None
+                state.bid = bid
+                state.ask = ask
+                state.book_exchange_at = event.occurred_at
+                state.book_received_at = received_at
+            self._sequence += 1
+            state.sequence = self._sequence
+            result = self._quote(contract, state)
+            condition.notify_all()
+            return result
+
+    def quote(self, contract: str) -> ExecutableQuote | None:
+        canonical = self._contract(contract)
+        return self._quote(canonical, self._states[canonical])
+
+    async def wait_for_contract(
+        self, contract: str, after_sequence: int
+    ) -> ExecutableQuote:
+        canonical = self._contract(contract)
+        if type(after_sequence) is not int or after_sequence < 0:
+            raise ValueError("quote sequence is invalid")
+        condition = self._conditions[canonical]
+        async with condition:
+            while True:
+                quote = self._quote(canonical, self._states[canonical])
+                if quote is not None and quote.sequence > after_sequence:
+                    return quote
+                await condition.wait()
+
+    async def account_events(self) -> AsyncIterator[GateStreamEvent]:
+        while True:
+            yield await self._private.get()
+
+    def mark_connected(self) -> None:
+        self._connected = True
+
+    def mark_disconnected(self) -> None:
+        self._connected = False
+
+    def assert_fresh(
+        self, contracts: Iterable[str], *, now: datetime | None = None
+    ) -> None:
+        if not self._connected:
+            raise MarketDataUnavailable("market stream is disconnected")
+        checked_at = self._now() if now is None else now
+        if not isinstance(checked_at, datetime) or checked_at.tzinfo is None:
+            raise ValueError("freshness timestamp is invalid")
+        checked_at = checked_at.astimezone(timezone.utc)
+        requested = tuple(contracts)
+        if not requested:
+            raise ValueError("freshness contract set is empty")
+        cutoff = checked_at - self._stale_after
+        for item in requested:
+            contract = self._contract(item)
+            state = self._states[contract]
+            if self._quote(contract, state) is None:
+                raise MarketDataUnavailable(f"market quote is incomplete for {contract}")
+            if (
+                state.trade_received_at is None
+                or state.book_received_at is None
+                or state.trade_received_at < cutoff
+                or state.book_received_at < cutoff
+            ):
+                raise MarketDataUnavailable(f"market quote is stale for {contract}")

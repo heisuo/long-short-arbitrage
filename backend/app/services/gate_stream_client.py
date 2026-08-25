@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
+import inspect
 import math
 import time
 from typing import Any
@@ -14,6 +15,7 @@ from websockets.asyncio.client import connect
 
 from app.services.gate_stream_protocol import (
     GateStreamProtocolError,
+    GateStreamEvent,
     MarketSnapshotStore,
     build_ping,
     build_subscription,
@@ -22,6 +24,8 @@ from app.services.gate_stream_protocol import (
 
 
 TESTNET_WS_URL = "wss://ws-testnet.gate.com/v4/ws/futures/usdt"
+LIVE_WS_URL = "wss://fx-ws.gateio.ws/v4/ws/usdt"
+ALLOWED_WS_URLS = frozenset({TESTNET_WS_URL, LIVE_WS_URL})
 _RECONNECT_DELAYS = (1.0, 2.0, 5.0, 10.0, 30.0)
 
 
@@ -101,9 +105,13 @@ class GateStreamClient:
         api_secret: str,
         contracts: tuple[str, ...],
         now_seconds: int,
+        include_book_ticker: bool = False,
     ) -> tuple[tuple[str, str], ...]:
         requests: list[tuple[str, str]] = []
-        for channel in ("futures.trades", "futures.tickers"):
+        public_channels = ["futures.trades", "futures.tickers"]
+        if include_book_ticker:
+            public_channels.append("futures.book_ticker")
+        for channel in public_channels:
             requests.append(
                 (
                     channel,
@@ -187,6 +195,7 @@ class GateStreamClient:
         *,
         store: MarketSnapshotStore,
         on_message: Callable[[datetime], None],
+        on_event: Callable[[GateStreamEvent], None | Awaitable[None]] | None,
         stop: asyncio.Event,
     ) -> None:
         loop = asyncio.get_running_loop()
@@ -216,6 +225,12 @@ class GateStreamClient:
                 if events:
                     for event in events:
                         store.apply(event)
+                        if on_event is not None:
+                            event_result = on_event(event)
+                            if inspect.isawaitable(event_result):
+                                await event_result
+                            elif event_result is not None:
+                                raise GateStreamFailure("STREAM_CALLBACK")
                     callback_result = on_message(
                         max(event.occurred_at for event in events)
                     )
@@ -241,6 +256,8 @@ class GateStreamClient:
         store: MarketSnapshotStore,
         on_ready: Callable[[], None],
         on_message: Callable[[datetime], None],
+        on_event: Callable[[GateStreamEvent], None | Awaitable[None]] | None = None,
+        endpoint: str = TESTNET_WS_URL,
         stop: asyncio.Event,
     ) -> None:
         if (
@@ -248,9 +265,12 @@ class GateStreamClient:
             or not isinstance(store, MarketSnapshotStore)
             or not callable(on_ready)
             or not callable(on_message)
+            or (on_event is not None and not callable(on_event))
             or not isinstance(stop, asyncio.Event)
         ):
             raise ValueError("stream observer arguments are invalid")
+        if endpoint not in ALLOWED_WS_URLS:
+            raise ValueError("stream endpoint is not allowlisted")
         try:
             subscriptions = self._subscriptions(
                 user_id=user_id,
@@ -258,9 +278,10 @@ class GateStreamClient:
                 api_secret=api_secret,
                 contracts=contracts,
                 now_seconds=self._now_seconds(),
+                include_book_ticker=endpoint == LIVE_WS_URL,
             )
             async with self._connector(
-                TESTNET_WS_URL,
+                endpoint,
                 additional_headers={"X-Gate-Size-Decimal": "1"},
                 max_size=1_048_576,
                 ping_interval=5.0,
@@ -279,6 +300,7 @@ class GateStreamClient:
                     websocket,
                     store=store,
                     on_message=on_message,
+                    on_event=on_event,
                     stop=stop,
                 )
         except asyncio.CancelledError:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -17,15 +17,18 @@ from app.services.gate_client import GateApiError, parse_gate_decimal, parse_gat
 AllowedChannel = Literal[
     "futures.trades",
     "futures.tickers",
+    "futures.book_ticker",
     "futures.orders",
     "futures.usertrades",
     "futures.positions",
     "futures.autoorders",
     "futures.balances",
 ]
-EventKind = Literal["ack", "pong", "trade", "ticker", "private"]
+EventKind = Literal["ack", "pong", "trade", "ticker", "book_ticker", "private"]
 
-PUBLIC_CHANNELS = frozenset({"futures.trades", "futures.tickers"})
+PUBLIC_CHANNELS = frozenset(
+    {"futures.trades", "futures.tickers", "futures.book_ticker"}
+)
 PRIVATE_CHANNELS = frozenset(
     {
         "futures.orders",
@@ -77,6 +80,7 @@ class GateStreamEvent:
     price: Decimal | None = None
     mark_price: Decimal | None = None
     identifier: str | None = None
+    payload: dict[str, object] = field(default_factory=dict)
 
 
 def _protocol_error() -> GateStreamProtocolError:
@@ -111,6 +115,45 @@ def _positive_decimal(value: object, *, field: str) -> Decimal:
     if parsed <= 0:
         raise _protocol_error()
     return parsed
+
+
+def _decimal(value: object, *, field: str) -> Decimal:
+    try:
+        return parse_gate_decimal(value, field=field)
+    except (GateApiError, ValueError):
+        raise _protocol_error() from None
+
+
+def _boolean(value: object) -> bool:
+    if type(value) is not bool:
+        raise _protocol_error()
+    return value
+
+
+def _bounded_text(
+    value: object,
+    *,
+    allowed: frozenset[str] | None = None,
+    allow_empty: bool = False,
+) -> str:
+    if (
+        not isinstance(value, str)
+        or (not value and not allow_empty)
+        or len(value) > 128
+        or "\x00" in value
+    ):
+        raise _protocol_error()
+    if allowed is not None and value not in allowed:
+        raise _protocol_error()
+    return value
+
+
+def _side_for_size(size: Decimal) -> str:
+    if size > 0:
+        return "buy"
+    if size < 0:
+        return "sell"
+    return "flat"
 
 
 def _unix_seconds(value: object) -> int:
@@ -337,6 +380,98 @@ def _result_list(message: dict[str, object]) -> list[dict[str, object]]:
     return cast(list[dict[str, object]], result)
 
 
+def _result_object(message: dict[str, object]) -> dict[str, object]:
+    result = message.get("result")
+    if not isinstance(result, dict):
+        raise _protocol_error()
+    return result
+
+
+def _optional_timestamp(
+    item: dict[str, object], keys: tuple[str, ...], fallback: datetime
+) -> datetime:
+    for key in keys:
+        if key not in item:
+            continue
+        value = item[key]
+        if type(value) is not int or value <= 0:
+            raise _protocol_error()
+        if value >= 100_000_000_000:
+            return _timestamp_ms(value)
+        try:
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            raise _protocol_error() from None
+    return fallback
+
+
+def _optional_decimal(
+    item: dict[str, object], key: str, payload: dict[str, object]
+) -> Decimal | None:
+    if key not in item:
+        return None
+    value = _decimal(item[key], field=key)
+    payload[key] = value
+    return value
+
+
+def _private_payload(
+    channel: str,
+    item: dict[str, object],
+    *,
+    identifier: str | None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {}
+    if channel == "futures.orders":
+        if identifier is not None:
+            payload["order_id"] = identifier
+        size = _optional_decimal(item, "size", payload)
+        if size is not None:
+            payload["side"] = _side_for_size(size)
+        _optional_decimal(item, "price", payload)
+        _optional_decimal(item, "left", payload)
+        _optional_decimal(item, "fill_price", payload)
+        for source, target, allowed in (
+            ("status", "status", frozenset({"open", "finished"})),
+            ("finish_as", "finish_as", None),
+            ("text", "text", None),
+        ):
+            if source in item:
+                payload[target] = _bounded_text(
+                    item[source],
+                    allowed=allowed,
+                    allow_empty=source == "finish_as",
+                )
+        if "is_reduce_only" in item:
+            payload["reduce_only"] = _boolean(item["is_reduce_only"])
+        if "is_close" in item:
+            payload["is_close"] = _boolean(item["is_close"])
+    elif channel == "futures.usertrades":
+        if identifier is not None:
+            payload["trade_id"] = identifier
+        payload["order_id"] = _canonical_id(item.get("order_id"), field="order id")
+        size = _optional_decimal(item, "size", payload)
+        if size is not None:
+            payload["side"] = _side_for_size(size)
+        _optional_decimal(item, "price", payload)
+        if "role" in item:
+            payload["role"] = _bounded_text(
+                item["role"], allowed=frozenset({"maker", "taker"})
+            )
+        if "text" in item:
+            payload["text"] = _bounded_text(item["text"])
+    elif channel == "futures.positions":
+        if identifier is not None:
+            payload["update_id"] = identifier
+        size = _optional_decimal(item, "size", payload)
+        if size is not None:
+            payload["side"] = _side_for_size(size)
+        _optional_decimal(item, "entry_price", payload)
+        if "mode" in item:
+            payload["mode"] = _bounded_text(item["mode"])
+    return payload
+
+
 def _event(
     *,
     kind: EventKind,
@@ -347,6 +482,7 @@ def _event(
     price: Decimal | None = None,
     mark_price: Decimal | None = None,
     identifier: str | None = None,
+    payload: dict[str, object] | None = None,
 ) -> GateStreamEvent:
     return GateStreamEvent(
         kind=kind,
@@ -357,6 +493,7 @@ def _event(
         price=price,
         mark_price=mark_price,
         identifier=identifier,
+        payload={} if payload is None else payload,
     )
 
 
@@ -382,6 +519,25 @@ def decode_gate_message(raw: str | bytes) -> tuple[GateStreamEvent, ...]:
         return (_event(kind="ack", channel=channel, event=event, occurred_at=occurred_at),)
     if event not in {"update", "all"}:
         raise _protocol_error()
+
+    if channel == "futures.book_ticker":
+        item = _result_object(message)
+        return (
+            _event(
+                kind="book_ticker",
+                channel=channel,
+                event=event,
+                occurred_at=_timestamp_ms(item.get("t")),
+                contract=_canonical_contract(item.get("s")),
+                identifier=_canonical_id(item.get("u"), field="book update id"),
+                payload={
+                    "bid": _positive_decimal(item.get("b"), field="best bid"),
+                    "bid_size": _positive_decimal(item.get("B"), field="best bid size"),
+                    "ask": _positive_decimal(item.get("a"), field="best ask"),
+                    "ask_size": _positive_decimal(item.get("A"), field="best ask size"),
+                },
+            ),
+        )
 
     items = _result_list(message)
     events: list[GateStreamEvent] = []
@@ -422,6 +578,11 @@ def decode_gate_message(raw: str | bytes) -> tuple[GateStreamEvent, ...]:
             if channel == "futures.orders":
                 contract = _canonical_contract(item.get("contract"))
                 identifier = _canonical_id(item.get("id"), field="order id")
+                private_time = _optional_timestamp(
+                    item,
+                    ("update_time", "finish_time_ms", "create_time_ms"),
+                    occurred_at,
+                )
             elif channel == "futures.usertrades":
                 contract = _canonical_contract(item.get("contract"))
                 identifier = _canonical_id(item.get("id"), field="user trade id")
@@ -431,6 +592,7 @@ def decode_gate_message(raw: str | bytes) -> tuple[GateStreamEvent, ...]:
                 contract = _canonical_contract(item.get("contract"))
                 if "update_id" in item:
                     identifier = _canonical_id(item["update_id"], field="position update id")
+                private_time = _optional_timestamp(item, ("time_ms", "time"), occurred_at)
             elif channel == "futures.autoorders":
                 initial = item.get("initial")
                 if not isinstance(initial, dict):
@@ -451,6 +613,11 @@ def decode_gate_message(raw: str | bytes) -> tuple[GateStreamEvent, ...]:
                     occurred_at=private_time,
                     contract=contract,
                     identifier=identifier,
+                    payload=_private_payload(
+                        channel,
+                        item,
+                        identifier=identifier,
+                    ),
                 )
             )
     return tuple(events)
@@ -469,6 +636,7 @@ class MarketSnapshotStore:
         self._active_contracts = contracts
         self._trades: dict[str, GateStreamEvent] = {}
         self._tickers: dict[str, GateStreamEvent] = {}
+        self._book_tickers: dict[str, GateStreamEvent] = {}
         self._private: dict[tuple[str, str | None], GateStreamEvent] = {}
 
     def apply(self, event: GateStreamEvent) -> bool:
@@ -487,6 +655,11 @@ class MarketSnapshotStore:
             if event.contract is None:
                 raise _protocol_error()
             target = self._tickers
+            key = event.contract
+        elif event.kind == "book_ticker":
+            if event.contract is None:
+                raise _protocol_error()
+            target = self._book_tickers
             key = event.contract
         elif event.kind == "private":
             private_key = (event.channel, event.contract)
@@ -508,6 +681,9 @@ class MarketSnapshotStore:
 
     def ticker(self, contract: str) -> GateStreamEvent | None:
         return self._tickers.get(_canonical_contract(contract))
+
+    def book_ticker(self, contract: str) -> GateStreamEvent | None:
+        return self._book_tickers.get(_canonical_contract(contract))
 
     def private(self, channel: str, contract: str | None) -> GateStreamEvent | None:
         if channel not in PRIVATE_CHANNELS:

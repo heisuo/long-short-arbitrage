@@ -52,6 +52,14 @@ def test_builds_public_subscriptions_without_auth_and_application_ping() -> None
         "channel": "futures.ping",
     }
 
+    bbo = json.loads(
+        build_subscription(
+            "futures.book_ticker", ("BTC_USDT",), now_seconds=NOW_SECONDS
+        )
+    )
+    assert bbo["channel"] == "futures.book_ticker"
+    assert bbo["payload"] == ["BTC_USDT"]
+
 
 @pytest.mark.parametrize(
     ("channel", "payload"),
@@ -208,6 +216,149 @@ def test_decodes_latest_trades_and_tickers_into_bounded_snapshot() -> None:
     )[0]
     assert store.apply(older) is False
     assert store.trade("BTC_USDT") == trades[0]
+
+
+def test_decodes_actionable_best_bid_and_ask() -> None:
+    events = decode_gate_message(
+        _message(
+            "futures.book_ticker",
+            "update",
+            {
+                "t": NOW_MS,
+                "u": 2517661076,
+                "s": "BTC_USDT",
+                "b": "68000",
+                "B": "2.5",
+                "a": "68001",
+                "A": "3.5",
+            },
+        )
+    )
+
+    assert len(events) == 1
+    assert events[0].kind == "book_ticker"
+    assert events[0].contract == "BTC_USDT"
+    assert events[0].identifier == "2517661076"
+    assert events[0].occurred_at == datetime.fromtimestamp(
+        NOW_MS / 1_000, tz=timezone.utc
+    )
+    assert events[0].payload == {
+        "bid": Decimal("68000"),
+        "bid_size": Decimal("2.5"),
+        "ask": Decimal("68001"),
+        "ask_size": Decimal("3.5"),
+    }
+
+
+def test_complete_private_events_preserve_execution_fields() -> None:
+    order = decode_gate_message(
+        _message(
+            "futures.orders",
+            "update",
+            [
+                {
+                    "id": "4872460",
+                    "contract": "BTC_USDT",
+                    "size": "-2",
+                    "price": "68000",
+                    "left": "0",
+                    "fill_price": "67999.5",
+                    "status": "finished",
+                    "finish_as": "filled",
+                    "is_reduce_only": True,
+                    "is_close": False,
+                    "text": "t-local-tp",
+                    "update_time": NOW_MS,
+                }
+            ],
+        )
+    )[0]
+    assert order.occurred_at == datetime.fromtimestamp(NOW_MS / 1_000, tz=timezone.utc)
+    assert order.payload == {
+        "order_id": "4872460",
+        "size": Decimal("-2"),
+        "side": "sell",
+        "price": Decimal("68000"),
+        "left": Decimal("0"),
+        "fill_price": Decimal("67999.5"),
+        "status": "finished",
+        "finish_as": "filled",
+        "reduce_only": True,
+        "is_close": False,
+        "text": "t-local-tp",
+    }
+
+    open_order = decode_gate_message(
+        _message(
+            "futures.orders",
+            "update",
+            [
+                {
+                    "id": "4872461",
+                    "contract": "BTC_USDT",
+                    "size": "1",
+                    "status": "open",
+                    "finish_as": "",
+                }
+            ],
+        )
+    )[0]
+    assert open_order.payload["finish_as"] == ""
+
+    fill = decode_gate_message(
+        _message(
+            "futures.usertrades",
+            "update",
+            [
+                {
+                    "id": "3335259",
+                    "order_id": "4872460",
+                    "contract": "BTC_USDT",
+                    "create_time_ms": NOW_MS,
+                    "size": "-2",
+                    "price": "67999.5",
+                    "role": "taker",
+                    "text": "t-local-tp",
+                }
+            ],
+        )
+    )[0]
+    assert fill.payload == {
+        "trade_id": "3335259",
+        "order_id": "4872460",
+        "size": Decimal("-2"),
+        "side": "sell",
+        "price": Decimal("67999.5"),
+        "role": "taker",
+        "text": "t-local-tp",
+    }
+
+    position = decode_gate_message(
+        _message(
+            "futures.positions",
+            "update",
+            [
+                {
+                    "contract": "BTC_USDT",
+                    "update_id": 170919,
+                    "size": "3",
+                    "entry_price": "67000.25",
+                    "mode": "dual_long",
+                    "time_ms": NOW_MS,
+                }
+            ],
+        )
+    )[0]
+    assert position.occurred_at == datetime.fromtimestamp(
+        NOW_MS / 1_000, tz=timezone.utc
+    )
+    assert position.payload == {
+        "update_id": "170919",
+        "size": Decimal("3"),
+        "side": "buy",
+        "entry_price": Decimal("67000.25"),
+        "mode": "dual_long",
+    }
 
 
 @pytest.mark.parametrize(

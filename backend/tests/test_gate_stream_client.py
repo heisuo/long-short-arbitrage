@@ -8,12 +8,13 @@ import json
 import pytest
 
 from app.services.gate_stream_client import (
+    LIVE_WS_URL,
     TESTNET_WS_URL,
     GateStreamClient,
     GateStreamFailure,
     reconnect_delay,
 )
-from app.services.gate_stream_protocol import MarketSnapshotStore
+from app.services.gate_stream_protocol import GateStreamEvent, MarketSnapshotStore
 
 
 NOW_SECONDS = 1_786_330_923
@@ -33,18 +34,21 @@ def _message(channel: str, event: str, result: object, **extra: object) -> str:
     )
 
 
-def _acks() -> list[str]:
+def _acks(*, include_book_ticker: bool = False) -> list[str]:
+    channels = [
+        "futures.trades",
+        "futures.tickers",
+        "futures.orders",
+        "futures.usertrades",
+        "futures.positions",
+        "futures.autoorders",
+        "futures.balances",
+    ]
+    if include_book_ticker:
+        channels.insert(2, "futures.book_ticker")
     return [
         _message(channel, "subscribe", {"status": "success"})
-        for channel in (
-            "futures.trades",
-            "futures.tickers",
-            "futures.orders",
-            "futures.usertrades",
-            "futures.positions",
-            "futures.autoorders",
-            "futures.balances",
-        )
+        for channel in channels
     ]
 
 
@@ -113,6 +117,8 @@ async def _observe(
     *,
     on_ready: Callable[[], None] | None = None,
     on_message: Callable[[datetime], None] | None = None,
+    on_event: Callable[[GateStreamEvent], None] | None = None,
+    endpoint: str = TESTNET_WS_URL,
 ) -> MarketSnapshotStore:
     store = MarketSnapshotStore(frozenset({"BTC_USDT"}))
     await client.observe(
@@ -123,6 +129,8 @@ async def _observe(
         store=store,
         on_ready=on_ready or (lambda: None),
         on_message=on_message or (lambda _at: None),
+        on_event=on_event,
+        endpoint=endpoint,
         stop=stop,
     )
     return store
@@ -161,6 +169,56 @@ async def test_connects_only_to_fixed_testnet_origin_and_subscribes_observer_cha
     }
     assert not any("place" in item["channel"] or "cancel" in item["channel"] for item in sent)
     assert socket.closed is True
+
+
+@pytest.mark.asyncio
+async def test_live_endpoint_subscribes_bbo_and_delivers_strict_events() -> None:
+    bbo = _message(
+        "futures.book_ticker",
+        "update",
+        {
+            "t": NOW_MS,
+            "u": 99,
+            "s": "BTC_USDT",
+            "b": "68000",
+            "B": "1",
+            "a": "68001",
+            "A": "2",
+        },
+    )
+    socket = FakeSocket(_acks(include_book_ticker=True) + [bbo])
+    client, connector = _client(socket)
+    stop = asyncio.Event()
+    events: list[GateStreamEvent] = []
+
+    def on_event(event: GateStreamEvent) -> None:
+        events.append(event)
+        stop.set()
+
+    await _observe(
+        client,
+        stop,
+        endpoint=LIVE_WS_URL,
+        on_event=on_event,
+    )
+
+    assert connector.calls[0][0] == LIVE_WS_URL
+    assert "futures.book_ticker" in {
+        json.loads(item)["channel"] for item in socket.sent
+    }
+    assert [event.kind for event in events] == ["book_ticker"]
+
+
+@pytest.mark.asyncio
+async def test_rejects_non_allowlisted_websocket_endpoint() -> None:
+    client, connector = _client(FakeSocket([]))
+    with pytest.raises(ValueError, match="endpoint"):
+        await _observe(
+            client,
+            asyncio.Event(),
+            endpoint="wss://attacker.invalid/ws",
+        )
+    assert connector.calls == []
 
 
 @pytest.mark.asyncio
