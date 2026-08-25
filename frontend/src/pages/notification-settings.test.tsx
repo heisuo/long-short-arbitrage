@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 
@@ -123,7 +123,9 @@ test('save failure never renders a rejected token from the API response', async 
 
   render(<App />)
 
-  await user.type(await screen.findByLabelText('PushPlus Token'), rejectedToken)
+  fireEvent.change(await screen.findByLabelText('PushPlus Token'), {
+    target: { value: rejectedToken },
+  })
   await user.click(screen.getByRole('button', { name: '保存推送配置' }))
 
   expect(await screen.findByRole('alert')).toHaveTextContent('保存推送配置失败')
