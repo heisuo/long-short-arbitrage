@@ -101,6 +101,26 @@ def test_runtime_lifecycle_is_singleton_redacted_and_optimistically_versioned(
         ]
 
 
+def test_runtime_keeps_latest_ws_receipt_time_when_host_clock_moves_back(
+    repository: WorkerRuntimeRepository,
+    clock: ManualClock,
+) -> None:
+    repository.ensure_row()
+    repository.claim_holder("worker-a")
+    repository.transition("worker-a", "reconciling")
+    clock.advance(10)
+    latest = clock.value
+    repository.heartbeat("worker-a", last_ws_message_at=latest)
+
+    clock.advance(-2)
+    heartbeat = repository.heartbeat(
+        "worker-a", last_ws_message_at=clock.value
+    )
+
+    assert heartbeat.last_heartbeat_at == clock.value
+    assert heartbeat.last_ws_message_at == latest
+
+
 def test_runtime_rejects_invalid_identity_transition_and_holder_mismatch(
     repository: WorkerRuntimeRepository,
 ) -> None:

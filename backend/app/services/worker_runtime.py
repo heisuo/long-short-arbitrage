@@ -155,14 +155,10 @@ class WorkerRuntimeRepository:
             row = self._row(session, create=False)
             if row is None or row.holder_id != holder_id or row.phase == "stopped":
                 raise WorkerRuntimeConflict("worker runtime holder does not match")
-            if (
-                ws_at is not None
-                and row.last_ws_message_at is not None
-                and ws_at < row.last_ws_message_at
-            ):
-                raise WorkerRuntimeValidationError("last_ws_message_at moved backwards")
             row.last_heartbeat_at = now
-            if ws_at is not None:
+            if ws_at is not None and (
+                row.last_ws_message_at is None or ws_at > row.last_ws_message_at
+            ):
                 row.last_ws_message_at = ws_at
             row.version += 1
             row.updated_at = now
