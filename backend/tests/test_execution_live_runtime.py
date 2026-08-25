@@ -2561,6 +2561,123 @@ def test_projection_exposes_one_exact_active_cross_group(tmp_path):
         ("canceled", Decimal("0"), Decimal("0")),
     ]
 
+def test_cross_group_plan_and_replan_request_use_registered_audit_reason(tmp_path):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        run = session.get(StrategyRun, run_id)
+        cycle_rows = {
+            item.side: item
+            for item in session.scalars(
+                select(SideCycle).where(SideCycle.run_id == run_id)
+            )
+        }
+    repository.activate_strategy_run(
+        run_id,
+        cycles["long"],
+        cycles["short"],
+        expected_run_version=run.version,
+        expected_cycle_versions={
+            side: row.version for side, row in cycle_rows.items()
+        },
+    )
+    long_order = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["long"],
+        side="long",
+        layer=0,
+        order_id=811,
+        quantity=Decimal("24"),
+    )
+    short_order = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["short"],
+        side="short",
+        layer=0,
+        order_id=812,
+        quantity=Decimal("8"),
+    )
+    repository.apply_entry_order_completion(cycles["long"], long_order)
+    repository.apply_entry_order_completion(cycles["short"], short_order)
+    short_tail_order = _filled_entry(
+        database,
+        namespace,
+        run_id,
+        cycles["short"],
+        side="short",
+        layer=1,
+        order_id=813,
+        quantity=Decimal("8"),
+    )
+    repository.apply_entry_order_completion(cycles["short"], short_tail_order)
+
+    def load_projection():
+        return ExecutionProjectionLoader(database).load(
+            run_id,
+            latest=GateLatestTrade("1", "SOXL_USDT", Decimal("100"), NOW),
+            contract=GateFuturesContract(
+                "SOXL_USDT",
+                "trading",
+                False,
+                quanto_multiplier=Decimal("0.01"),
+                order_size_min=Decimal("1"),
+                market_order_slip_ratio=Decimal("0.05"),
+                order_price_round=Decimal("0.01"),
+            ),
+            now=NOW,
+        )
+
+    audit_events = []
+
+    async def audit_event(event_run_id, reason, event_key):
+        audit_events.append((event_run_id, reason, event_key))
+
+    executor = ExecutionActionExecutor(
+        database,
+        repository,
+        object(),
+        audit_event=audit_event,
+    )
+    asyncio.run(
+        executor.execute(
+            load_projection(),
+            ExecutionDecision(
+                actions=(
+                    CreateCrossAggregateGroupAction(Side.LONG, Side.SHORT),
+                ),
+                projections=(),
+            ),
+            holder_id="cross-plan-audit-test",
+        )
+    )
+    with database.session() as session:
+        group = session.scalar(select(CrossAggregateGroup))
+    asyncio.run(
+        executor.execute(
+            load_projection(),
+            ExecutionDecision(
+                actions=(
+                    RequestCrossAggregateReplanAction(group.id, group.version),
+                ),
+                projections=(),
+            ),
+            holder_id="cross-replan-request-audit-test",
+        )
+    )
+
+    assert audit_events == [
+        (run_id, "order_reconciled", f"cross-group:{group.id}:planned"),
+        (
+            run_id,
+            "order_reconciled",
+            f"cross-group:{group.id}:replan:{group.version + 1}",
+        ),
+    ]
+
+
 def test_apply_replan_audits_safe_cancellation_when_depths_tie(tmp_path):
     database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
     with database.session() as session:
@@ -2692,7 +2809,7 @@ def test_apply_replan_audits_safe_cancellation_when_depths_tie(tmp_path):
     assert audit_events == [
         (
             run_id,
-            "cross_aggregate_canceled",
+            "order_reconciled",
             f"cross-group:{group.id}:canceled:{requested.version + 1}",
         )
     ]

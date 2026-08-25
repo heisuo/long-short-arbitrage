@@ -33,6 +33,9 @@ from app.services.order_reconciler import (
 )
 
 
+_CROSS_LIFECYCLE_AUDIT_REASON = "order_reconciled"
+
+
 class ExecutionActionError(RuntimeError):
     """One external action could not be durably confirmed."""
 
@@ -187,7 +190,7 @@ class ExecutionActionExecutor:
                 if self._audit_event is not None:
                     await self._audit_event(
                         loaded.state.run_id,
-                        "cross_aggregate_replan_requested",
+                        _CROSS_LIFECYCLE_AUDIT_REASON,
                         f"cross-group:{group.id}:replan:{group.version}",
                     )
                 return
@@ -206,7 +209,7 @@ class ExecutionActionExecutor:
                     )
                     await self._audit_event(
                         loaded.state.run_id,
-                        f"cross_aggregate_{outcome}",
+                        _CROSS_LIFECYCLE_AUDIT_REASON,
                         f"cross-group:{group.id}:{outcome}:{group.version}",
                     )
                 return
@@ -229,7 +232,7 @@ class ExecutionActionExecutor:
                 if self._audit_event is not None:
                     await self._audit_event(
                         loaded.state.run_id,
-                        "cross_aggregate_planned",
+                        _CROSS_LIFECYCLE_AUDIT_REASON,
                         f"cross-group:{group.id}:planned",
                     )
                 return
