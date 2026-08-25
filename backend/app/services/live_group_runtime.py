@@ -17,7 +17,7 @@ from app.core.security import SecretBox
 from app.models import ApiConnection, StrategyConfig, StrategyGroup, StrategyGroupSymbol
 from app.services.connections import (
     gate_account_identity_hash,
-    validate_gate_connection_result,
+    parse_allowed_contracts,
 )
 from app.services.cross_symbol_executor import CrossSymbolExecutor
 from app.services.execution_authority import ExecutionAuthority
@@ -178,19 +178,30 @@ class LiveGroupExecutionWorker:
             timeout_seconds=self._settings.gate_timeout_seconds,
         )
         try:
-            result = await client.test_connection(purpose="trading")
+            account = await client.get_account("usdt")
         finally:
             await client.aclose()
-        verified = validate_gate_connection_result(self._box, "trading", result)
-        account = result.get("account") if isinstance(result, dict) else None
-        raw_user_id = account.get("user_id") if isinstance(account, dict) else None
-        user_id = raw_user_id.lstrip("0") if isinstance(raw_user_id, str) else ""
+        raw_user_id = account.get("user") if isinstance(account, dict) else None
+        if type(raw_user_id) is int:
+            user_id = str(raw_user_id)
+        elif isinstance(raw_user_id, str):
+            user_id = raw_user_id.lstrip("0")
+        else:
+            user_id = ""
+        try:
+            persisted_contracts = set(
+                parse_allowed_contracts(connection.allowed_contracts_json)
+            )
+        except Exception:
+            raise LiveExecutionError("group_account_identity_conflicts") from None
         if (
             _USER_ID_RE.fullmatch(user_id) is None
-            or verified.account_identity != connection.account_identity
             or gate_account_identity_hash(self._box, user_id)
             != connection.account_identity
-            or any(item not in verified.allowed_contracts for item in contracts)
+            or account.get("margin_mode") != 0
+            or account.get("enable_credit") is not False
+            or account.get("position_mode") != "dual"
+            or any(item not in persisted_contracts for item in contracts)
         ):
             raise LiveExecutionError("group_account_identity_conflicts")
         return user_id, api_key, api_secret

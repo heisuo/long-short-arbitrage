@@ -25,6 +25,7 @@ from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.live_group_runtime import LiveGroupExecutionWorker
 from app.services.live_market_hub import LiveMarketHub
 from tests.cross_symbol_fixtures import cross_symbol_context
+import app.services.live_group_runtime as live_group_runtime_module
 
 
 def _settings(database_url: str, group_id: int, runtime_mode: str) -> Settings:
@@ -92,6 +93,103 @@ def _prepare_live_group(tmp_path, runtime_mode: str):
         session.commit()
     settings = _settings(str(database.engine.url), ids["group"], runtime_mode)
     return database, ids, settings
+
+
+@pytest.mark.asyncio
+async def test_group_account_uses_futures_identity_without_account_permission(
+    tmp_path, monkeypatch
+):
+    database, ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+    user_id = "58862725"
+
+    class FuturesOnlyClient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def get_account(self, settle):
+            assert settle == "usdt"
+            return {
+                "user": int(user_id),
+                "margin_mode": 0,
+                "enable_credit": False,
+                "position_mode": "dual",
+            }
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr(
+        live_group_runtime_module, "GateReadOnlyClient", FuturesOnlyClient
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "gate_account_identity_hash",
+        lambda _box, value: "a" * 64 if value == user_id else "b" * 64,
+    )
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+    )
+    worker._box = type(
+        "Box",
+        (),
+        {"decrypt": lambda _self, value: (
+            "fixture-key" if value == "encrypted-key" else "fixture-secret"
+        )},
+    )()
+    _group, connection, _symbols = worker._records()
+
+    account = await worker._account(connection, ("BTC_USDT", "ETH_USDT"))
+
+    assert account == (user_id, "fixture-key", "fixture-secret")
+
+
+@pytest.mark.asyncio
+async def test_group_account_rejects_futures_user_identity_change(
+    tmp_path, monkeypatch
+):
+    database, ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+
+    class DifferentAccountClient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def get_account(self, _settle):
+            return {
+                "user": 58862726,
+                "margin_mode": 0,
+                "enable_credit": False,
+                "position_mode": "dual",
+            }
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr(
+        live_group_runtime_module, "GateReadOnlyClient", DifferentAccountClient
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "gate_account_identity_hash",
+        lambda _box, value: "a" * 64 if value == "58862725" else "b" * 64,
+    )
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+    )
+    worker._box = type(
+        "Box",
+        (),
+        {"decrypt": lambda _self, value: (
+            "fixture-key" if value == "encrypted-key" else "fixture-secret"
+        )},
+    )()
+    _group, connection, _symbols = worker._records()
+
+    with pytest.raises(Exception, match="group_account_identity_conflicts"):
+        await worker._account(connection, ("ETH_USDT",))
 
 
 def _event(kind: str, contract: str, now: datetime) -> GateStreamEvent:
