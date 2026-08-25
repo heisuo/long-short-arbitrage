@@ -333,6 +333,7 @@ class LiveGroupExecutionWorker:
                 close_all=lambda worker=lane, active_run=run: worker.close_group_lane(
                     active_run
                 ),
+                is_settled=lambda settlement=exit_state: settlement["settled"],
             )
             await executor.start()
             lifecycle = symbol.lifecycle_state

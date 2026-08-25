@@ -251,6 +251,44 @@ async def test_applies_updates_after_all_acknowledgements_and_reports_message_ti
 
 
 @pytest.mark.asyncio
+async def test_same_timestamp_private_orders_are_all_forwarded() -> None:
+    orders = [
+        _message(
+            "futures.orders",
+            "update",
+            [
+                {
+                    "id": order_id,
+                    "contract": "BTC_USDT",
+                    "size": "-1",
+                    "status": "open",
+                    "finish_as": "",
+                    "text": text,
+                    "update_time": NOW_SECONDS,
+                }
+            ],
+        )
+        for order_id, text in (
+            ("4872460", "t-local-order"),
+            ("4872461", "web-manual-order"),
+        )
+    ]
+    socket = FakeSocket(_acks() + orders)
+    client, _connector = _client(socket)
+    stop = asyncio.Event()
+    seen: list[str] = []
+
+    def on_event(event: GateStreamEvent) -> None:
+        seen.append(event.identifier)
+        if len(seen) == 2:
+            stop.set()
+
+    await _observe(client, stop, on_event=on_event)
+
+    assert seen == ["4872460", "4872461"]
+
+
+@pytest.mark.asyncio
 async def test_acknowledgement_timeout_is_stable_and_secret_safe() -> None:
     socket = FakeSocket([])
     client, _connector = _client(socket, ack_timeout=0.01)

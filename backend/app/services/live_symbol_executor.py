@@ -36,6 +36,7 @@ class LiveSymbolExecutor:
         cross_market_change: Callable[[ExecutableQuote], object] | None = None,
         startup: Callable[[], object] | None = None,
         close_all: Callable[[], object] | None = None,
+        is_settled: Callable[[], bool] | None = None,
     ) -> None:
         if not isinstance(contract, str) or _CONTRACT_RE.fullmatch(contract) is None:
             raise ValueError("symbol executor contract is invalid")
@@ -49,6 +50,8 @@ class LiveSymbolExecutor:
             raise ValueError("symbol startup handler is invalid")
         if close_all is not None and not callable(close_all):
             raise ValueError("symbol close handler is invalid")
+        if is_settled is not None and not callable(is_settled):
+            raise ValueError("symbol settlement predicate is invalid")
         self.contract = contract
         self._decide = decide
         self._submit_market = submit_market
@@ -56,6 +59,7 @@ class LiveSymbolExecutor:
         self._cross_market_change = cross_market_change
         self._startup = startup
         self._close_all = close_all
+        self._is_settled = is_settled
         self._lock = asyncio.Lock()
         self._lifecycle_state: SymbolLifecycle = "stopped"
         self._last_quote_sequence = 0
@@ -101,6 +105,8 @@ class LiveSymbolExecutor:
         if not isinstance(quote, ExecutableQuote) or quote.contract != self.contract:
             raise ValueError("symbol quote does not match executor")
         async with self._lock:
+            if self._settled():
+                return
             if self._lifecycle_state not in {"running", "exit_only"}:
                 return
             if quote.sequence <= self._last_quote_sequence:
@@ -111,6 +117,10 @@ class LiveSymbolExecutor:
             signals = tuple(result)
             if any(not isinstance(item, MarketSignal) for item in signals):
                 raise RuntimeError("symbol decision contains invalid signal")
+            if self._settled():
+                self._last_quote_sequence = quote.sequence
+                self._quote_sequences.append(quote.sequence)
+                return
             for item in signals:
                 if self._lifecycle_state == "exit_only" and not item.reduce_only:
                     continue
@@ -126,6 +136,8 @@ class LiveSymbolExecutor:
         ):
             raise ValueError("private event does not match executor")
         async with self._lock:
+            if self._settled():
+                return
             if self._apply_private is not None:
                 await _await_result(self._apply_private(event))
 
@@ -134,10 +146,19 @@ class LiveSymbolExecutor:
             raise ValueError("cross-symbol quote is invalid")
         async with self._lock:
             if (
-                self._lifecycle_state in {"running", "exit_only"}
+                not self._settled()
+                and self._lifecycle_state in {"running", "exit_only"}
                 and self._cross_market_change is not None
             ):
                 await _await_result(self._cross_market_change(quote))
+
+    def _settled(self) -> bool:
+        if self._is_settled is None:
+            return False
+        value = self._is_settled()
+        if type(value) is not bool:
+            raise RuntimeError("symbol settlement predicate is invalid")
+        return value
 
 
 __all__ = ["LiveSymbolExecutor", "SymbolLifecycle"]

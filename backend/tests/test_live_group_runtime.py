@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from cryptography.fernet import Fernet
@@ -22,6 +23,7 @@ from app.models import (
 from app.services.execution_authority import build_execution_authority
 from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.live_group_runtime import LiveGroupExecutionWorker
+from app.services.live_market_hub import LiveMarketHub
 from tests.cross_symbol_fixtures import cross_symbol_context
 
 
@@ -345,3 +347,75 @@ def test_group_runtime_rejects_mismatched_compatibility_strategy(tmp_path) -> No
 
     with pytest.raises(Exception, match="group_configuration_conflicts"):
         worker._records()
+
+
+@pytest.mark.asyncio
+async def test_exit_only_settlement_ignores_events_before_watcher_rebuild(tmp_path):
+    database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    with database.session() as session:
+        session.get(StrategyGroup, ids["group"]).cross_symbol_aggregate_enabled = False
+        session.get(
+            StrategyGroupSymbol, ids["ETH_USDT:symbol"]
+        ).lifecycle_state = "exit_only"
+        session.get(
+            StrategyGroupSymbol, ids["BTC_USDT:symbol"]
+        ).lifecycle_state = "stopped"
+        session.commit()
+
+    class ExitLane(_Lane):
+        step_count = 0
+        close_count = 0
+        private_count = 0
+
+        async def step_group_quote(self, *args, freshness_guard, **kwargs):
+            freshness_guard()
+            type(self).step_count += 1
+
+        def group_lane_is_locally_flat(self, _run_id):
+            return True
+
+        async def close_group_lane(self, _run):
+            type(self).close_count += 1
+
+        async def apply_group_private_event(self, _run, _event):
+            type(self).private_count += 1
+
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        lane_factory=lambda **kwargs: ExitLane(**kwargs),
+    )
+    _group, _connection, symbols = worker._records()
+    now = datetime.now(timezone.utc)
+    hub = LiveMarketHub(
+        {"BTC_USDT", "ETH_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: now,
+    )
+    await hub.publish(_event("trade", "ETH_USDT", now))
+    first = await hub.publish(_event("book_ticker", "ETH_USDT", now))
+    assert first is not None
+    lanes = await worker._build_lanes(symbols, hub)
+    eth = next(item for item in lanes if item.contract == "ETH_USDT")
+
+    await eth.executor.on_quote(first)
+    await eth.executor.on_quote(replace(first, sequence=first.sequence + 1))
+    await eth.executor.on_private_event(
+        GateStreamEvent(
+            kind="private",
+            channel="futures.positions",
+            event="update",
+            occurred_at=now,
+            contract="ETH_USDT",
+        )
+    )
+    await eth.executor.on_cross_quote(first)
+
+    assert ExitLane.step_count == 1
+    assert ExitLane.close_count == 1
+    assert ExitLane.private_count == 0
+    with database.session() as session:
+        assert session.get(
+            StrategyGroupSymbol, ids["ETH_USDT:symbol"]
+        ).lifecycle_state == "stopped"

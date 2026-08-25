@@ -142,3 +142,40 @@ async def test_private_events_share_the_symbol_serialization_lock() -> None:
     )
 
     assert seen == ["quote-start", "quote-end", "private"]
+
+
+@pytest.mark.asyncio
+async def test_settled_lane_ignores_quote_private_and_cross_callbacks() -> None:
+    settled = {"value": False}
+    seen: list[str] = []
+
+    async def decide(_quote: ExecutableQuote):
+        seen.append("settle")
+        settled["value"] = True
+        return ()
+
+    executor = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=decide,
+        submit_market=lambda _signal: None,
+        apply_private=lambda _event: seen.append("private"),
+        cross_market_change=lambda _quote: seen.append("cross"),
+        is_settled=lambda: settled["value"],
+    )
+    await executor.start()
+    await executor.request_exit_only()
+    await executor.on_quote(quote(1))
+    await executor.on_quote(quote(2))
+    await executor.on_private_event(
+        GateStreamEvent(
+            kind="private",
+            channel="futures.positions",
+            event="update",
+            occurred_at=NOW,
+            contract="BTC_USDT",
+        )
+    )
+    await executor.on_cross_quote(quote(3))
+
+    assert seen == ["settle"]
+    assert executor.quote_sequences == [1]

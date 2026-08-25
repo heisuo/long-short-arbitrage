@@ -225,7 +225,15 @@ class GateStreamClient:
                 if events:
                     for event in events:
                         accepted = store.apply(event)
-                        if accepted and on_event is not None:
+                        # Private account events are an execution evidence
+                        # stream, not a latest-value market snapshot.  Two
+                        # distinct orders can legitimately share Gate's
+                        # second-level timestamp, so snapshot coalescing must
+                        # never suppress their identity/recovery callbacks.
+                        if (
+                            (accepted or event.kind == "private")
+                            and on_event is not None
+                        ):
                             event_result = on_event(event)
                             if inspect.isawaitable(event_result):
                                 await event_result
