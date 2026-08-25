@@ -61,7 +61,7 @@ const layers = [{
     side: 'long',
     total_remaining: '21',
     layers: [
-      { batch_id: 1, sequence_no: 1, layer_no: 0, role: 'base', original_quantity: '7', remaining_quantity: '7', average_price: '132', virtual_aggregate_average_price: null, virtual_aggregate_base_quantity: null, cross_first_order_aggregate: { display_status: 'active', configured_enabled: true, runtime_status: 'enabled', opposite_side: 'short', opposite_layer_count: 1, selection_share: '0.5', reference_quantity: '24', aggregate_quantity: '8', net_quantity: '16', virtual_price: '399.995', group_id: 7, group_version: 3, group_status: 'active' }, opened_at: '2026-08-11T04:00:00Z' },
+      { batch_id: 1, sequence_no: 1, layer_no: 0, role: 'base', original_quantity: '7', remaining_quantity: '7', average_price: '132', virtual_aggregate_average_price: null, virtual_aggregate_base_quantity: null, cross_first_order_aggregate: { display_status: 'active', configured_enabled: true, runtime_status: 'enabled', opposite_side: 'short', opposite_layer_count: 1, long_layer_count: 10, short_layer_count: 1, total_layer_count: 11, selection_share: '0.045454545454545455', reference_quantity: '24', aggregate_quantity: '1', net_quantity: '23', virtual_price: '399.995', group_id: 7, group_version: 3, group_status: 'active' }, opened_at: '2026-08-11T04:00:00Z' },
       { batch_id: 2, sequence_no: 2, layer_no: 1, role: 'middle', original_quantity: '7', remaining_quantity: '7', average_price: '129', virtual_aggregate_average_price: '9.995', virtual_aggregate_base_quantity: '1', opened_at: '2026-08-11T04:30:00Z' },
       { batch_id: 3, sequence_no: 3, layer_no: 2, role: 'tail', original_quantity: '7', remaining_quantity: '7', average_price: '126', virtual_aggregate_average_price: '127.096', virtual_aggregate_base_quantity: '4', opened_at: '2026-08-11T04:45:00Z' },
     ],
@@ -111,7 +111,7 @@ test('position audit shows latest Gate/local comparison and event timeline', asy
   expect(screen.getAllByText('当前尾单').length).toBe(2)
   expect(screen.getAllByText('虚拟聚合均价').length).toBeGreaterThan(0)
   expect(screen.getAllByText('跨方向首仓聚合').length).toBeGreaterThan(0)
-  expect(screen.getByText('聚合8张 · 虚拟聚合价 400.00')).toBeInTheDocument()
+  expect(screen.getByText('目标多仓首仓 · 参考11层 · 比例4.55% · 聚合1张 · 虚拟聚合价 400.00')).toBeInTheDocument()
   expect(screen.getByText('127.10（聚合首单4张）')).toBeInTheDocument()
   expect(screen.getByText('10.00（聚合首单1张）')).toBeInTheDocument()
   const baseRow = screen.getAllByText('滚动首单')[0].closest('tr')
@@ -161,6 +161,9 @@ test('position audit renders cross aggregate lifecycle states', async () => {
     runtime_status: 'enabled',
     opposite_side: 'short',
     opposite_layer_count: 2,
+    long_layer_count: 4,
+    short_layer_count: 2,
+    total_layer_count: 5,
     selection_share: null,
     reference_quantity: '24',
     aggregate_quantity: null,
@@ -215,7 +218,7 @@ test('position audit renders cross aggregate lifecycle states', async () => {
   render(<App />)
 
   expect(await screen.findByText('已关闭')).toBeInTheDocument()
-  expect(screen.getByText('关闭收口中 · 聚合5张 · 虚拟聚合价 123.46')).toBeInTheDocument()
+  expect(screen.getByText('关闭收口中 · 目标多仓首仓 · 参考5层 · 比例25% · 聚合5张 · 虚拟聚合价 123.46')).toBeInTheDocument()
   expect(screen.getAllByText('不可计算')).toHaveLength(2)
 })
 

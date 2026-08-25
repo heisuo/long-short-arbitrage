@@ -83,19 +83,29 @@ function virtualAggregateText(layer: Layer) {
   return `${averagePrice}（聚合首单${layer.virtual_aggregate_base_quantity}张）`
 }
 
-function crossAggregateText(layer: Layer) {
-  if (layer.role !== 'base' && layer.role !== 'base_tail') return '—'
+function percentageText(value: string) {
+  const percentage = Number(value) * 100
+  if (!Number.isFinite(percentage) || percentage <= 0) return null
+  return `${percentage.toFixed(2).replace(/\.00$/, '').replace(/(\.\d)0$/, '$1')}%`
+}
+
+function crossAggregateText(layer: Layer, side: 'long' | 'short') {
   const aggregate = layer.cross_first_order_aggregate
-  if (!aggregate || aggregate.display_status === 'unavailable') return '不可计算'
+  if (!aggregate) return '—'
+  if (aggregate.display_status === 'unavailable') return '不可计算'
   if (aggregate.display_status === 'disabled') return '已关闭'
   if (aggregate.display_status === 'not_applicable') return '聚合0张 · —'
-  if (!aggregate.aggregate_quantity || !aggregate.virtual_price) {
+  if (!aggregate.aggregate_quantity || !aggregate.virtual_price || !aggregate.selection_share || !aggregate.total_layer_count) {
     return aggregate.display_status === 'draining' ? '关闭收口中' : '不可计算'
   }
   const virtualPrice = roundDecimalToTwo(aggregate.virtual_price)
-  if (virtualPrice === null) return '不可计算'
-  const value = `聚合${aggregate.aggregate_quantity}张 · 虚拟聚合价 ${virtualPrice}`
-  return aggregate.display_status === 'draining' ? `关闭收口中 · ${value}` : value
+  const percentage = percentageText(aggregate.selection_share)
+  if (virtualPrice === null || percentage === null) return '不可计算'
+  const targetSide = layer.role === 'tail' ? aggregate.opposite_side : side
+  const targetLabel = targetSide === 'long' ? '多仓' : '空仓'
+  const value = `目标${targetLabel}首仓 · 参考${aggregate.total_layer_count}层 · 比例${percentage} · 聚合${aggregate.aggregate_quantity}张 · 虚拟聚合价 ${virtualPrice}`
+  if (aggregate.display_status === 'draining') return `关闭收口中 · ${value}`
+  return aggregate.display_status === 'waiting' ? `等待触发 · ${value}` : value
 }
 
 const statusPresentation: Record<Consistency, { label: string; tone: 'success' | 'warning' | 'danger' }> = {
@@ -251,7 +261,7 @@ export function PositionAuditPage() {
     {error && <div className="form-error page-error" role="alert">{error}</div>}
 
     <section className="layer-audit-grid" aria-label="实时逐层仓位">
-      {layers.map((run) => <article className="panel layer-audit-card" key={run.run_id}><div className="panel__heading"><div><span className="eyebrow">运行 #{run.run_id}</span><h2>{run.contract}</h2><p>{run.strategy_name}</p></div><StatusBadge tone="success">实时账本</StatusBadge></div>{run.sides.map((side) => <section className="layer-side" key={side.side}><h3>{side.side === 'long' ? '多仓' : '空仓'} <small>剩余 {side.total_remaining} 张</small></h3><div className="data-table-wrap"><table className="data-table layer-table"><thead><tr><th>批次</th><th>层级</th><th>角色</th><th>原始</th><th>剩余</th><th>均价</th><th>虚拟聚合均价</th><th>跨方向首仓聚合</th></tr></thead><tbody>{side.layers.map((layer) => <tr key={layer.batch_id}><td>#{layer.sequence_no}</td><td>{layer.layer_no === 0 ? '首单' : `第 ${layer.layer_no} 层`}</td><td>{({ base: '滚动首单', tail: '当前尾单', base_tail: '首尾同仓', middle: '中间层' } as const)[layer.role]}</td><td>{layer.original_quantity}</td><td>{layer.remaining_quantity}</td><td>{layer.average_price}</td><td>{virtualAggregateText(layer)}</td><td>{crossAggregateText(layer)}</td></tr>)}</tbody></table></div></section>)}</article>)}
+      {layers.map((run) => <article className="panel layer-audit-card" key={run.run_id}><div className="panel__heading"><div><span className="eyebrow">运行 #{run.run_id}</span><h2>{run.contract}</h2><p>{run.strategy_name}</p></div><StatusBadge tone="success">实时账本</StatusBadge></div>{run.sides.map((side) => <section className="layer-side" key={side.side}><h3>{side.side === 'long' ? '多仓' : '空仓'} <small>剩余 {side.total_remaining} 张</small></h3><div className="data-table-wrap"><table className="data-table layer-table"><thead><tr><th>批次</th><th>层级</th><th>角色</th><th>原始</th><th>剩余</th><th>均价</th><th>虚拟聚合均价</th><th>跨方向首仓聚合</th></tr></thead><tbody>{side.layers.map((layer) => <tr key={layer.batch_id}><td>#{layer.sequence_no}</td><td>{layer.layer_no === 0 ? '首单' : `第 ${layer.layer_no} 层`}</td><td>{({ base: '滚动首单', tail: '当前尾单', base_tail: '首尾同仓', middle: '中间层' } as const)[layer.role]}</td><td>{layer.original_quantity}</td><td>{layer.remaining_quantity}</td><td>{layer.average_price}</td><td>{virtualAggregateText(layer)}</td><td>{crossAggregateText(layer, side.side)}</td></tr>)}</tbody></table></div></section>)}</article>)}
       {layers.length === 0 && <div className="empty-state panel"><div className="empty-state__icon"><Database /></div><h3>当前没有运行中的策略仓位</h3><p>策略启动并完成多空首单后，这里会实时展示每一层。</p></div>}
     </section>
 

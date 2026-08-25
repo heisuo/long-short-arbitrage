@@ -130,6 +130,8 @@ test('existing strategy loads into the editor and saves with PATCH', async () =>
   expect(await screen.findByRole('heading', { name: '编辑量化策略' })).toBeInTheDocument()
   expect(await screen.findByDisplayValue('SUI 双开配置')).toBeInTheDocument()
   expect(screen.getByRole('checkbox', { name: '跨方向首仓聚合' })).toBeChecked()
+  expect(screen.getByText(/只聚合多空中补仓层数更多一侧的滚动首仓/)).toBeInTheDocument()
+  expect(screen.getByText(/按该侧当前总层数计算 50% ÷ N（最低 1 张）/)).toBeInTheDocument()
   await screen.findByRole('option', { name: 'SUI_USDT' })
   expect(screen.getByRole('button', { name: '保存修改' })).toBeInTheDocument()
   fireEvent.submit(document.getElementById('strategy-form') as HTMLFormElement)
