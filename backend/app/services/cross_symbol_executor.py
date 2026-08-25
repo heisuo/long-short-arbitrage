@@ -1,0 +1,428 @@
+"""Source-owned execution of frozen cross-symbol aggregate exits."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+import inspect
+from typing import Literal, Protocol
+
+from sqlalchemy import select
+
+from app.core.database import Database
+from app.domain.execution.group_aggregation import (
+    combined_profit_rate,
+    minimum_target_contract_is_safe,
+)
+from app.domain.execution.pricing import validated_execution_decimal
+from app.domain.execution.types import PnlLeg, Side
+from app.models import ExecutionFill, ManagedOrder, SideCycle, StrategyRun
+from app.services.group_aggregation_repository import (
+    GroupAggregationConflict,
+    GroupAggregationRepository,
+)
+from app.services.live_market_hub import LiveMarketHub
+from app.services.order_reconciler import FillRecoveryRequest, OrdinaryCreateRequest
+
+
+class CrossSymbolExecutionError(RuntimeError):
+    """A frozen two-leg exit cannot safely progress."""
+
+
+class CrossSymbolOwnershipError(CrossSymbolExecutionError):
+    """Only the profitable source symbol executor may submit both legs."""
+
+
+@dataclass(frozen=True, slots=True)
+class CrossSymbolFill:
+    fill_id: str
+    quantity: Decimal
+    price: Decimal
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.fill_id, str) or not 1 <= len(self.fill_id) <= 80:
+            raise ValueError("cross-symbol fill id is invalid")
+        validated_execution_decimal("fill quantity", self.quantity)
+        validated_execution_decimal("fill price", self.price)
+
+
+@dataclass(frozen=True, slots=True)
+class CrossSymbolMarketOrder:
+    aggregate_group_id: int
+    leg_id: int
+    role: Literal["source", "target"]
+    run_id: int
+    cycle_id: int
+    contract: str
+    side: Literal["long", "short"]
+    quantity: Decimal
+    client_tag: str
+    owner_symbol: str
+    reduce_only: bool = True
+    tif: Literal["ioc"] = "ioc"
+    price: Decimal = Decimal("0")
+
+
+@dataclass(frozen=True, slots=True)
+class CrossSymbolDispatchResult:
+    status: Literal["terminal", "unknown", "rejected"]
+    gate_order_id: str | None
+    fills: tuple[CrossSymbolFill, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.status not in {"terminal", "unknown", "rejected"}:
+            raise ValueError("cross-symbol dispatch status is invalid")
+        if not isinstance(self.fills, tuple) or any(
+            not isinstance(item, CrossSymbolFill) for item in self.fills
+        ):
+            raise ValueError("cross-symbol dispatch fills are invalid")
+        if self.status == "unknown" and self.fills:
+            raise ValueError("unknown dispatch cannot claim fills")
+
+
+class CrossSymbolDispatcher(Protocol):
+    async def submit(self, order: CrossSymbolMarketOrder) -> CrossSymbolDispatchResult: ...
+
+
+class ReconciledCrossSymbolDispatcher:
+    """Adapter from frozen legs to the existing repository-first Gate writer."""
+
+    def __init__(
+        self,
+        *,
+        database: Database,
+        execution_repository,
+        reconciler,
+        holder_id: str,
+    ) -> None:
+        if not isinstance(database, Database):
+            raise ValueError("cross-symbol dispatcher database is invalid")
+        if not callable(getattr(execution_repository, "prepare_ordinary_order_create", None)):
+            raise ValueError("cross-symbol execution repository is invalid")
+        if not callable(getattr(reconciler, "submit_ordinary_create", None)):
+            raise ValueError("cross-symbol reconciler is invalid")
+        if not isinstance(holder_id, str) or not holder_id:
+            raise ValueError("cross-symbol holder is invalid")
+        self._database = database
+        self._execution_repository = execution_repository
+        self._reconciler = reconciler
+        self._holder_id = holder_id
+
+    def _request(self, order: CrossSymbolMarketOrder) -> OrdinaryCreateRequest:
+        with self._database.session() as session:
+            run = session.get(StrategyRun, order.run_id)
+            cycle = session.get(SideCycle, order.cycle_id)
+            if run is None or cycle is None or cycle.run_id != run.id:
+                raise CrossSymbolExecutionError("aggregate order run is invalid")
+            run_version = run.version
+        return OrdinaryCreateRequest(
+            run_id=order.run_id,
+            side_cycle_id=order.cycle_id,
+            expected_run_version=run_version,
+            operation=f"{order.side}_close",
+            purpose="take_profit",
+            client_tag=order.client_tag,
+            requested_quantity=order.quantity,
+            reduce_only=True,
+            idempotency_key=(
+                f"cross-symbol:{order.aggregate_group_id}:{order.role}:"
+                f"{order.client_tag}"
+            ),
+            holder_id=self._holder_id,
+            layer_no=0,
+            market_order_slip_ratio=Decimal("0.01"),
+        )
+
+    async def prepare_pair(self, orders: tuple[CrossSymbolMarketOrder, ...]) -> None:
+        """Persist every currently required child intent before the first POST."""
+
+        requests = tuple(self._request(order) for order in orders)
+        for request in requests:
+            self._execution_repository.prepare_ordinary_order_create(
+                request.run_id,
+                request.side_cycle_id,
+                expected_run_version=request.expected_run_version,
+                operation=request.operation,
+                purpose=request.purpose,
+                client_tag=request.client_tag,
+                requested_quantity=request.requested_quantity,
+                reduce_only=request.reduce_only,
+                market_order_slip_ratio=request.market_order_slip_ratio,
+                idempotency_key=request.idempotency_key,
+                layer_no=request.layer_no,
+                attempt_no=request.attempt_no,
+            )
+
+    async def submit(self, order: CrossSymbolMarketOrder) -> CrossSymbolDispatchResult:
+        request = self._request(order)
+        result = await self._reconciler.submit_ordinary_create(request)
+        if result.status != "completed":
+            return CrossSymbolDispatchResult(
+                status="unknown" if result.status == "pause_required" else "rejected",
+                gate_order_id=result.gate_order_id,
+            )
+        await self._reconciler.recover_fills(
+            FillRecoveryRequest(settle="usdt", contract=order.contract)
+        )
+        with self._database.session() as session:
+            managed = session.scalar(
+                select(ManagedOrder).where(ManagedOrder.client_tag == order.client_tag)
+            )
+            if managed is None:
+                return CrossSymbolDispatchResult(
+                    status="unknown", gate_order_id=result.gate_order_id
+                )
+            fills = tuple(
+                CrossSymbolFill(
+                    fill_id=item.gate_trade_id,
+                    quantity=item.quantity,
+                    price=item.price,
+                )
+                for item in session.scalars(
+                    select(ExecutionFill)
+                    .where(ExecutionFill.managed_order_id == managed.id)
+                    .order_by(ExecutionFill.id.asc())
+                )
+            )
+            terminal = managed.status in {"filled", "canceled"}
+            gate_order_id = managed.gate_order_id or result.gate_order_id
+        return CrossSymbolDispatchResult(
+            status="terminal" if terminal else "unknown",
+            gate_order_id=gate_order_id,
+            fills=fills if terminal else (),
+        )
+
+
+class CrossSymbolExecutor:
+    """Submit source first, target second, and never release unproven locks."""
+
+    def __init__(
+        self,
+        *,
+        database: Database,
+        repository: GroupAggregationRepository,
+        market_hub: LiveMarketHub,
+        owner_symbol_id: int,
+        owner_contract: str,
+        dispatcher: CrossSymbolDispatcher,
+    ) -> None:
+        if not isinstance(database, Database) or not isinstance(
+            repository, GroupAggregationRepository
+        ):
+            raise ValueError("cross-symbol persistence dependencies are invalid")
+        if type(owner_symbol_id) is not int or owner_symbol_id < 1:
+            raise ValueError("cross-symbol owner id is invalid")
+        if not isinstance(owner_contract, str) or not owner_contract:
+            raise ValueError("cross-symbol owner contract is invalid")
+        if not callable(getattr(dispatcher, "submit", None)):
+            raise ValueError("cross-symbol dispatcher is invalid")
+        self._database = database
+        self._repository = repository
+        self._market_hub = market_hub
+        self._owner_symbol_id = owner_symbol_id
+        self._owner_contract = owner_contract
+        self._dispatcher = dispatcher
+
+    def _run_id(self, cycle_id: int) -> int:
+        with self._database.session() as session:
+            cycle = session.get(SideCycle, cycle_id)
+            if cycle is None or session.get(StrategyRun, cycle.run_id) is None:
+                raise CrossSymbolExecutionError("aggregate run context is missing")
+            return cycle.run_id
+
+    @staticmethod
+    def _close_price(side: str, quote) -> Decimal:
+        value = quote.bid if side == "long" else quote.ask
+        return validated_execution_decimal("executable close price", value)
+
+    @staticmethod
+    def _client_tag(base: str, version: int) -> str:
+        suffix = f"-a{version}"
+        return f"{base[: 30 - len(suffix)]}{suffix}"
+
+    def _order(self, group, role: Literal["source", "target"]):
+        leg = self._repository.leg(group.id, role)
+        if leg.status == "filled":
+            return None
+        if leg.status in {"unknown", "error"}:
+            return None
+        if leg.status not in {"prepared", "partially_filled", "submitted", "canceled"}:
+            raise CrossSymbolExecutionError("aggregate leg lifecycle is invalid")
+        if leg.status != "prepared":
+            return None
+        remaining = leg.planned_quantity - leg.filled_quantity
+        return CrossSymbolMarketOrder(
+            aggregate_group_id=group.id,
+            leg_id=leg.id,
+            role=role,
+            run_id=(group.source_run_id if role == "source" else self._run_id(leg.cycle_id)),
+            cycle_id=leg.cycle_id,
+            contract=leg.contract,
+            side=leg.side,
+            quantity=remaining,
+            client_tag=self._client_tag(leg.client_tag, leg.version),
+            owner_symbol=self._owner_contract,
+        )
+
+    async def _submit_leg(
+        self,
+        group,
+        role: Literal["source", "target"],
+        order: CrossSymbolMarketOrder | None,
+    ) -> bool:
+        leg = self._repository.leg(group.id, role)
+        if leg.status == "filled":
+            return True
+        if order is None:
+            return False
+        submitted = self._repository.mark_leg_submission(
+            leg.id, status="submitted"
+        )
+        try:
+            result = self._dispatcher.submit(order)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception:
+            self._repository.mark_leg_submission(leg.id, status="unknown")
+            return False
+        if not isinstance(result, CrossSymbolDispatchResult):
+            self._repository.mark_leg_submission(leg.id, status="unknown")
+            return False
+        if result.status == "unknown":
+            self._repository.mark_leg_submission(leg.id, status="unknown")
+            return False
+        if result.status == "rejected":
+            self._repository.mark_leg_submission(leg.id, status="error")
+            return False
+        if result.gate_order_id is not None:
+            submitted = self._repository.mark_leg_submission(
+                leg.id,
+                status="submitted",
+                gate_order_id=result.gate_order_id,
+            )
+        for fill in result.fills:
+            submitted = self._repository.apply_leg_fill(
+                leg.id,
+                fill_id=fill.fill_id,
+                quantity=fill.quantity,
+                price=fill.price,
+            )
+        current = self._repository.leg(group.id, role)
+        if current.status == "filled":
+            return True
+        self._repository.prepare_leg_retry(
+            current.id, expected_version=current.version
+        )
+        return False
+
+    async def fire(self, group_id: int) -> str:
+        group = self._repository.group(group_id)
+        if (
+            group.owner_symbol_id != self._owner_symbol_id
+            or group.source_contract != self._owner_contract
+        ):
+            raise CrossSymbolOwnershipError(
+                "aggregate can only be submitted by its source executor"
+            )
+        contracts = (group.source_contract, group.target_contract)
+        self._market_hub.assert_fresh(contracts)
+
+        if group.status == "tracking":
+            target_quote = self._market_hub.quote(group.target_contract)
+            if target_quote is None:
+                raise CrossSymbolExecutionError("target quote is unavailable")
+            if not minimum_target_contract_is_safe(
+                source_notional_usdt=group.source_notional_usdt,
+                target_contract_multiplier=group.target_contract_multiplier,
+                target_close_price=self._close_price(group.target_side, target_quote),
+            ):
+                return "normal_take_profit"
+            group = self._repository.freeze_and_lock(
+                group.id, expected_version=group.version
+            )
+        if group.status == "completed":
+            return "completed"
+        if group.status not in {"prepared", "submitting", "draining"}:
+            return "recovery_required"
+
+        source_order = self._order(group, "source")
+        target_order = self._order(group, "target")
+        pending_orders = tuple(
+            item for item in (source_order, target_order) if item is not None
+        )
+        prepare_pair = getattr(self._dispatcher, "prepare_pair", None)
+        if pending_orders and callable(prepare_pair):
+            prepared = prepare_pair(pending_orders)
+            if inspect.isawaitable(prepared):
+                await prepared
+
+        source_complete = await self._submit_leg(group, "source", source_order)
+        # A known rejection sends no target order. Unknown/partial source state
+        # keeps the frozen hedge plan and may still submit its target leg once.
+        source = self._repository.leg(group.id, "source")
+        if source.status == "error":
+            return "recovery_required"
+        target_complete = await self._submit_leg(group, "target", target_order)
+        if source_complete and target_complete:
+            self._repository.complete_group(group.id)
+            return "completed"
+        return "recovery_required"
+
+    async def on_market_change(self, group_id: int, source_run_id: int) -> str:
+        group = self._repository.group(group_id)
+        if group.source_run_id != source_run_id:
+            raise CrossSymbolOwnershipError("aggregate source run ownership conflicts")
+        if (
+            group.owner_symbol_id != self._owner_symbol_id
+            or group.source_contract != self._owner_contract
+        ):
+            raise CrossSymbolOwnershipError(
+                "aggregate can only be tracked by its source executor"
+            )
+        if group.status != "tracking":
+            return await self.fire(group.id)
+        self._market_hub.assert_fresh(
+            (group.source_contract, group.target_contract)
+        )
+        source_quote = self._market_hub.quote(group.source_contract)
+        target_quote = self._market_hub.quote(group.target_contract)
+        if source_quote is None or target_quote is None:
+            raise CrossSymbolExecutionError("aggregate quote is unavailable")
+        metrics = combined_profit_rate(
+            source=PnlLeg(
+                side=Side(group.source_side),
+                quantity=group.source_quantity,
+                contract_multiplier=group.source_contract_multiplier,
+                entry_price=group.source_entry_price,
+                close_price=self._close_price(group.source_side, source_quote),
+            ),
+            target=PnlLeg(
+                side=Side(group.target_side),
+                quantity=group.target_quantity,
+                contract_multiplier=group.target_contract_multiplier,
+                entry_price=group.target_reference_price,
+                close_price=self._close_price(group.target_side, target_quote),
+            ),
+        )
+        _updated, should_fire = self._repository.advance_tracking_metrics(
+            group.id,
+            expected_version=group.version,
+            source_pnl_usdt=metrics.source_pnl_usdt,
+            target_pnl_usdt=metrics.target_pnl_usdt,
+            combined_pnl_usdt=metrics.combined_pnl_usdt,
+            current_profit_rate=metrics.rate,
+        )
+        if should_fire:
+            return await self.fire(group.id)
+        return "tracking"
+
+
+__all__ = [
+    "CrossSymbolDispatchResult",
+    "CrossSymbolExecutionError",
+    "CrossSymbolExecutor",
+    "CrossSymbolFill",
+    "CrossSymbolMarketOrder",
+    "CrossSymbolOwnershipError",
+    "ReconciledCrossSymbolDispatcher",
+]

@@ -2522,7 +2522,42 @@ def strategy_group_schema_mismatch(connection: Connection) -> str | None:
     )
 
 
-trading_connection_schema_mismatch = strategy_group_schema_mismatch
+def cross_symbol_aggregate_schema_mismatch(connection: Connection) -> str | None:
+    metadata = MetaData()
+    for table in STRATEGY_GROUP_METADATA.tables.values():
+        table.to_metadata(metadata)
+    from app.models import Base
+
+    for table_name in (
+        "group_target_selections",
+        "cross_symbol_aggregate_groups",
+        "cross_symbol_aggregate_legs",
+        "execution_quantity_locks",
+        "cross_symbol_batch_allocations",
+        "cross_symbol_leg_fills",
+    ):
+        Base.metadata.tables[table_name].to_metadata(metadata)
+    from app.core.sql_types import CanonicalDecimal
+
+    for table_name in (
+        "cross_symbol_aggregate_groups",
+        "cross_symbol_aggregate_legs",
+        "execution_quantity_locks",
+        "cross_symbol_batch_allocations",
+        "cross_symbol_leg_fills",
+    ):
+        for column in metadata.tables[table_name].columns:
+            if isinstance(column.type, CanonicalDecimal):
+                column.type = String(38)
+    return _frozen_schema_mismatch(
+        connection,
+        metadata,
+        versioned=True,
+        sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
+    )
+
+
+trading_connection_schema_mismatch = cross_symbol_aggregate_schema_mismatch
 
 
 SchemaValidator = Callable[[Connection], str | None]
@@ -2547,4 +2582,5 @@ REVISION_SCHEMA_VALIDATORS: dict[str, SchemaValidator] = {
     "20260822_16": position_audit_execution_reasons_schema_mismatch,
     "20260825_17": reference_identity_schema_mismatch,
     "20260825_18": strategy_group_schema_mismatch,
+    "20260825_19": cross_symbol_aggregate_schema_mismatch,
 }

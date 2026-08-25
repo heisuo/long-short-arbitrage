@@ -44,11 +44,12 @@ def book(contract: str, sequence: int = 1) -> GateStreamEvent:
     )
 
 
-def executor(contract: str) -> LiveSymbolExecutor:
+def executor(contract: str, *, cross_market_change=None) -> LiveSymbolExecutor:
     return LiveSymbolExecutor(
         contract=contract,
         decide=lambda _quote: (),
         submit_market=lambda _signal: None,
+        cross_market_change=cross_market_change,
     )
 
 
@@ -70,6 +71,29 @@ async def test_group_routes_eth_quote_only_to_eth_executor() -> None:
 
     assert eth.quote_sequences == [2]
     assert btc.quote_sequences == []
+
+
+@pytest.mark.asyncio
+async def test_target_quote_notifies_source_cross_symbol_tracker() -> None:
+    observed: list[str] = []
+    btc = executor("BTC_USDT")
+    eth = executor(
+        "ETH_USDT",
+        cross_market_change=lambda quote: observed.append(quote.contract),
+    )
+    await btc.start()
+    await eth.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT", "ETH_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    worker = LiveGroupWorker(group_id=1, hub=hub, executors=(btc, eth))
+
+    await worker.handle_event(trade("BTC_USDT"))
+    await worker.handle_event(book("BTC_USDT"))
+
+    assert observed == ["BTC_USDT"]
 
 
 @pytest.mark.asyncio

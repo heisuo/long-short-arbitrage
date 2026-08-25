@@ -33,6 +33,7 @@ class LiveSymbolExecutor:
         ],
         submit_market: Callable[[MarketSignal], object],
         apply_private: Callable[[GateStreamEvent], object] | None = None,
+        cross_market_change: Callable[[ExecutableQuote], object] | None = None,
         startup: Callable[[], object] | None = None,
         close_all: Callable[[], object] | None = None,
     ) -> None:
@@ -42,6 +43,8 @@ class LiveSymbolExecutor:
             raise ValueError("symbol executor dependencies are invalid")
         if apply_private is not None and not callable(apply_private):
             raise ValueError("symbol private handler is invalid")
+        if cross_market_change is not None and not callable(cross_market_change):
+            raise ValueError("cross-symbol market handler is invalid")
         if startup is not None and not callable(startup):
             raise ValueError("symbol startup handler is invalid")
         if close_all is not None and not callable(close_all):
@@ -50,6 +53,7 @@ class LiveSymbolExecutor:
         self._decide = decide
         self._submit_market = submit_market
         self._apply_private = apply_private
+        self._cross_market_change = cross_market_change
         self._startup = startup
         self._close_all = close_all
         self._lock = asyncio.Lock()
@@ -124,6 +128,16 @@ class LiveSymbolExecutor:
         async with self._lock:
             if self._apply_private is not None:
                 await _await_result(self._apply_private(event))
+
+    async def on_cross_quote(self, quote: ExecutableQuote) -> None:
+        if not isinstance(quote, ExecutableQuote):
+            raise ValueError("cross-symbol quote is invalid")
+        async with self._lock:
+            if (
+                self._lifecycle_state in {"running", "exit_only"}
+                and self._cross_market_change is not None
+            ):
+                await _await_result(self._cross_market_change(quote))
 
 
 __all__ = ["LiveSymbolExecutor", "SymbolLifecycle"]

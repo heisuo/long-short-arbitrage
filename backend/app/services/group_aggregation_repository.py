@@ -1,0 +1,818 @@
+"""Durable accounting for one cross-symbol aggregate exit.
+
+The repository owns only local state.  It deliberately performs no exchange
+I/O so that prepare, fill replay, allocation, and recovery remain atomic and
+testable.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, fields
+from decimal import Context, Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
+import re
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.database import Database
+from app.domain.execution.pricing import validated_execution_decimal
+from app.models import (
+    CrossSymbolAggregateGroup,
+    CrossSymbolAggregateLeg,
+    CrossSymbolBatchAllocation,
+    CrossSymbolLegFill,
+    ExecutionCycleRuntime,
+    ExecutionQuantityLock,
+    GroupTargetSelection,
+    SideCycle,
+    StrategyGroup,
+    StrategyGroupSymbol,
+    StrategyGroupTakeProfitTier,
+    StrategyRun,
+    VirtualBatch,
+)
+
+
+ZERO = Decimal("0")
+_PRICE_QUANTUM = Decimal("0.000000000000000001")
+_CONTRACT_RE = re.compile(r"[A-Z0-9]{2,20}_[A-Z0-9]{2,20}\Z")
+_ACTIVE_GROUP_STATUSES = ("tracking", "prepared", "submitting", "draining")
+
+
+class GroupAggregationError(RuntimeError):
+    """Base class for durable cross-symbol accounting failures."""
+
+
+class GroupAggregationValidationError(GroupAggregationError, ValueError):
+    """The requested aggregate plan is invalid."""
+
+
+class GroupAggregationNotFound(GroupAggregationError, LookupError):
+    """A requested aggregate record does not exist."""
+
+
+class GroupAggregationConflict(GroupAggregationError):
+    """Current durable state cannot safely accept the requested transition."""
+
+
+@dataclass(frozen=True)
+class CrossSymbolTrackingPlan:
+    strategy_group_id: int
+    owner_symbol_id: int
+    source_run_id: int
+    source_cycle_id: int
+    source_batch_id: int
+    source_contract: str
+    source_side: str
+    source_quantity: Decimal
+    source_entry_price: Decimal
+    source_contract_multiplier: Decimal
+    target_symbol_id: int
+    target_cycle_id: int
+    target_contract: str
+    target_side: str
+    target_loss_layers: int
+    target_active_layers: int
+    target_reference_version: int
+    target_reference_quantity: Decimal
+    target_reference_price: Decimal
+    target_contract_multiplier: Decimal
+    selection_share: Decimal
+    raw_target_quantity: Decimal
+    target_quantity: Decimal
+    config_version: int
+    selection_version: int
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "strategy_group_id",
+            "owner_symbol_id",
+            "source_run_id",
+            "source_cycle_id",
+            "source_batch_id",
+            "target_symbol_id",
+            "target_cycle_id",
+            "target_reference_version",
+            "config_version",
+            "selection_version",
+        ):
+            value = getattr(self, field_name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise GroupAggregationValidationError(f"{field_name} must be positive")
+        for field_name in (
+            "source_quantity",
+            "source_entry_price",
+            "source_contract_multiplier",
+            "target_reference_quantity",
+            "target_reference_price",
+            "target_contract_multiplier",
+            "selection_share",
+            "raw_target_quantity",
+            "target_quantity",
+        ):
+            try:
+                value = validated_execution_decimal(field_name, getattr(self, field_name))
+            except (TypeError, ValueError) as error:
+                raise GroupAggregationValidationError(str(error)) from error
+            object.__setattr__(self, field_name, value)
+        if self.source_side not in {"long", "short"} or self.target_side not in {
+            "long",
+            "short",
+        }:
+            raise GroupAggregationValidationError("aggregate side is invalid")
+        if not _CONTRACT_RE.fullmatch(self.source_contract) or not _CONTRACT_RE.fullmatch(
+            self.target_contract
+        ):
+            raise GroupAggregationValidationError("aggregate contract is invalid")
+        if self.source_contract == self.target_contract:
+            raise GroupAggregationValidationError("source and target contracts must differ")
+        if not 1 <= self.target_loss_layers <= self.target_active_layers <= 30:
+            raise GroupAggregationValidationError("target layers are invalid")
+        expected_share = (Decimal(1) / (2 * self.target_active_layers)).quantize(
+            _PRICE_QUANTUM, rounding=ROUND_HALF_EVEN
+        )
+        if self.selection_share != expected_share:
+            raise GroupAggregationValidationError(
+                "selection share must be derived from target active layers"
+            )
+        if self.target_quantity > self.raw_target_quantity:
+            raise GroupAggregationValidationError("rounded target quantity exceeds raw quantity")
+
+
+class GroupAggregationRepository:
+    """Serialize cross-symbol state transitions with SQLite ``BEGIN IMMEDIATE``."""
+
+    def __init__(self, database: Database) -> None:
+        if not isinstance(database, Database):
+            raise TypeError("database must be a Database")
+        self._database = database
+
+    def publish_candidate_snapshot(
+        self,
+        *,
+        strategy_group_id: int,
+        selected_symbol_id: int,
+        selected_contract: str,
+        selected_side: str,
+        max_loss_layers: int,
+        target_active_layers: int,
+        candidate_digest: str,
+        target_reference_version: int,
+        expected_version: int | None = None,
+    ) -> GroupTargetSelection:
+        if (
+            type(strategy_group_id) is not int
+            or strategy_group_id < 1
+            or type(selected_symbol_id) is not int
+            or selected_symbol_id < 1
+            or not isinstance(selected_contract, str)
+            or _CONTRACT_RE.fullmatch(selected_contract) is None
+            or selected_side not in {"long", "short"}
+            or type(max_loss_layers) is not int
+            or type(target_active_layers) is not int
+            or not 1 <= max_loss_layers <= target_active_layers <= 30
+            or not isinstance(candidate_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", candidate_digest) is None
+            or type(target_reference_version) is not int
+            or target_reference_version < 1
+        ):
+            raise GroupAggregationValidationError("target selection snapshot is invalid")
+        try:
+            with self._database.immediate_session() as session:
+                symbol = session.get(StrategyGroupSymbol, selected_symbol_id)
+                if (
+                    symbol is None
+                    or symbol.group_id != strategy_group_id
+                    or symbol.contract != selected_contract
+                    or not symbol.target_enabled
+                ):
+                    raise GroupAggregationConflict("target selection ownership conflicts")
+                selection = session.scalar(
+                    select(GroupTargetSelection).where(
+                        GroupTargetSelection.strategy_group_id == strategy_group_id
+                    )
+                )
+                if selection is None:
+                    if expected_version is not None:
+                        raise GroupAggregationConflict("target selection version conflict")
+                    selection = GroupTargetSelection(
+                        strategy_group_id=strategy_group_id,
+                        selected_symbol_id=selected_symbol_id,
+                        selected_contract=selected_contract,
+                        selected_side=selected_side,
+                        max_loss_layers=max_loss_layers,
+                        target_active_layers=target_active_layers,
+                        candidate_digest=candidate_digest,
+                        target_reference_version=target_reference_version,
+                    )
+                    session.add(selection)
+                else:
+                    if expected_version is None or selection.version != expected_version:
+                        raise GroupAggregationConflict("target selection version conflict")
+                    selection.selected_symbol_id = selected_symbol_id
+                    selection.selected_contract = selected_contract
+                    selection.selected_side = selected_side
+                    selection.max_loss_layers = max_loss_layers
+                    selection.target_active_layers = target_active_layers
+                    selection.candidate_digest = candidate_digest
+                    selection.target_reference_version = target_reference_version
+                    selection.version += 1
+                session.flush()
+                return selection
+        except IntegrityError as error:
+            raise GroupAggregationConflict("target selection state conflicts") from error
+
+    @staticmethod
+    def _signed_decimal(name: str, value: Decimal) -> Decimal:
+        if not isinstance(value, Decimal) or not value.is_finite():
+            raise GroupAggregationValidationError(f"{name} must be a finite Decimal")
+        with localcontext(Context(prec=80, rounding=ROUND_HALF_EVEN)):
+            value = value.quantize(_PRICE_QUANTUM)
+        if value == ZERO:
+            return ZERO
+        try:
+            magnitude = validated_execution_decimal(name, abs(value))
+        except (TypeError, ValueError) as error:
+            raise GroupAggregationValidationError(str(error)) from error
+        return -magnitude if value < ZERO else magnitude
+
+    def advance_tracking_metrics(
+        self,
+        group_id: int,
+        *,
+        expected_version: int,
+        source_pnl_usdt: Decimal,
+        target_pnl_usdt: Decimal,
+        combined_pnl_usdt: Decimal,
+        current_profit_rate: Decimal,
+    ) -> tuple[CrossSymbolAggregateGroup, bool]:
+        source_pnl = self._signed_decimal("source projected PnL", source_pnl_usdt)
+        target_pnl = self._signed_decimal("target projected PnL", target_pnl_usdt)
+        combined_pnl = self._signed_decimal("combined projected PnL", combined_pnl_usdt)
+        rate = self._signed_decimal("current profit rate", current_profit_rate)
+        with self._database.immediate_session() as session:
+            group = self._group(session, group_id)
+            if group.status != "tracking":
+                raise GroupAggregationConflict("aggregate group is frozen")
+            if group.version != expected_version:
+                raise GroupAggregationConflict("aggregate group version conflict")
+            tiers = list(
+                session.scalars(
+                    select(StrategyGroupTakeProfitTier)
+                    .where(StrategyGroupTakeProfitTier.group_id == group.strategy_group_id)
+                    .order_by(StrategyGroupTakeProfitTier.tier_no.asc())
+                )
+            )
+            if len(tiers) != 4 or [item.tier_no for item in tiers] != [1, 2, 3, 4]:
+                raise GroupAggregationConflict("aggregate take-profit tiers are incomplete")
+            group.source_projected_pnl_usdt = source_pnl
+            group.target_projected_pnl_usdt = target_pnl
+            group.combined_projected_pnl_usdt = combined_pnl
+            group.current_profit_rate = rate
+            if rate > group.peak_profit_rate:
+                group.peak_profit_rate = rate
+            reached = [
+                item
+                for item in tiers
+                if group.peak_profit_rate >= item.activation_profit_rate
+            ]
+            if reached:
+                active = reached[-1]
+                group.active_tier = active.tier_no
+                group.trigger_profit_rate = self._signed_decimal(
+                    "trigger profit rate",
+                    group.peak_profit_rate
+                    * (Decimal("100") - active.peak_drawdown_rate)
+                    / Decimal("100"),
+                )
+            else:
+                group.active_tier = None
+                group.trigger_profit_rate = None
+            should_fire = (
+                group.active_tier is not None
+                and group.trigger_profit_rate is not None
+                and rate <= group.trigger_profit_rate
+            )
+            group.version += 1
+            session.flush()
+            return group, should_fire
+
+    @staticmethod
+    def _group(session: Session, group_id: int) -> CrossSymbolAggregateGroup:
+        group = session.get(CrossSymbolAggregateGroup, group_id)
+        if group is None:
+            raise GroupAggregationNotFound("aggregate group was not found")
+        return group
+
+    @staticmethod
+    def _leg(session: Session, leg_id: int) -> CrossSymbolAggregateLeg:
+        leg = session.get(CrossSymbolAggregateLeg, leg_id)
+        if leg is None:
+            raise GroupAggregationNotFound("aggregate leg was not found")
+        return leg
+
+    @staticmethod
+    def _validate_plan_ownership(
+        session: Session, plan: CrossSymbolTrackingPlan
+    ) -> tuple[VirtualBatch, ExecutionCycleRuntime]:
+        strategy_group = session.get(StrategyGroup, plan.strategy_group_id)
+        if strategy_group is None or not strategy_group.cross_symbol_aggregate_enabled:
+            raise GroupAggregationConflict("strategy group does not allow aggregation")
+        if strategy_group.status not in {"running", "exit_only"}:
+            raise GroupAggregationConflict("strategy group is not executable")
+
+        owner = session.get(StrategyGroupSymbol, plan.owner_symbol_id)
+        target = session.get(StrategyGroupSymbol, plan.target_symbol_id)
+        if owner is None or target is None:
+            raise GroupAggregationConflict("aggregate symbol was not found")
+        if owner.group_id != plan.strategy_group_id or target.group_id != plan.strategy_group_id:
+            raise GroupAggregationConflict("aggregate symbols do not belong to the group")
+        if owner.id == target.id or owner.contract != plan.source_contract:
+            raise GroupAggregationConflict("source symbol ownership is invalid")
+        if target.contract != plan.target_contract:
+            raise GroupAggregationConflict("target symbol ownership is invalid")
+        if not owner.source_enabled or not target.target_enabled:
+            raise GroupAggregationConflict("aggregate symbol role is disabled")
+
+        source_run = session.get(StrategyRun, plan.source_run_id)
+        source_cycle = session.get(SideCycle, plan.source_cycle_id)
+        target_cycle = session.get(SideCycle, plan.target_cycle_id)
+        source_batch = session.get(VirtualBatch, plan.source_batch_id)
+        if source_run is None or source_cycle is None or target_cycle is None or source_batch is None:
+            raise GroupAggregationConflict("aggregate execution state was not found")
+        if (
+            source_run.strategy_id != owner.strategy_id
+            or source_run.contract != plan.source_contract
+            or source_cycle.run_id != source_run.id
+            or source_cycle.side != plan.source_side
+            or source_batch.side_cycle_id != source_cycle.id
+        ):
+            raise GroupAggregationConflict("source execution state is inconsistent")
+        target_run = session.get(StrategyRun, target_cycle.run_id)
+        if (
+            target_run is None
+            or target_run.strategy_id != target.strategy_id
+            or target_run.contract != plan.target_contract
+            or target_cycle.side != plan.target_side
+        ):
+            raise GroupAggregationConflict("target execution state is inconsistent")
+        if source_run.api_connection_id != target_run.api_connection_id:
+            raise GroupAggregationConflict("cross-account aggregation is forbidden")
+        if source_batch.remaining_quantity < plan.source_quantity:
+            raise GroupAggregationConflict("source quantity is unavailable")
+
+        target_runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == target_cycle.id
+            )
+        )
+        if target_runtime is None:
+            raise GroupAggregationConflict("target runtime was not found")
+        return source_batch, target_runtime
+
+    @staticmethod
+    def _assign_plan(
+        group: CrossSymbolAggregateGroup,
+        plan: CrossSymbolTrackingPlan,
+        *, reference_version: int,
+    ) -> None:
+        group.strategy_group_id = plan.strategy_group_id
+        group.owner_symbol_id = plan.owner_symbol_id
+        group.source_symbol_id = plan.owner_symbol_id
+        group.target_symbol_id = plan.target_symbol_id
+        group.source_run_id = plan.source_run_id
+        group.source_cycle_id = plan.source_cycle_id
+        group.source_batch_id = plan.source_batch_id
+        group.target_cycle_id = plan.target_cycle_id
+        for field in fields(plan):
+            if field.name in {
+                "strategy_group_id",
+                "owner_symbol_id",
+                "source_run_id",
+                "source_cycle_id",
+                "source_batch_id",
+                "target_symbol_id",
+                "target_cycle_id",
+                "target_reference_version",
+            }:
+                continue
+            setattr(group, field.name, getattr(plan, field.name))
+        group.target_reference_version = reference_version
+        group.source_notional_usdt = validated_execution_decimal(
+            "source_notional_usdt",
+            plan.source_quantity
+            * plan.source_contract_multiplier
+            * plan.source_entry_price,
+        )
+
+    def upsert_tracking_group(
+        self,
+        plan: CrossSymbolTrackingPlan,
+        *,
+        expected_version: int | None = None,
+        reset_reference_version: int | None = None,
+    ) -> CrossSymbolAggregateGroup:
+        if not isinstance(plan, CrossSymbolTrackingPlan):
+            raise TypeError("plan must be a CrossSymbolTrackingPlan")
+        if reset_reference_version is not None and (
+            not isinstance(reset_reference_version, int)
+            or isinstance(reset_reference_version, bool)
+            or reset_reference_version < 1
+        ):
+            raise GroupAggregationValidationError("reset reference version is invalid")
+        try:
+            with self._database.immediate_session() as session:
+                self._validate_plan_ownership(session, plan)
+                group = session.scalar(
+                    select(CrossSymbolAggregateGroup).where(
+                        CrossSymbolAggregateGroup.source_batch_id == plan.source_batch_id,
+                        CrossSymbolAggregateGroup.status.in_(_ACTIVE_GROUP_STATUSES),
+                    )
+                )
+                reference_version = reset_reference_version or plan.target_reference_version
+                if group is None:
+                    if expected_version is not None:
+                        raise GroupAggregationConflict("aggregate group version conflict")
+                    group = CrossSymbolAggregateGroup(status="tracking")
+                    self._assign_plan(group, plan, reference_version=reference_version)
+                    session.add(group)
+                    session.flush()
+                    group.legs.extend(
+                        (
+                            CrossSymbolAggregateLeg(
+                                role="source",
+                                contract=plan.source_contract,
+                                side=plan.source_side,
+                                cycle_id=plan.source_cycle_id,
+                                planned_quantity=plan.source_quantity,
+                                filled_quantity=ZERO,
+                                client_tag=f"t-x{group.id:x}-s",
+                                status="pending",
+                            ),
+                            CrossSymbolAggregateLeg(
+                                role="target",
+                                contract=plan.target_contract,
+                                side=plan.target_side,
+                                cycle_id=plan.target_cycle_id,
+                                planned_quantity=plan.target_quantity,
+                                filled_quantity=ZERO,
+                                client_tag=f"t-x{group.id:x}-t",
+                                status="pending",
+                            ),
+                        )
+                    )
+                else:
+                    if group.status != "tracking":
+                        raise GroupAggregationConflict("aggregate group is frozen")
+                    if expected_version is None or group.version != expected_version:
+                        raise GroupAggregationConflict("aggregate group version conflict")
+                    self._assign_plan(group, plan, reference_version=reference_version)
+                    for leg in group.legs:
+                        if leg.role == "source":
+                            leg.contract = plan.source_contract
+                            leg.side = plan.source_side
+                            leg.cycle_id = plan.source_cycle_id
+                            leg.planned_quantity = plan.source_quantity
+                        else:
+                            leg.contract = plan.target_contract
+                            leg.side = plan.target_side
+                            leg.cycle_id = plan.target_cycle_id
+                            leg.planned_quantity = plan.target_quantity
+                        leg.version += 1
+                    group.version += 1
+                session.flush()
+                return group
+        except IntegrityError as error:
+            raise GroupAggregationConflict("aggregate tracking state conflicts") from error
+
+    @staticmethod
+    def _target_available_quantity(session: Session, cycle_id: int) -> Decimal:
+        batches = session.scalars(
+            select(VirtualBatch).where(VirtualBatch.side_cycle_id == cycle_id)
+        ).all()
+        return sum((batch.remaining_quantity for batch in batches), ZERO)
+
+    @staticmethod
+    def _locked_quantity(session: Session, cycle_id: int) -> Decimal:
+        locks = session.scalars(
+            select(ExecutionQuantityLock).where(
+                ExecutionQuantityLock.cycle_id == cycle_id,
+                ExecutionQuantityLock.role == "target",
+                ExecutionQuantityLock.status == "active",
+            )
+        ).all()
+        return sum((lock.quantity for lock in locks), ZERO)
+
+    def freeze_and_lock(
+        self, group_id: int, *, expected_version: int
+    ) -> CrossSymbolAggregateGroup:
+        try:
+            with self._database.immediate_session() as session:
+                group = self._group(session, group_id)
+                if group.status != "tracking":
+                    raise GroupAggregationConflict("aggregate group is frozen")
+                if group.version != expected_version:
+                    raise GroupAggregationConflict("aggregate group version conflict")
+                runtime = session.scalar(
+                    select(ExecutionCycleRuntime).where(
+                        ExecutionCycleRuntime.side_cycle_id == group.target_cycle_id
+                    )
+                )
+                if (
+                    runtime is None
+                    or runtime.rolling_base_reference_version
+                    != group.target_reference_version
+                ):
+                    raise GroupAggregationConflict("target reference version changed")
+                source_batch = session.get(VirtualBatch, group.source_batch_id)
+                if source_batch is None or source_batch.remaining_quantity < group.source_quantity:
+                    raise GroupAggregationConflict("source quantity is unavailable")
+                available = self._target_available_quantity(session, group.target_cycle_id)
+                locked = self._locked_quantity(session, group.target_cycle_id)
+                if available - locked < group.target_quantity:
+                    raise GroupAggregationConflict("target quantity is unavailable")
+                session.add_all(
+                    (
+                        ExecutionQuantityLock(
+                            strategy_group_id=group.strategy_group_id,
+                            aggregate_group_id=group.id,
+                            cycle_id=group.source_cycle_id,
+                            role="source",
+                            contract=group.source_contract,
+                            side=group.source_side,
+                            quantity=group.source_quantity,
+                            consumed_quantity=ZERO,
+                            status="active",
+                        ),
+                        ExecutionQuantityLock(
+                            strategy_group_id=group.strategy_group_id,
+                            aggregate_group_id=group.id,
+                            cycle_id=group.target_cycle_id,
+                            role="target",
+                            contract=group.target_contract,
+                            side=group.target_side,
+                            quantity=group.target_quantity,
+                            consumed_quantity=ZERO,
+                            status="active",
+                        ),
+                    )
+                )
+                for leg in group.legs:
+                    leg.status = "prepared"
+                    leg.version += 1
+                group.status = "prepared"
+                group.version += 1
+                session.flush()
+                return group
+        except IntegrityError as error:
+            raise GroupAggregationConflict("aggregate quantity lock conflicts") from error
+
+    def target_locked_quantity(self, cycle_id: int) -> Decimal:
+        with self._database.session() as session:
+            return self._locked_quantity(session, cycle_id)
+
+    def leg(self, group_id: int, role: str) -> CrossSymbolAggregateLeg:
+        if role not in {"source", "target"}:
+            raise GroupAggregationValidationError("aggregate leg role is invalid")
+        with self._database.session() as session:
+            leg = session.scalar(
+                select(CrossSymbolAggregateLeg).where(
+                    CrossSymbolAggregateLeg.aggregate_group_id == group_id,
+                    CrossSymbolAggregateLeg.role == role,
+                )
+            )
+            if leg is None:
+                raise GroupAggregationNotFound("aggregate leg was not found")
+            return leg
+
+    @staticmethod
+    def _allocate_fill(
+        session: Session,
+        group: CrossSymbolAggregateGroup,
+        leg: CrossSymbolAggregateLeg,
+        quantity: Decimal,
+    ) -> None:
+        if leg.role == "source":
+            batches = [session.get(VirtualBatch, group.source_batch_id)]
+        else:
+            batches = list(
+                session.scalars(
+                    select(VirtualBatch)
+                    .where(
+                        VirtualBatch.side_cycle_id == group.target_cycle_id,
+                        VirtualBatch.remaining_quantity > ZERO,
+                    )
+                    .order_by(VirtualBatch.sequence_no.asc(), VirtualBatch.id.asc())
+                )
+            )
+        remaining = quantity
+        for batch in batches:
+            if batch is None or remaining <= ZERO:
+                continue
+            applied = min(batch.remaining_quantity, remaining)
+            if applied <= ZERO:
+                continue
+            allocation = session.scalar(
+                select(CrossSymbolBatchAllocation).where(
+                    CrossSymbolBatchAllocation.leg_id == leg.id,
+                    CrossSymbolBatchAllocation.batch_id == batch.id,
+                )
+            )
+            if allocation is None:
+                allocation = CrossSymbolBatchAllocation(
+                    aggregate_group_id=group.id,
+                    leg_id=leg.id,
+                    batch_id=batch.id,
+                    applied_quantity=applied,
+                )
+                session.add(allocation)
+            else:
+                allocation.applied_quantity += applied
+            batch.remaining_quantity -= applied
+            remaining -= applied
+        if remaining != ZERO:
+            raise GroupAggregationConflict(f"{leg.role} quantity is unavailable")
+
+    def apply_leg_fill(
+        self,
+        leg_id: int,
+        *,
+        fill_id: str,
+        quantity: Decimal,
+        price: Decimal,
+    ) -> CrossSymbolAggregateLeg:
+        if not isinstance(fill_id, str) or not 1 <= len(fill_id) <= 80 or not fill_id.isascii():
+            raise GroupAggregationValidationError("fill id is invalid")
+        try:
+            quantity = validated_execution_decimal("fill quantity", quantity)
+            price = validated_execution_decimal("fill price", price)
+        except (TypeError, ValueError) as error:
+            raise GroupAggregationValidationError(str(error)) from error
+        try:
+            with self._database.immediate_session() as session:
+                leg = self._leg(session, leg_id)
+                group = self._group(session, leg.aggregate_group_id)
+                replay = session.scalar(
+                    select(CrossSymbolLegFill).where(
+                        CrossSymbolLegFill.leg_id == leg.id,
+                        CrossSymbolLegFill.fill_id == fill_id,
+                    )
+                )
+                if replay is not None:
+                    if replay.quantity != quantity or replay.price != price:
+                        raise GroupAggregationConflict("fill identity was reused")
+                    return leg
+                if group.status not in {"prepared", "submitting", "draining"}:
+                    raise GroupAggregationConflict("aggregate group does not accept fills")
+                if leg.filled_quantity + quantity > leg.planned_quantity:
+                    raise GroupAggregationConflict("fill exceeds planned quantity")
+
+                self._allocate_fill(session, group, leg, quantity)
+                prior_value = (
+                    ZERO
+                    if leg.average_fill_price is None
+                    else leg.filled_quantity * leg.average_fill_price
+                )
+                new_quantity = leg.filled_quantity + quantity
+                average = ((prior_value + quantity * price) / new_quantity).quantize(
+                    _PRICE_QUANTUM, rounding=ROUND_HALF_UP
+                )
+                leg.filled_quantity = new_quantity
+                leg.average_fill_price = validated_execution_decimal(
+                    "average fill price", average
+                )
+                leg.status = (
+                    "filled"
+                    if leg.filled_quantity == leg.planned_quantity
+                    else "partially_filled"
+                )
+                leg.version += 1
+                group.status = "draining"
+                group.version += 1
+                session.add(
+                    CrossSymbolLegFill(
+                        aggregate_group_id=group.id,
+                        leg_id=leg.id,
+                        fill_id=fill_id,
+                        quantity=quantity,
+                        price=price,
+                    )
+                )
+                lock = session.scalar(
+                    select(ExecutionQuantityLock).where(
+                        ExecutionQuantityLock.aggregate_group_id == group.id,
+                        ExecutionQuantityLock.role == leg.role,
+                    )
+                )
+                if lock is None or lock.status != "active":
+                    raise GroupAggregationConflict(f"{leg.role} quantity lock is missing")
+                lock.consumed_quantity += quantity
+                lock.version += 1
+                session.flush()
+                return leg
+        except IntegrityError as error:
+            raise GroupAggregationConflict("aggregate fill conflicts") from error
+
+    def complete_group(self, group_id: int) -> CrossSymbolAggregateGroup:
+        with self._database.immediate_session() as session:
+            group = self._group(session, group_id)
+            if group.status == "completed":
+                return group
+            legs = list(
+                session.scalars(
+                    select(CrossSymbolAggregateLeg).where(
+                        CrossSymbolAggregateLeg.aggregate_group_id == group.id
+                    )
+                )
+            )
+            if len(legs) != 2 or any(
+                leg.status != "filled" or leg.filled_quantity != leg.planned_quantity
+                for leg in legs
+            ):
+                raise GroupAggregationConflict("both legs are not fully confirmed")
+            locks = list(session.scalars(
+                select(ExecutionQuantityLock).where(
+                    ExecutionQuantityLock.aggregate_group_id == group.id,
+                )
+            ))
+            if len(locks) != 2 or any(
+                lock.consumed_quantity != lock.quantity for lock in locks
+            ):
+                raise GroupAggregationConflict("aggregate quantity locks are inconsistent")
+            for lock in locks:
+                lock.status = "released"
+                lock.version += 1
+            group.status = "completed"
+            group.version += 1
+            session.flush()
+            return group
+
+    def mark_leg_submission(
+        self,
+        leg_id: int,
+        *,
+        status: str,
+        gate_order_id: str | None = None,
+    ) -> CrossSymbolAggregateLeg:
+        if status not in {"submitted", "unknown", "error"}:
+            raise GroupAggregationValidationError("submission status is invalid")
+        if gate_order_id is not None and (
+            not isinstance(gate_order_id, str) or not 1 <= len(gate_order_id) <= 80
+        ):
+            raise GroupAggregationValidationError("Gate order id is invalid")
+        with self._database.immediate_session() as session:
+            leg = self._leg(session, leg_id)
+            group = self._group(session, leg.aggregate_group_id)
+            if group.status not in {"prepared", "submitting", "draining"}:
+                raise GroupAggregationConflict("aggregate group is not dispatchable")
+            leg.status = status
+            if gate_order_id is not None:
+                leg.gate_order_id = gate_order_id
+            leg.version += 1
+            group.status = "submitting" if status == "submitted" else "draining"
+            group.version += 1
+            session.flush()
+            return leg
+
+    def prepare_leg_retry(
+        self, leg_id: int, *, expected_version: int
+    ) -> CrossSymbolAggregateLeg:
+        """Open a new child attempt only after the prior IOC is proven terminal."""
+
+        with self._database.immediate_session() as session:
+            leg = self._leg(session, leg_id)
+            group = self._group(session, leg.aggregate_group_id)
+            if leg.version != expected_version:
+                raise GroupAggregationConflict("aggregate leg version conflict")
+            if leg.status not in {"submitted", "partially_filled", "canceled"}:
+                raise GroupAggregationConflict("aggregate leg is not retryable")
+            if leg.filled_quantity >= leg.planned_quantity:
+                raise GroupAggregationConflict("aggregate leg has no remaining quantity")
+            if group.status not in {"submitting", "draining"}:
+                raise GroupAggregationConflict("aggregate group is not retryable")
+            leg.status = "prepared"
+            leg.gate_order_id = None
+            leg.version += 1
+            group.status = "draining"
+            group.version += 1
+            session.flush()
+            return leg
+
+    def group(self, group_id: int) -> CrossSymbolAggregateGroup:
+        with self._database.session() as session:
+            return self._group(session, group_id)
+
+    def unresolved_groups(self) -> tuple[CrossSymbolAggregateGroup, ...]:
+        with self._database.session() as session:
+            return tuple(
+                session.scalars(
+                    select(CrossSymbolAggregateGroup)
+                    .where(
+                        CrossSymbolAggregateGroup.status.in_(
+                            ("prepared", "submitting", "draining")
+                        )
+                    )
+                    .order_by(CrossSymbolAggregateGroup.id.asc())
+                )
+            )

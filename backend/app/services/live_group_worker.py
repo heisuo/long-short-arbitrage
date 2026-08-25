@@ -103,6 +103,8 @@ class LiveGroupWorker:
         executor = self._executors.get(result.contract)
         if executor is not None:
             await executor.on_quote(result)
+        for source_executor in tuple(self._executors.values()):
+            await source_executor.on_cross_quote(result)
 
     async def _dispatch_private(self) -> None:
         stream = self._hub.account_events()

@@ -1338,6 +1338,385 @@ class CrossAggregateAllocation(Base):
     group: Mapped[CrossAggregateGroup] = relationship(back_populates="allocations")
 
 
+class GroupTargetSelection(Base, ExecutionTimestampMixin):
+    __tablename__ = "group_target_selections"
+    __table_args__ = (
+        UniqueConstraint("strategy_group_id", name="uq_group_target_selection_group"),
+        CheckConstraint("selected_side IN ('long', 'short')", name="ck_group_target_side"),
+        CheckConstraint(
+            "max_loss_layers BETWEEN 1 AND 30", name="ck_group_target_loss_layers"
+        ),
+        CheckConstraint(
+            "target_active_layers BETWEEN max_loss_layers AND 30",
+            name="ck_group_target_active_layers",
+        ),
+        CheckConstraint(
+            "length(candidate_digest) = 64 AND "
+            "candidate_digest NOT GLOB '*[^0-9a-f]*'",
+            name="ck_group_target_digest",
+        ),
+        CheckConstraint(
+            "target_reference_version >= 1", name="ck_group_target_reference_version"
+        ),
+        CheckConstraint("version >= 1", name="ck_group_target_version"),
+        CheckConstraint(_contract_sql("selected_contract"), name="ck_group_target_contract"),
+        CheckConstraint(_utc_timestamp_sql("created_at"), name="ck_group_target_created_utc"),
+        CheckConstraint(_utc_timestamp_sql("updated_at"), name="ck_group_target_updated_utc"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    strategy_group_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_groups.id", ondelete="CASCADE"), index=True
+    )
+    selected_symbol_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_group_symbols.id", ondelete="RESTRICT")
+    )
+    selected_contract: Mapped[str] = mapped_column(String(48))
+    selected_side: Mapped[str] = mapped_column(String(8))
+    max_loss_layers: Mapped[int] = mapped_column(Integer)
+    target_active_layers: Mapped[int] = mapped_column(Integer)
+    candidate_digest: Mapped[str] = mapped_column(String(64))
+    target_reference_version: Mapped[int] = mapped_column(Integer)
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
+
+
+class CrossSymbolAggregateGroup(Base, ExecutionTimestampMixin):
+    __tablename__ = "cross_symbol_aggregate_groups"
+    __table_args__ = (
+        Index(
+            "uq_cross_symbol_active_source_batch",
+            "source_batch_id",
+            unique=True,
+            sqlite_where=text(
+                "status IN ('tracking', 'prepared', 'submitting', 'draining')"
+            ),
+        ),
+        CheckConstraint(
+            "source_symbol_id <> target_symbol_id", name="ck_cross_symbol_distinct_symbols"
+        ),
+        CheckConstraint(
+            "source_contract <> target_contract", name="ck_cross_symbol_distinct_contracts"
+        ),
+        CheckConstraint(
+            "source_side IN ('long', 'short') AND target_side IN ('long', 'short')",
+            name="ck_cross_symbol_sides",
+        ),
+        CheckConstraint(
+            "status IN ('tracking', 'prepared', 'submitting', 'draining', "
+            "'completed', 'canceled', 'error')",
+            name="ck_cross_symbol_status",
+        ),
+        CheckConstraint(
+            "target_loss_layers BETWEEN 1 AND target_active_layers "
+            "AND target_active_layers BETWEEN 1 AND 30",
+            name="ck_cross_symbol_target_layers",
+        ),
+        CheckConstraint(
+            "target_reference_version >= 1", name="ck_cross_symbol_reference_version"
+        ),
+        CheckConstraint("config_version >= 1", name="ck_cross_symbol_config_version"),
+        CheckConstraint(
+            "selection_version >= 1", name="ck_cross_symbol_selection_version"
+        ),
+        CheckConstraint(
+            "active_tier IS NULL OR active_tier BETWEEN 1 AND 4",
+            name="ck_cross_symbol_active_tier",
+        ),
+        CheckConstraint(
+            "trigger_profit_rate IS NULL OR active_tier IS NOT NULL",
+            name="ck_cross_symbol_tracker_pair",
+        ),
+        *(
+            CheckConstraint(
+                _positive_decimal_sql(column),
+                name=f"ck_cross_symbol_{column}_positive",
+            )
+            for column in (
+                "selection_share",
+                "source_quantity",
+                "target_reference_quantity",
+                "source_entry_price",
+                "target_reference_price",
+                "source_contract_multiplier",
+                "target_contract_multiplier",
+                "raw_target_quantity",
+                "target_quantity",
+                "source_notional_usdt",
+            )
+        ),
+        CheckConstraint(
+            _nonnegative_decimal_sql("peak_profit_rate"),
+            name="ck_cross_symbol_peak_nonnegative",
+        ),
+        *(
+            CheckConstraint(
+                _canonical_decimal_sql(column),
+                name=f"ck_cross_symbol_{column}_canonical",
+            )
+            for column in (
+                "selection_share",
+                "source_quantity",
+                "target_reference_quantity",
+                "source_entry_price",
+                "target_reference_price",
+                "source_contract_multiplier",
+                "target_contract_multiplier",
+                "raw_target_quantity",
+                "target_quantity",
+                "source_notional_usdt",
+                "peak_profit_rate",
+            )
+        ),
+        CheckConstraint(
+            "trigger_profit_rate IS NULL OR " + _canonical_decimal_sql("trigger_profit_rate"),
+            name="ck_cross_symbol_trigger_canonical",
+        ),
+        *(
+            CheckConstraint(
+                _canonical_decimal_sql(column),
+                name=f"ck_cross_symbol_{column}_canonical",
+            )
+            for column in (
+                "source_projected_pnl_usdt",
+                "target_projected_pnl_usdt",
+                "combined_projected_pnl_usdt",
+                "current_profit_rate",
+            )
+        ),
+        CheckConstraint("version >= 1", name="ck_cross_symbol_version"),
+        CheckConstraint(_contract_sql("source_contract"), name="ck_cross_symbol_source_contract"),
+        CheckConstraint(_contract_sql("target_contract"), name="ck_cross_symbol_target_contract"),
+        CheckConstraint(_utc_timestamp_sql("created_at"), name="ck_cross_symbol_created_utc"),
+        CheckConstraint(_utc_timestamp_sql("updated_at"), name="ck_cross_symbol_updated_utc"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    strategy_group_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_groups.id", ondelete="CASCADE"), index=True
+    )
+    owner_symbol_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_group_symbols.id", ondelete="RESTRICT"), index=True
+    )
+    source_symbol_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_group_symbols.id", ondelete="RESTRICT")
+    )
+    target_symbol_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_group_symbols.id", ondelete="RESTRICT")
+    )
+    source_run_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_runs.id", ondelete="RESTRICT"), index=True
+    )
+    source_cycle_id: Mapped[int] = mapped_column(
+        ForeignKey("side_cycles.id", ondelete="RESTRICT")
+    )
+    source_batch_id: Mapped[int] = mapped_column(
+        ForeignKey("virtual_batches.id", ondelete="RESTRICT"), index=True
+    )
+    target_cycle_id: Mapped[int] = mapped_column(
+        ForeignKey("side_cycles.id", ondelete="RESTRICT"), index=True
+    )
+    source_contract: Mapped[str] = mapped_column(String(48))
+    source_side: Mapped[str] = mapped_column(String(8))
+    target_contract: Mapped[str] = mapped_column(String(48))
+    target_side: Mapped[str] = mapped_column(String(8))
+    target_loss_layers: Mapped[int] = mapped_column(Integer)
+    target_active_layers: Mapped[int] = mapped_column(Integer)
+    target_reference_version: Mapped[int] = mapped_column(Integer)
+    config_version: Mapped[int] = mapped_column(Integer)
+    selection_version: Mapped[int] = mapped_column(Integer)
+    selection_share: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    source_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    target_reference_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    source_entry_price: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    target_reference_price: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    source_contract_multiplier: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    target_contract_multiplier: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    raw_target_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    target_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    source_notional_usdt: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    source_projected_pnl_usdt: Mapped[Decimal] = mapped_column(
+        CanonicalDecimal(), default=Decimal("0"), server_default=text(f"'{CANONICAL_DECIMAL_ZERO}'")
+    )
+    target_projected_pnl_usdt: Mapped[Decimal] = mapped_column(
+        CanonicalDecimal(), default=Decimal("0"), server_default=text(f"'{CANONICAL_DECIMAL_ZERO}'")
+    )
+    combined_projected_pnl_usdt: Mapped[Decimal] = mapped_column(
+        CanonicalDecimal(), default=Decimal("0"), server_default=text(f"'{CANONICAL_DECIMAL_ZERO}'")
+    )
+    current_profit_rate: Mapped[Decimal] = mapped_column(
+        CanonicalDecimal(), default=Decimal("0"), server_default=text(f"'{CANONICAL_DECIMAL_ZERO}'")
+    )
+    status: Mapped[str] = mapped_column(
+        String(24), default="tracking", server_default=text("'tracking'")
+    )
+    active_tier: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    peak_profit_rate: Mapped[Decimal] = mapped_column(
+        CanonicalDecimal(), default=Decimal("0"), server_default=text(f"'{CANONICAL_DECIMAL_ZERO}'")
+    )
+    trigger_profit_rate: Mapped[Decimal | None] = mapped_column(
+        CanonicalDecimal(), nullable=True
+    )
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
+
+    legs: Mapped[list[CrossSymbolAggregateLeg]] = relationship(
+        back_populates="aggregate_group", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+class CrossSymbolAggregateLeg(Base, ExecutionTimestampMixin):
+    __tablename__ = "cross_symbol_aggregate_legs"
+    __table_args__ = (
+        UniqueConstraint("aggregate_group_id", "role", name="uq_cross_symbol_leg_role"),
+        UniqueConstraint("client_tag", name="uq_cross_symbol_leg_client_tag"),
+        CheckConstraint("role IN ('source', 'target')", name="ck_cross_symbol_leg_role"),
+        CheckConstraint("side IN ('long', 'short')", name="ck_cross_symbol_leg_side"),
+        CheckConstraint(
+            "status IN ('pending', 'prepared', 'submitted', 'unknown', "
+            "'partially_filled', 'filled', 'canceled', 'error')",
+            name="ck_cross_symbol_leg_status",
+        ),
+        CheckConstraint(_positive_decimal_sql("planned_quantity"), name="ck_cross_symbol_leg_planned_positive"),
+        CheckConstraint(_nonnegative_decimal_sql("filled_quantity"), name="ck_cross_symbol_leg_filled_nonnegative"),
+        CheckConstraint("filled_quantity <= planned_quantity", name="ck_cross_symbol_leg_filled_bound"),
+        CheckConstraint(
+            "(filled_quantity = '1000000000000000000.000000000000000000' "
+            "AND average_fill_price IS NULL) OR "
+            "(filled_quantity <> '1000000000000000000.000000000000000000' "
+            "AND average_fill_price IS NOT NULL)",
+            name="ck_cross_symbol_leg_average_pair",
+        ),
+        CheckConstraint(_canonical_decimal_sql("planned_quantity"), name="ck_cross_symbol_leg_planned_canonical"),
+        CheckConstraint(_canonical_decimal_sql("filled_quantity"), name="ck_cross_symbol_leg_filled_canonical"),
+        CheckConstraint(
+            "average_fill_price IS NULL OR " + _positive_decimal_sql("average_fill_price"),
+            name="ck_cross_symbol_leg_average_positive",
+        ),
+        CheckConstraint(
+            "average_fill_price IS NULL OR " + _canonical_decimal_sql("average_fill_price"),
+            name="ck_cross_symbol_leg_average_canonical",
+        ),
+        CheckConstraint(_contract_sql("contract"), name="ck_cross_symbol_leg_contract"),
+        CheckConstraint("version >= 1", name="ck_cross_symbol_leg_version"),
+        CheckConstraint(_utc_timestamp_sql("created_at"), name="ck_cross_symbol_leg_created_utc"),
+        CheckConstraint(_utc_timestamp_sql("updated_at"), name="ck_cross_symbol_leg_updated_utc"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    aggregate_group_id: Mapped[int] = mapped_column(
+        ForeignKey("cross_symbol_aggregate_groups.id", ondelete="CASCADE"), index=True
+    )
+    role: Mapped[str] = mapped_column(String(16))
+    contract: Mapped[str] = mapped_column(String(48))
+    side: Mapped[str] = mapped_column(String(8))
+    cycle_id: Mapped[int] = mapped_column(
+        ForeignKey("side_cycles.id", ondelete="RESTRICT")
+    )
+    planned_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    filled_quantity: Mapped[Decimal] = mapped_column(
+        CanonicalDecimal(), default=Decimal("0"), server_default=text(f"'{CANONICAL_DECIMAL_ZERO}'")
+    )
+    average_fill_price: Mapped[Decimal | None] = mapped_column(CanonicalDecimal(), nullable=True)
+    client_tag: Mapped[str] = mapped_column(String(30))
+    gate_order_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="pending", server_default=text("'pending'"))
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
+
+    aggregate_group: Mapped[CrossSymbolAggregateGroup] = relationship(back_populates="legs")
+
+
+class ExecutionQuantityLock(Base, ExecutionTimestampMixin):
+    __tablename__ = "execution_quantity_locks"
+    __table_args__ = (
+        UniqueConstraint("aggregate_group_id", "role", name="uq_execution_quantity_lock_group_role"),
+        Index(
+            "ix_execution_quantity_locks_active_target",
+            "strategy_group_id",
+            "cycle_id",
+            "status",
+        ),
+        CheckConstraint("side IN ('long', 'short')", name="ck_execution_quantity_lock_side"),
+        CheckConstraint("role IN ('source', 'target')", name="ck_execution_quantity_lock_role"),
+        CheckConstraint(
+            "status IN ('active', 'consumed', 'released', 'error')",
+            name="ck_execution_quantity_lock_status",
+        ),
+        CheckConstraint(_positive_decimal_sql("quantity"), name="ck_execution_quantity_lock_positive"),
+        CheckConstraint(_nonnegative_decimal_sql("consumed_quantity"), name="ck_execution_quantity_lock_consumed_nonnegative"),
+        CheckConstraint("consumed_quantity <= quantity", name="ck_execution_quantity_lock_consumed_bound"),
+        CheckConstraint(_canonical_decimal_sql("quantity"), name="ck_execution_quantity_lock_canonical"),
+        CheckConstraint(_canonical_decimal_sql("consumed_quantity"), name="ck_execution_quantity_lock_consumed_canonical"),
+        CheckConstraint(_contract_sql("contract"), name="ck_execution_quantity_lock_contract"),
+        CheckConstraint("version >= 1", name="ck_execution_quantity_lock_version"),
+        CheckConstraint(_utc_timestamp_sql("created_at"), name="ck_execution_quantity_lock_created_utc"),
+        CheckConstraint(_utc_timestamp_sql("updated_at"), name="ck_execution_quantity_lock_updated_utc"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    strategy_group_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_groups.id", ondelete="CASCADE"), index=True
+    )
+    aggregate_group_id: Mapped[int] = mapped_column(
+        ForeignKey("cross_symbol_aggregate_groups.id", ondelete="CASCADE"), index=True
+    )
+    cycle_id: Mapped[int] = mapped_column(
+        ForeignKey("side_cycles.id", ondelete="RESTRICT"), index=True
+    )
+    role: Mapped[str] = mapped_column(String(16))
+    contract: Mapped[str] = mapped_column(String(48))
+    side: Mapped[str] = mapped_column(String(8))
+    quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    consumed_quantity: Mapped[Decimal] = mapped_column(
+        CanonicalDecimal(), default=Decimal("0"), server_default=text(f"'{CANONICAL_DECIMAL_ZERO}'")
+    )
+    status: Mapped[str] = mapped_column(String(16), default="active", server_default=text("'active'"))
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
+
+
+class CrossSymbolBatchAllocation(Base):
+    __tablename__ = "cross_symbol_batch_allocations"
+    __table_args__ = (
+        UniqueConstraint("leg_id", "batch_id", name="uq_cross_symbol_batch_allocation"),
+        CheckConstraint(_positive_decimal_sql("applied_quantity"), name="ck_cross_symbol_batch_allocation_positive"),
+        CheckConstraint(_canonical_decimal_sql("applied_quantity"), name="ck_cross_symbol_batch_allocation_canonical"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    aggregate_group_id: Mapped[int] = mapped_column(
+        ForeignKey("cross_symbol_aggregate_groups.id", ondelete="CASCADE"), index=True
+    )
+    leg_id: Mapped[int] = mapped_column(
+        ForeignKey("cross_symbol_aggregate_legs.id", ondelete="CASCADE"), index=True
+    )
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("virtual_batches.id", ondelete="RESTRICT"), index=True
+    )
+    applied_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+
+
+class CrossSymbolLegFill(Base, ExecutionTimestampMixin):
+    __tablename__ = "cross_symbol_leg_fills"
+    __table_args__ = (
+        UniqueConstraint("leg_id", "fill_id", name="uq_cross_symbol_leg_fill"),
+        CheckConstraint(_positive_decimal_sql("quantity"), name="ck_cross_symbol_leg_fill_quantity_positive"),
+        CheckConstraint(_positive_decimal_sql("price"), name="ck_cross_symbol_leg_fill_price_positive"),
+        CheckConstraint(_canonical_decimal_sql("quantity"), name="ck_cross_symbol_leg_fill_quantity_canonical"),
+        CheckConstraint(_canonical_decimal_sql("price"), name="ck_cross_symbol_leg_fill_price_canonical"),
+        CheckConstraint(_utc_timestamp_sql("created_at"), name="ck_cross_symbol_leg_fill_created_utc"),
+        CheckConstraint(_utc_timestamp_sql("updated_at"), name="ck_cross_symbol_leg_fill_updated_utc"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    aggregate_group_id: Mapped[int] = mapped_column(
+        ForeignKey("cross_symbol_aggregate_groups.id", ondelete="CASCADE"), index=True
+    )
+    leg_id: Mapped[int] = mapped_column(
+        ForeignKey("cross_symbol_aggregate_legs.id", ondelete="CASCADE"), index=True
+    )
+    fill_id: Mapped[str] = mapped_column(String(80))
+    quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    price: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+
+
 class PositionAuditSnapshot(Base):
     __tablename__ = "position_audit_snapshots"
     __table_args__ = (

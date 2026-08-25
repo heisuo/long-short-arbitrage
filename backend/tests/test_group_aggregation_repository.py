@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import select
+
+from app.models import ExecutionCycleRuntime, ExecutionQuantityLock, VirtualBatch
+from app.services.group_aggregation_repository import (
+    CrossSymbolTrackingPlan,
+    GroupAggregationConflict,
+    GroupAggregationRepository,
+)
+from tests.cross_symbol_fixtures import cross_symbol_context
+
+
+def plan(ids: dict[str, int], *, source_batch: int | None = None, target_quantity="2"):
+    return CrossSymbolTrackingPlan(
+        strategy_group_id=ids["group"],
+        owner_symbol_id=ids["ETH_USDT:symbol"],
+        source_run_id=ids["ETH_USDT:run"],
+        source_cycle_id=ids["ETH_USDT:cycle"],
+        source_batch_id=source_batch or ids["ETH_USDT:batch:2"],
+        source_contract="ETH_USDT",
+        source_side="short",
+        source_quantity=Decimal("2"),
+        source_entry_price=Decimal("101"),
+        source_contract_multiplier=Decimal("0.01"),
+        target_symbol_id=ids["BTC_USDT:symbol"],
+        target_cycle_id=ids["BTC_USDT:cycle"],
+        target_contract="BTC_USDT",
+        target_side="long",
+        target_loss_layers=2,
+        target_active_layers=10,
+        target_reference_version=1,
+        target_reference_quantity=Decimal("20"),
+        target_reference_price=Decimal("101"),
+        target_contract_multiplier=Decimal("0.001"),
+        selection_share=Decimal("0.05"),
+        raw_target_quantity=Decimal(target_quantity),
+        target_quantity=Decimal(target_quantity),
+        config_version=1,
+        selection_version=1,
+    )
+
+
+def test_tracking_group_does_not_lock_target_but_freeze_does(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+
+    group = repo.upsert_tracking_group(plan(ids))
+    assert repo.target_locked_quantity(ids["BTC_USDT:cycle"]) == Decimal("0")
+
+    frozen = repo.freeze_and_lock(group.id, expected_version=group.version)
+    assert frozen.status == "prepared"
+    assert repo.target_locked_quantity(ids["BTC_USDT:cycle"]) == Decimal("2")
+    with database.session() as session:
+        locks = list(
+            session.scalars(
+                select(ExecutionQuantityLock).where(
+                    ExecutionQuantityLock.aggregate_group_id == group.id
+                )
+            )
+        )
+    assert {(item.role, item.quantity) for item in locks} == {
+        ("source", Decimal("2")),
+        ("target", Decimal("2")),
+    }
+
+
+def test_target_selection_snapshot_is_versioned_and_stable(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    digest = "a" * 64
+
+    first = repo.publish_candidate_snapshot(
+        strategy_group_id=ids["group"],
+        selected_symbol_id=ids["BTC_USDT:symbol"],
+        selected_contract="BTC_USDT",
+        selected_side="long",
+        max_loss_layers=2,
+        target_active_layers=10,
+        candidate_digest=digest,
+        target_reference_version=1,
+    )
+    second = repo.publish_candidate_snapshot(
+        strategy_group_id=ids["group"],
+        selected_symbol_id=ids["BTC_USDT:symbol"],
+        selected_contract="BTC_USDT",
+        selected_side="long",
+        max_loss_layers=3,
+        target_active_layers=10,
+        candidate_digest=digest,
+        target_reference_version=1,
+        expected_version=first.version,
+    )
+
+    assert second.version == first.version + 1
+    assert second.max_loss_layers == 3
+
+
+def test_tracking_metrics_persist_peak_tier_and_drawdown_trigger(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids))
+
+    advanced, should_fire = repo.advance_tracking_metrics(
+        group.id,
+        expected_version=group.version,
+        source_pnl_usdt=Decimal("0.05"),
+        target_pnl_usdt=Decimal("-0.01"),
+        combined_pnl_usdt=Decimal("0.04"),
+        current_profit_rate=Decimal("2"),
+    )
+    assert not should_fire
+    assert advanced.active_tier == 1
+    assert advanced.peak_profit_rate == Decimal("2")
+    assert advanced.trigger_profit_rate == Decimal("1.7")
+
+    triggered, should_fire = repo.advance_tracking_metrics(
+        group.id,
+        expected_version=advanced.version,
+        source_pnl_usdt=Decimal("0.04"),
+        target_pnl_usdt=Decimal("-0.008"),
+        combined_pnl_usdt=Decimal("0.032"),
+        current_profit_rate=Decimal("1.6"),
+    )
+    assert should_fire
+    assert triggered.peak_profit_rate == Decimal("2")
+
+
+def test_active_target_lock_rejects_oversubscription(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    first = repo.upsert_tracking_group(plan(ids))
+    repo.freeze_and_lock(first.id, expected_version=first.version)
+
+    second = repo.upsert_tracking_group(
+        plan(ids, source_batch=ids["ETH_USDT:batch:1"], target_quantity="2")
+    )
+    with pytest.raises(GroupAggregationConflict, match="target quantity"):
+        repo.freeze_and_lock(second.id, expected_version=second.version)
+
+
+def test_target_fill_allocates_oldest_first_and_replay_is_idempotent(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids))
+    group = repo.freeze_and_lock(group.id, expected_version=group.version)
+    target_leg = repo.leg(group.id, "target")
+
+    repo.apply_leg_fill(
+        target_leg.id,
+        fill_id="target-fill-1",
+        quantity=Decimal("2"),
+        price=Decimal("68000"),
+    )
+    repo.apply_leg_fill(
+        target_leg.id,
+        fill_id="target-fill-1",
+        quantity=Decimal("2"),
+        price=Decimal("68000"),
+    )
+
+    with database.session() as session:
+        first = session.get(VirtualBatch, ids["BTC_USDT:batch:1"])
+        second = session.get(VirtualBatch, ids["BTC_USDT:batch:2"])
+        assert first.remaining_quantity == Decimal("0")
+        assert second.remaining_quantity == Decimal("1")
+    assert repo.leg(group.id, "target").filled_quantity == Decimal("2")
+
+
+def test_reference_version_change_blocks_prepare_and_prepared_group_cannot_retarget(
+    tmp_path,
+) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    tracking = repo.upsert_tracking_group(plan(ids))
+    with database.session() as session:
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == ids["BTC_USDT:cycle"]
+            )
+        )
+        runtime.rolling_base_reference_version = 2
+        session.commit()
+
+    with pytest.raises(GroupAggregationConflict, match="reference version"):
+        repo.freeze_and_lock(tracking.id, expected_version=tracking.version)
+
+    reset = repo.upsert_tracking_group(
+        plan(ids), expected_version=tracking.version, reset_reference_version=2
+    )
+    frozen = repo.freeze_and_lock(reset.id, expected_version=reset.version)
+    with pytest.raises(GroupAggregationConflict, match="frozen"):
+        repo.upsert_tracking_group(
+            plan(ids, target_quantity="1"), expected_version=frozen.version
+        )
+
+
+def test_lock_releases_only_after_both_leg_quantities_are_confirmed(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids))
+    group = repo.freeze_and_lock(group.id, expected_version=group.version)
+    source_leg = repo.leg(group.id, "source")
+    target_leg = repo.leg(group.id, "target")
+
+    repo.apply_leg_fill(
+        source_leg.id,
+        fill_id="source-fill",
+        quantity=Decimal("2"),
+        price=Decimal("99"),
+    )
+    with pytest.raises(GroupAggregationConflict, match="both legs"):
+        repo.complete_group(group.id)
+    assert repo.target_locked_quantity(ids["BTC_USDT:cycle"]) == Decimal("2")
+
+    repo.apply_leg_fill(
+        target_leg.id,
+        fill_id="target-fill",
+        quantity=Decimal("2"),
+        price=Decimal("99"),
+    )
+    completed = repo.complete_group(group.id)
+    assert completed.status == "completed"
+    assert repo.target_locked_quantity(ids["BTC_USDT:cycle"]) == Decimal("0")
