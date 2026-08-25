@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+import pytest
+
+from app.services.gate_stream_protocol import GateStreamEvent
+from app.services.live_group_worker import LiveGroupWorker
+from app.services.live_market_hub import LiveMarketHub
+from app.services.live_symbol_executor import LiveSymbolExecutor
+
+
+NOW = datetime(2026, 8, 25, tzinfo=timezone.utc)
+
+
+def trade(contract: str, sequence: int = 1) -> GateStreamEvent:
+    return GateStreamEvent(
+        kind="trade",
+        channel="futures.trades",
+        event="update",
+        occurred_at=NOW + timedelta(milliseconds=sequence),
+        contract=contract,
+        price=Decimal("100") + sequence,
+        identifier=str(sequence),
+    )
+
+
+def book(contract: str, sequence: int = 1) -> GateStreamEvent:
+    return GateStreamEvent(
+        kind="book_ticker",
+        channel="futures.book_ticker",
+        event="update",
+        occurred_at=NOW + timedelta(milliseconds=sequence),
+        contract=contract,
+        identifier=str(sequence),
+        payload={
+            "bid": Decimal("100"),
+            "bid_size": Decimal("1"),
+            "ask": Decimal("102"),
+            "ask_size": Decimal("1"),
+        },
+    )
+
+
+def executor(contract: str) -> LiveSymbolExecutor:
+    return LiveSymbolExecutor(
+        contract=contract,
+        decide=lambda _quote: (),
+        submit_market=lambda _signal: None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_group_routes_eth_quote_only_to_eth_executor() -> None:
+    btc = executor("BTC_USDT")
+    eth = executor("ETH_USDT")
+    await btc.start()
+    await eth.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT", "ETH_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    worker = LiveGroupWorker(group_id=1, hub=hub, executors=(btc, eth))
+
+    await worker.handle_event(trade("ETH_USDT"))
+    await worker.handle_event(book("ETH_USDT"))
+
+    assert eth.quote_sequences == [2]
+    assert btc.quote_sequences == []
+
+
+@pytest.mark.asyncio
+async def test_runtime_symbol_addition_stays_stopped_until_started() -> None:
+    btc = executor("BTC_USDT")
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    changed: list[frozenset[str]] = []
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        contracts_changed=lambda contracts: changed.append(contracts),
+    )
+    sol = executor("SOL_USDT")
+    await worker.add_symbol(sol)
+
+    assert changed == [frozenset({"BTC_USDT", "SOL_USDT"})]
+
+    await worker.handle_event(trade("SOL_USDT"))
+    await worker.handle_event(book("SOL_USDT"))
+    assert sol.quote_sequences == []
+
+    await worker.start_symbol("SOL_USDT")
+    await worker.handle_event(trade("SOL_USDT", 2))
+    assert sol.quote_sequences == [3]
+
+
+@pytest.mark.asyncio
+async def test_private_account_failure_pauses_whole_group() -> None:
+    btc = executor("BTC_USDT")
+    eth = executor("ETH_USDT")
+    await btc.start()
+    await eth.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT", "ETH_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    worker = LiveGroupWorker(group_id=1, hub=hub, executors=(btc, eth))
+
+    await worker.fail_account_private_stream("private_stream_disconnected")
+
+    assert worker.lifecycle_state == "paused"
+    assert btc.lifecycle_state == "isolated"
+    assert eth.lifecycle_state == "isolated"
+
+
+@pytest.mark.asyncio
+async def test_startup_reconciliation_finishes_before_stream_subscription() -> None:
+    order: list[str] = []
+    stop = asyncio.Event()
+
+    async def reconcile() -> None:
+        order.append("reconcile")
+
+    async def observe(_on_event, observed_stop: asyncio.Event) -> None:
+        order.append("subscribe")
+        observed_stop.set()
+
+    btc = executor("BTC_USDT")
+    hub = LiveMarketHub(
+        {"BTC_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        reconcile=reconcile,
+        observe=observe,
+    )
+
+    await worker.run(stop)
+
+    assert order == ["reconcile", "subscribe"]
+    assert worker.lifecycle_state == "stopped"

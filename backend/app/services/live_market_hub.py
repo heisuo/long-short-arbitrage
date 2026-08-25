@@ -86,6 +86,21 @@ class LiveMarketHub:
         self._sequence = 0
         self._connected = True
 
+    @property
+    def contracts(self) -> frozenset[str]:
+        return self._contracts
+
+    def add_contract(self, contract: str) -> None:
+        if not isinstance(contract, str) or _CONTRACT_RE.fullmatch(contract) is None:
+            raise ValueError("market hub contract is invalid")
+        if contract in self._contracts:
+            return
+        if len(self._contracts) >= 1_000:
+            raise ValueError("market hub contract limit is reached")
+        self._contracts = self._contracts | {contract}
+        self._states[contract] = _QuoteState()
+        self._conditions[contract] = asyncio.Condition()
+
     def _contract(self, contract: str | None) -> str:
         if contract is None or contract not in self._contracts:
             raise MarketDataUnavailable("event contract is not subscribed")

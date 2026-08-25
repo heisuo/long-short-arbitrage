@@ -217,6 +217,8 @@ def test_worker_settings_are_disabled_by_default_and_fail_closed() -> None:
         database_url="sqlite:///:memory:",
     )
     assert settings.execution_worker_enabled is False
+    assert settings.execution_runtime_mode == "legacy_polling"
+    assert settings.live_group_id == 0
     assert settings.execution_worker_quote_stale_seconds == 3.0
     assert settings.execution_worker_private_queue_size == 4_096
     for changes in (
@@ -231,6 +233,7 @@ def test_worker_settings_are_disabled_by_default_and_fail_closed() -> None:
         {"execution_worker_quote_stale_seconds": 0},
         {"execution_worker_private_queue_size": 0},
         {"execution_worker_private_queue_size": 100_001},
+        {"execution_runtime_mode": "invalid"},
     ):
         with pytest.raises(ValueError):
             _settings(**changes)

@@ -10,6 +10,7 @@ from app.services.execution_engine import (
     CreatePriceOrderAction,
     ExecutionEngine,
 )
+from app.services.local_trigger_engine import LocalTriggerState, MarketSignal
 from app.services.execution_state import (
     ContractRules,
     ExecutionState,
@@ -212,3 +213,33 @@ def test_stale_market_data_fails_closed_without_actions() -> None:
 
     assert decision.actions == ()
     assert decision.pause_reason == "stale_market_data"
+
+
+def test_group_websocket_mode_emits_local_trigger_and_no_price_order() -> None:
+    side = SideExecutionState(
+        side=Side.LONG,
+        next_layer=1,
+        last_fill_price=D("100"),
+        batches=(batch(1, 1, "7", "7", "100"),),
+    )
+    state = empty_state("97").with_sides(
+        side, SideExecutionState(side=Side.SHORT, opening_pending=True)
+    )
+
+    decision = ExecutionEngine(runtime_mode="group_websocket").decide(state)
+
+    assert decision.actions == ()
+    assert decision.local_triggers == (
+        LocalTriggerState(
+            trigger_price=D("97.49"),
+            trigger_rule="gte",
+            signal=MarketSignal(
+                purpose="replenishment",
+                side=Side.LONG,
+                quantity=D("10"),
+                reduce_only=False,
+                layer_no=1,
+            ),
+        ),
+    )
+    assert not any(isinstance(action, CreatePriceOrderAction) for action in decision.actions)

@@ -36,6 +36,7 @@ from app.services.execution_engine import (
     ApplyCrossAggregateReplanAction,
     CancelPriceOrderAction,
     CreateCrossAggregateGroupAction,
+    CreateOrdinaryAction,
     CreatePriceOrderAction,
     ExecutionDecision,
     ExecutionEngine,
@@ -3468,6 +3469,92 @@ def test_action_executor_reopens_only_the_flat_cycle_side(tmp_path):
     assert request.idempotency_key == f"run:{run_id}:long:cycle-entry:1"
     assert exact_entry_recoveries == [92]
     assert fake.fill_requests == []
+
+
+def test_action_executor_submits_local_replenishment_as_ordinary_market_order(tmp_path):
+    database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        run = session.get(StrategyRun, run_id)
+        long_cycle = session.get(SideCycle, cycles["long"])
+        short_cycle = session.get(SideCycle, cycles["short"])
+    repository.activate_strategy_run(
+        run_id,
+        cycles["long"],
+        cycles["short"],
+        expected_run_version=run.version,
+        expected_cycle_versions={
+            "long": long_cycle.version,
+            "short": short_cycle.version,
+        },
+    )
+    loaded = ExecutionProjectionLoader(database).load(
+        run_id,
+        latest=GateLatestTrade("1", "SOXL_USDT", Decimal("100"), NOW),
+        contract=GateFuturesContract(
+            "SOXL_USDT",
+            "trading",
+            False,
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            market_order_slip_ratio=Decimal("0.05"),
+            order_price_round=Decimal("0.01"),
+        ),
+        now=NOW,
+    )
+    baseline = ExecutionEngine().decide(loaded.state)
+    decision = ExecutionDecision(
+        (
+            CreateOrdinaryAction(
+                Side.LONG,
+                Decimal("3"),
+                "replenishment",
+                False,
+                1,
+            ),
+        ),
+        baseline.projections,
+    )
+
+    class FakeReconciler:
+        requests = []
+
+        async def submit_ordinary_create(self, request):
+            self.requests.append(request)
+            return CoordinationResult(
+                "completed",
+                "create_ordinary",
+                "order_filled",
+                intent_id=101,
+                managed_order_id=102,
+                gate_order_id="9902",
+            )
+
+    fake = FakeReconciler()
+    recoveries = []
+
+    async def recover(managed_order_id):
+        recoveries.append(managed_order_id)
+
+    asyncio.run(
+        ExecutionActionExecutor(
+            database,
+            repository,
+            fake,
+            completed_fill_recovery=recover,
+        ).execute(loaded, decision, holder_id="local-trigger-test")
+    )
+
+    assert len(fake.requests) == 1
+    request = fake.requests[0]
+    assert request.operation == "long_open"
+    assert request.purpose == "replenishment"
+    assert request.reduce_only is False
+    assert request.requested_quantity == Decimal("3")
+    assert request.layer_no == 1
+    assert request.idempotency_key == (
+        f"run:{run_id}:long:local-market:replenishment:1:1"
+    )
+    assert recoveries == [102]
 
 
 def test_completed_entry_recovers_exact_fill_before_batch_completion(tmp_path):

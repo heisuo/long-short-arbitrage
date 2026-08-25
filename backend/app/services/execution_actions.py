@@ -237,8 +237,29 @@ class ExecutionActionExecutor:
                     )
                 return
             if isinstance(action, CreateOrdinaryAction):
-                if action.purpose != "initial" or action.reduce_only:
-                    raise ExecutionActionError("independent side entry action is invalid")
+                if action.purpose not in {
+                    "initial",
+                    "replenishment",
+                    "base_refill",
+                    "take_profit",
+                    "cross_take_profit",
+                    "emergency_close",
+                }:
+                    raise ExecutionActionError("ordinary action purpose is invalid")
+                if action.purpose == "initial" and action.reduce_only:
+                    raise ExecutionActionError("initial entry action is invalid")
+                if action.purpose in {
+                    "take_profit",
+                    "cross_take_profit",
+                    "emergency_close",
+                } and not action.reduce_only:
+                    raise ExecutionActionError("ordinary close action is invalid")
+                if action.purpose in {
+                    "initial",
+                    "replenishment",
+                    "base_refill",
+                } and action.reduce_only:
+                    raise ExecutionActionError("ordinary open action is invalid")
                 if self._execution_authority is not None:
                     self._execution_authority.assert_order(
                         environment=loaded.environment,
@@ -252,32 +273,82 @@ class ExecutionActionExecutor:
                     )
                 cycle_id = loaded.cycle_ids[action.side.value]
                 attempt = self._next_ordinary_attempt(
-                    loaded.state.run_id, cycle_id
+                    loaded.state.run_id, cycle_id, purpose=action.purpose
                 )
                 side_code = "l" if action.side.value == "long" else "s"
+                if action.purpose == "initial":
+                    client_tag = (
+                        f"t-r{loaded.state.run_id}-{side_code}-i-{attempt}"
+                    )
+                    idempotency_key = (
+                        f"run:{loaded.state.run_id}:{action.side.value}:"
+                        f"cycle-entry:{attempt}"
+                    )
+                else:
+                    purpose_code = {
+                        "replenishment": "r",
+                        "base_refill": "b",
+                        "take_profit": "t",
+                        "cross_take_profit": "c",
+                        "emergency_close": "e",
+                    }[action.purpose]
+                    client_tag = (
+                        f"t-r{_base36(loaded.state.run_id)}-{side_code}-"
+                        f"m{purpose_code}{_base36(action.layer_no + 1)}-"
+                        f"{_base36(attempt)}"
+                    )
+                    idempotency_key = (
+                        f"run:{loaded.state.run_id}:{action.side.value}:"
+                        f"local-market:{action.purpose}:{action.layer_no}:"
+                        f"{attempt}"
+                    )
                 result = await self._reconciler.submit_ordinary_create(
                     OrdinaryCreateRequest(
                         run_id=loaded.state.run_id,
                         side_cycle_id=cycle_id,
                         expected_run_version=loaded.run_version,
-                        operation=f"{action.side.value}_open",
-                        purpose="initial",
-                        client_tag=(
-                            f"t-r{loaded.state.run_id}-{side_code}-i-{attempt}"
+                        operation=(
+                            f"{action.side.value}_close"
+                            if action.reduce_only
+                            else f"{action.side.value}_open"
                         ),
+                        purpose=action.purpose,
+                        client_tag=client_tag,
                         requested_quantity=action.quantity,
-                        reduce_only=False,
-                        idempotency_key=(
-                            f"run:{loaded.state.run_id}:{action.side.value}:"
-                            f"cycle-entry:{attempt}"
-                        ),
+                        reduce_only=action.reduce_only,
+                        idempotency_key=idempotency_key,
                         holder_id=holder_id,
-                        layer_no=0,
+                        layer_no=action.layer_no,
                         attempt_no=attempt,
                         market_order_slip_ratio=Decimal("0.01"),
+                        cross_aggregate_group_id=(
+                            action.cross_aggregate_group_id
+                        ),
+                        cross_aggregate_leg=action.cross_aggregate_leg,
+                        cross_aggregate_group_version=(
+                            action.cross_aggregate_group_version
+                        ),
+                        allocation_mode=action.allocation_mode,
+                        base_allocation_quantity=(
+                            action.base_allocation_quantity
+                        ),
                     )
                 )
                 if result.status == "completed":
+                    if action.purpose == "base_refill":
+                        if (
+                            action.reference_version is None
+                            or result.managed_order_id is None
+                        ):
+                            raise ExecutionActionError(
+                                "base refill binding identity is missing"
+                            )
+                        bound = self._repository.bind_base_refill_order(
+                            cycle_id,
+                            action.reference_version,
+                            result.managed_order_id,
+                        )
+                        runtime_versions[action.side.value] = bound.version
                     if self._completed_fill_recovery is None:
                         raise ExecutionActionError(
                             "completed fill recovery is unavailable"
@@ -671,7 +742,9 @@ class ExecutionActionExecutor:
                 raise ExecutionActionError("crossed price order layer is missing")
             return order.layer_no, order.attempt_no
 
-    def _next_ordinary_attempt(self, run_id: int, cycle_id: int) -> int:
+    def _next_ordinary_attempt(
+        self, run_id: int, cycle_id: int, *, purpose: str = "initial"
+    ) -> int:
         with self._database.session() as session:
             previous = session.scalar(
                 select(ManagedOrder)
@@ -679,7 +752,7 @@ class ExecutionActionExecutor:
                     ManagedOrder.run_id == run_id,
                     ManagedOrder.side_cycle_id == cycle_id,
                     ManagedOrder.kind == "ordinary",
-                    ManagedOrder.purpose == "initial",
+                    ManagedOrder.purpose == purpose,
                 )
                 .order_by(ManagedOrder.attempt_no.desc(), ManagedOrder.id.desc())
                 .limit(1)

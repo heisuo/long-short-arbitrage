@@ -40,6 +40,7 @@ from app.services.execution_state import (
     ReplenishmentRule,
     SideExecutionState,
 )
+from app.services.local_trigger_engine import LocalTriggerState, MarketSignal
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,13 @@ class CreateOrdinaryAction:
     purpose: str
     reduce_only: bool
     layer_no: int
+    entitlement_carry_after_fill: Decimal | None = None
+    allocation_mode: TakeProfitAllocationMode | None = None
+    base_allocation_quantity: Decimal | None = None
+    reference_version: int | None = None
+    cross_aggregate_group_id: int | None = None
+    cross_aggregate_leg: str | None = None
+    cross_aggregate_group_version: int | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +144,7 @@ class ExecutionDecision:
     actions: tuple[ExternalAction, ...]
     projections: tuple[SideProjection, ...]
     pause_reason: str | None = None
+    local_triggers: tuple[LocalTriggerState, ...] = ()
 
     def projection_for(self, side: Side) -> SideProjection:
         for projection in self.projections:
@@ -147,12 +156,71 @@ class ExecutionDecision:
 class ExecutionEngine:
     """Advance already-reconciled state without performing any I/O."""
 
-    def __init__(self, *, max_market_age: timedelta = timedelta(seconds=3)) -> None:
+    def __init__(
+        self,
+        *,
+        max_market_age: timedelta = timedelta(seconds=3),
+        runtime_mode: str = "legacy_polling",
+    ) -> None:
         if max_market_age <= timedelta(0):
             raise ValueError("max_market_age must be positive")
+        if runtime_mode not in {"legacy_polling", "group_websocket"}:
+            raise ValueError("execution runtime mode is invalid")
         self._max_market_age = max_market_age
+        self._runtime_mode = runtime_mode
 
     def decide(self, state: ExecutionState) -> ExecutionDecision:
+        decision = self._decide(state)
+        if self._runtime_mode == "legacy_polling":
+            return decision
+        return self._localize(decision)
+
+    @staticmethod
+    def _localize(decision: ExecutionDecision) -> ExecutionDecision:
+        actions: list[ExternalAction] = []
+        triggers: list[LocalTriggerState] = []
+        for action in decision.actions:
+            if isinstance(action, CancelPriceOrderAction):
+                return ExecutionDecision(
+                    (),
+                    decision.projections,
+                    "legacy_price_order_present",
+                )
+            if not isinstance(action, CreatePriceOrderAction):
+                actions.append(action)
+                continue
+            triggers.append(
+                LocalTriggerState(
+                    trigger_price=action.trigger_price,
+                    trigger_rule=action.trigger_rule,
+                    signal=MarketSignal(
+                        purpose=action.purpose,
+                        side=action.side,
+                        quantity=action.quantity,
+                        reduce_only=action.reduce_only,
+                        layer_no=action.layer_no,
+                        entitlement_carry_after_fill=(
+                            action.entitlement_carry_after_fill
+                        ),
+                        allocation_mode=action.allocation_mode,
+                        base_allocation_quantity=action.base_allocation_quantity,
+                        reference_version=action.reference_version,
+                        cross_aggregate_group_id=action.cross_aggregate_group_id,
+                        cross_aggregate_leg=action.cross_aggregate_leg,
+                        cross_aggregate_group_version=(
+                            action.cross_aggregate_group_version
+                        ),
+                    ),
+                )
+            )
+        return ExecutionDecision(
+            tuple(actions),
+            decision.projections,
+            decision.pause_reason,
+            tuple(triggers),
+        )
+
+    def _decide(self, state: ExecutionState) -> ExecutionDecision:
         market_age = state.now - state.market.occurred_at
         if market_age < timedelta(0) or market_age > self._max_market_age:
             return ExecutionDecision((), (), "stale_market_data")

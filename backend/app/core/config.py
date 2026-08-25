@@ -65,6 +65,12 @@ class Settings(BaseSettings):
     execution_mode: Literal["observer", "testnet", "live"] = Field(
         default="observer", validation_alias="EXECUTION_MODE"
     )
+    execution_runtime_mode: Literal[
+        "legacy_polling", "group_websocket", "group_shadow"
+    ] = Field(
+        default="legacy_polling",
+        validation_alias="EXECUTION_RUNTIME_MODE",
+    )
     live_trading_ack: str = Field(default="", validation_alias="LIVE_TRADING_ACK")
     live_allowed_contracts: str = Field(
         default="", validation_alias="LIVE_ALLOWED_CONTRACTS"
@@ -82,6 +88,7 @@ class Settings(BaseSettings):
         default=Decimal("0"), validation_alias="LIVE_MAX_STRATEGY_MARGIN_USDT"
     )
     live_strategy_id: int = Field(default=0, validation_alias="LIVE_STRATEGY_ID")
+    live_group_id: int = Field(default=0, validation_alias="LIVE_GROUP_ID")
     live_poll_interval_seconds: float = Field(
         default=2.0, validation_alias="LIVE_POLL_INTERVAL_SECONDS"
     )
@@ -146,10 +153,15 @@ class Settings(BaseSettings):
             or self.live_max_strategy_margin_usdt <= 0
         ):
             raise ValueError("live strategy margin cap is invalid")
-        if self.execution_worker_enabled and (
-            type(self.live_strategy_id) is not int or self.live_strategy_id <= 0
-        ):
-            raise ValueError("live strategy id is required for the execution worker")
+        if self.execution_worker_enabled:
+            if self.execution_runtime_mode == "legacy_polling" and (
+                type(self.live_strategy_id) is not int or self.live_strategy_id <= 0
+            ):
+                raise ValueError("live strategy id is required for the execution worker")
+            if self.execution_runtime_mode != "legacy_polling" and (
+                type(self.live_group_id) is not int or self.live_group_id <= 0
+            ):
+                raise ValueError("live group id is required for the execution worker")
         if not 0.25 <= self.live_poll_interval_seconds <= 10:
             raise ValueError("live poll interval must be from 0.25 to 10 seconds")
         return self
