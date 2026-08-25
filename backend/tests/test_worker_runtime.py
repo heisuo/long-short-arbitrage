@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from app.core.database import Database
-from app.models import WorkerRuntimeStatus
+from app.models import WorkerLease, WorkerRuntimeStatus
 from app.services.worker_runtime import (
     WorkerRuntimeConflict,
     WorkerRuntimeRepository,
@@ -146,6 +146,82 @@ def test_runtime_rejects_invalid_identity_transition_and_holder_mismatch(
         )
     with pytest.raises(WorkerRuntimeValidationError):
         repository.transition("worker-a", "error", error_code="secret value")
+
+
+def test_runtime_error_holder_can_be_replaced_after_new_global_lease_owner_starts(
+    repository: WorkerRuntimeRepository,
+) -> None:
+    repository.claim_holder("worker-a")
+    repository.transition("worker-a", "error", error_code="GROUP_RUNTIME_FAILED")
+
+    with pytest.raises(WorkerRuntimeConflict):
+        repository.claim_holder("worker-b")
+
+    claimed = repository.claim_holder("worker-b", allow_error_takeover=True)
+
+    assert claimed.holder_id == "worker-b"
+    assert claimed.phase == "starting"
+    assert claimed.last_error_code is None
+
+
+def test_runtime_error_takeover_is_atomically_bound_to_current_global_lease(
+    repository: WorkerRuntimeRepository,
+    database: Database,
+    clock: ManualClock,
+) -> None:
+    repository.claim_holder("worker-a")
+    repository.transition("worker-a", "error", error_code="GROUP_RUNTIME_FAILED")
+    with database.session() as session:
+        session.add(
+            WorkerLease(
+                name="execution-observer",
+                holder_id="worker-b",
+                heartbeat_at=clock.value,
+                expires_at=clock.value + timedelta(seconds=10),
+            )
+        )
+        session.commit()
+
+    claimed = repository.claim_holder_for_lease(
+        "worker-b",
+        lease_name="execution-observer",
+        allow_error_takeover=True,
+    )
+
+    assert claimed.holder_id == "worker-b"
+    assert claimed.phase == "starting"
+
+
+def test_runtime_error_takeover_rejects_expired_or_foreign_global_lease(
+    repository: WorkerRuntimeRepository,
+    database: Database,
+    clock: ManualClock,
+) -> None:
+    repository.claim_holder("worker-a")
+    repository.transition("worker-a", "error", error_code="GROUP_RUNTIME_FAILED")
+    with database.session() as session:
+        session.add(
+            WorkerLease(
+                name="execution-observer",
+                holder_id="worker-b",
+                heartbeat_at=clock.value,
+                expires_at=clock.value + timedelta(seconds=1),
+            )
+        )
+        session.commit()
+    clock.advance(2)
+
+    with pytest.raises(WorkerRuntimeConflict, match="lease"):
+        repository.claim_holder_for_lease(
+            "worker-b",
+            lease_name="execution-observer",
+            allow_error_takeover=True,
+        )
+
+    with database.session() as session:
+        runtime = session.get(WorkerRuntimeStatus, "execution-observer")
+        assert runtime.holder_id == "worker-a"
+        assert runtime.phase == "error"
 
 
 def test_public_status_fails_closed_when_missing_disabled_or_stale(

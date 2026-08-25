@@ -39,8 +39,12 @@ import app.services.gate_trading_client as gate_trading_module
 from app.services.gate_trading_client import (
     _target_leverage,
     build_gate_trading_client,
+    GateFuturesAccount,
+    GateFuturesContract,
+    GateFuturesPosition,
     GatePaginationTruncated,
     GatePreflightBlocked,
+    GateTradingSnapshot,
     GateTradingClient,
     GateTradingPreflight,
     GateTradingProtocolError,
@@ -144,6 +148,58 @@ def _position(contract: str, mode: str, *, size: str = "0") -> dict[str, object]
         "cross_leverage_limit": "20",
         "lever": "20",
     }
+
+
+def _group_start_snapshot(*, extra_contract: str | None = None) -> GateTradingSnapshot:
+    def position(contract: str, mode: str, size: str, leverage: str):
+        return GateFuturesPosition(
+            contract=contract,
+            mode=mode,
+            size=Decimal(size),
+            pos_margin_mode="cross",
+            leverage=Decimal("0"),
+            cross_leverage_limit=Decimal(leverage),
+            lever=Decimal(leverage),
+        )
+
+    positions = [
+        position("POL_USDT", "dual_long", "0", "75"),
+        position("POL_USDT", "dual_short", "0", "75"),
+        position("SOXL_USDT", "dual_long", "228", "20"),
+        position("SOXL_USDT", "dual_short", "-52", "20"),
+    ]
+    if extra_contract is not None:
+        positions.append(position(extra_contract, "dual_long", "1", "20"))
+    return GateTradingSnapshot(
+        account=GateFuturesAccount(0, "dual", False),
+        positions=tuple(positions),
+        ordinary_orders=(),
+        price_orders=(),
+        contract=GateFuturesContract("POL_USDT", "trading", False),
+    )
+
+
+def test_group_start_preflight_allows_only_proven_managed_contract_positions():
+    snapshot = _group_start_snapshot()
+
+    validated = GateTradingPreflight.validate_startup_snapshot(
+        snapshot,
+        target_leverage=Decimal("75"),
+        managed_position_contracts=frozenset({"SOXL_USDT"}),
+    )
+
+    assert validated is snapshot
+
+
+def test_group_start_preflight_rejects_position_outside_proven_managed_contracts():
+    snapshot = _group_start_snapshot(extra_contract="MANUAL_USDT")
+
+    with pytest.raises(GatePreflightBlocked, match="existing futures position"):
+        GateTradingPreflight.validate_startup_snapshot(
+            snapshot,
+            target_leverage=Decimal("75"),
+            managed_position_contracts=frozenset({"SOXL_USDT"}),
+        )
 
 
 async def _client(
@@ -2166,6 +2222,80 @@ async def test_query_only_leverage_reconcile_returns_unknown_for_any_target_mism
 
 
 @pytest.mark.asyncio
+async def test_query_only_leverage_reconcile_reuses_bound_managed_position_scope(
+    dispatch_setup,
+):
+    _database, repository, connection_id, identity = dispatch_setup
+    managed = frozenset({"SOXL_USDT"})
+    payload = {
+        "leverage": "0",
+        "cross_leverage_limit": "20",
+        "managed_position_contracts": "SOXL_USDT",
+    }
+    permit = _dispatch_action(
+        repository,
+        connection_id,
+        identity,
+        kind="set_leverage",
+        key="reconcile-leverage-managed-scope",
+        holder="reconcile-worker",
+        payload=payload,
+    )
+    binding = repository.inspect_account_action_dispatch_permit(
+        permit,
+        expected_kind="set_leverage",
+        expected_payload=payload,
+        expected_api_connection_id=connection_id,
+        expected_account_identity=identity,
+    )
+    repository.transition_account_action(
+        binding.action_id,
+        "unknown",
+        expected_version=binding.action_version,
+        error_code="gate_write_unknown",
+    )
+    positions = [
+        _position("BTC_USDT", "dual_long"),
+        _position("BTC_USDT", "dual_short"),
+        _position("SOXL_USDT", "dual_long", size="12"),
+        _position("SOXL_USDT", "dual_short", size="-7"),
+    ]
+    client, http_client = await _client(
+        _preflight_handler(positions=positions),
+        api_connection_id=connection_id,
+        account_identity=identity,
+        repository=repository,
+    )
+    try:
+        preflight = GateTradingPreflight(client, repository)
+        assert (
+            preflight.inspect_account_action_reconcile_status(
+                binding.action_id,
+                kind="set_leverage",
+                target_leverage=Decimal("20"),
+                managed_position_contracts=managed,
+            )
+            == "unknown"
+        )
+        candidate = await preflight.reconcile_dual_cross_leverage(
+            binding.action_id,
+            target_leverage=Decimal("20"),
+            managed_position_contracts=managed,
+        )
+    finally:
+        await http_client.aclose()
+
+    assert candidate.status == "confirmed"
+    with _database.session() as session:
+        action = session.get(AccountActionJournal, binding.action_id)
+        assert action.status == "confirmed"
+        assert action.payload_json == (
+            '{"cross_leverage_limit":"20","leverage":"0",'
+            '"managed_position_contracts":"SOXL_USDT"}'
+        )
+
+
+@pytest.mark.asyncio
 async def test_position_mode_never_writes_from_read_only_or_live_client(dispatch_setup):
     _database, repository, connection_id, identity = dispatch_setup
     permit = _dispatch_action(
@@ -2523,6 +2653,59 @@ async def test_dual_cross_leverage_uses_official_endpoint_and_verifies_both_side
 
     assert post_count == 1
     assert {position.lever for position in snapshot.positions} == {Decimal("20")}
+
+
+@pytest.mark.asyncio
+async def test_leverage_write_rejects_target_inside_managed_scope_before_any_post(
+    dispatch_setup,
+):
+    _database, repository, connection_id, identity = dispatch_setup
+    payload = {
+        "leverage": "0",
+        "cross_leverage_limit": "20",
+        "managed_position_contracts": "BTC_USDT",
+    }
+    permit = _dispatch_action(
+        repository,
+        connection_id,
+        identity,
+        kind="set_leverage",
+        key="target-inside-managed-scope",
+        holder="leverage-worker",
+        payload=payload,
+    )
+    posts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal posts
+        if request.method == "POST":
+            posts += 1
+        return _preflight_handler(
+            positions=[
+                _position("BTC_USDT", "dual_long", size="2"),
+                _position("BTC_USDT", "dual_short", size="-2"),
+            ]
+        )(request)
+
+    client, http_client = await _client(
+        handler,
+        api_connection_id=connection_id,
+        account_identity=identity,
+        repository=repository,
+    )
+    try:
+        with pytest.raises(ValueError, match="target contract"):
+            await GateTradingPreflight(
+                client, repository
+            ).ensure_dual_cross_leverage(
+                permit,
+                target_leverage=Decimal("20"),
+                managed_position_contracts=frozenset({"BTC_USDT"}),
+            )
+    finally:
+        await http_client.aclose()
+
+    assert posts == 0
 
 
 @pytest.mark.asyncio

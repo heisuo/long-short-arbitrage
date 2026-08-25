@@ -483,6 +483,7 @@ class OrderReconciler:
         *,
         kind: Literal["set_position_mode", "set_leverage"],
         target_leverage: Decimal | None = None,
+        managed_position_contracts: frozenset[str] = frozenset(),
     ) -> CoordinationResult:
         if kind not in {"set_position_mode", "set_leverage"}:
             return CoordinationResult(
@@ -495,6 +496,7 @@ class OrderReconciler:
                 action_id,
                 kind=kind,
                 target_leverage=target_leverage,
+                managed_position_contracts=managed_position_contracts,
             )
             if durable_status == "confirmed":
                 return CoordinationResult(
@@ -504,7 +506,9 @@ class OrderReconciler:
                 candidate = await self._preflight.reconcile_position_mode(action_id)
             elif kind == "set_leverage" and target_leverage is not None:
                 candidate = await self._preflight.reconcile_dual_cross_leverage(
-                    action_id, target_leverage=target_leverage
+                    action_id,
+                    target_leverage=target_leverage,
+                    managed_position_contracts=managed_position_contracts,
                 )
             else:
                 raise ValueError("account action request is incomplete")
@@ -525,6 +529,7 @@ class OrderReconciler:
                     action_id,
                     kind=kind,
                     target_leverage=target_leverage,
+                    managed_position_contracts=managed_position_contracts,
                 )
                 if durable_status == "confirmed":
                     return CoordinationResult(

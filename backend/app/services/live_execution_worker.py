@@ -603,8 +603,19 @@ class LiveStrategyWorker:
             ],
         }
 
-    async def _load_or_bootstrap_run(self) -> StrategyRun:
+    async def _load_or_bootstrap_run(
+        self,
+        *,
+        managed_position_contracts: frozenset[str] = frozenset(),
+    ) -> StrategyRun:
+        managed_position_contracts = (
+            GateTradingPreflight._managed_position_contracts(
+                managed_position_contracts
+            )
+        )
         strategy, connection, rules, tiers = self._strategy_records()
+        if strategy.symbol in managed_position_contracts:
+            raise ValueError("current strategy cannot be a managed prior position")
         self._authority.assert_strategy(
             environment="live",
             contract=strategy.symbol,
@@ -657,7 +668,9 @@ class LiveStrategyWorker:
             raise LiveExecutionError("execution_lease_unavailable")
         snapshot = await self._client.snapshot("usdt", strategy.symbol)
         GateTradingPreflight._assert_empty_supported_snapshot(
-            snapshot, require_dual=False
+            snapshot,
+            require_dual=False,
+            managed_position_contracts=managed_position_contracts,
         )
         prefix = _bootstrap_action_prefix(strategy.id, secrets.token_hex(12))
         if snapshot.account.position_mode == "single":
@@ -670,7 +683,9 @@ class LiveStrategyWorker:
             )
         try:
             GateTradingPreflight.validate_startup_snapshot(
-                snapshot, target_leverage=strategy.leverage
+                snapshot,
+                target_leverage=strategy.leverage,
+                managed_position_contracts=managed_position_contracts,
             )
         except GatePreflightBlocked:
             snapshot = await self._account_action(
@@ -683,6 +698,12 @@ class LiveStrategyWorker:
                 },
                 f"{prefix}:leverage",
                 leverage=strategy.leverage,
+                managed_position_contracts=managed_position_contracts,
+            )
+        preflight_payload = {"target_leverage": str(int(strategy.leverage))}
+        if managed_position_contracts:
+            preflight_payload["managed_position_contracts"] = ",".join(
+                sorted(managed_position_contracts)
             )
         action = self._repository.prepare_account_action(
             connection.id,
@@ -690,7 +711,7 @@ class LiveStrategyWorker:
             strategy.symbol,
             "preflight",
             f"{prefix}:preflight",
-            {"target_leverage": str(int(strategy.leverage))},
+            preflight_payload,
         )
         permit = self._repository.begin_account_action_dispatch(
             action.id,
@@ -698,7 +719,9 @@ class LiveStrategyWorker:
             expected_version=action.version,
         )
         proof = await self._preflight.inspect_startup(
-            permit, target_leverage=strategy.leverage
+            permit,
+            target_leverage=strategy.leverage,
+            managed_position_contracts=managed_position_contracts,
         )
         run = self._repository.create_run_after_preflight(
             strategy.id,
@@ -718,7 +741,12 @@ class LiveStrategyWorker:
         payload,
         key,
         leverage=None,
+        managed_position_contracts: frozenset[str] = frozenset(),
     ):
+        if kind == "set_leverage":
+            payload = GateTradingPreflight._leverage_action_payload(
+                leverage, managed_position_contracts
+            )
         action = self._repository.prepare_account_action(
             connection_id, "usdt", contract, kind, key, payload
         )
@@ -728,7 +756,9 @@ class LiveStrategyWorker:
         if kind == "set_position_mode":
             return await self._preflight.ensure_dual_mode(permit)
         return await self._preflight.ensure_dual_cross_leverage(
-            permit, target_leverage=leverage
+            permit,
+            target_leverage=leverage,
+            managed_position_contracts=managed_position_contracts,
         )
 
     async def _bootstrap_initial_pair(self, run, strategy, connection):
@@ -1099,7 +1129,11 @@ class LiveStrategyWorker:
         if conflict is not None:
             raise LiveExecutionError("legacy_price_order_present")
 
-    async def prepare_group_lane(self) -> StrategyRun:
+    async def prepare_group_lane(
+        self,
+        *,
+        managed_position_contracts: frozenset[str] = frozenset(),
+    ) -> StrategyRun:
         """Recover one compatibility run before the account WS starts writing."""
 
         if self._runtime_mode != "group_websocket":
@@ -1107,7 +1141,9 @@ class LiveStrategyWorker:
         status = self._strategy_status()
         if status not in {"start_requested", "running", "close_requested"}:
             raise LiveExecutionError("group_symbol_not_requested")
-        run = await self._load_or_bootstrap_run()
+        run = await self._load_or_bootstrap_run(
+            managed_position_contracts=managed_position_contracts
+        )
         self._disable_legacy_cross_for_group_run(run.id)
         self._assert_group_has_no_live_price_orders(run.id)
         await self._resume_prepared_orders(run.id)

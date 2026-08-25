@@ -14,7 +14,13 @@ from sqlalchemy import select
 from app.core.config import Settings
 from app.core.database import Database
 from app.core.security import SecretBox
-from app.models import ApiConnection, StrategyConfig, StrategyGroup, StrategyGroupSymbol
+from app.models import (
+    ApiConnection,
+    StrategyConfig,
+    StrategyGroup,
+    StrategyGroupSymbol,
+    StrategyRun,
+)
 from app.services.connections import (
     gate_account_identity_hash,
     parse_allowed_contracts,
@@ -255,9 +261,32 @@ class LiveGroupExecutionWorker:
             strategy_group_id=self._group_id,
         )
         rows: list[_Lane] = []
-        for symbol in symbols:
-            if symbol.lifecycle_state not in _ACTIVE_SYMBOL_STATES:
-                continue
+        active_symbols = tuple(
+            symbol
+            for symbol in symbols
+            if symbol.lifecycle_state in _ACTIVE_SYMBOL_STATES
+        )
+        with self._database.session() as session:
+            protected_strategy_ids = frozenset(
+                session.scalars(
+                    select(StrategyRun.strategy_id).where(
+                        StrategyRun.strategy_id.in_(
+                            tuple(item.strategy_id for item in active_symbols)
+                        ),
+                        StrategyRun.status.in_(
+                            ("starting", "running", "paused", "reconciling", "error")
+                        ),
+                    )
+                ).all()
+            )
+        prepare_order = sorted(
+            active_symbols,
+            key=lambda item: (
+                item.strategy_id not in protected_strategy_ids,
+                item.id,
+            ),
+        )
+        for symbol in prepare_order:
             lane = self._lane_factory(
                 settings=self._settings,
                 database=self._database,
@@ -269,7 +298,11 @@ class LiveGroupExecutionWorker:
                 strategy_id=symbol.strategy_id,
                 runtime_mode="group_websocket",
             )
-            run = await lane.prepare_group_lane()
+            run = await lane.prepare_group_lane(
+                managed_position_contracts=frozenset(
+                    item.run.contract for item in rows
+                )
+            )
             if symbol.lifecycle_state == "close_requested":
                 await lane.close_group_lane(run)
                 self._set_symbol_state(symbol.id, "stopped")
@@ -511,7 +544,15 @@ class LiveGroupExecutionWorker:
             self._settings.execution_worker_lease_ttl_seconds,
         ):
             raise LiveExecutionError("global_worker_lease_unavailable")
-        self._runtime.claim_holder(self._holder)
+        try:
+            self._runtime.claim_holder_for_lease(
+                self._holder,
+                lease_name=_GLOBAL_LEASE,
+                allow_error_takeover=True,
+            )
+        except Exception:
+            self._repository.release_lease(_GLOBAL_LEASE, self._holder)
+            raise
         lost = asyncio.Event()
         renewal = asyncio.create_task(self._renew(stop, lost))
         attempt = 0

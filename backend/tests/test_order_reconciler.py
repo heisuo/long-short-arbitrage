@@ -219,6 +219,19 @@ class _ConfirmedPreflight:
         self.route_queries += 1
         return "confirmed"
 
+
+class _ManagedLeveragePreflight:
+    def __init__(self):
+        self.calls = []
+
+    def inspect_account_action_reconcile_status(self, action_id, **kwargs):
+        self.calls.append(("inspect", action_id, kwargs))
+        return "unknown"
+
+    async def reconcile_dual_cross_leverage(self, action_id, **kwargs):
+        self.calls.append(("reconcile", action_id, kwargs))
+        return _Record(status="confirmed")
+
     async def reconcile_position_mode(self, action_id):
         self.gate_queries += 1
         raise AssertionError("confirmed account action must not query Gate")
@@ -792,6 +805,44 @@ async def test_confirmed_account_reconcile_is_idempotent_without_gate_query():
 
     assert first.status == repeated.status == "completed"
     assert preflight.gate_queries == 0
+
+
+@pytest.mark.asyncio
+async def test_account_reconciler_carries_managed_scope_for_leverage_recovery():
+    preflight = _ManagedLeveragePreflight()
+    service = OrderReconciler(
+        repository=_Record(),
+        ordinary=_Record(),
+        price=_Record(),
+        preflight=preflight,
+        fill_recovery=_Record(),
+    )
+    managed = frozenset({"SOXL_USDT"})
+
+    result = await service.reconcile_account_action(
+        41,
+        kind="set_leverage",
+        target_leverage=Decimal("20"),
+        managed_position_contracts=managed,
+    )
+
+    expected = {
+        "kind": "set_leverage",
+        "target_leverage": Decimal("20"),
+        "managed_position_contracts": managed,
+    }
+    assert result.status == "completed"
+    assert preflight.calls == [
+        ("inspect", 41, expected),
+        (
+            "reconcile",
+            41,
+            {
+                "target_leverage": Decimal("20"),
+                "managed_position_contracts": managed,
+            },
+        ),
+    ]
 
 
 @pytest.mark.asyncio

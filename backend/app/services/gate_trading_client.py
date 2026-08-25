@@ -1419,18 +1419,23 @@ class GateTradingClient:
         contract: object,
         target_leverage: Decimal,
         capability: ConsumedAccountActionDispatch,
+        *,
+        managed_position_contracts: frozenset[str] = frozenset(),
     ) -> None:
         settle = self._settle(settle)
         contract = self._allowed_contract(contract)
         target = _target_leverage(target_leverage)
+        managed = _canonical_managed_position_contracts(
+            managed_position_contracts
+        )
+        if contract in managed:
+            raise ValueError("target contract cannot be an existing managed position")
+        payload = _leverage_action_payload(target, managed)
         self._assert_trading_write()
         self._repository.claim_consumed_account_dispatch(
             capability,
             expected_kind="set_leverage",
-            expected_payload={
-                "leverage": "0",
-                "cross_leverage_limit": str(target),
-            },
+            expected_payload=payload,
             expected_api_connection_id=self.api_connection_id,
             expected_account_identity=self.account_identity,
             expected_contract=contract,
@@ -2177,6 +2182,33 @@ def _target_leverage(value: object) -> Decimal:
     if value != integral or not Decimal("1") <= value <= Decimal("100"):
         raise ValueError("target_leverage is outside supported integer bounds")
     return Decimal(int(integral))
+
+
+def _canonical_managed_position_contracts(value: object) -> frozenset[str]:
+    if not isinstance(value, frozenset):
+        raise ValueError("managed position contracts must be a frozenset")
+    try:
+        canonical = frozenset(
+            _canonical_contract(item, field="managed position contract")
+            for item in value
+        )
+    except (TypeError, ValueError):
+        raise ValueError("managed position contracts are invalid") from None
+    if canonical != value:
+        raise ValueError("managed position contracts are invalid")
+    return canonical
+
+
+def _leverage_action_payload(
+    target_leverage: object,
+    managed_position_contracts: frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    target = _target_leverage(target_leverage)
+    managed = _canonical_managed_position_contracts(managed_position_contracts)
+    payload = {"leverage": "0", "cross_leverage_limit": str(target)}
+    if managed:
+        payload["managed_position_contracts"] = ",".join(sorted(managed))
+    return payload
 
 
 class _RecoverySnapshotPermit:
@@ -3186,16 +3218,21 @@ class GateTradingPreflight:
         *,
         kind: str,
         target_leverage: Decimal | None = None,
+        managed_position_contracts: frozenset[str] = frozenset(),
     ) -> str:
         """Inspect a strictly bound durable route without any Gate request."""
 
         if self._repository is None:
             raise StateConflict("account reconciliation requires a repository")
+        managed = _canonical_managed_position_contracts(
+            managed_position_contracts
+        )
         if kind == "set_position_mode":
+            if managed:
+                raise ValueError("position mode recovery cannot allow managed positions")
             payload = {"position_mode": "dual"}
         elif kind == "set_leverage" and target_leverage is not None:
-            target = _target_leverage(target_leverage)
-            payload = {"leverage": "0", "cross_leverage_limit": str(target)}
+            payload = _leverage_action_payload(target_leverage, managed)
         else:
             raise ValueError("account reconcile route request is invalid")
         route = self._repository.inspect_account_action_reconcile_route(
@@ -3244,52 +3281,71 @@ class GateTradingPreflight:
         permit: AccountActionDispatchPermit,
         *,
         target_leverage: Decimal,
+        managed_position_contracts: frozenset[str] = frozenset(),
     ) -> GateTradingSnapshot:
         target = _target_leverage(target_leverage)
+        payload = _leverage_action_payload(target, managed_position_contracts)
+        managed = self._managed_position_contracts(managed_position_contracts)
         self._client._assert_trading_write()
         binding = self._repository.inspect_account_action_dispatch_permit(
             permit,
             expected_kind="set_leverage",
-            expected_payload={
-                "leverage": "0",
-                "cross_leverage_limit": str(target),
-            },
+            expected_payload=payload,
             expected_api_connection_id=self._client.api_connection_id,
             expected_account_identity=self._client.account_identity,
         )
+        if binding.contract in managed:
+            raise ValueError("target contract cannot be an existing managed position")
         before = await self._client.snapshot(binding.settle, binding.contract)
-        self._assert_empty_supported_snapshot(before, require_dual=True)
+        self._assert_empty_supported_snapshot(
+            before,
+            require_dual=True,
+            managed_position_contracts=managed,
+        )
         if any(position.mode == "single" for position in before.positions):
             raise GatePreflightBlocked("single-mode position data is unsupported")
         consumed = self._repository.consume_account_action_dispatch(
             permit,
             expected_kind="set_leverage",
-            expected_payload={
-                "leverage": "0",
-                "cross_leverage_limit": str(target),
-            },
+            expected_payload=payload,
             expected_api_connection_id=self._client.api_connection_id,
             expected_account_identity=self._client.account_identity,
             expected_contract=binding.contract,
             lease_ttl_seconds=self._client._binding.write_lease_seconds,
         )
         await self._client._set_dual_cross_leverage(
-            binding.settle, binding.contract, target, consumed
+            binding.settle,
+            binding.contract,
+            target,
+            consumed,
+            managed_position_contracts=managed,
         )
         after = await self._client.snapshot(binding.settle, binding.contract)
-        return self.validate_startup_snapshot(after, target_leverage=target)
+        return self.validate_startup_snapshot(
+            after,
+            target_leverage=target,
+            managed_position_contracts=managed,
+        )
 
     @staticmethod
     def validate_startup_snapshot(
         snapshot: GateTradingSnapshot,
         *,
         target_leverage: Decimal,
+        managed_position_contracts: frozenset[str] = frozenset(),
     ) -> GateTradingSnapshot:
         if not isinstance(snapshot, GateTradingSnapshot):
             raise ValueError("snapshot must be a GateTradingSnapshot")
         target = _target_leverage(target_leverage)
+        managed = GateTradingPreflight._managed_position_contracts(
+            managed_position_contracts
+        )
+        if snapshot.contract.name in managed:
+            raise ValueError("target contract cannot be an existing managed position")
         GateTradingPreflight._assert_empty_supported_snapshot(
-            snapshot, require_dual=True
+            snapshot,
+            require_dual=True,
+            managed_position_contracts=managed,
         )
         if any(position.mode == "single" for position in snapshot.positions):
             raise GatePreflightBlocked("single-mode position data is unsupported")
@@ -3326,8 +3382,14 @@ class GateTradingPreflight:
 
     @staticmethod
     def _assert_empty_supported_snapshot(
-        snapshot: GateTradingSnapshot, *, require_dual: bool
+        snapshot: GateTradingSnapshot,
+        *,
+        require_dual: bool,
+        managed_position_contracts: frozenset[str] = frozenset(),
     ) -> None:
+        managed = GateTradingPreflight._managed_position_contracts(
+            managed_position_contracts
+        )
         GateTradingPreflight._assert_classic_account(
             snapshot.account, require_dual=require_dual
         )
@@ -3339,12 +3401,28 @@ class GateTradingPreflight:
             raise GatePreflightBlocked("account has open ordinary orders")
         if snapshot.price_orders:
             raise GatePreflightBlocked("account has open price orders")
-        if any(position.size != 0 for position in snapshot.positions):
+        if any(
+            position.size != 0 and position.contract not in managed
+            for position in snapshot.positions
+        ):
             raise GatePreflightBlocked("account has an existing futures position")
         if require_dual and any(
             position.mode == "single" for position in snapshot.positions
         ):
             raise GatePreflightBlocked("single-mode position data is unsupported")
+
+    @staticmethod
+    def _managed_position_contracts(value: object) -> frozenset[str]:
+        return _canonical_managed_position_contracts(value)
+
+    @staticmethod
+    def _leverage_action_payload(
+        target_leverage: object,
+        managed_position_contracts: frozenset[str] = frozenset(),
+    ) -> dict[str, str]:
+        return _leverage_action_payload(
+            target_leverage, managed_position_contracts
+        )
 
     @staticmethod
     def _assert_classic_account(
@@ -3496,18 +3574,29 @@ def _make_validated_gate_attestation_protocol():
         permit: AccountActionDispatchPermit,
         *,
         target_leverage: Decimal,
+        managed_position_contracts: frozenset[str] = frozenset(),
     ) -> ValidatedPreflightProof:
         target = _target_leverage(target_leverage)
+        managed = self._managed_position_contracts(managed_position_contracts)
+        expected_payload = {"target_leverage": str(target)}
+        if managed:
+            expected_payload["managed_position_contracts"] = ",".join(
+                sorted(managed)
+            )
         self._client._assert_trading_write()
         binding = self._repository.inspect_account_action_dispatch_permit(
             permit,
             expected_kind="preflight",
-            expected_payload={"target_leverage": str(target)},
+            expected_payload=expected_payload,
             expected_api_connection_id=self._client.api_connection_id,
             expected_account_identity=self._client.account_identity,
         )
         snapshot = await self._client.snapshot(binding.settle, binding.contract)
-        self.validate_startup_snapshot(snapshot, target_leverage=target)
+        self.validate_startup_snapshot(
+            snapshot,
+            target_leverage=target,
+            managed_position_contracts=managed,
+        )
         attestation = issue_startup(
             repository=self._repository,
             permit=permit,
@@ -3521,7 +3610,7 @@ def _make_validated_gate_attestation_protocol():
         return self._repository._complete_validated_preflight(
             permit,
             attestation=attestation,
-            expected_payload={"target_leverage": str(target)},
+            expected_payload=expected_payload,
             expected_api_connection_id=self._client.api_connection_id,
             expected_account_identity=self._client.account_identity,
             expected_contract=binding.contract,
@@ -3577,31 +3666,31 @@ def _make_validated_gate_attestation_protocol():
         action_id: int,
         *,
         target_leverage: Decimal,
+        managed_position_contracts: frozenset[str] = frozenset(),
     ) -> GateReconcileCandidate:
         """Observe a prior leverage write without issuing or retrying a POST."""
 
         target = _target_leverage(target_leverage)
+        managed = self._managed_position_contracts(managed_position_contracts)
+        payload = _leverage_action_payload(target, managed)
         self._client._assert_trading_write()
         binding = self._repository.inspect_account_action_for_reconcile(
             action_id,
             expected_kind="set_leverage",
-            expected_payload={
-                "leverage": "0",
-                "cross_leverage_limit": str(target),
-            },
+            expected_payload=payload,
             expected_api_connection_id=self._client.api_connection_id,
             expected_account_identity=self._client.account_identity,
         )
         snapshot = await self._client.snapshot(binding.settle, binding.contract)
         try:
-            self.validate_startup_snapshot(snapshot, target_leverage=target)
+            self.validate_startup_snapshot(
+                snapshot,
+                target_leverage=target,
+                managed_position_contracts=managed,
+            )
         except GatePreflightBlocked as error:
             self._repository.mark_account_action_reconcile_unknown(binding)
             return GateReconcileCandidate("unknown", snapshot, str(error))
-        payload = {
-            "leverage": "0",
-            "cross_leverage_limit": str(target),
-        }
         attestation = issue_reconcile(
             repository=self._repository,
             action_id=binding.action_id,

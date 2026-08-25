@@ -10,7 +10,7 @@ from typing import Callable, Literal, cast
 from sqlalchemy.orm import Session
 
 from app.core.database import Database
-from app.models import WorkerRuntimeStatus
+from app.models import WorkerLease, WorkerRuntimeStatus
 
 
 WorkerPhase = Literal[
@@ -30,6 +30,7 @@ _TRANSITIONS = {
 _HOLDER_RE = re.compile(r"[A-Za-z0-9_.:-]{1,120}\Z")
 _ERROR_RE = re.compile(r"[A-Z][A-Z0-9_.:-]{0,119}\Z")
 _NAME = "execution-observer"
+_LEASE_RE = re.compile(r"[A-Za-z0-9_.:-]{1,80}\Z")
 
 
 class WorkerRuntimeError(RuntimeError):
@@ -121,13 +122,68 @@ class WorkerRuntimeRepository:
             assert row is not None
             return self._detach(session, row)
 
-    def claim_holder(self, holder_id: str) -> WorkerRuntimeStatus:
+    def claim_holder(
+        self,
+        holder_id: str,
+        *,
+        allow_error_takeover: bool = False,
+    ) -> WorkerRuntimeStatus:
         holder_id = self._holder(holder_id)
+        if type(allow_error_takeover) is not bool:
+            raise WorkerRuntimeValidationError(
+                "allow_error_takeover must be a boolean"
+            )
         now = self._now()
         with self._database.immediate_session() as session:
             row = self._row(session, create=True)
             assert row is not None
-            if row.holder_id not in {None, holder_id} and row.phase != "stopped":
+            if (
+                row.holder_id not in {None, holder_id}
+                and not (allow_error_takeover and row.phase == "error")
+                and row.phase != "stopped"
+            ):
+                raise WorkerRuntimeConflict("worker runtime is owned by another holder")
+            row.holder_id = holder_id
+            row.phase = "starting"
+            row.last_heartbeat_at = now
+            row.consecutive_rest_failures = 0
+            row.active_runs = 0
+            row.active_contracts = 0
+            row.last_error_code = None
+            row.version += 1
+            row.updated_at = now
+            return self._detach(session, row)
+
+    def claim_holder_for_lease(
+        self,
+        holder_id: str,
+        *,
+        lease_name: str,
+        allow_error_takeover: bool = False,
+    ) -> WorkerRuntimeStatus:
+        holder_id = self._holder(holder_id)
+        if not isinstance(lease_name, str) or _LEASE_RE.fullmatch(lease_name) is None:
+            raise WorkerRuntimeValidationError("lease_name is invalid")
+        if type(allow_error_takeover) is not bool:
+            raise WorkerRuntimeValidationError(
+                "allow_error_takeover must be a boolean"
+            )
+        now = self._now()
+        with self._database.immediate_session() as session:
+            lease = session.get(WorkerLease, lease_name)
+            if (
+                lease is None
+                or lease.holder_id != holder_id
+                or lease.expires_at <= now
+            ):
+                raise WorkerRuntimeConflict("required worker lease is not current")
+            row = self._row(session, create=True)
+            assert row is not None
+            if (
+                row.holder_id not in {None, holder_id}
+                and not (allow_error_takeover and row.phase == "error")
+                and row.phase != "stopped"
+            ):
                 raise WorkerRuntimeConflict("worker runtime is owned by another holder")
             row.holder_id = holder_id
             row.phase = "starting"

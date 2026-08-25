@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 
 from cryptography.fernet import Fernet
 import pytest
@@ -276,18 +277,20 @@ class _Dispatcher:
 class _Lane:
     steps: list[tuple[str, bool, bool]] = []
     holders: list[str] = []
+    managed_scopes: list[tuple[str, frozenset[str]]] = []
 
     def __init__(self, **kwargs):
         self._database = kwargs["database"]
         self._strategy_id = kwargs["strategy_id"]
         self.holders.append(kwargs["holder_id"])
 
-    async def prepare_group_lane(self):
+    async def prepare_group_lane(self, *, managed_position_contracts=frozenset()):
         with self._database.session() as session:
             run = session.scalar(
                 select(StrategyRun).where(StrategyRun.strategy_id == self._strategy_id)
             )
             session.expunge(run)
+            self.managed_scopes.append((run.contract, managed_position_contracts))
             return run
 
     async def step_group_quote(
@@ -329,6 +332,7 @@ async def test_group_runtime_fans_one_ws_into_active_symbols_and_ignores_stopped
     stop = asyncio.Event()
     _Lane.steps = []
     _Lane.holders = []
+    _Lane.managed_scopes = []
     worker = LiveGroupExecutionWorker(
         settings=settings,
         database=database,
@@ -353,12 +357,76 @@ async def test_group_runtime_fans_one_ws_into_active_symbols_and_ignores_stopped
         ]
     )
     assert all(item[1:] == (True, True) for item in _Lane.steps)
+    first_contract, first_scope = _Lane.managed_scopes[0]
+    second_contract, second_scope = _Lane.managed_scopes[1]
+    assert {first_contract, second_contract} == {"BTC_USDT", "ETH_USDT"}
+    assert first_scope == frozenset()
+    assert second_scope == frozenset({first_contract})
     with database.session() as session:
         assert session.scalar(
             select(ExecutionIntent).where(
                 ExecutionIntent.kind == "create_price_triggered"
             )
         ) is None
+
+
+@pytest.mark.asyncio
+async def test_group_runtime_prepares_later_existing_run_before_earlier_new_symbol(
+    tmp_path,
+) -> None:
+    database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    with database.session() as session:
+        earlier = session.get(StrategyGroupSymbol, ids["ETH_USDT:symbol"])
+        earlier.lifecycle_state = "start_requested"
+        earlier_run = session.get(StrategyRun, ids["ETH_USDT:run"])
+        earlier_run.status = "stopped"
+        earlier_run.desired_state = "stopped"
+        session.commit()
+
+    class ReverseOrderLane(_Lane):
+        managed_scopes: list[tuple[str, frozenset[str]]] = []
+
+        async def prepare_group_lane(self, *, managed_position_contracts=frozenset()):
+            with self._database.session() as session:
+                strategy = session.get(StrategyConfig, self._strategy_id)
+                protected = session.scalar(
+                    select(StrategyRun).where(
+                        StrategyRun.strategy_id == self._strategy_id,
+                        StrategyRun.status.in_(
+                            ("starting", "running", "paused", "reconciling", "error")
+                        ),
+                    )
+                )
+                run = protected or SimpleNamespace(
+                    id=10_000 + self._strategy_id,
+                    contract=strategy.symbol,
+                )
+                if protected is not None:
+                    session.expunge(protected)
+            type(self).managed_scopes.append(
+                (run.contract, managed_position_contracts)
+            )
+            return run
+
+    ReverseOrderLane.managed_scopes = []
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        lane_factory=lambda **kwargs: ReverseOrderLane(**kwargs),
+    )
+    _group, _connection, symbols = worker._records()
+    hub = LiveMarketHub(
+        {"BTC_USDT", "ETH_USDT"},
+        stale_after=timedelta(seconds=3),
+    )
+
+    await worker._build_lanes(symbols, hub)
+
+    assert ReverseOrderLane.managed_scopes == [
+        ("BTC_USDT", frozenset()),
+        ("ETH_USDT", frozenset({"BTC_USDT"})),
+    ]
 
 
 @pytest.mark.asyncio
@@ -420,6 +488,38 @@ async def test_control_watcher_stops_stream_immediately_when_global_lease_is_los
     await asyncio.wait_for(task, timeout=0.2)
 
     assert local_stop.is_set()
+
+
+@pytest.mark.asyncio
+async def test_group_runtime_releases_global_lease_when_runtime_claim_fails() -> None:
+    released = []
+
+    class Repository:
+        def acquire_lease(self, _name, _holder, _ttl):
+            return True
+
+        def release_lease(self, name, holder):
+            released.append((name, holder))
+            return True
+
+    class Runtime:
+        def claim_holder_for_lease(
+            self, _holder, *, lease_name, allow_error_takeover
+        ):
+            assert lease_name == "execution-observer"
+            assert allow_error_takeover is True
+            raise RuntimeError("claim failed")
+
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._repository = Repository()
+    worker._runtime = Runtime()
+    worker._holder = "group-claim-failure"
+    worker._settings = SimpleNamespace(execution_worker_lease_ttl_seconds=10)
+
+    with pytest.raises(RuntimeError, match="claim failed"):
+        await worker.run(asyncio.Event())
+
+    assert released == [("execution-observer", "group-claim-failure")]
 
 
 @pytest.mark.asyncio
