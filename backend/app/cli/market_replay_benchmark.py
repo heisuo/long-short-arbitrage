@@ -132,6 +132,7 @@ async def _benchmark_hot_path(
     candidate_ids: list[str] = []
     candidate_latencies: list[float] = []
     queue_waits: list[float] = []
+    hot_path_latencies: list[float] = []
     ingress_times: dict[int, int] = {}
     max_public_queue_depth = 0
     triggers = {contract: _trigger_state() for contract in contracts}
@@ -220,6 +221,9 @@ async def _benchmark_hot_path(
                     (time.perf_counter_ns() - ingress_ns) / 1_000_000
                 )
             finally:
+                hot_path_latencies.append(
+                    (time.perf_counter_ns() - ingress_ns) / 1_000_000
+                )
                 pump.public_done()
 
     wall_started = time.perf_counter()
@@ -229,7 +233,7 @@ async def _benchmark_hot_path(
     wall_seconds = time.perf_counter() - wall_started
     if not candidate_latencies:
         raise ValueError("replay capture produced no trigger candidates")
-    if not queue_waits or ingress_times:
+    if not queue_waits or not hot_path_latencies or ingress_times:
         raise RuntimeError("replay queue accounting mismatch")
     digest = hashlib.sha256("\n".join(candidate_ids).encode("ascii")).hexdigest()
     return {
@@ -246,6 +250,7 @@ async def _benchmark_hot_path(
         "wall_seconds": wall_seconds,
         "latencies": candidate_latencies,
         "queue_waits": queue_waits,
+        "hot_path_latencies": hot_path_latencies,
     }
 
 
@@ -282,8 +287,10 @@ def benchmark_capture(path: Path, *, speed: object = 2) -> dict[str, object]:
     measured.pop("candidate_ids")
     latencies = measured.pop("latencies")
     queue_waits = measured.pop("queue_waits")
+    hot_path_latencies = measured.pop("hot_path_latencies")
     assert isinstance(latencies, list)
     assert isinstance(queue_waits, list)
+    assert isinstance(hot_path_latencies, list)
     p50 = _percentile(latencies, 0.50)
     p99 = _percentile(latencies, 0.99)
     return {
@@ -294,6 +301,13 @@ def benchmark_capture(path: Path, *, speed: object = 2) -> dict[str, object]:
         "p50_queue_wait_ms": round(_percentile(queue_waits, 0.50), 6),
         "p99_queue_wait_ms": round(_percentile(queue_waits, 0.99), 6),
         "max_queue_wait_ms": round(max(queue_waits), 6),
+        "p50_hot_path_ms": round(
+            _percentile(hot_path_latencies, 0.50), 6
+        ),
+        "p99_hot_path_ms": round(
+            _percentile(hot_path_latencies, 0.99), 6
+        ),
+        "max_hot_path_ms": round(max(hot_path_latencies), 6),
         "capture_rate_per_second": round(
             float(measured["capture_rate_per_second"]), 6
         ),
@@ -308,16 +322,24 @@ def benchmark_capture(path: Path, *, speed: object = 2) -> dict[str, object]:
 def benchmark_exit_code(
     result: dict[str, object], *, max_p99_ms: float
 ) -> int:
-    value = result.get("p99_ms")
+    candidate_value = result.get("p99_ms")
+    hot_path_value = result.get("p99_hot_path_ms")
     if (
-        not isinstance(value, (int, float))
-        or isinstance(value, bool)
+        not isinstance(candidate_value, (int, float))
+        or isinstance(candidate_value, bool)
+        or not isinstance(hot_path_value, (int, float))
+        or isinstance(hot_path_value, bool)
         or not isinstance(max_p99_ms, (int, float))
         or isinstance(max_p99_ms, bool)
         or max_p99_ms <= 0
     ):
         raise ValueError("replay performance gate is invalid")
-    return 0 if float(value) <= float(max_p99_ms) else 2
+    return (
+        0
+        if max(float(candidate_value), float(hot_path_value))
+        <= float(max_p99_ms)
+        else 2
+    )
 
 
 def _parser() -> argparse.ArgumentParser:

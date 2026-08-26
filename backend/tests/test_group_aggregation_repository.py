@@ -9,6 +9,7 @@ from sqlalchemy import select
 from app.models import (
     ExecutionCycleRuntime,
     ExecutionQuantityLock,
+    GroupTargetSelection,
     StrategyGroup,
     VirtualBatch,
 )
@@ -56,6 +57,28 @@ def plan(ids: dict[str, int], *, source_batch: int | None = None, target_quantit
     )
 
 
+def publish_selection(
+    repo: GroupAggregationRepository,
+    ids: dict[str, int],
+    *,
+    contract: str,
+    side: str,
+    expected_version: int = 1,
+    reference_version: int = 1,
+):
+    return repo.publish_candidate_snapshot(
+        strategy_group_id=ids["group"],
+        selected_symbol_id=ids[f"{contract}:symbol"],
+        selected_contract=contract,
+        selected_side=side,
+        max_loss_layers=2,
+        target_active_layers=10,
+        candidate_digest=("b" if contract == "BTC_USDT" else "e") * 64,
+        target_reference_version=reference_version,
+        expected_version=expected_version,
+    )
+
+
 def test_rebuildable_metric_checkpoint_does_not_advance_safety_version(tmp_path) -> None:
     database, ids = cross_symbol_context(tmp_path)
     repo = GroupAggregationRepository(database)
@@ -68,12 +91,12 @@ def test_rebuildable_metric_checkpoint_does_not_advance_safety_version(tmp_path)
             source_pnl_usdt=Decimal("0.42"),
             target_pnl_usdt=Decimal("-0.004"),
             combined_pnl_usdt=Decimal("0.416"),
-                source_notional_usdt=Decimal("2.04"),
-                rate=Decimal("20.392156862745098039"),
+            source_notional_usdt=Decimal("2.04"),
+            rate=Decimal("20.392156862745098039"),
             quote_sequence=17,
             active_tier=4,
-                peak_profit_rate=Decimal("20.392156862745098039"),
-                trigger_profit_rate=Decimal("18.352941176470588235"),
+            peak_profit_rate=Decimal("20.392156862745098039"),
+            trigger_profit_rate=Decimal("18.352941176470588235"),
         )
     )
 
@@ -161,6 +184,29 @@ def test_freeze_rejects_stale_authoritative_group_config(tmp_path) -> None:
     assert repo.target_locked_quantity(ids["BTC_USDT:cycle"]) == Decimal("0")
 
 
+def test_freeze_rejects_missing_authoritative_target_selection(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids))
+    with database.session() as session:
+        selection = session.scalar(
+            select(GroupTargetSelection).where(
+                GroupTargetSelection.strategy_group_id == ids["group"]
+            )
+        )
+        session.delete(selection)
+        session.commit()
+
+    assert not repo.tracking_plan_is_current(
+        group.id, expected_version=group.version
+    )
+    with pytest.raises(GroupAggregationConflict, match="selection"):
+        repo.freeze_and_lock(group.id, expected_version=group.version)
+
+    assert repo.group(group.id).status == "tracking"
+    assert repo.target_locked_quantity(ids["BTC_USDT:cycle"]) == Decimal("0")
+
+
 def test_target_selection_snapshot_is_versioned_and_stable(tmp_path) -> None:
     database, ids = cross_symbol_context(tmp_path)
     repo = GroupAggregationRepository(database)
@@ -175,6 +221,7 @@ def test_target_selection_snapshot_is_versioned_and_stable(tmp_path) -> None:
         target_active_layers=10,
         candidate_digest=digest,
         target_reference_version=1,
+        expected_version=1,
     )
     second = repo.publish_candidate_snapshot(
         strategy_group_id=ids["group"],
@@ -238,6 +285,9 @@ def test_active_target_lock_rejects_oversubscription(tmp_path) -> None:
 def test_target_lock_blocks_overlapping_source_reservation(tmp_path) -> None:
     database, ids = cross_symbol_context(tmp_path)
     repo = GroupAggregationRepository(database)
+    selection = publish_selection(
+        repo, ids, contract="ETH_USDT", side="short"
+    )
     reverse = replace(
         plan(ids),
         owner_symbol_id=ids["BTC_USDT:symbol"],
@@ -254,12 +304,23 @@ def test_target_lock_blocks_overlapping_source_reservation(tmp_path) -> None:
         target_side="short",
         target_reference_quantity=Decimal("2"),
         target_contract_multiplier=Decimal("0.01"),
+        selection_version=selection.version,
     )
     first = repo.upsert_tracking_group(reverse)
     repo.freeze_and_lock(first.id, expected_version=first.version)
 
+    selection = publish_selection(
+        repo,
+        ids,
+        contract="BTC_USDT",
+        side="long",
+        expected_version=selection.version,
+    )
     overlapping = repo.upsert_tracking_group(
-        plan(ids, source_batch=ids["ETH_USDT:batch:1"])
+        replace(
+            plan(ids, source_batch=ids["ETH_USDT:batch:1"]),
+            selection_version=selection.version,
+        )
     )
     with pytest.raises(GroupAggregationConflict, match="source quantity"):
         repo.freeze_and_lock(overlapping.id, expected_version=overlapping.version)
@@ -277,6 +338,9 @@ def test_target_allocation_skips_quantity_reserved_by_source_batch(tmp_path) -> 
     first = repo.upsert_tracking_group(source)
     first = repo.freeze_and_lock(first.id, expected_version=first.version)
 
+    selection = publish_selection(
+        repo, ids, contract="ETH_USDT", side="short"
+    )
     reverse = replace(
         plan(ids),
         owner_symbol_id=ids["BTC_USDT:symbol"],
@@ -294,6 +358,7 @@ def test_target_allocation_skips_quantity_reserved_by_source_batch(tmp_path) -> 
         target_side="short",
         target_reference_quantity=Decimal("2"),
         target_contract_multiplier=Decimal("0.01"),
+        selection_version=selection.version,
     )
     second = repo.upsert_tracking_group(reverse)
     second = repo.freeze_and_lock(second.id, expected_version=second.version)
@@ -351,6 +416,9 @@ def test_target_fill_allocates_oldest_first_and_replay_is_idempotent(tmp_path) -
 def test_same_symbol_same_side_uses_distinct_source_and_target_batches(tmp_path) -> None:
     database, ids = cross_symbol_context(tmp_path)
     repo = GroupAggregationRepository(database)
+    selection = publish_selection(
+        repo, ids, contract="ETH_USDT", side="short"
+    )
     same_symbol = replace(
         plan(ids),
         target_symbol_id=ids["ETH_USDT:symbol"],
@@ -362,6 +430,7 @@ def test_same_symbol_same_side_uses_distinct_source_and_target_batches(tmp_path)
         target_contract_multiplier=Decimal("0.01"),
         raw_target_quantity=Decimal("2"),
         target_quantity=Decimal("2"),
+        selection_version=selection.version,
     )
 
     group = repo.upsert_tracking_group(same_symbol)
@@ -389,8 +458,17 @@ def test_reference_version_change_blocks_prepare_and_prepared_group_cannot_retar
     with pytest.raises(GroupAggregationConflict, match="reference version"):
         repo.freeze_and_lock(tracking.id, expected_version=tracking.version)
 
+    selection = publish_selection(
+        repo,
+        ids,
+        contract="BTC_USDT",
+        side="long",
+        reference_version=2,
+    )
     reset = repo.upsert_tracking_group(
-        plan(ids), expected_version=tracking.version, reset_reference_version=2
+        replace(plan(ids), selection_version=selection.version),
+        expected_version=tracking.version,
+        reset_reference_version=2,
     )
     frozen = repo.freeze_and_lock(reset.id, expected_version=reset.version)
     with pytest.raises(GroupAggregationConflict, match="frozen"):

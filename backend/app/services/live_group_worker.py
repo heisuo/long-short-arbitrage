@@ -38,6 +38,7 @@ class LiveGroupWorker:
         | None = None,
         contracts_changed: Callable[[frozenset[str]], object] | None = None,
         private_event_capacity: int = 4_096,
+        private_drain_timeout_seconds: float = 5.0,
     ) -> None:
         if type(group_id) is not int or group_id <= 0:
             raise ValueError("live group identity is invalid")
@@ -62,6 +63,12 @@ class LiveGroupWorker:
             or not 1 <= private_event_capacity <= 100_000
         ):
             raise ValueError("live group private event capacity is invalid")
+        if (
+            not isinstance(private_drain_timeout_seconds, (int, float))
+            or isinstance(private_drain_timeout_seconds, bool)
+            or not 0.01 <= float(private_drain_timeout_seconds) <= 60
+        ):
+            raise ValueError("live group private drain timeout is invalid")
         self.group_id = group_id
         self._hub = hub
         self._executors = {item.contract: item for item in rows}
@@ -69,6 +76,9 @@ class LiveGroupWorker:
         self._observe = observe
         self._contracts_changed = contracts_changed
         self._private_event_capacity = private_event_capacity
+        self._private_drain_timeout_seconds = float(
+            private_drain_timeout_seconds
+        )
         self._lock = asyncio.Lock()
         self._execution_barrier = asyncio.Lock()
         self._lifecycle_state: GroupLifecycle = "stopped"
@@ -76,6 +86,7 @@ class LiveGroupWorker:
         self._private_task: asyncio.Task[None] | None = None
         self._public_task: asyncio.Task[None] | None = None
         self._private_ingress_task: asyncio.Task[None] | None = None
+        self._poison_reason: str | None = None
 
     @property
     def lifecycle_state(self) -> GroupLifecycle:
@@ -131,13 +142,19 @@ class LiveGroupWorker:
             event = await self._hub.next_account_event()
             try:
                 async with self._execution_barrier:
-                    if event.contract is None:
-                        targets = tuple(self._executors.values())
-                    else:
-                        executor = self._executors.get(event.contract)
-                        targets = () if executor is None else (executor,)
-                    for target in targets:
-                        await target.on_private_event(event)
+                    try:
+                        if event.contract is None:
+                            targets = tuple(self._executors.values())
+                        else:
+                            executor = self._executors.get(event.contract)
+                            targets = () if executor is None else (executor,)
+                        for target in targets:
+                            await target.on_private_event(event)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        self._poison("PRIVATE_EVENT_CONSUMER")
+                        raise
             finally:
                 self._hub.account_event_done()
 
@@ -148,6 +165,8 @@ class LiveGroupWorker:
                 await pump.join_private()
                 await self._hub.join_account_events()
                 async with self._execution_barrier:
+                    if self._poison_reason is not None:
+                        raise GateStreamFailure(self._poison_reason)
                     await self.handle_event(event)
             finally:
                 pump.public_done()
@@ -156,25 +175,49 @@ class LiveGroupWorker:
         while True:
             event = await pump.next_private()
             try:
-                await self._hub.publish(event)
+                try:
+                    await self._hub.publish(event)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self._poison("PRIVATE_INGRESS_CONSUMER")
+                    raise
             finally:
                 pump.private_done()
 
     async def _drain_private(self, pump: MarketEventPump) -> None:
         if self._public_task is not None:
-            self._public_task.cancel()
-            await asyncio.gather(self._public_task, return_exceptions=True)
+            await self._cancel_tasks_bounded((self._public_task,))
         await pump.join_private()
         await self._hub.join_account_events()
+
+    def _poison(self, reason: str) -> None:
+        if self._poison_reason is None:
+            self._poison_reason = reason
+
+    async def _cancel_tasks_bounded(
+        self, tasks: tuple[asyncio.Task[object], ...]
+    ) -> None:
+        if not tasks:
+            return
+        for task in tasks:
+            task.cancel()
+        done, _pending = await asyncio.wait(
+            tasks, timeout=self._private_drain_timeout_seconds
+        )
+        for task in done:
+            if not task.cancelled():
+                task.exception()
 
     async def fail_account_private_stream(self, reason: str) -> None:
         if not isinstance(reason, str) or not reason:
             raise ValueError("private stream failure reason is invalid")
+        self._poison(reason)
         self._hub.mark_disconnected()
         self._pause_reason = reason
         self._lifecycle_state = "paused"
         for executor in tuple(self._executors.values()):
-            await executor.isolate()
+            executor.emergency_isolate()
 
     async def run(self, stop: asyncio.Event) -> None:
         if not isinstance(stop, asyncio.Event):
@@ -182,6 +225,7 @@ class LiveGroupWorker:
         if self._reconcile is None or self._observe is None:
             raise RuntimeError("live group runtime dependencies are unavailable")
         self._lifecycle_state = "starting"
+        self._poison_reason = None
         await _await_result(self._reconcile())
         self._hub.mark_connected()
         pump = MarketEventPump(private_capacity=self._private_event_capacity)
@@ -225,11 +269,15 @@ class LiveGroupWorker:
                 raise GateStreamFailure("STREAM_CALLBACK") from None
             await self._drain_private(pump)
         except asyncio.CancelledError:
-            observe_task.cancel()
-            await asyncio.gather(observe_task, return_exceptions=True)
+            await self._cancel_tasks_bounded((observe_task,))
             drain_task = asyncio.create_task(self._drain_private(pump))
             try:
-                await asyncio.shield(asyncio.wait_for(drain_task, timeout=5.0))
+                await asyncio.shield(
+                    asyncio.wait_for(
+                        drain_task,
+                        timeout=self._private_drain_timeout_seconds,
+                    )
+                )
             except TimeoutError:
                 failed = True
                 await self.fail_account_private_stream("PRIVATE_DRAIN_TIMEOUT")
@@ -243,7 +291,6 @@ class LiveGroupWorker:
             await self.fail_account_private_stream("GROUP_EVENT_CONSUMER")
             raise GateStreamFailure("GROUP_EVENT_CONSUMER") from None
         finally:
-            observe_task.cancel()
             consumers = tuple(
                 task
                 for task in (
@@ -253,12 +300,8 @@ class LiveGroupWorker:
                 )
                 if task is not None
             )
-            for task in consumers:
-                task.cancel()
-            await asyncio.gather(
-                observe_task,
-                *consumers,
-                return_exceptions=True,
+            await self._cancel_tasks_bounded(
+                (observe_task, *consumers)
             )
             self._private_task = None
             self._public_task = None

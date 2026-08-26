@@ -119,6 +119,11 @@ class LiveSymbolExecutor:
         async with self._lock:
             self._lifecycle_state = "isolated"
 
+    def emergency_isolate(self) -> None:
+        """Latch isolation without waiting behind a failed in-flight handler."""
+
+        self._lifecycle_state = "isolated"
+
     async def on_quote(self, quote: ExecutableQuote) -> None:
         if not isinstance(quote, ExecutableQuote) or quote.contract != self.contract:
             raise ValueError("symbol quote does not match executor")
@@ -153,11 +158,16 @@ class LiveSymbolExecutor:
             signals = tuple(result)
             if any(not isinstance(item, MarketSignal) for item in signals):
                 raise RuntimeError("symbol decision contains invalid signal")
-            if self._settled():
+            if (
+                self._settled()
+                or self._lifecycle_state not in {"running", "exit_only"}
+            ):
                 self._last_quote_sequence = quote.sequence
                 self._quote_sequences.append(quote.sequence)
                 return
             for item in signals:
+                if self._lifecycle_state not in {"running", "exit_only"}:
+                    break
                 if self._lifecycle_state == "exit_only" and not item.reduce_only:
                     continue
                 await _await_result(self._submit_market(item))

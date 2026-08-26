@@ -38,6 +38,9 @@ def test_replay_benchmark_reports_required_performance_fields() -> None:
         "p50_queue_wait_ms",
         "p99_queue_wait_ms",
         "max_queue_wait_ms",
+        "p50_hot_path_ms",
+        "p99_hot_path_ms",
+        "max_hot_path_ms",
         "max_public_queue_depth",
         "capture_rate_per_second",
         "replay_rate_per_second",
@@ -58,6 +61,12 @@ def test_replay_benchmark_reports_required_performance_fields() -> None:
         <= result["p99_queue_wait_ms"]
         <= result["max_queue_wait_ms"]
     )
+    assert (
+        0
+        <= result["p50_hot_path_ms"]
+        <= result["p99_hot_path_ms"]
+        <= result["max_hot_path_ms"]
+    )
     assert result["max_public_queue_depth"] >= 1
     assert result["capture_rate_per_second"] >= 50
     assert result["replay_rate_per_second"] >= 10_000
@@ -71,11 +80,28 @@ def test_replay_benchmark_speed_scales_virtual_capture_timing() -> None:
 
     assert doubled["replay_span_ms"] * 2 == normal["replay_span_ms"]
     assert doubled["candidate_digest"] == normal["candidate_digest"]
+    assert normal["wall_seconds"] > doubled["wall_seconds"] * 1.5
 
 
 def test_replay_benchmark_gate_returns_nonzero_above_threshold() -> None:
-    assert benchmark_exit_code({"p99_ms": 99.9}, max_p99_ms=100) == 0
-    assert benchmark_exit_code({"p99_ms": 100.1}, max_p99_ms=100) != 0
+    assert (
+        benchmark_exit_code(
+            {"p99_ms": 99.9, "p99_hot_path_ms": 99.8}, max_p99_ms=100
+        )
+        == 0
+    )
+    assert (
+        benchmark_exit_code(
+            {"p99_ms": 100.1, "p99_hot_path_ms": 1}, max_p99_ms=100
+        )
+        != 0
+    )
+    assert (
+        benchmark_exit_code(
+            {"p99_ms": 1, "p99_hot_path_ms": 100.1}, max_p99_ms=100
+        )
+        != 0
+    )
 
 
 def test_replay_benchmark_cli_prints_one_json_object(capsys) -> None:

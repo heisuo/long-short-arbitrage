@@ -8,6 +8,7 @@ from app.models import (
     ApiConnection,
     ExecutionCycleRuntime,
     ExecutionRunRuntime,
+    GroupTargetSelection,
     ManagedOrder,
     SideCycle,
     StrategyConfig,
@@ -209,5 +210,20 @@ def cross_symbol_context(
                 Decimal("2") if contract == "ETH_USDT" else Decimal("20")
             )
             runtime.rolling_base_reference_average_price = Decimal("101")
+        session.add(
+            GroupTargetSelection(
+                strategy_group_id=group.id,
+                selected_symbol_id=ids["BTC_USDT:symbol"],
+                selected_contract="BTC_USDT",
+                selected_side="long",
+                max_loss_layers=2,
+                target_active_layers=10,
+                candidate_digest="a" * 64,
+                target_reference_version=1,
+                version=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
         session.commit()
     return database, ids

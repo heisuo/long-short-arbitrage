@@ -169,6 +169,8 @@ async def test_stale_market_keeps_existing_tracking_plan(tmp_path):
     )
     planned = coordinator.refresh()
     assert len(planned) == 1
+    seeded_boundaries = coordinator.boundary_close_prices()
+    assert seeded_boundaries
 
     hub.mark_disconnected()
     retained = coordinator.refresh()
@@ -176,6 +178,7 @@ async def test_stale_market_keeps_existing_tracking_plan(tmp_path):
     assert len(retained) == 1
     assert retained[0].id == planned[0].id
     assert retained[0].status == "tracking"
+    assert coordinator.boundary_close_prices() == seeded_boundaries
 
 
 @pytest.mark.asyncio

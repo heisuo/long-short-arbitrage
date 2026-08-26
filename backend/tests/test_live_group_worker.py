@@ -273,6 +273,66 @@ async def test_private_consumer_failure_is_supervised_and_pauses_group() -> None
 
 
 @pytest.mark.asyncio
+async def test_private_failure_poison_blocks_waiting_public_decision() -> None:
+    stop = asyncio.Event()
+    handler_started = asyncio.Event()
+    release_handler = asyncio.Event()
+    public_decided = asyncio.Event()
+
+    async def fail_private(_event: GateStreamEvent) -> None:
+        handler_started.set()
+        await release_handler.wait()
+        raise RuntimeError("private ledger failed")
+
+    async def decide(_quote):
+        public_decided.set()
+        return ()
+
+    async def observe(on_event, observed_stop: asyncio.Event) -> None:
+        await on_event(
+            GateStreamEvent(
+                kind="private",
+                channel="futures.positions",
+                event="update",
+                occurred_at=NOW,
+                contract="BTC_USDT",
+                identifier="position-failure",
+            )
+        )
+        await handler_started.wait()
+        await on_event(trade("BTC_USDT", 2))
+        await asyncio.sleep(0)
+        release_handler.set()
+        await observed_stop.wait()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=decide,
+        submit_market=lambda _signal: None,
+        apply_private=fail_private,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: NOW
+    )
+    await hub.publish(trade("BTC_USDT"))
+    await hub.publish(book("BTC_USDT"))
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        reconcile=lambda: None,
+        observe=observe,
+    )
+
+    with pytest.raises(GateStreamFailure, match="PRIVATE_EVENT_CONSUMER"):
+        await asyncio.wait_for(worker.run(stop), timeout=0.2)
+
+    assert not public_decided.is_set()
+    assert btc.lifecycle_state == "isolated"
+
+
+@pytest.mark.asyncio
 async def test_public_consumer_failure_has_stable_failure_code() -> None:
     stop = asyncio.Event()
 
@@ -454,6 +514,63 @@ async def test_cancelled_shutdown_drains_accepted_private_events() -> None:
         await task
 
     assert applied == ["position-before-cancel"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_shutdown_timeout_isolates_without_lock_deadlock() -> None:
+    stop = asyncio.Event()
+    handler_started = asyncio.Event()
+    release_cancelled_handler = asyncio.Event()
+
+    async def apply_private(_event: GateStreamEvent) -> None:
+        handler_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release_cancelled_handler.wait()
+
+    async def observe(on_event, _observed_stop: asyncio.Event) -> None:
+        await on_event(
+            GateStreamEvent(
+                kind="private",
+                channel="futures.positions",
+                event="update",
+                occurred_at=NOW,
+                contract="BTC_USDT",
+                identifier="position-stuck",
+            )
+        )
+        await asyncio.Event().wait()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=lambda _quote: (),
+        submit_market=lambda _signal: None,
+        apply_private=apply_private,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: NOW
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        reconcile=lambda: None,
+        observe=observe,
+        private_drain_timeout_seconds=0.02,
+    )
+
+    task = asyncio.create_task(worker.run(stop))
+    await handler_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=0.2)
+
+    assert worker.pause_reason == "PRIVATE_DRAIN_TIMEOUT"
+    assert btc.lifecycle_state == "isolated"
+    release_cancelled_handler.set()
+    await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio

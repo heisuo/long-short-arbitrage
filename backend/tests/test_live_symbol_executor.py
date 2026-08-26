@@ -130,6 +130,34 @@ async def test_exit_only_blocks_new_open_but_keeps_reduce_only_exit() -> None:
 
 
 @pytest.mark.asyncio
+async def test_emergency_isolation_blocks_signal_after_inflight_decision() -> None:
+    decision_started = asyncio.Event()
+    release_decision = asyncio.Event()
+    submitted: list[MarketSignal] = []
+
+    async def decide(_quote: ExecutableQuote):
+        decision_started.set()
+        await release_decision.wait()
+        return (market(reduce_only=True),)
+
+    executor = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=decide,
+        submit_market=lambda item: submitted.append(item),
+    )
+    await executor.start()
+    decision = asyncio.create_task(executor.on_quote(quote(1)))
+    await decision_started.wait()
+
+    executor.emergency_isolate()
+    release_decision.set()
+    await decision
+
+    assert submitted == []
+    assert executor.lifecycle_state == "isolated"
+
+
+@pytest.mark.asyncio
 async def test_close_all_is_serial_and_stops_symbol() -> None:
     calls: list[str] = []
 

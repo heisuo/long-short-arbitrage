@@ -354,7 +354,6 @@ class GroupCrossSymbolCoordinator:
             contract: tuple(sorted(rows, key=lambda item: (item[0], item[1])))
             for contract, rows in boundaries.items()
         }
-        self._boundary_close_prices = {}
         active = {
             item.source_batch_id: item
             for item in self._repository.active_groups(self._group_id)
@@ -388,6 +387,7 @@ class GroupCrossSymbolCoordinator:
             except MarketDataUnavailable:
                 return tuple(active.values())
         else:
+            self._boundary_close_prices = {}
             selected = None
         desired_batches: set[int] = set()
         if selected is not None:

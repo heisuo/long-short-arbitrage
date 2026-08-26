@@ -539,13 +539,13 @@ class GroupAggregationRepository:
                 GroupTargetSelection.strategy_group_id == strategy_group.id
             )
         )
-        if selection is not None and (
-            selection.version != group.selection_version
+        if (
+            selection is None
+            or selection.version != group.selection_version
             or selection.selected_symbol_id != group.target_symbol_id
             or selection.selected_contract != group.target_contract
             or selection.selected_side != group.target_side
-            or selection.target_reference_version
-            != group.target_reference_version
+            or selection.target_reference_version != group.target_reference_version
         ):
             raise GroupAggregationConflict("aggregate target selection changed")
         return source_batch, runtime
