@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Protocol
 
 from app.models import CrossSymbolAggregateGroup
@@ -30,6 +31,7 @@ class GroupMarketFrameCache:
         coordinator: _Coordinator,
         *,
         price_index: CrossSymbolPriceIndex | None = None,
+        refresh_interval: timedelta = timedelta(0),
     ) -> None:
         if not callable(getattr(coordinator, "refresh", None)) or not callable(
             getattr(coordinator, "active_source_batch_ids", None)
@@ -37,8 +39,14 @@ class GroupMarketFrameCache:
             raise ValueError("group market frame coordinator is invalid")
         self._coordinator = coordinator
         self._price_index = price_index
+        if not isinstance(refresh_interval, timedelta) or not (
+            timedelta(0) <= refresh_interval <= timedelta(seconds=60)
+        ):
+            raise ValueError("group market frame refresh interval is invalid")
+        self._refresh_interval = refresh_interval
         self._sequence = -1
         self._frame: GroupMarketFrame | None = None
+        self._last_refresh_at: datetime | None = None
 
     def for_quote(self, quote: ExecutableQuote) -> GroupMarketFrame:
         if not isinstance(quote, ExecutableQuote):
@@ -46,6 +54,21 @@ class GroupMarketFrameCache:
         if quote.sequence < self._sequence:
             raise MarketDataUnavailable("quote sequence moved backwards")
         if quote.sequence != self._sequence:
+            if (
+                self._last_refresh_at is not None
+                and quote.received_at < self._last_refresh_at
+            ):
+                raise MarketDataUnavailable("quote receipt time moved backwards")
+            refresh_due = (
+                self._frame is None
+                or self._last_refresh_at is None
+                or self._refresh_interval == timedelta(0)
+                or quote.received_at - self._last_refresh_at >= self._refresh_interval
+            )
+            if not refresh_due:
+                self._sequence = quote.sequence
+                assert self._frame is not None
+                return self._frame
             before = self._coordinator.active_source_batch_ids()
             groups = self._coordinator.refresh()
             after = self._coordinator.active_source_batch_ids()
@@ -58,5 +81,6 @@ class GroupMarketFrameCache:
                 after,
             )
             self._sequence = quote.sequence
+            self._last_refresh_at = quote.received_at
         assert self._frame is not None
         return self._frame

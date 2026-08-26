@@ -67,6 +67,49 @@ async def test_symbol_quote_processing_is_strictly_serial() -> None:
 
 
 @pytest.mark.asyncio
+async def test_non_candidate_quotes_use_one_hundred_millisecond_safety_review() -> None:
+    clock = [0.0]
+    decided: list[int] = []
+
+    executor = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=lambda item: decided.append(item.sequence) or (),
+        submit_market=lambda _signal: None,
+        should_review=lambda item: item.sequence == 3,
+        review_clock=lambda: clock[0],
+        safety_review_seconds=0.1,
+    )
+    await executor.start()
+
+    await executor.on_quote(quote(1))
+    clock[0] = 0.01
+    await executor.on_quote(quote(2))
+    clock[0] = 0.02
+    await executor.on_quote(quote(3))
+    clock[0] = 0.05
+    await executor.on_quote(quote(4))
+    clock[0] = 0.121
+    await executor.on_quote(quote(5))
+
+    assert decided == [1, 3, 5]
+    assert executor.quote_sequences == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.asyncio
+async def test_review_candidate_must_return_a_boolean() -> None:
+    executor = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=lambda _quote: (),
+        submit_market=lambda _signal: None,
+        should_review=lambda _quote: "yes",
+    )
+    await executor.start()
+
+    with pytest.raises(RuntimeError, match="review candidate"):
+        await executor.on_quote(quote(1))
+
+
+@pytest.mark.asyncio
 async def test_exit_only_blocks_new_open_but_keeps_reduce_only_exit() -> None:
     submitted: list[MarketSignal] = []
 

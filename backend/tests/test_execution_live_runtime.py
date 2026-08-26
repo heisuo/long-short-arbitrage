@@ -395,6 +395,66 @@ async def test_group_reconnect_wait_for_recross_persists_across_quotes() -> None
     assert next(iter(worker._group_local_trigger_states.values())).waiting_for_recross
 
 
+def test_group_quote_candidate_advances_local_state_without_database() -> None:
+    worker = object.__new__(LiveStrategyWorker)
+    worker._group_restore_next_quote = False
+    worker._local_trigger = LocalTriggerEngine()
+    key = ("long", "replenishment", 1, None, None)
+    trigger = LocalTriggerState(
+        trigger_price=Decimal("100"),
+        trigger_rule="gte",
+        signal=MarketSignal(
+            purpose="replenishment",
+            side=Side.LONG,
+            quantity=Decimal("1"),
+            reduce_only=False,
+            layer_no=1,
+        ),
+    )
+    worker._group_local_trigger_states = {key: trigger}
+
+    below = ExecutableQuote(
+        contract="BTC_USDT",
+        last=Decimal("99"),
+        bid=Decimal("98"),
+        ask=Decimal("99"),
+        exchange_at=NOW,
+        received_at=NOW,
+        sequence=1,
+    )
+    crossed = ExecutableQuote(
+        contract="BTC_USDT",
+        last=Decimal("101"),
+        bid=Decimal("100"),
+        ask=Decimal("101"),
+        exchange_at=NOW,
+        received_at=NOW,
+        sequence=2,
+    )
+
+    assert worker.group_quote_requires_review(below) is False
+    assert worker.group_quote_requires_review(crossed) is True
+    assert worker._group_local_trigger_states[key].triggered is False
+
+
+def test_group_quote_candidate_forces_reload_after_private_state_change() -> None:
+    worker = object.__new__(LiveStrategyWorker)
+    worker._group_restore_next_quote = True
+    worker._local_trigger = LocalTriggerEngine()
+    worker._group_local_trigger_states = {}
+    market = ExecutableQuote(
+        contract="BTC_USDT",
+        last=Decimal("100"),
+        bid=Decimal("99"),
+        ask=Decimal("101"),
+        exchange_at=NOW,
+        received_at=NOW,
+        sequence=1,
+    )
+
+    assert worker.group_quote_requires_review(market) is True
+
+
 def test_worker_snapshot_includes_cross_first_order_option():
     strategy = SimpleNamespace(
         symbol="SOXL_USDT",

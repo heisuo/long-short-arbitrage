@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable
 import inspect
 import re
+import time
 from typing import Literal
 
 from app.services.gate_stream_protocol import GateStreamEvent
@@ -37,6 +38,9 @@ class LiveSymbolExecutor:
         startup: Callable[[], object] | None = None,
         close_all: Callable[[], object] | None = None,
         is_settled: Callable[[], bool] | None = None,
+        should_review: Callable[[ExecutableQuote], object] | None = None,
+        review_clock: Callable[[], float] | None = None,
+        safety_review_seconds: float = 0.1,
     ) -> None:
         if not isinstance(contract, str) or _CONTRACT_RE.fullmatch(contract) is None:
             raise ValueError("symbol executor contract is invalid")
@@ -52,6 +56,16 @@ class LiveSymbolExecutor:
             raise ValueError("symbol close handler is invalid")
         if is_settled is not None and not callable(is_settled):
             raise ValueError("symbol settlement predicate is invalid")
+        if should_review is not None and not callable(should_review):
+            raise ValueError("symbol review candidate is invalid")
+        if review_clock is not None and not callable(review_clock):
+            raise ValueError("symbol review clock is invalid")
+        if (
+            not isinstance(safety_review_seconds, (int, float))
+            or isinstance(safety_review_seconds, bool)
+            or not 0.01 <= float(safety_review_seconds) <= 60
+        ):
+            raise ValueError("symbol safety review interval is invalid")
         self.contract = contract
         self._decide = decide
         self._submit_market = submit_market
@@ -60,10 +74,14 @@ class LiveSymbolExecutor:
         self._startup = startup
         self._close_all = close_all
         self._is_settled = is_settled
+        self._should_review = should_review
+        self._review_clock = review_clock or time.monotonic
+        self._safety_review_seconds = float(safety_review_seconds)
         self._lock = asyncio.Lock()
         self._lifecycle_state: SymbolLifecycle = "stopped"
         self._last_quote_sequence = 0
         self._quote_sequences: list[int] = []
+        self._last_review_at: float | None = None
 
     @property
     def lifecycle_state(self) -> SymbolLifecycle:
@@ -111,6 +129,24 @@ class LiveSymbolExecutor:
                 return
             if quote.sequence <= self._last_quote_sequence:
                 return
+            if self._should_review is not None:
+                review = await _await_result(self._should_review(quote))
+                if type(review) is not bool:
+                    raise RuntimeError("symbol review candidate must be a boolean")
+                now = self._review_clock()
+                if not isinstance(now, (int, float)) or isinstance(now, bool):
+                    raise RuntimeError("symbol review clock is invalid")
+                now = float(now)
+                if self._last_review_at is not None and now < self._last_review_at:
+                    raise RuntimeError("symbol review clock moved backwards")
+                due = (
+                    self._last_review_at is None
+                    or now - self._last_review_at >= self._safety_review_seconds
+                )
+                if not review and not due:
+                    self._last_quote_sequence = quote.sequence
+                    self._quote_sequences.append(quote.sequence)
+                    return
             result = await _await_result(self._decide(quote))
             if not isinstance(result, Iterable):
                 raise RuntimeError("symbol decision result is invalid")
@@ -125,6 +161,8 @@ class LiveSymbolExecutor:
                 if self._lifecycle_state == "exit_only" and not item.reduce_only:
                     continue
                 await _await_result(self._submit_market(item))
+            if self._should_review is not None:
+                self._last_review_at = now
             self._last_quote_sequence = quote.sequence
             self._quote_sequences.append(quote.sequence)
 

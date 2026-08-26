@@ -45,6 +45,12 @@ from app.services.live_group_worker import LiveGroupWorker
 from app.services.live_market_hub import LiveMarketHub
 from app.services.live_symbol_executor import LiveSymbolExecutor
 from app.services.notifications import NotificationEvent, enqueue_notification
+from app.services.trigger_candidate import (
+    StaleTriggerCandidate,
+    TriggerCandidate,
+    TriggerCandidateState,
+    validate_candidate,
+)
 from app.services.worker_runtime import WorkerRuntimeRepository
 
 
@@ -270,11 +276,14 @@ class LiveGroupExecutionWorker:
         return user_id, api_key, api_secret
 
     def _signature(self) -> tuple[tuple[int, str, int], ...]:
-        _group, _connection, symbols = self._records()
-        return tuple(
-            (item.id, item.lifecycle_state, item.version)
-            for item in symbols
-            if item.lifecycle_state in _ACTIVE_SYMBOL_STATES
+        group, _connection, symbols = self._records()
+        return (
+            (-group.id, group.status, group.config_version),
+            *(
+                (item.id, item.lifecycle_state, item.version)
+                for item in symbols
+                if item.lifecycle_state in _ACTIVE_SYMBOL_STATES
+            ),
         )
 
     def _set_symbol_state(self, symbol_id: int, state: str) -> None:
@@ -306,6 +315,21 @@ class LiveGroupExecutionWorker:
             group.status = "running" if has_active_symbol is not None else "validated"
             group.version += 1
 
+    def _trigger_candidate_state(
+        self, run_id: int, quote_sequence: int
+    ) -> TriggerCandidateState:
+        with self._database.session() as session:
+            group = session.get(StrategyGroup, self._group_id)
+            run = session.get(StrategyRun, run_id)
+            if group is None or run is None:
+                raise StaleTriggerCandidate("trigger candidate state is unavailable")
+            return TriggerCandidateState(
+                quote_sequence=quote_sequence,
+                config_version=group.config_version,
+                position_version=run.version,
+                identity=f"group:{group.id}:run:{run.id}",
+            )
+
     async def _build_lanes(
         self,
         symbols: tuple[StrategyGroupSymbol, ...],
@@ -321,6 +345,7 @@ class LiveGroupExecutionWorker:
         frame_cache = GroupMarketFrameCache(
             coordinator,
             price_index=price_index,
+            refresh_interval=timedelta(milliseconds=100),
         )
         rows: list[_Lane] = []
         active_symbols = tuple(
@@ -389,25 +414,50 @@ class LiveGroupExecutionWorker:
                 active_run=run,
                 settlement=exit_state,
             ):
-                frame = frame_cache.for_quote(quote)
-                await worker.step_group_quote(
-                    active_run,
-                    quote,
-                    blocked_source_batch_ids=(
-                        frame.blocked_before | frame.blocked_after
-                    ),
-                    blocked_cycle_sides=coordinator.locked_cycle_sides(
-                        active_run.id
-                    ),
-                    allow_new_positions=(
-                        current.lifecycle_state
-                        not in {"exit_only_requested", "exit_only"}
-                    ),
-                    allow_replenishment=current.replenishment_enabled,
-                    freshness_guard=lambda contract=current.contract: hub.assert_fresh(
-                        (contract,)
-                    ),
+                candidate_state = self._trigger_candidate_state(
+                    active_run.id, quote.sequence
                 )
+                candidate = TriggerCandidate(
+                    kind="safety_review",
+                    contract=quote.contract,
+                    quote_sequence=quote.sequence,
+                    received_at=quote.received_at,
+                    config_version=candidate_state.config_version,
+                    position_version=candidate_state.position_version,
+                    identity=candidate_state.identity,
+                )
+
+                def candidate_guard(contract=current.contract):
+                    hub.assert_fresh((contract,))
+                    validate_candidate(
+                        candidate,
+                        self._trigger_candidate_state(
+                            active_run.id, quote.sequence
+                        ),
+                        datetime.now(timezone.utc),
+                    )
+
+                frame = frame_cache.for_quote(quote)
+                try:
+                    await worker.step_group_quote(
+                        active_run,
+                        quote,
+                        blocked_source_batch_ids=(
+                            frame.blocked_before | frame.blocked_after
+                        ),
+                        blocked_cycle_sides=coordinator.locked_cycle_sides(
+                            active_run.id
+                        ),
+                        allow_new_positions=(
+                            current.lifecycle_state
+                            not in {"exit_only_requested", "exit_only"}
+                        ),
+                        allow_replenishment=current.replenishment_enabled,
+                        freshness_guard=candidate_guard,
+                    )
+                except StaleTriggerCandidate:
+                    worker.invalidate_group_market_state()
+                    return ()
                 if (
                     current.lifecycle_state
                     in {"exit_only_requested", "exit_only"}
@@ -444,6 +494,8 @@ class LiveGroupExecutionWorker:
                     active_run
                 ),
                 is_settled=lambda settlement=exit_state: settlement["settled"],
+                should_review=lane.group_quote_requires_review,
+                safety_review_seconds=0.1,
             )
             await executor.start()
             lifecycle = symbol.lifecycle_state

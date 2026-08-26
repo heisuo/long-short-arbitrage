@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -11,8 +11,10 @@ from app.services.cross_symbol_price_index import CrossSymbolPriceIndex
 from app.services.live_market_hub import ExecutableQuote, MarketDataUnavailable
 
 
-def _quote(sequence: int) -> ExecutableQuote:
-    now = datetime(2026, 8, 26, tzinfo=timezone.utc)
+def _quote(sequence: int, *, received_offset_ms: int = 0) -> ExecutableQuote:
+    now = datetime(2026, 8, 26, tzinfo=timezone.utc) + timedelta(
+        milliseconds=received_offset_ms
+    )
     return ExecutableQuote(
         contract="SOXL_USDT",
         last=Decimal("100"),
@@ -71,3 +73,18 @@ def test_frame_refresh_atomically_replaces_price_dependencies() -> None:
 
     assert [item.id for item in index.affected("SOXL_USDT")] == [1]
     assert [item.id for item in index.affected("BNB_USDT")] == [1]
+
+
+def test_frame_cache_limits_non_trigger_safety_refresh_to_ten_per_second() -> None:
+    coordinator = CountingCoordinator()
+    cache = GroupMarketFrameCache(
+        coordinator, refresh_interval=timedelta(milliseconds=100)
+    )
+
+    first = cache.for_quote(_quote(1, received_offset_ms=0))
+    second = cache.for_quote(_quote(2, received_offset_ms=99))
+    third = cache.for_quote(_quote(3, received_offset_ms=100))
+
+    assert first is second
+    assert third is not second
+    assert coordinator.refresh_count == 2

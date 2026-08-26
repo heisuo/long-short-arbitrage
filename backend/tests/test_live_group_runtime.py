@@ -314,6 +314,9 @@ class _Lane:
     async def apply_group_private_event(self, _run, _event):
         return None
 
+    def group_quote_requires_review(self, _quote):
+        return False
+
     async def close_group_lane(self, _run):
         return None
 
@@ -543,6 +546,22 @@ async def test_cross_quote_wakes_only_aggregate_groups_dependent_on_contract(
             quote.received_at,
         )
     ]
+
+
+def test_group_runtime_signature_changes_with_group_config_version(tmp_path) -> None:
+    database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+    )
+    before = worker._signature()
+
+    with database.session() as session:
+        session.get(StrategyGroup, ids["group"]).config_version += 1
+        session.commit()
+
+    assert worker._signature() != before
 
 
 @pytest.mark.asyncio

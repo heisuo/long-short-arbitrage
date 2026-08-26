@@ -1202,6 +1202,7 @@ class LiveStrategyWorker:
         self._assert_group_has_no_live_price_orders(run.id)
         await self._resume_prepared_orders(run.id)
         await self._process_completed_orders(run.id)
+
         loaded = self._projection.load(
             run.id,
             latest=GateLatestTrade(
@@ -1317,6 +1318,31 @@ class LiveStrategyWorker:
             holder_id=self._holder,
         )
         await self._process_completed_orders(run.id)
+
+    def group_quote_requires_review(self, quote: ExecutableQuote) -> bool:
+        """Advance cached local triggers and flag only crossings for full review."""
+
+        if not isinstance(quote, ExecutableQuote):
+            raise ValueError("group review quote is invalid")
+        if self._group_restore_next_quote:
+            return True
+        retained = {}
+        should_review = False
+        for key, state in self._group_local_trigger_states.items():
+            local = self._local_trigger.advance(state, quote)
+            if local.market_signal is None:
+                retained[key] = local.state
+            else:
+                # The full repository-backed decision must observe and fire
+                # from the original, unconsumed trigger state.
+                retained[key] = state
+                should_review = True
+        self._group_local_trigger_states = retained
+        return should_review
+
+    def invalidate_group_market_state(self) -> None:
+        self._group_restore_next_quote = True
+        self._group_local_trigger_states = {}
 
     async def close_group_lane(self, run: StrategyRun) -> None:
         if self._runtime_mode != "group_websocket":
@@ -1446,6 +1472,7 @@ class LiveStrategyWorker:
             )
         await self._process_completed_orders(run.id)
         await self._assert_position_ledger_match(run.id)
+        self.invalidate_group_market_state()
 
     async def _step(self, run: StrategyRun) -> None:
         await self._resume_prepared_orders(run.id)
