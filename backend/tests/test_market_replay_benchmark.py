@@ -11,10 +11,11 @@ from app.cli.market_replay_benchmark import (
 
 
 CAPTURE = Path(__file__).parent / "fixtures" / "live_group_market_capture.ndjson"
+GOLDEN = Path(__file__).parent / "fixtures" / "live_group_market_candidates.json"
 
 
 def test_replay_benchmark_reports_required_performance_fields() -> None:
-    result = benchmark_capture(CAPTURE, speed=2)
+    result = benchmark_capture(CAPTURE, speed=200)
 
     assert set(result) == {
         "events",
@@ -26,21 +27,39 @@ def test_replay_benchmark_reports_required_performance_fields() -> None:
         "p50_ms",
         "p99_ms",
         "max_ms",
+        "p50_queue_wait_ms",
+        "p99_queue_wait_ms",
+        "max_queue_wait_ms",
+        "max_public_queue_depth",
+        "capture_rate_per_second",
+        "replay_rate_per_second",
+        "wall_seconds",
         "cpu_seconds",
     }
-    assert result["events"] >= 1_000
+    assert result["events"] >= 3_000
     assert result["hot_path_events"] == result["events"]
     assert result["quotes"] > 0
-    assert result["candidates"] >= 128
-    assert len(result["candidate_digest"]) == 64
+    golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    assert result["candidates"] == len(golden["candidates"])
+    assert result["candidate_digest"] == golden["sha256"]
     assert result["replay_span_ms"] > 0
     assert 0 <= result["p50_ms"] <= result["p99_ms"] <= result["max_ms"]
+    assert (
+        0
+        <= result["p50_queue_wait_ms"]
+        <= result["p99_queue_wait_ms"]
+        <= result["max_queue_wait_ms"]
+    )
+    assert result["max_public_queue_depth"] >= 1
+    assert result["capture_rate_per_second"] >= 50
+    assert result["replay_rate_per_second"] >= 10_000
+    assert result["wall_seconds"] >= 0.25
     assert result["cpu_seconds"] >= 0
 
 
 def test_replay_benchmark_speed_scales_virtual_capture_timing() -> None:
-    normal = benchmark_capture(CAPTURE, speed=1)
-    doubled = benchmark_capture(CAPTURE, speed=2)
+    normal = benchmark_capture(CAPTURE, speed=100)
+    doubled = benchmark_capture(CAPTURE, speed=200)
 
     assert doubled["replay_span_ms"] * 2 == normal["replay_span_ms"]
     assert doubled["candidate_digest"] == normal["candidate_digest"]
@@ -57,7 +76,7 @@ def test_replay_benchmark_cli_prints_one_json_object(capsys) -> None:
             "--capture",
             str(CAPTURE),
             "--speed",
-            "2",
+            "200",
             "--max-p99-ms",
             "100",
         ]

@@ -1,0 +1,10 @@
+{
+  "capture_sha256": "119c2ac7d25db00d8c35a8c32cf80052610ccdcf6dbd6c09f717af41db8bb6c3",
+  "candidates": [
+    "take_profit|CRCLX_USDT|1502|benchmark:take_profit:CRCLX_USDT:position:1",
+    "take_profit|RKLB_USDT|1504|benchmark:take_profit:RKLB_USDT:position:1",
+    "take_profit|SOXL_USDT|1506|benchmark:take_profit:SOXL_USDT:position:1",
+    "take_profit|BNB_USDT|1508|benchmark:take_profit:BNB_USDT:position:1"
+  ],
+  "sha256": "5fd4dcc2773beff7d5afa2dfc875e15aae4fc59e90279c9230025d2c992a4e14"
+}

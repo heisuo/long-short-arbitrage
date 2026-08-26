@@ -60,6 +60,8 @@ def test_capture_fixture_is_public_secret_free_and_spans_sixty_seconds() -> None
     rows = [json.loads(line) for line in text.splitlines()]
     assert rows[0]["received_offset_ms"] == 0
     assert rows[-1]["received_offset_ms"] == 60_000
+    assert len(rows) >= 3_000
+    assert len(rows) / 60 >= 50
     contracts = {
         event.contract
         for row in rows

@@ -296,7 +296,7 @@ git add backend/app/services/cross_symbol_price_index.py backend/app/services/gr
 git commit -m "perf: route quotes through aggregate dependencies"
 ```
 
-### Task 5: 公共行情合并与私有事件无损背压
+### Task 5: 公私行情独立无损 FIFO 与背压
 
 **Files:**
 - Create: `backend/app/services/market_event_pump.py`
@@ -308,20 +308,20 @@ git commit -m "perf: route quotes through aggregate dependencies"
 **Interfaces:**
 - Produces: `MarketEventPump.offer(event: GateStreamEvent) -> Awaitable[None]`。
 - Produces: `MarketEventPump.next_private() -> Awaitable[GateStreamEvent]`，严格 FIFO。
-- Produces: `MarketEventPump.drain_public() -> tuple[GateStreamEvent, ...]`，每个 `(contract, kind)` 仅返回最新事件，按接收序列排序。
-- Produces: `MarketEventBackpressure("PRIVATE_EVENT_BACKPRESSURE")`。
+- Produces: `MarketEventPump.next_public() -> Awaitable[GateStreamEvent]`，严格 FIFO，保留跨阈值后立即回撤的 tick。
+- Produces: `MarketEventBackpressure("PRIVATE_EVENT_BACKPRESSURE" | "PUBLIC_EVENT_BACKPRESSURE")`。
 
-- [ ] **Step 1: 写失败测试，公开报价覆盖但私有事件不丢失**
+- [ ] **Step 1: 写失败测试，公共跨阈值/回撤和私有事件均不丢失**
 
 ```python
 @pytest.mark.asyncio
-async def test_pump_coalesces_public_and_preserves_private_fifo():
+async def test_pump_preserves_public_cross_and_revert_and_private_fifo():
     pump = MarketEventPump(private_capacity=2)
     await pump.offer(trade("SOXL_USDT", sequence=1))
     await pump.offer(trade("SOXL_USDT", sequence=2))
     await pump.offer(private("order-1"))
     await pump.offer(private("order-2"))
-    assert [item.identifier for item in pump.drain_public()] == ["2"]
+    assert [(await pump.next_public()).identifier for _ in range(2)] == ["1", "2"]
     assert (await pump.next_private()).identifier == "order-1"
     assert (await pump.next_private()).identifier == "order-2"
 ```
@@ -341,7 +341,7 @@ async def test_private_overflow_is_fail_closed():
 
 Run: `backend/.venv/Scripts/python.exe -m pytest backend/tests/test_market_event_pump.py -q`
 
-- [ ] **Step 4: 实现有界私有 FIFO 与公开最新值字典，并在组 Worker 中监督两个消费者**
+- [ ] **Step 4: 实现公私有界 FIFO，并在组 Worker 中监督两个消费者**
 
 ```python
 async def offer(self, event: GateStreamEvent) -> None:
@@ -351,9 +351,10 @@ async def offer(self, event: GateStreamEvent) -> None:
         except asyncio.QueueFull:
             raise MarketEventBackpressure("PRIVATE_EVENT_BACKPRESSURE") from None
         return
-    key = (event.contract, event.kind)
-    self._public[key] = (self._next_sequence(), event)
-    self._public_ready.set()
+    try:
+        self._public.put_nowait(event)
+    except asyncio.QueueFull:
+        raise MarketEventBackpressure("PUBLIC_EVENT_BACKPRESSURE") from None
 ```
 
 - [ ] **Step 5: 运行队列、组 Worker 和市场 Hub 测试并提交**

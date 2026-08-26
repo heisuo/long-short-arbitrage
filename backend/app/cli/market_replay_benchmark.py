@@ -30,7 +30,6 @@ from app.services.trigger_candidate import (
 )
 
 
-_ITERATIONS = 64
 _BASE_TIME = datetime(2026, 8, 26, tzinfo=timezone.utc)
 _GOLDEN_CONTRACT_ORDER = (
     "SOXL_USDT",
@@ -114,41 +113,67 @@ async def _benchmark_hot_path(
         raise ValueError("replay capture contains no public market contracts")
     if set(contracts) != set(_GOLDEN_CONTRACT_ORDER):
         raise ValueError("replay capture contract set changed")
-    virtual_now = [_BASE_TIME]
     hub = LiveMarketHub(
         set(contracts),
         stale_after=timedelta(seconds=60),
-        clock=lambda: virtual_now[0],
+        clock=lambda: _BASE_TIME,
     )
     pump = MarketEventPump(private_capacity=1, public_capacity=100_000)
     engine = LocalTriggerEngine()
     span = rows[-1][0]
     scaled_span = int(Decimal(span) / multiplier)
+    if scaled_span < 1:
+        raise ValueError("replay speed is too high for capture resolution")
+    expected_events = sum(
+        len(decode_public_market_message(raw)) for _offset, raw in rows
+    )
     events = 0
-    hot_path_events = 0
     quotes = 0
     candidate_ids: list[str] = []
     candidate_latencies: list[float] = []
+    queue_waits: list[float] = []
+    ingress_times: dict[int, int] = {}
+    max_public_queue_depth = 0
+    triggers = {contract: _trigger_state() for contract in contracts}
 
-    for iteration in range(_ITERATIONS):
-        triggers = {contract: _trigger_state() for contract in contracts}
-        cycle_origin = iteration * scaled_span
+    async def produce() -> None:
+        nonlocal max_public_queue_depth
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
         for offset, raw in rows:
-            started = time.perf_counter_ns()
+            scheduled_at = started_at + float(
+                Decimal(offset) / multiplier / Decimal(1_000)
+            )
+            delay = scheduled_at - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            ingress_ns = time.perf_counter_ns()
             decoded = decode_public_market_message(raw)
-            scheduled_ms = cycle_origin + int(Decimal(offset) / multiplier)
-            virtual_now[0] = _BASE_TIME + timedelta(milliseconds=scheduled_ms)
+            received_at = _BASE_TIME + timedelta(
+                milliseconds=int(Decimal(offset) / multiplier)
+            )
             for decoded_event in decoded:
                 event = replace(
                     decoded_event,
-                    occurred_at=virtual_now[0],
-                    received_at=virtual_now[0],
+                    received_at=received_at,
                 )
+                ingress_times[id(event)] = ingress_ns
                 await pump.offer(event)
-                accepted = await pump.next_public()
-                events += 1
-                hot_path_events += 1
+                max_public_queue_depth = max(
+                    max_public_queue_depth, pump.public_queue_depth
+                )
+        await pump.join_public()
+
+    async def consume() -> None:
+        nonlocal events, quotes
+        for _index in range(expected_events):
+            accepted = await pump.next_public()
+            try:
+                ingress_ns = ingress_times.pop(id(accepted))
+                dequeued_ns = time.perf_counter_ns()
+                queue_waits.append((dequeued_ns - ingress_ns) / 1_000_000)
                 quote = await hub.publish(accepted)
+                events += 1
                 if quote is None:
                     continue
                 quotes += 1
@@ -156,7 +181,9 @@ async def _benchmark_hot_path(
                 triggers[quote.contract] = decision.state
                 if decision.market_signal is None:
                     continue
-                identity = f"benchmark:{iteration}:{quote.contract}"
+                identity = (
+                    f"benchmark:take_profit:{quote.contract}:position:1"
+                )
                 candidate = TriggerCandidate(
                     kind="take_profit",
                     contract=quote.contract,
@@ -174,32 +201,73 @@ async def _benchmark_hot_path(
                         position_version=1,
                         identity=identity,
                     ),
-                    virtual_now[0],
+                    accepted.received_at
+                    + timedelta(
+                        microseconds=(time.perf_counter_ns() - ingress_ns) / 1_000
+                    ),
                 )
-                candidate_ids.append(identity)
+                candidate_ids.append(
+                    "|".join(
+                        (
+                            candidate.kind,
+                            candidate.contract,
+                            str(candidate.quote_sequence),
+                            candidate.identity,
+                        )
+                    )
+                )
                 candidate_latencies.append(
-                    (time.perf_counter_ns() - started) / 1_000_000
+                    (time.perf_counter_ns() - ingress_ns) / 1_000_000
                 )
+            finally:
+                pump.public_done()
 
-    expected = tuple(
-        f"benchmark:{iteration}:{contract}"
-        for iteration in range(_ITERATIONS)
-        for contract in _GOLDEN_CONTRACT_ORDER
-    )
-    if tuple(candidate_ids) != expected:
-        raise RuntimeError("replay trigger candidate golden mismatch")
+    wall_started = time.perf_counter()
+    consumer_task = asyncio.create_task(consume())
+    producer_task = asyncio.create_task(produce())
+    await asyncio.gather(producer_task, consumer_task)
+    wall_seconds = time.perf_counter() - wall_started
     if not candidate_latencies:
         raise ValueError("replay capture produced no trigger candidates")
+    if not queue_waits or ingress_times:
+        raise RuntimeError("replay queue accounting mismatch")
     digest = hashlib.sha256("\n".join(candidate_ids).encode("ascii")).hexdigest()
     return {
         "events": events,
-        "hot_path_events": hot_path_events,
+        "hot_path_events": events,
         "quotes": quotes,
         "candidates": len(candidate_ids),
+        "candidate_ids": candidate_ids,
         "candidate_digest": digest,
-        "replay_span_ms": _ITERATIONS * scaled_span,
+        "replay_span_ms": scaled_span,
+        "max_public_queue_depth": max_public_queue_depth,
+        "capture_rate_per_second": events / (span / 1_000),
+        "replay_rate_per_second": events / (scaled_span / 1_000),
+        "wall_seconds": wall_seconds,
         "latencies": candidate_latencies,
+        "queue_waits": queue_waits,
     }
+
+
+def _validate_golden(path: Path, measured: dict[str, object]) -> None:
+    golden_path = path.with_name("live_group_market_candidates.json")
+    if not golden_path.is_file():
+        raise ValueError("replay candidate golden is missing")
+    golden = json.loads(golden_path.read_text(encoding="utf-8"))
+    if not isinstance(golden, dict) or set(golden) != {
+        "capture_sha256",
+        "candidates",
+        "sha256",
+    }:
+        raise ValueError("replay candidate golden is invalid")
+    capture_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if golden["capture_sha256"] != capture_digest:
+        raise RuntimeError("replay capture golden digest mismatch")
+    if (
+        measured.get("candidate_ids") != golden["candidates"]
+        or measured.get("candidate_digest") != golden["sha256"]
+    ):
+        raise RuntimeError("replay trigger candidate golden mismatch")
 
 
 def benchmark_capture(path: Path, *, speed: object = 2) -> dict[str, object]:
@@ -208,8 +276,12 @@ def benchmark_capture(path: Path, *, speed: object = 2) -> dict[str, object]:
     cpu_started = time.process_time()
     measured = asyncio.run(_benchmark_hot_path(rows, multiplier=multiplier))
     cpu_seconds = time.process_time() - cpu_started
+    _validate_golden(path, measured)
+    measured.pop("candidate_ids")
     latencies = measured.pop("latencies")
+    queue_waits = measured.pop("queue_waits")
     assert isinstance(latencies, list)
+    assert isinstance(queue_waits, list)
     p50 = _percentile(latencies, 0.50)
     p99 = _percentile(latencies, 0.99)
     return {
@@ -217,6 +289,16 @@ def benchmark_capture(path: Path, *, speed: object = 2) -> dict[str, object]:
         "p50_ms": round(p50, 6),
         "p99_ms": round(p99, 6),
         "max_ms": round(max(latencies), 6),
+        "p50_queue_wait_ms": round(_percentile(queue_waits, 0.50), 6),
+        "p99_queue_wait_ms": round(_percentile(queue_waits, 0.99), 6),
+        "max_queue_wait_ms": round(max(queue_waits), 6),
+        "capture_rate_per_second": round(
+            float(measured["capture_rate_per_second"]), 6
+        ),
+        "replay_rate_per_second": round(
+            float(measured["replay_rate_per_second"]), 6
+        ),
+        "wall_seconds": round(float(measured["wall_seconds"]), 6),
         "cpu_seconds": round(cpu_seconds, 6),
     }
 
