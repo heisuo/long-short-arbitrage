@@ -26,6 +26,7 @@ from app.services.connections import (
     parse_allowed_contracts,
 )
 from app.services.cross_symbol_executor import CrossSymbolExecutor
+from app.services.cross_symbol_price_index import CrossSymbolPriceIndex
 from app.services.execution_authority import ExecutionAuthority
 from app.services.execution_repository import ExecutionRepository
 from app.services.gate_client import GateReadOnlyClient
@@ -316,7 +317,11 @@ class LiveGroupExecutionWorker:
             market_hub=hub,
             strategy_group_id=self._group_id,
         )
-        frame_cache = GroupMarketFrameCache(coordinator)
+        price_index = CrossSymbolPriceIndex()
+        frame_cache = GroupMarketFrameCache(
+            coordinator,
+            price_index=price_index,
+        )
         rows: list[_Lane] = []
         active_symbols = tuple(
             symbol
@@ -418,8 +423,8 @@ class LiveGroupExecutionWorker:
                 await worker.apply_group_private_event(active_run, event)
 
             async def cross_change(quote, *, current=symbol, executor=cross):
-                frame = frame_cache.for_quote(quote)
-                for aggregate in frame.groups:
+                frame_cache.for_quote(quote)
+                for aggregate in price_index.affected(quote.contract):
                     if aggregate.owner_symbol_id == current.id:
                         await executor.on_market_change(
                             aggregate.id, aggregate.source_run_id

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from app.models import CrossSymbolAggregateGroup
+from app.services.cross_symbol_price_index import CrossSymbolPriceIndex
 from app.services.live_market_hub import ExecutableQuote, MarketDataUnavailable
 
 
@@ -24,12 +25,18 @@ class GroupMarketFrame:
 
 
 class GroupMarketFrameCache:
-    def __init__(self, coordinator: _Coordinator) -> None:
+    def __init__(
+        self,
+        coordinator: _Coordinator,
+        *,
+        price_index: CrossSymbolPriceIndex | None = None,
+    ) -> None:
         if not callable(getattr(coordinator, "refresh", None)) or not callable(
             getattr(coordinator, "active_source_batch_ids", None)
         ):
             raise ValueError("group market frame coordinator is invalid")
         self._coordinator = coordinator
+        self._price_index = price_index
         self._sequence = -1
         self._frame: GroupMarketFrame | None = None
 
@@ -42,6 +49,8 @@ class GroupMarketFrameCache:
             before = self._coordinator.active_source_batch_ids()
             groups = self._coordinator.refresh()
             after = self._coordinator.active_source_batch_ids()
+            if self._price_index is not None:
+                self._price_index.replace(groups)
             self._frame = GroupMarketFrame(
                 quote.sequence,
                 groups,

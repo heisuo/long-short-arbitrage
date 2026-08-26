@@ -441,6 +441,89 @@ async def test_quote_decision_blocks_sources_active_before_or_after_refresh(
 
 
 @pytest.mark.asyncio
+async def test_cross_quote_wakes_only_aggregate_groups_dependent_on_contract(
+    tmp_path, monkeypatch
+) -> None:
+    database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    groups = (
+        SimpleNamespace(
+            id=701,
+            owner_symbol_id=ids["BTC_USDT:symbol"],
+            source_run_id=ids["BTC_USDT:run"],
+            source_contract="BTC_USDT",
+            target_contract="ETH_USDT",
+        ),
+        SimpleNamespace(
+            id=702,
+            owner_symbol_id=ids["ETH_USDT:symbol"],
+            source_run_id=ids["ETH_USDT:run"],
+            source_contract="ETH_USDT",
+            target_contract="SOL_USDT",
+        ),
+    )
+
+    class Coordinator:
+        def __init__(self, **_kwargs):
+            pass
+
+        def refresh(self):
+            return groups
+
+        def active_source_batch_ids(self):
+            return frozenset()
+
+        def locked_cycle_sides(self, _run_id):
+            return frozenset()
+
+    class CapturingCrossExecutor:
+        calls: list[tuple[int, int, int]] = []
+
+        def __init__(self, *, owner_symbol_id, **_kwargs):
+            self.owner_symbol_id = owner_symbol_id
+
+        async def on_market_change(self, group_id, source_run_id):
+            type(self).calls.append(
+                (self.owner_symbol_id, group_id, source_run_id)
+            )
+
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "GroupCrossSymbolCoordinator",
+        Coordinator,
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "CrossSymbolExecutor",
+        CapturingCrossExecutor,
+    )
+    CapturingCrossExecutor.calls = []
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        lane_factory=lambda **kwargs: _Lane(**kwargs),
+    )
+    _group, _connection, symbols = worker._records()
+    now = datetime.now(timezone.utc)
+    hub = LiveMarketHub(
+        {"BTC_USDT", "ETH_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: now,
+    )
+    await hub.publish(_event("trade", "BTC_USDT", now))
+    quote = await hub.publish(_event("book_ticker", "BTC_USDT", now))
+    assert quote is not None
+    lanes = await worker._build_lanes(symbols, hub)
+
+    for lane in lanes:
+        await lane.executor.on_cross_quote(quote)
+
+    assert CapturingCrossExecutor.calls == [
+        (ids["BTC_USDT:symbol"], 701, ids["BTC_USDT:run"])
+    ]
+
+
+@pytest.mark.asyncio
 async def test_group_runtime_prepares_later_existing_run_before_earlier_new_symbol(
     tmp_path,
 ) -> None:

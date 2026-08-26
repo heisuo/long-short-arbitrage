@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
 from app.services.group_market_frame import GroupMarketFrameCache
+from app.services.cross_symbol_price_index import CrossSymbolPriceIndex
 from app.services.live_market_hub import ExecutableQuote, MarketDataUnavailable
 
 
@@ -31,7 +33,13 @@ class CountingCoordinator:
 
     def refresh(self) -> tuple[object, ...]:
         self.refresh_count += 1
-        return (object(),)
+        return (
+            SimpleNamespace(
+                id=1,
+                source_contract="SOXL_USDT",
+                target_contract="BNB_USDT",
+            ),
+        )
 
 
 def test_frame_cache_refreshes_once_per_quote_sequence() -> None:
@@ -53,3 +61,13 @@ def test_frame_cache_rejects_quote_sequence_regression() -> None:
 
     with pytest.raises(MarketDataUnavailable, match="moved backwards"):
         cache.for_quote(_quote(sequence=8))
+
+
+def test_frame_refresh_atomically_replaces_price_dependencies() -> None:
+    index = CrossSymbolPriceIndex()
+    cache = GroupMarketFrameCache(CountingCoordinator(), price_index=index)
+
+    cache.for_quote(_quote(sequence=9))
+
+    assert [item.id for item in index.affected("SOXL_USDT")] == [1]
+    assert [item.id for item in index.affected("BNB_USDT")] == [1]
