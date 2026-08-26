@@ -597,6 +597,33 @@ def test_live_group_notification_sink_persists_formal_stream_failure(tmp_path):
     assert event.status == "pending"
 
 
+def test_live_group_notification_classifies_callback_failure_as_service(tmp_path):
+    database, _ids, _settings = _prepare_live_group(tmp_path, "group_shadow")
+    with database.session() as session:
+        session.add(
+            NotificationSetting(
+                id=1,
+                enabled=True,
+                token_encrypted="encrypted-fixture-token",
+                token_masked="••••test",
+                service_enabled=True,
+            )
+        )
+        session.commit()
+    sink = live_group_runtime_module.LiveGroupNotificationSink(database)
+
+    sink.emit_failure("STREAM_CALLBACK")
+
+    with database.session() as session:
+        event = session.scalar(select(NotificationOutbox))
+
+    assert event is not None
+    assert event.category == "service"
+    assert event.event_code == "live_group_stream_callback_failed"
+    assert "STREAM_CALLBACK" in event.body
+    assert "连接异常" not in event.body
+
+
 @pytest.mark.asyncio
 async def test_control_watcher_stops_stream_immediately_when_global_lease_is_lost() -> None:
     worker = object.__new__(LiveGroupExecutionWorker)

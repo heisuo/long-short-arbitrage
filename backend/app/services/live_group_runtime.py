@@ -88,17 +88,34 @@ class LiveGroupNotificationSink:
             and _STREAM_ERROR_RE.fullmatch(error_code) is not None
             else "STREAM_FAILURE"
         )
+        callback_failure = safe_code == "STREAM_CALLBACK"
         with self._database.session() as session:
             enqueue_notification(
                 session,
                 NotificationEvent(
-                    category="network",
-                    notification_type="network",
+                    category="service" if callback_failure else "network",
+                    notification_type="service" if callback_failure else "network",
                     environment="live",
-                    event_code="live_group_stream_disconnected",
-                    headline="Gate 实盘行情暂停",
-                    summary=f"Gate 实盘行情连接异常：{safe_code}",
-                    action="执行器已暂停开平仓并自动重新连接，请关注恢复状态",
+                    event_code=(
+                        "live_group_stream_callback_failed"
+                        if callback_failure
+                        else "live_group_stream_disconnected"
+                    ),
+                    headline=(
+                        "行情处理回调暂停"
+                        if callback_failure
+                        else "Gate 实盘行情暂停"
+                    ),
+                    summary=(
+                        f"本地行情处理回调异常：{safe_code}"
+                        if callback_failure
+                        else f"Gate 实盘行情连接异常：{safe_code}"
+                    ),
+                    action=(
+                        "执行器已安全停写并等待进程恢复，请检查服务错误日志"
+                        if callback_failure
+                        else "执行器已暂停开平仓并自动重新连接，请关注恢复状态"
+                    ),
                     evictable=True,
                 ),
             )

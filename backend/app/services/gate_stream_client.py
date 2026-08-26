@@ -60,6 +60,21 @@ async def _cancel_task(task: asyncio.Task[Any]) -> None:
         pass
 
 
+async def _invoke_callback(callback: Callable[..., object], *args: object) -> None:
+    try:
+        result = callback(*args)
+        if inspect.isawaitable(result):
+            result = await result
+        if result is not None:
+            raise RuntimeError("callback returned a value")
+    except asyncio.CancelledError:
+        raise
+    except GateStreamFailure:
+        raise
+    except Exception:
+        raise GateStreamFailure("STREAM_CALLBACK") from None
+
+
 class GateStreamClient:
     def __init__(
         self,
@@ -214,15 +229,9 @@ class GateStreamClient:
                     (accepted or event.kind == "private")
                     and on_event is not None
                 ):
-                    event_result = on_event(event)
-                    if inspect.isawaitable(event_result):
-                        await event_result
-                    elif event_result is not None:
-                        raise GateStreamFailure("STREAM_CALLBACK")
+                    await _invoke_callback(on_event, event)
             latest_event_at = max(event.occurred_at for event in initial_events)
-            callback_result = on_message(latest_event_at)
-            if callback_result is not None:
-                raise GateStreamFailure("STREAM_CALLBACK")
+            await _invoke_callback(on_message, latest_event_at)
         while not stop.is_set():
             now = loop.time()
             timeout = min(
@@ -256,17 +265,11 @@ class GateStreamClient:
                             (accepted or event.kind == "private")
                             and on_event is not None
                         ):
-                            event_result = on_event(event)
-                            if inspect.isawaitable(event_result):
-                                await event_result
-                            elif event_result is not None:
-                                raise GateStreamFailure("STREAM_CALLBACK")
+                            await _invoke_callback(on_event, event)
                     message_at = max(event.occurred_at for event in events)
                     if latest_event_at is None or message_at > latest_event_at:
                         latest_event_at = message_at
-                    callback_result = on_message(latest_event_at)
-                    if callback_result is not None:
-                        raise GateStreamFailure("STREAM_CALLBACK")
+                    await _invoke_callback(on_message, latest_event_at)
                 continue
             await _cancel_task(recv_task)
             await _cancel_task(stop_task)
@@ -324,9 +327,7 @@ class GateStreamClient:
                 initial_events = await self._await_acknowledgements(
                     websocket, tuple(channel for channel, _request in subscriptions)
                 )
-                ready_result = on_ready()
-                if ready_result is not None:
-                    raise GateStreamFailure("STREAM_CALLBACK")
+                await _invoke_callback(on_ready)
                 await self._consume(
                     websocket,
                     store=store,

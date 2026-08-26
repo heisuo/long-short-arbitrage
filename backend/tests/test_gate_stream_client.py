@@ -373,6 +373,41 @@ async def test_acknowledgement_timeout_is_stable_and_secret_safe() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_callback", [False, True])
+async def test_callback_exception_is_not_reported_as_disconnect(
+    async_callback: bool,
+) -> None:
+    trade = _message(
+        "futures.trades",
+        "update",
+        [
+            {
+                "size": "1",
+                "id": 27753479,
+                "create_time": NOW_SECONDS,
+                "create_time_ms": NOW_MS,
+                "price": "96.4",
+                "contract": "BTC_USDT",
+            }
+        ],
+    )
+
+    def fail_sync(_event: GateStreamEvent) -> None:
+        raise RuntimeError("internal detail")
+
+    async def fail_async(_event: GateStreamEvent) -> None:
+        raise RuntimeError("internal detail")
+
+    client, _connector = _client(FakeSocket(_acks() + [trade]))
+    callback = fail_async if async_callback else fail_sync
+    with pytest.raises(GateStreamFailure) as caught:
+        await _observe(client, asyncio.Event(), on_event=callback)
+
+    assert caught.value.code == "STREAM_CALLBACK"
+    assert "internal detail" not in str(caught.value)
+
+
+@pytest.mark.asyncio
 async def test_stream_becomes_stale_without_valid_messages() -> None:
     socket = FakeSocket(_acks())
     client, _connector = _client(socket, stale_seconds=0.01)
