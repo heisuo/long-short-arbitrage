@@ -179,7 +179,7 @@ async def test_stale_market_keeps_existing_tracking_plan(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_one_stale_symbol_is_excluded_while_fresh_target_keeps_refreshing(
+async def test_one_stale_symbol_preserves_existing_selection_and_tracking_plan(
     tmp_path,
 ):
     database, ids = cross_symbol_context(tmp_path)
@@ -199,31 +199,100 @@ async def test_one_stale_symbol_is_excluded_while_fresh_target_keeps_refreshing(
                 )
             )
         session.commit()
-    now = NOW
+    class BoundaryClock:
+        current = NOW
+        boundary_mode = False
+        boundary_calls = 0
+
+        def __call__(self):
+            if not self.boundary_mode:
+                return self.current
+            self.boundary_calls += 1
+            if self.boundary_calls == 1:
+                return NOW + timedelta(milliseconds=2999)
+            return NOW + timedelta(milliseconds=3001)
+
+    clock = BoundaryClock()
     hub = LiveMarketHub(
         {"ETH_USDT", "BTC_USDT"},
         stale_after=timedelta(seconds=3),
-        clock=lambda: now,
+        clock=clock,
     )
     for contract in ("ETH_USDT", "BTC_USDT"):
         await hub.publish(market("trade", contract, price="90"))
         await hub.publish(market("book_ticker", contract))
+    repository = GroupAggregationRepository(database)
     coordinator = GroupCrossSymbolCoordinator(
         database=database,
-        repository=GroupAggregationRepository(database),
+        repository=repository,
         market_hub=hub,
         strategy_group_id=ids["group"],
     )
-    coordinator.refresh()
+    (planned,) = coordinator.refresh()
+    advanced, should_fire = repository.advance_tracking_metrics(
+        planned.id,
+        expected_version=planned.version,
+        source_pnl_usdt=Decimal("0.05"),
+        target_pnl_usdt=Decimal("-0.01"),
+        combined_pnl_usdt=Decimal("0.04"),
+        current_profit_rate=Decimal("2"),
+    )
+    assert not should_fire
+    preserved_fields = (
+        "source_batch_id",
+        "source_contract",
+        "source_side",
+        "source_quantity",
+        "source_entry_price",
+        "target_symbol_id",
+        "target_cycle_id",
+        "target_contract",
+        "target_side",
+        "target_loss_layers",
+        "target_active_layers",
+        "target_reference_version",
+        "target_reference_quantity",
+        "target_reference_price",
+        "selection_version",
+        "selection_share",
+        "raw_target_quantity",
+        "target_quantity",
+        "source_projected_pnl_usdt",
+        "target_projected_pnl_usdt",
+        "combined_projected_pnl_usdt",
+        "current_profit_rate",
+        "active_tier",
+        "peak_profit_rate",
+        "trigger_profit_rate",
+        "version",
+    )
+    original_plan = {
+        field: getattr(advanced, field) for field in preserved_fields
+    }
+    with database.session() as session:
+        original_selection = session.scalar(
+            select(GroupTargetSelection).where(
+                GroupTargetSelection.strategy_group_id == ids["group"]
+            )
+        )
+        original_selection_contract = original_selection.selected_contract
+        original_selection_version = original_selection.version
 
-    now = NOW + timedelta(seconds=4)
+    clock.current = NOW + timedelta(milliseconds=2500)
     await hub.publish(
-        market("trade", "ETH_USDT", price="110", at=now)
+        market("trade", "ETH_USDT", price="101.5", at=clock.current)
     )
     await hub.publish(
-        market("book_ticker", "ETH_USDT", bid="109", ask="110", at=now)
+        market(
+            "book_ticker",
+            "ETH_USDT",
+            bid="101",
+            ask="101.5",
+            at=clock.current,
+        )
     )
-    coordinator.refresh()
+    clock.boundary_mode = True
+    retained = coordinator.refresh()
 
     with database.session() as session:
         selection = session.scalar(
@@ -231,7 +300,17 @@ async def test_one_stale_symbol_is_excluded_while_fresh_target_keeps_refreshing(
                 GroupTargetSelection.strategy_group_id == ids["group"]
             )
         )
-    assert selection.selected_contract == "ETH_USDT"
+    assert len(retained) == 1
+    assert retained[0].id == advanced.id
+    assert retained[0].status == "tracking"
+    assert coordinator.active_source_batch_ids() == {
+        ids["ETH_USDT:batch:2"]
+    }
+    assert {
+        field: getattr(retained[0], field) for field in preserved_fields
+    } == original_plan
+    assert selection.selected_contract == original_selection_contract
+    assert selection.version == original_selection_version
 
 
 @pytest.mark.asyncio

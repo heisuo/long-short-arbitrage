@@ -371,6 +371,65 @@ async def test_group_runtime_fans_one_ws_into_active_symbols_and_ignores_stopped
 
 
 @pytest.mark.asyncio
+async def test_quote_decision_blocks_sources_active_before_or_after_refresh(
+    tmp_path, monkeypatch
+) -> None:
+    database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+
+    class ChangingCoordinator:
+        def __init__(self, **_kwargs):
+            self.refreshed = False
+
+        def refresh(self):
+            self.refreshed = True
+            return ()
+
+        def active_source_batch_ids(self):
+            return frozenset({222 if self.refreshed else 111})
+
+        def locked_cycle_sides(self, _run_id):
+            return frozenset()
+
+    class CapturingLane(_Lane):
+        blocked_sources: list[frozenset[int]] = []
+
+        async def step_group_quote(
+            self, *args, blocked_source_batch_ids, freshness_guard, **kwargs
+        ):
+            freshness_guard()
+            type(self).blocked_sources.append(blocked_source_batch_ids)
+
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "GroupCrossSymbolCoordinator",
+        ChangingCoordinator,
+    )
+    CapturingLane.blocked_sources = []
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        lane_factory=lambda **kwargs: CapturingLane(**kwargs),
+    )
+    _group, _connection, symbols = worker._records()
+    now = datetime.now(timezone.utc)
+    hub = LiveMarketHub(
+        {"BTC_USDT", "ETH_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: now,
+    )
+    await hub.publish(_event("trade", "ETH_USDT", now))
+    quote = await hub.publish(_event("book_ticker", "ETH_USDT", now))
+    assert quote is not None
+    lanes = await worker._build_lanes(symbols, hub)
+    eth = next(item for item in lanes if item.contract == "ETH_USDT")
+
+    await eth.executor.on_quote(quote)
+
+    assert CapturingLane.blocked_sources == [frozenset({111, 222})]
+
+
+@pytest.mark.asyncio
 async def test_group_runtime_prepares_later_existing_run_before_earlier_new_symbol(
     tmp_path,
 ) -> None:

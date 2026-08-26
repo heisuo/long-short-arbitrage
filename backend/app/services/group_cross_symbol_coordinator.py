@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 import hashlib
@@ -32,7 +33,11 @@ from app.services.group_aggregation_repository import (
     GroupAggregationConflict,
     GroupAggregationRepository,
 )
-from app.services.live_market_hub import LiveMarketHub, MarketDataUnavailable
+from app.services.live_market_hub import (
+    ExecutableQuote,
+    LiveMarketHub,
+    MarketDataUnavailable,
+)
 
 
 ZERO = Decimal("0")
@@ -209,23 +214,17 @@ class GroupCrossSymbolCoordinator:
         return group, tuple(contexts)
 
     def _selection(
-        self, contexts: tuple[_SideContext, ...]
+        self,
+        contexts: tuple[_SideContext, ...],
+        quotes: Mapping[str, ExecutableQuote],
     ) -> tuple[_SideContext, int, str, int] | None:
-        if not self._hub.connected:
-            raise MarketDataUnavailable("market stream is disconnected")
         if not any(item.target_enabled for item in contexts):
             return None
         candidates: list[tuple[_SideContext, TargetCandidate]] = []
         for context in contexts:
             if not context.target_enabled:
                 continue
-            try:
-                self._hub.assert_fresh((context.contract,))
-            except MarketDataUnavailable:
-                continue
-            quote = self._hub.quote(context.contract)
-            if quote is None:
-                continue
+            quote = quotes[context.contract]
             losses = floating_loss_layer_count(
                 context.batches,
                 side=Side(context.side),
@@ -343,7 +342,22 @@ class GroupCrossSymbolCoordinator:
         }
         if group.cross_symbol_aggregate_enabled:
             try:
-                selected = self._selection(contexts)
+                relevant_contracts = frozenset(
+                    item.contract
+                    for item in contexts
+                    if item.source_enabled or item.target_enabled
+                )
+                if relevant_contracts:
+                    self._hub.assert_fresh(relevant_contracts)
+                quotes: dict[str, ExecutableQuote] = {}
+                for contract in relevant_contracts:
+                    quote = self._hub.quote(contract)
+                    if quote is None:
+                        raise MarketDataUnavailable(
+                            f"market quote is incomplete for {contract}"
+                        )
+                    quotes[contract] = quote
+                selected = self._selection(contexts, quotes)
             except MarketDataUnavailable:
                 return tuple(active.values())
         else:
@@ -351,9 +365,7 @@ class GroupCrossSymbolCoordinator:
         desired_batches: set[int] = set()
         if selected is not None:
             target, target_losses, _digest, selection_version = selected
-            target_quote = self._hub.quote(target.contract)
-            if target_quote is None:
-                return tuple(active.values())
+            target_quote = quotes[target.contract]
             target_close_price = self._close_price(target, target_quote)
             for source in contexts:
                 if (
@@ -361,13 +373,7 @@ class GroupCrossSymbolCoordinator:
                     or source.tail_batch_id == target.reference_batch_id
                 ):
                     continue
-                try:
-                    self._hub.assert_fresh((source.contract,))
-                except MarketDataUnavailable:
-                    continue
-                quote = self._hub.quote(source.contract)
-                if quote is None:
-                    continue
+                quote = quotes[source.contract]
                 if not minimum_target_contract_is_safe(
                     source_notional_usdt=(
                         source.tail_quantity

@@ -231,6 +231,72 @@ async def test_group_quote_blocks_normal_close_on_quantity_locked_side() -> None
     assert captured == []
 
 
+@pytest.mark.asyncio
+async def test_group_quote_blocks_normal_take_profit_for_cross_source_batch() -> None:
+    worker = object.__new__(LiveStrategyWorker)
+    worker._runtime_mode = "group_websocket"
+    worker._group_contract = object()
+    worker._group_restore_next_quote = False
+    worker._group_local_trigger_states = {}
+    worker._holder = "group-cross-source-test"
+    worker._assert_group_has_no_live_price_orders = lambda _run_id: None
+
+    async def no_op(_run_id):
+        return None
+
+    worker._resume_prepared_orders = no_op
+    worker._process_completed_orders = no_op
+    source_batch = SimpleNamespace(id=111)
+    side_state = SimpleNamespace(
+        side=Side.LONG,
+        active_batches=lambda: (source_batch,),
+    )
+    loaded = SimpleNamespace(state=SimpleNamespace(sides=(side_state,)))
+    worker._projection = SimpleNamespace(load=lambda *_args, **_kwargs: loaded)
+    trigger = LocalTriggerState(
+        trigger_price=Decimal("100"),
+        trigger_rule="gte",
+        signal=MarketSignal(
+            purpose="take_profit",
+            side=Side.LONG,
+            quantity=Decimal("1"),
+            reduce_only=True,
+            layer_no=2,
+        ),
+    )
+    worker._engine = SimpleNamespace(
+        decide=lambda _state: ExecutionDecision(
+            actions=(), projections=(), local_triggers=(trigger,)
+        )
+    )
+    worker._local_trigger = LocalTriggerEngine()
+    captured = []
+
+    async def execute(_loaded, decision, *, holder_id):
+        captured.extend(decision.actions)
+        assert holder_id == "group-cross-source-test"
+
+    worker._actions = SimpleNamespace(execute=execute)
+    run = StrategyRun(id=10, contract="BTC_USDT")
+    market = ExecutableQuote(
+        contract="BTC_USDT",
+        last=Decimal("110"),
+        bid=Decimal("109"),
+        ask=Decimal("110"),
+        exchange_at=NOW,
+        received_at=NOW,
+        sequence=1,
+    )
+
+    await worker.step_group_quote(
+        run,
+        market,
+        blocked_source_batch_ids=frozenset({111}),
+    )
+
+    assert captured == []
+
+
 def test_group_lane_resolves_connection_from_strategy_override(tmp_path) -> None:
     database, _repository, _namespace, (first_run_id, _cycles) = _runtime_fixture(
         tmp_path

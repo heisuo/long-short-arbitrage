@@ -327,12 +327,14 @@ class LiveGroupExecutionWorker:
                 active_run=run,
                 settlement=exit_state,
             ):
+                blocked_before_refresh = coordinator.active_source_batch_ids()
                 coordinator.refresh()
+                blocked_after_refresh = coordinator.active_source_batch_ids()
                 await worker.step_group_quote(
                     active_run,
                     quote,
                     blocked_source_batch_ids=(
-                        coordinator.active_source_batch_ids()
+                        blocked_before_refresh | blocked_after_refresh
                     ),
                     blocked_cycle_sides=coordinator.locked_cycle_sides(
                         active_run.id
