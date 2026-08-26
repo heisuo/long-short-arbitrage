@@ -98,6 +98,14 @@ class LiveMarketHub:
     def connected(self) -> bool:
         return self._connected
 
+    @property
+    def private_queue_capacity(self) -> int:
+        return self._private.maxsize
+
+    @property
+    def private_queue_depth(self) -> int:
+        return self._private.qsize()
+
     def add_contract(self, contract: str) -> None:
         if not isinstance(contract, str) or _CONTRACT_RE.fullmatch(contract) is None:
             raise ValueError("market hub contract is invalid")

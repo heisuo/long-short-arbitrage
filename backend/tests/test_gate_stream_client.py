@@ -15,6 +15,7 @@ from app.services.gate_stream_client import (
     reconnect_delay,
 )
 from app.services.gate_stream_protocol import GateStreamEvent, MarketSnapshotStore
+from app.services.market_event_pump import MarketEventPump
 
 
 NOW_SECONDS = 1_786_330_923
@@ -405,6 +406,33 @@ async def test_callback_exception_is_not_reported_as_disconnect(
 
     assert caught.value.code == "STREAM_CALLBACK"
     assert "internal detail" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_private_backpressure_keeps_its_fail_closed_error_code() -> None:
+    orders = [
+        _message(
+            "futures.orders",
+            "update",
+            [
+                {
+                    "id": order_id,
+                    "contract": "BTC_USDT",
+                    "size": "1",
+                    "status": "open",
+                    "finish_as": "",
+                }
+            ],
+        )
+        for order_id in ("4872460", "4872461")
+    ]
+    pump = MarketEventPump(private_capacity=1)
+    client, _connector = _client(FakeSocket(_acks() + orders))
+
+    with pytest.raises(GateStreamFailure) as caught:
+        await _observe(client, asyncio.Event(), on_event=pump.offer)
+
+    assert caught.value.code == "PRIVATE_EVENT_BACKPRESSURE"
 
 
 @pytest.mark.asyncio

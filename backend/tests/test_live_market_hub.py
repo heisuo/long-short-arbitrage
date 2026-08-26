@@ -81,13 +81,17 @@ async def test_private_fills_are_lossless_and_backpressure_never_drops_them() ->
     )
     first = event("private", identifier="fill-1", order_id="10")
     second = event("private", identifier="fill-2", order_id="10")
+    assert hub.private_queue_capacity == 1
+    assert hub.private_queue_depth == 0
     await hub.publish(first)
+    assert hub.private_queue_depth == 1
     blocked = asyncio.create_task(hub.publish(second))
     await asyncio.sleep(0)
     assert not blocked.done()
 
     stream = hub.account_events()
     assert await anext(stream) == first
+    assert hub.private_queue_depth == 0
     await asyncio.wait_for(blocked, timeout=0.1)
     assert await anext(stream) == second
     await stream.aclose()

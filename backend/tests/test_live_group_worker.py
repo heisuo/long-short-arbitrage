@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import time
 
 import pytest
 
@@ -266,3 +267,53 @@ async def test_private_consumer_failure_is_supervised_and_pauses_group() -> None
 
     assert worker.lifecycle_state == "paused"
     assert btc.lifecycle_state == "isolated"
+
+
+@pytest.mark.asyncio
+async def test_stream_callback_only_enqueues_while_public_decision_is_slow() -> None:
+    stop = asyncio.Event()
+    decision_started = asyncio.Event()
+    release_decision = asyncio.Event()
+
+    async def slow_decision(_quote):
+        decision_started.set()
+        await release_decision.wait()
+        return ()
+
+    async def release_later() -> None:
+        await decision_started.wait()
+        await asyncio.sleep(0.1)
+        release_decision.set()
+
+    async def observe(on_event, observed_stop: asyncio.Event) -> None:
+        releaser = asyncio.create_task(release_later())
+        await on_event(trade("BTC_USDT"))
+        started = time.perf_counter()
+        await on_event(book("BTC_USDT"))
+        elapsed = time.perf_counter() - started
+        await decision_started.wait()
+        release_decision.set()
+        await releaser
+        assert elapsed < 0.05
+        observed_stop.set()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=slow_decision,
+        submit_market=lambda _signal: None,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: NOW
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        reconcile=lambda: None,
+        observe=observe,
+    )
+
+    await worker.run(stop)
+
+    assert btc.quote_sequences == [2]
