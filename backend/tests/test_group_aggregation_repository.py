@@ -22,16 +22,21 @@ from tests.cross_symbol_fixtures import cross_symbol_context
 
 
 def plan(ids: dict[str, int], *, source_batch: int | None = None, target_quantity="2"):
+    source_batch_id = source_batch or ids["ETH_USDT:batch:2"]
     return CrossSymbolTrackingPlan(
         strategy_group_id=ids["group"],
         owner_symbol_id=ids["ETH_USDT:symbol"],
         source_run_id=ids["ETH_USDT:run"],
         source_cycle_id=ids["ETH_USDT:cycle"],
-        source_batch_id=source_batch or ids["ETH_USDT:batch:2"],
+        source_batch_id=source_batch_id,
         source_contract="ETH_USDT",
         source_side="short",
         source_quantity=Decimal("2"),
-        source_entry_price=Decimal("101"),
+        source_entry_price=(
+            Decimal("101")
+            if source_batch_id == ids["ETH_USDT:batch:1"]
+            else Decimal("102")
+        ),
         source_contract_multiplier=Decimal("0.01"),
         target_symbol_id=ids["BTC_USDT:symbol"],
         target_cycle_id=ids["BTC_USDT:cycle"],
@@ -63,19 +68,19 @@ def test_rebuildable_metric_checkpoint_does_not_advance_safety_version(tmp_path)
             source_pnl_usdt=Decimal("0.42"),
             target_pnl_usdt=Decimal("-0.004"),
             combined_pnl_usdt=Decimal("0.416"),
-            source_notional_usdt=Decimal("2.02"),
-            rate=Decimal("20.594059405940594059"),
+                source_notional_usdt=Decimal("2.04"),
+                rate=Decimal("20.392156862745098039"),
             quote_sequence=17,
             active_tier=4,
-            peak_profit_rate=Decimal("20.594059405940594059"),
-            trigger_profit_rate=Decimal("18.534653465346534653"),
+                peak_profit_rate=Decimal("20.392156862745098039"),
+                trigger_profit_rate=Decimal("18.352941176470588235"),
         )
     )
 
     persisted = repo.group(group.id)
     assert written is True
     assert persisted.version == group.version
-    assert persisted.current_profit_rate == Decimal("20.594059405940594059")
+    assert persisted.current_profit_rate == Decimal("20.392156862745098039")
     assert persisted.active_tier == 4
 
 
@@ -134,6 +139,22 @@ def test_shadow_tracking_cannot_freeze_before_group_is_running(tmp_path) -> None
     group = repo.upsert_tracking_group(plan(ids))
 
     with pytest.raises(GroupAggregationConflict, match="not executable"):
+        repo.freeze_and_lock(group.id, expected_version=group.version)
+
+    assert repo.group(group.id).status == "tracking"
+    assert repo.target_locked_quantity(ids["BTC_USDT:cycle"]) == Decimal("0")
+
+
+def test_freeze_rejects_stale_authoritative_group_config(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids))
+    with database.session() as session:
+        strategy_group = session.get(StrategyGroup, ids["group"])
+        strategy_group.config_version += 1
+        session.commit()
+
+    with pytest.raises(GroupAggregationConflict, match="config version"):
         repo.freeze_and_lock(group.id, expected_version=group.version)
 
     assert repo.group(group.id).status == "tracking"
@@ -231,7 +252,7 @@ def test_target_lock_blocks_overlapping_source_reservation(tmp_path) -> None:
         target_cycle_id=ids["ETH_USDT:cycle"],
         target_contract="ETH_USDT",
         target_side="short",
-        target_reference_quantity=Decimal("20"),
+        target_reference_quantity=Decimal("2"),
         target_contract_multiplier=Decimal("0.01"),
     )
     first = repo.upsert_tracking_group(reverse)
@@ -271,7 +292,7 @@ def test_target_allocation_skips_quantity_reserved_by_source_batch(tmp_path) -> 
         target_cycle_id=ids["ETH_USDT:cycle"],
         target_contract="ETH_USDT",
         target_side="short",
-        target_reference_quantity=Decimal("20"),
+        target_reference_quantity=Decimal("2"),
         target_contract_multiplier=Decimal("0.01"),
     )
     second = repo.upsert_tracking_group(reverse)
@@ -336,7 +357,7 @@ def test_same_symbol_same_side_uses_distinct_source_and_target_batches(tmp_path)
         target_cycle_id=ids["ETH_USDT:cycle"],
         target_contract="ETH_USDT",
         target_side="short",
-        target_reference_quantity=Decimal("8"),
+        target_reference_quantity=Decimal("2"),
         target_reference_price=Decimal("101"),
         target_contract_multiplier=Decimal("0.01"),
         raw_target_quantity=Decimal("2"),

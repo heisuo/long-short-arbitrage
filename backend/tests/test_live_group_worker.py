@@ -403,3 +403,112 @@ async def test_clean_shutdown_drains_accepted_private_events() -> None:
     await worker.run(stop)
 
     assert applied == ["position-1"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_shutdown_drains_accepted_private_events() -> None:
+    stop = asyncio.Event()
+    accepted = asyncio.Event()
+    applied: list[str] = []
+
+    async def apply_private(event: GateStreamEvent) -> None:
+        await asyncio.sleep(0.02)
+        applied.append(event.identifier)
+
+    async def observe(on_event, _observed_stop: asyncio.Event) -> None:
+        await on_event(
+            GateStreamEvent(
+                kind="private",
+                channel="futures.positions",
+                event="update",
+                occurred_at=NOW,
+                contract="BTC_USDT",
+                identifier="position-before-cancel",
+            )
+        )
+        accepted.set()
+        await asyncio.Event().wait()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=lambda _quote: (),
+        submit_market=lambda _signal: None,
+        apply_private=apply_private,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: NOW
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        reconcile=lambda: None,
+        observe=observe,
+    )
+
+    task = asyncio.create_task(worker.run(stop))
+    await accepted.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert applied == ["position-before-cancel"]
+
+
+@pytest.mark.asyncio
+async def test_private_reconciliation_blocks_later_public_execution() -> None:
+    stop = asyncio.Event()
+    private_started = asyncio.Event()
+    release_private = asyncio.Event()
+    public_executed = asyncio.Event()
+
+    async def apply_private(_event: GateStreamEvent) -> None:
+        private_started.set()
+        await release_private.wait()
+
+    async def decide(_quote):
+        public_executed.set()
+        return ()
+
+    async def observe(on_event, observed_stop: asyncio.Event) -> None:
+        await on_event(
+            GateStreamEvent(
+                kind="private",
+                channel="futures.positions",
+                event="update",
+                occurred_at=NOW,
+                contract="BTC_USDT",
+                identifier="position-1",
+            )
+        )
+        await on_event(trade("BTC_USDT"))
+        await on_event(book("BTC_USDT"))
+        await private_started.wait()
+        await asyncio.sleep(0)
+        assert not public_executed.is_set()
+        release_private.set()
+        await public_executed.wait()
+        observed_stop.set()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=decide,
+        submit_market=lambda _signal: None,
+        apply_private=apply_private,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: NOW
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        reconcile=lambda: None,
+        observe=observe,
+    )
+
+    await asyncio.wait_for(worker.run(stop), timeout=0.2)
+
+    assert public_executed.is_set()

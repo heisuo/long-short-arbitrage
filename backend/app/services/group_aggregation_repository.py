@@ -40,6 +40,12 @@ ZERO = Decimal("0")
 _PRICE_QUANTUM = Decimal("0.000000000000000001")
 _CONTRACT_RE = re.compile(r"[A-Z0-9]{2,20}_[A-Z0-9]{2,20}\Z")
 _ACTIVE_GROUP_STATUSES = ("tracking", "prepared", "submitting", "draining")
+_ACTIVE_SYMBOL_STATES = (
+    "start_requested",
+    "running",
+    "exit_only_requested",
+    "exit_only",
+)
 
 
 class GroupAggregationError(RuntimeError):
@@ -448,6 +454,116 @@ class GroupAggregationRepository:
         return source_batch, target_runtime
 
     @staticmethod
+    def _validate_tracking_authority(
+        session: Session, group: CrossSymbolAggregateGroup
+    ) -> tuple[VirtualBatch, ExecutionCycleRuntime]:
+        strategy_group = session.get(StrategyGroup, group.strategy_group_id)
+        if (
+            strategy_group is None
+            or strategy_group.status != "running"
+            or not strategy_group.cross_symbol_aggregate_enabled
+        ):
+            raise GroupAggregationConflict("strategy group is not executable")
+        if strategy_group.config_version != group.config_version:
+            raise GroupAggregationConflict("strategy group config version changed")
+
+        source_symbol = session.get(StrategyGroupSymbol, group.source_symbol_id)
+        target_symbol = session.get(StrategyGroupSymbol, group.target_symbol_id)
+        if (
+            source_symbol is None
+            or target_symbol is None
+            or source_symbol.group_id != strategy_group.id
+            or target_symbol.group_id != strategy_group.id
+            or source_symbol.contract != group.source_contract
+            or target_symbol.contract != group.target_contract
+            or source_symbol.lifecycle_state not in _ACTIVE_SYMBOL_STATES
+            or target_symbol.lifecycle_state not in _ACTIVE_SYMBOL_STATES
+            or not source_symbol.source_enabled
+            or not target_symbol.target_enabled
+        ):
+            raise GroupAggregationConflict("aggregate symbol authority changed")
+
+        source_run = session.get(StrategyRun, group.source_run_id)
+        source_cycle = session.get(SideCycle, group.source_cycle_id)
+        target_cycle = session.get(SideCycle, group.target_cycle_id)
+        source_batch = session.get(VirtualBatch, group.source_batch_id)
+        if (
+            source_run is None
+            or source_cycle is None
+            or target_cycle is None
+            or source_batch is None
+            or source_run.strategy_id != source_symbol.strategy_id
+            or source_run.contract != group.source_contract
+            or source_run.status != "running"
+            or source_run.desired_state != "running"
+            or source_cycle.run_id != source_run.id
+            or source_cycle.status != "running"
+            or source_cycle.side != group.source_side
+            or source_batch.side_cycle_id != source_cycle.id
+            or source_batch.average_price != group.source_entry_price
+            or source_batch.remaining_quantity < group.source_quantity
+        ):
+            raise GroupAggregationConflict("source execution authority changed")
+
+        target_run = session.get(StrategyRun, target_cycle.run_id)
+        if (
+            target_run is None
+            or target_run.strategy_id != target_symbol.strategy_id
+            or target_run.contract != group.target_contract
+            or target_run.status != "running"
+            or target_run.desired_state != "running"
+            or target_cycle.status != "running"
+            or target_cycle.side != group.target_side
+            or source_run.api_connection_id != target_run.api_connection_id
+        ):
+            raise GroupAggregationConflict("target execution authority changed")
+
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == target_cycle.id
+            )
+        )
+        if (
+            runtime is None
+            or runtime.rolling_base_reference_version
+            != group.target_reference_version
+            or runtime.rolling_base_reference_quantity
+            != group.target_reference_quantity
+            or runtime.rolling_base_reference_average_price
+            != group.target_reference_price
+        ):
+            raise GroupAggregationConflict("target reference version changed")
+
+        selection = session.scalar(
+            select(GroupTargetSelection).where(
+                GroupTargetSelection.strategy_group_id == strategy_group.id
+            )
+        )
+        if selection is not None and (
+            selection.version != group.selection_version
+            or selection.selected_symbol_id != group.target_symbol_id
+            or selection.selected_contract != group.target_contract
+            or selection.selected_side != group.target_side
+            or selection.target_reference_version
+            != group.target_reference_version
+        ):
+            raise GroupAggregationConflict("aggregate target selection changed")
+        return source_batch, runtime
+
+    def tracking_plan_is_current(
+        self, group_id: int, *, expected_version: int
+    ) -> bool:
+        try:
+            with self._database.session() as session:
+                group = self._group(session, group_id)
+                if group.status != "tracking" or group.version != expected_version:
+                    return False
+                self._validate_tracking_authority(session, group)
+                return True
+        except GroupAggregationConflict:
+            return False
+
+    @staticmethod
     def _assign_plan(
         group: CrossSymbolAggregateGroup,
         plan: CrossSymbolTrackingPlan,
@@ -633,25 +749,9 @@ class GroupAggregationRepository:
                     raise GroupAggregationConflict("aggregate group is frozen")
                 if group.version != expected_version:
                     raise GroupAggregationConflict("aggregate group version conflict")
-                strategy_group = session.get(
-                    StrategyGroup, group.strategy_group_id
+                source_batch, _runtime = self._validate_tracking_authority(
+                    session, group
                 )
-                if strategy_group is None or strategy_group.status != "running":
-                    raise GroupAggregationConflict(
-                        "strategy group is not executable"
-                    )
-                runtime = session.scalar(
-                    select(ExecutionCycleRuntime).where(
-                        ExecutionCycleRuntime.side_cycle_id == group.target_cycle_id
-                    )
-                )
-                if (
-                    runtime is None
-                    or runtime.rolling_base_reference_version
-                    != group.target_reference_version
-                ):
-                    raise GroupAggregationConflict("target reference version changed")
-                source_batch = session.get(VirtualBatch, group.source_batch_id)
                 source_reserved = self._reserved_quantity(
                     session, group.source_cycle_id
                 )

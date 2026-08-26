@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.models import StrategyGroup
+
 from app.services.cross_symbol_executor import (
     CrossSymbolDispatchResult,
     CrossSymbolExecutor,
@@ -364,7 +366,7 @@ async def test_snapshot_market_changes_avoid_per_tick_repository_io(
     persisted = original_group(group.id)
     assert persisted.version == group.version
     assert persisted.combined_projected_pnl_usdt == Decimal(
-        "0.016000000000000000"
+        "0.036000000000000000"
     )
 
 
@@ -443,6 +445,42 @@ async def test_stale_snapshot_trigger_is_rejected_before_gate_post(tmp_path) -> 
         == "stale"
     )
 
+    assert gate.orders == []
+
+
+@pytest.mark.asyncio
+async def test_authoritative_config_change_rejects_cached_cross_trigger(
+    tmp_path,
+) -> None:
+    database, ids, repo, group, hub, gate, executor = build(tmp_path)
+    observed_at = datetime.now(timezone.utc)
+    hub.quotes["ETH_USDT"] = Quote("79", "80")
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=1,
+            observed_at=observed_at,
+        )
+        == "tracking"
+    )
+    with database.session() as session:
+        session.get(StrategyGroup, ids["group"]).config_version += 1
+        session.commit()
+    hub.quotes["ETH_USDT"] = Quote("84", "85")
+
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=2,
+            observed_at=observed_at,
+        )
+        == "stale"
+    )
+    assert repo.group(group.id).status == "tracking"
     assert gate.orders == []
 
 

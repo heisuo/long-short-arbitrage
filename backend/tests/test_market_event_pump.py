@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
+import asyncio
 
 import pytest
 
@@ -78,3 +79,20 @@ async def test_public_hot_path_overflow_is_fail_closed() -> None:
         match="PUBLIC_EVENT_BACKPRESSURE",
     ):
         await pump.offer(_trade("SOXL_USDT", "2"))
+
+
+@pytest.mark.asyncio
+async def test_public_queue_depth_and_join_cover_consumer_work() -> None:
+    pump = MarketEventPump(private_capacity=1)
+    await pump.offer(_trade("SOXL_USDT", "1"))
+    assert pump.public_queue_depth == 1
+
+    event = await pump.next_public()
+    assert event.identifier == "1"
+    assert pump.public_queue_depth == 0
+    waiting = asyncio.create_task(pump.join_public())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+
+    pump.public_done()
+    await waiting

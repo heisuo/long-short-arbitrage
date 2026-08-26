@@ -63,3 +63,13 @@ class MarketEventPump:
 
     async def next_public(self) -> GateStreamEvent:
         return await self._public.get()
+
+    @property
+    def public_queue_depth(self) -> int:
+        return self._public.qsize()
+
+    def public_done(self) -> None:
+        self._public.task_done()
+
+    async def join_public(self) -> None:
+        await self._public.join()

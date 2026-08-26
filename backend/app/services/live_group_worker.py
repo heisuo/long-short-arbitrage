@@ -70,6 +70,7 @@ class LiveGroupWorker:
         self._contracts_changed = contracts_changed
         self._private_event_capacity = private_event_capacity
         self._lock = asyncio.Lock()
+        self._execution_barrier = asyncio.Lock()
         self._lifecycle_state: GroupLifecycle = "stopped"
         self._pause_reason: str | None = None
         self._private_task: asyncio.Task[None] | None = None
@@ -129,19 +130,27 @@ class LiveGroupWorker:
         while True:
             event = await self._hub.next_account_event()
             try:
-                if event.contract is None:
-                    targets = tuple(self._executors.values())
-                else:
-                    executor = self._executors.get(event.contract)
-                    targets = () if executor is None else (executor,)
-                for target in targets:
-                    await target.on_private_event(event)
+                async with self._execution_barrier:
+                    if event.contract is None:
+                        targets = tuple(self._executors.values())
+                    else:
+                        executor = self._executors.get(event.contract)
+                        targets = () if executor is None else (executor,)
+                    for target in targets:
+                        await target.on_private_event(event)
             finally:
                 self._hub.account_event_done()
 
     async def _dispatch_public(self, pump: MarketEventPump) -> None:
         while True:
-            await self.handle_event(await pump.next_public())
+            event = await pump.next_public()
+            try:
+                await pump.join_private()
+                await self._hub.join_account_events()
+                async with self._execution_barrier:
+                    await self.handle_event(event)
+            finally:
+                pump.public_done()
 
     async def _forward_private(self, pump: MarketEventPump) -> None:
         while True:
@@ -216,6 +225,14 @@ class LiveGroupWorker:
                 raise GateStreamFailure("STREAM_CALLBACK") from None
             await self._drain_private(pump)
         except asyncio.CancelledError:
+            observe_task.cancel()
+            await asyncio.gather(observe_task, return_exceptions=True)
+            drain_task = asyncio.create_task(self._drain_private(pump))
+            try:
+                await asyncio.shield(asyncio.wait_for(drain_task, timeout=5.0))
+            except TimeoutError:
+                failed = True
+                await self.fail_account_private_stream("PRIVATE_DRAIN_TIMEOUT")
             raise
         except GateStreamFailure as error:
             failed = True

@@ -473,7 +473,7 @@ class CrossSymbolExecutor:
         current = self._repository.group(group.id)
         if current.status != "tracking":
             return False
-        return all(
+        snapshot_matches = all(
             getattr(current, field) == getattr(group, field)
             for field in (
                 "version",
@@ -486,6 +486,9 @@ class CrossSymbolExecutor:
                 "source_quantity",
                 "target_quantity",
             )
+        )
+        return snapshot_matches and self._repository.tracking_plan_is_current(
+            group.id, expected_version=group.version
         )
 
     def _tiers(self, strategy_group_id: int, config_version: int):

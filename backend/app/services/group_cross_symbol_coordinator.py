@@ -95,6 +95,7 @@ class GroupCrossSymbolCoordinator:
         self._price_boundaries: dict[
             str, tuple[tuple[str, Decimal], ...]
         ] = {}
+        self._boundary_close_prices: dict[tuple[str, str], Decimal] = {}
 
     @staticmethod
     def _close_price(context: _SideContext, quote) -> Decimal:
@@ -353,6 +354,7 @@ class GroupCrossSymbolCoordinator:
             contract: tuple(sorted(rows, key=lambda item: (item[0], item[1])))
             for contract, rows in boundaries.items()
         }
+        self._boundary_close_prices = {}
         active = {
             item.source_batch_id: item
             for item in self._repository.active_groups(self._group_id)
@@ -374,6 +376,14 @@ class GroupCrossSymbolCoordinator:
                             f"market quote is incomplete for {contract}"
                         )
                     quotes[contract] = quote
+                self._boundary_close_prices = {
+                    (context.contract, context.side): self._close_price(
+                        context, quotes[context.contract]
+                    )
+                    for context in contexts
+                    if context.target_enabled
+                    and context.contract in quotes
+                }
                 selected = self._selection(contexts, quotes)
             except MarketDataUnavailable:
                 return tuple(active.values())
@@ -477,6 +487,9 @@ class GroupCrossSymbolCoordinator:
 
     def price_boundaries(self) -> dict[str, tuple[tuple[str, Decimal], ...]]:
         return dict(self._price_boundaries)
+
+    def boundary_close_prices(self) -> dict[tuple[str, str], Decimal]:
+        return dict(self._boundary_close_prices)
 
     def locked_cycle_sides(self, run_id: int) -> frozenset[str]:
         return self._repository.locked_cycle_sides(run_id)

@@ -32,6 +32,7 @@ class ExecutableQuote:
     book_exchange_at: datetime | None = None
     trade_received_at: datetime | None = None
     book_received_at: datetime | None = None
+    updated_received_at: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -43,6 +44,7 @@ class _QuoteState:
     book_exchange_at: datetime | None = None
     trade_received_at: datetime | None = None
     book_received_at: datetime | None = None
+    updated_received_at: datetime | None = None
     sequence: int = 0
 
 
@@ -159,6 +161,7 @@ class LiveMarketHub:
             book_exchange_at=state.book_exchange_at,
             trade_received_at=state.trade_received_at,
             book_received_at=state.book_received_at,
+            updated_received_at=state.updated_received_at,
         )
 
     async def publish(self, event: GateStreamEvent) -> ExecutableQuote | None:
@@ -197,6 +200,7 @@ class LiveMarketHub:
                 state.last = event.price
                 state.trade_exchange_at = event.occurred_at
                 state.trade_received_at = received_at
+                state.updated_received_at = received_at
             else:
                 try:
                     bid = event.payload["bid"]
@@ -227,6 +231,7 @@ class LiveMarketHub:
                 state.ask = ask
                 state.book_exchange_at = event.occurred_at
                 state.book_received_at = received_at
+                state.updated_received_at = received_at
             self._sequence += 1
             state.sequence = self._sequence
             result = self._quote(contract, state)
