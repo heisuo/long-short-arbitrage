@@ -362,6 +362,37 @@ async def test_same_timestamp_private_orders_are_all_forwarded() -> None:
 
 
 @pytest.mark.asyncio
+async def test_public_event_carries_websocket_ingress_time() -> None:
+    trade = _message(
+        "futures.trades",
+        "update",
+        [{
+            "size": "1",
+            "id": 27753479,
+            "create_time": NOW_SECONDS,
+            "create_time_ms": NOW_MS,
+            "price": "96.4",
+            "contract": "BTC_USDT",
+        }],
+    )
+    socket = FakeSocket(_acks() + [trade])
+    client, _connector = _client(socket)
+    stop = asyncio.Event()
+    seen: list[GateStreamEvent] = []
+
+    def on_event(event: GateStreamEvent) -> None:
+        seen.append(event)
+        stop.set()
+
+    await _observe(client, stop, on_event=on_event)
+
+    assert len(seen) == 1
+    assert seen[0].received_at == datetime.fromtimestamp(
+        NOW_SECONDS, tz=timezone.utc
+    )
+
+
+@pytest.mark.asyncio
 async def test_acknowledgement_timeout_is_stable_and_secret_safe() -> None:
     socket = FakeSocket([])
     client, _connector = _client(socket, ack_timeout=0.01)

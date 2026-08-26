@@ -140,9 +140,7 @@ class LiveGroupWorker:
 
     async def _dispatch_public(self, pump: MarketEventPump) -> None:
         while True:
-            await pump.wait_public()
-            for event in pump.drain_public():
-                await self.handle_event(event)
+            await self.handle_event(await pump.next_public())
 
     async def _forward_private(self, pump: MarketEventPump) -> None:
         while True:

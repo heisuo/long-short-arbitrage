@@ -81,6 +81,7 @@ class GateStreamEvent:
     mark_price: Decimal | None = None
     identifier: str | None = None
     payload: dict[str, object] = field(default_factory=dict)
+    received_at: datetime | None = None
 
 
 def _protocol_error() -> GateStreamProtocolError:
@@ -684,8 +685,16 @@ class MarketSnapshotStore:
         else:
             raise _protocol_error()
         previous = target.get(key)
-        if previous is not None and event.occurred_at <= previous.occurred_at:
-            return False
+        if previous is not None:
+            if event.occurred_at < previous.occurred_at:
+                return False
+            if (
+                event.occurred_at == previous.occurred_at
+                and event.price == previous.price
+                and event.mark_price == previous.mark_price
+                and event.payload == previous.payload
+            ):
+                return False
         target[key] = event
         return True
 

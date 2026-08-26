@@ -172,13 +172,22 @@ class LiveMarketHub:
         condition = self._conditions[contract]
         async with condition:
             state = self._states[contract]
-            received_at = self._now()
+            received_at = event.received_at or self._now()
+            if not isinstance(received_at, datetime) or received_at.tzinfo is None:
+                raise MarketDataUnavailable("event receipt time is invalid")
+            received_at = received_at.astimezone(timezone.utc)
             if event.kind == "trade":
                 if event.price is None or event.price <= 0:
                     raise MarketDataUnavailable("trade event is not executable")
                 if (
                     state.trade_exchange_at is not None
-                    and event.occurred_at <= state.trade_exchange_at
+                    and event.occurred_at < state.trade_exchange_at
+                ):
+                    return None
+                if (
+                    state.trade_exchange_at is not None
+                    and event.occurred_at == state.trade_exchange_at
+                    and event.price == state.last
                 ):
                     return None
                 state.last = event.price
@@ -200,7 +209,14 @@ class LiveMarketHub:
                     raise MarketDataUnavailable("book event is not executable")
                 if (
                     state.book_exchange_at is not None
-                    and event.occurred_at <= state.book_exchange_at
+                    and event.occurred_at < state.book_exchange_at
+                ):
+                    return None
+                if (
+                    state.book_exchange_at is not None
+                    and event.occurred_at == state.book_exchange_at
+                    and bid == state.bid
+                    and ask == state.ask
                 ):
                     return None
                 state.bid = bid

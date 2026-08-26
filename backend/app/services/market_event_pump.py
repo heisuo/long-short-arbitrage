@@ -1,4 +1,4 @@
-"""Cheap WebSocket ingress with public coalescing and lossless private FIFO."""
+"""Cheap WebSocket ingress with lossless hot-path and private FIFOs."""
 
 from __future__ import annotations
 
@@ -13,17 +13,22 @@ class MarketEventBackpressure(GateStreamFailure):
 
 
 class MarketEventPump:
-    def __init__(self, *, private_capacity: int) -> None:
+    def __init__(
+        self,
+        *,
+        private_capacity: int,
+        public_capacity: int = 16_384,
+    ) -> None:
         if type(private_capacity) is not int or not 1 <= private_capacity <= 100_000:
             raise ValueError("private event capacity is invalid")
+        if type(public_capacity) is not int or not 1 <= public_capacity <= 100_000:
+            raise ValueError("public event capacity is invalid")
         self._private: asyncio.Queue[GateStreamEvent] = asyncio.Queue(
             maxsize=private_capacity
         )
-        self._public: dict[
-            tuple[str, str], tuple[int, GateStreamEvent]
-        ] = {}
-        self._public_ready = asyncio.Event()
-        self._sequence = 0
+        self._public: asyncio.Queue[GateStreamEvent] = asyncio.Queue(
+            maxsize=public_capacity
+        )
 
     async def offer(self, event: GateStreamEvent) -> None:
         if not isinstance(event, GateStreamEvent):
@@ -40,24 +45,15 @@ class MarketEventPump:
             raise ValueError("market event kind is invalid")
         if event.contract is None:
             raise ValueError("public market event contract is missing")
-        self._sequence += 1
-        self._public[(event.contract, event.kind)] = (self._sequence, event)
-        self._public_ready.set()
+        try:
+            self._public.put_nowait(event)
+        except asyncio.QueueFull:
+            raise MarketEventBackpressure(
+                "PUBLIC_EVENT_BACKPRESSURE"
+            ) from None
 
     async def next_private(self) -> GateStreamEvent:
         return await self._private.get()
 
-    async def wait_public(self) -> None:
-        await self._public_ready.wait()
-
-    def drain_public(self) -> tuple[GateStreamEvent, ...]:
-        rows = tuple(
-            event
-            for _sequence, event in sorted(
-                self._public.values(),
-                key=lambda item: item[0],
-            )
-        )
-        self._public.clear()
-        self._public_ready.clear()
-        return rows
+    async def next_public(self) -> GateStreamEvent:
+        return await self._public.get()

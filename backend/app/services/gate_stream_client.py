@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timezone
 import inspect
 import math
 import time
@@ -104,13 +105,27 @@ class GateStreamClient:
         )
 
     def _now_seconds(self) -> int:
-        value = self._wall_clock()
-        if type(value) not in {int, float} or not math.isfinite(float(value)):
-            raise GateStreamFailure("STREAM_CLOCK")
+        value = self._wall_time()
         seconds = int(value)
         if seconds <= 0:
             raise GateStreamFailure("STREAM_CLOCK")
         return seconds
+
+    def _wall_time(self) -> float:
+        value = self._wall_clock()
+        if type(value) not in {int, float} or not math.isfinite(float(value)):
+            raise GateStreamFailure("STREAM_CLOCK")
+        result = float(value)
+        if result <= 0:
+            raise GateStreamFailure("STREAM_CLOCK")
+        return result
+
+    def _decode_received(self, raw: str | bytes) -> tuple[GateStreamEvent, ...]:
+        received_at = datetime.fromtimestamp(self._wall_time(), tz=timezone.utc)
+        return tuple(
+            replace(event, received_at=received_at)
+            for event in decode_gate_message(raw)
+        )
 
     @staticmethod
     def _subscriptions(
@@ -197,7 +212,7 @@ class GateStreamClient:
                 raw = await asyncio.wait_for(websocket.recv(), timeout=remaining)
             except asyncio.TimeoutError:
                 raise GateStreamFailure("STREAM_SUBSCRIBE_TIMEOUT") from None
-            events = decode_gate_message(raw)
+            events = self._decode_received(raw)
             for event in events:
                 if event.kind != "ack":
                     pending_events.append(event)
@@ -251,7 +266,7 @@ class GateStreamClient:
             if recv_task in done:
                 await _cancel_task(stop_task)
                 raw = recv_task.result()
-                events = decode_gate_message(raw)
+                events = self._decode_received(raw)
                 last_valid = loop.time()
                 if events:
                     for event in events:

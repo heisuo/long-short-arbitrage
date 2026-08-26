@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
@@ -217,6 +218,29 @@ def test_decodes_latest_trades_and_tickers_into_bounded_snapshot() -> None:
     )[0]
     assert store.apply(older) is False
     assert store.trade("BTC_USDT") == trades[0]
+
+
+def test_snapshot_accepts_changed_public_value_at_same_exchange_timestamp() -> None:
+    store = MarketSnapshotStore(frozenset({"BTC_USDT"}))
+    first = decode_gate_message(
+        _message(
+            "futures.trades",
+            "update",
+            [{
+                "size": "1",
+                "id": 27753479,
+                "create_time": NOW_SECONDS,
+                "create_time_ms": NOW_MS,
+                "price": "96.4",
+                "contract": "BTC_USDT",
+            }],
+        )
+    )[0]
+    changed = replace(first, price=Decimal("96.5"), identifier="27753480")
+
+    assert store.apply(first) is True
+    assert store.apply(changed) is True
+    assert store.trade("BTC_USDT") == changed
 
 
 def test_public_capture_decoder_rejects_private_channels() -> None:

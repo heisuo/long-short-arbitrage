@@ -19,6 +19,7 @@ def event(
     *,
     contract: str = "BTC_USDT",
     at: datetime = T0,
+    received_at: datetime | None = None,
     identifier: str = "1",
     **payload: object,
 ) -> GateStreamEvent:
@@ -35,6 +36,7 @@ def event(
         price=payload.pop("price", None),
         identifier=identifier,
         payload=payload,
+        received_at=received_at,
     )
 
 
@@ -111,6 +113,53 @@ async def test_rejects_old_public_events_and_unsubscribed_contracts() -> None:
     )
     with pytest.raises(MarketDataUnavailable, match="contract"):
         await hub.publish(event("trade", contract="ETH_USDT", price=Decimal("1")))
+
+
+@pytest.mark.asyncio
+async def test_same_exchange_timestamp_changed_quote_advances_sequence() -> None:
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: T0
+    )
+    await hub.publish(event("trade", at=T0, price=Decimal("10")))
+    first = await hub.publish(
+        event("book_ticker", at=T0, bid=Decimal("9"), ask=Decimal("11"))
+    )
+
+    second = await hub.publish(
+        event("book_ticker", at=T0, bid=Decimal("10"), ask=Decimal("12"))
+    )
+
+    assert first is not None
+    assert second is not None
+    assert second.sequence == first.sequence + 1
+    assert second.bid == Decimal("10")
+
+
+@pytest.mark.asyncio
+async def test_queue_dwell_is_preserved_in_quote_received_at() -> None:
+    dispatch_time = T0 + timedelta(seconds=1)
+    hub = LiveMarketHub(
+        {"BTC_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: dispatch_time,
+    )
+    await hub.publish(
+        event("trade", at=T0, price=Decimal("10"), received_at=T0)
+    )
+    quote = await hub.publish(
+        event(
+            "book_ticker",
+            at=T0,
+            bid=Decimal("9"),
+            ask=Decimal("11"),
+            received_at=T0,
+        )
+    )
+
+    assert quote is not None
+    assert quote.received_at == T0
+    assert quote.trade_received_at == T0
+    assert quote.book_received_at == T0
 
 
 @pytest.mark.asyncio

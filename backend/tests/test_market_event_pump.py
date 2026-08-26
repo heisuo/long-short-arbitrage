@@ -39,7 +39,7 @@ def _private(identifier: str) -> GateStreamEvent:
 
 
 @pytest.mark.asyncio
-async def test_pump_coalesces_public_and_preserves_private_fifo() -> None:
+async def test_pump_preserves_public_cross_and_revert_and_private_fifo() -> None:
     pump = MarketEventPump(private_capacity=2)
     await pump.offer(_trade("SOXL_USDT", "1"))
     await pump.offer(_trade("SOXL_USDT", "2"))
@@ -47,7 +47,11 @@ async def test_pump_coalesces_public_and_preserves_private_fifo() -> None:
     await pump.offer(_private("order-1"))
     await pump.offer(_private("order-2"))
 
-    assert [item.identifier for item in pump.drain_public()] == ["2", "3"]
+    assert [(await pump.next_public()).identifier for _ in range(3)] == [
+        "1",
+        "2",
+        "3",
+    ]
     assert (await pump.next_private()).identifier == "order-1"
     assert (await pump.next_private()).identifier == "order-2"
 
@@ -62,3 +66,15 @@ async def test_private_overflow_is_fail_closed() -> None:
         match="PRIVATE_EVENT_BACKPRESSURE",
     ):
         await pump.offer(_private("order-2"))
+
+
+@pytest.mark.asyncio
+async def test_public_hot_path_overflow_is_fail_closed() -> None:
+    pump = MarketEventPump(private_capacity=1, public_capacity=1)
+    await pump.offer(_trade("SOXL_USDT", "1"))
+
+    with pytest.raises(
+        MarketEventBackpressure,
+        match="PUBLIC_EVENT_BACKPRESSURE",
+    ):
+        await pump.offer(_trade("SOXL_USDT", "2"))
