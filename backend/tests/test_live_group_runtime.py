@@ -380,11 +380,16 @@ async def test_quote_decision_blocks_sources_active_before_or_after_refresh(
     database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
 
     class ChangingCoordinator:
+        instances = []
+
         def __init__(self, **_kwargs):
             self.refreshed = False
+            self.refresh_count = 0
+            type(self).instances.append(self)
 
         def refresh(self):
             self.refreshed = True
+            self.refresh_count += 1
             return ()
 
         def active_source_batch_ids(self):
@@ -408,6 +413,7 @@ async def test_quote_decision_blocks_sources_active_before_or_after_refresh(
         ChangingCoordinator,
     )
     CapturingLane.blocked_sources = []
+    ChangingCoordinator.instances = []
     worker = LiveGroupExecutionWorker(
         settings=settings,
         database=database,
@@ -428,8 +434,10 @@ async def test_quote_decision_blocks_sources_active_before_or_after_refresh(
     eth = next(item for item in lanes if item.contract == "ETH_USDT")
 
     await eth.executor.on_quote(quote)
+    await eth.executor.on_cross_quote(quote)
 
     assert CapturingLane.blocked_sources == [frozenset({111, 222})]
+    assert ChangingCoordinator.instances[0].refresh_count == 1
 
 
 @pytest.mark.asyncio

@@ -38,6 +38,7 @@ from app.services.gate_stream_client import (
 from app.services.gate_stream_protocol import MarketSnapshotStore
 from app.services.group_aggregation_repository import GroupAggregationRepository
 from app.services.group_cross_symbol_coordinator import GroupCrossSymbolCoordinator
+from app.services.group_market_frame import GroupMarketFrameCache
 from app.services.live_execution_worker import LiveExecutionError, LiveStrategyWorker
 from app.services.live_group_worker import LiveGroupWorker
 from app.services.live_market_hub import LiveMarketHub
@@ -315,6 +316,7 @@ class LiveGroupExecutionWorker:
             market_hub=hub,
             strategy_group_id=self._group_id,
         )
+        frame_cache = GroupMarketFrameCache(coordinator)
         rows: list[_Lane] = []
         active_symbols = tuple(
             symbol
@@ -382,14 +384,12 @@ class LiveGroupExecutionWorker:
                 active_run=run,
                 settlement=exit_state,
             ):
-                blocked_before_refresh = coordinator.active_source_batch_ids()
-                coordinator.refresh()
-                blocked_after_refresh = coordinator.active_source_batch_ids()
+                frame = frame_cache.for_quote(quote)
                 await worker.step_group_quote(
                     active_run,
                     quote,
                     blocked_source_batch_ids=(
-                        blocked_before_refresh | blocked_after_refresh
+                        frame.blocked_before | frame.blocked_after
                     ),
                     blocked_cycle_sides=coordinator.locked_cycle_sides(
                         active_run.id
@@ -417,9 +417,9 @@ class LiveGroupExecutionWorker:
             async def private(event, *, worker=lane, active_run=run):
                 await worker.apply_group_private_event(active_run, event)
 
-            async def cross_change(_quote, *, current=symbol, executor=cross):
-                groups = coordinator.refresh()
-                for aggregate in groups:
+            async def cross_change(quote, *, current=symbol, executor=cross):
+                frame = frame_cache.for_quote(quote)
+                for aggregate in frame.groups:
                     if aggregate.owner_symbol_id == current.id:
                         await executor.on_market_change(
                             aggregate.id, aggregate.source_run_id
