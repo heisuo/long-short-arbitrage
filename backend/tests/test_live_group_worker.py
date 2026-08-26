@@ -8,6 +8,7 @@ import time
 import pytest
 
 from app.services.gate_stream_protocol import GateStreamEvent
+from app.services.gate_stream_client import GateStreamFailure
 from app.services.live_group_worker import LiveGroupWorker
 from app.services.live_market_hub import LiveMarketHub, MarketDataUnavailable
 from app.services.live_symbol_executor import LiveSymbolExecutor
@@ -262,9 +263,49 @@ async def test_private_consumer_failure_is_supervised_and_pauses_group() -> None
         observe=observe,
     )
 
-    with pytest.raises(RuntimeError, match="private ledger failed"):
+    with pytest.raises(GateStreamFailure) as caught:
         await asyncio.wait_for(worker.run(stop), timeout=0.2)
 
+    assert caught.value.code == "PRIVATE_EVENT_CONSUMER"
+    assert worker.pause_reason == "PRIVATE_EVENT_CONSUMER"
+    assert worker.lifecycle_state == "paused"
+    assert btc.lifecycle_state == "isolated"
+
+
+@pytest.mark.asyncio
+async def test_public_consumer_failure_has_stable_failure_code() -> None:
+    stop = asyncio.Event()
+
+    async def fail_decision(_quote):
+        raise RuntimeError("public decision failed")
+
+    async def observe(on_event, observed_stop: asyncio.Event) -> None:
+        await on_event(trade("BTC_USDT"))
+        await on_event(book("BTC_USDT"))
+        await observed_stop.wait()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=fail_decision,
+        submit_market=lambda _signal: None,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: NOW
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        reconcile=lambda: None,
+        observe=observe,
+    )
+
+    with pytest.raises(GateStreamFailure) as caught:
+        await asyncio.wait_for(worker.run(stop), timeout=0.2)
+
+    assert caught.value.code == "PUBLIC_EVENT_CONSUMER"
+    assert worker.pause_reason == "PUBLIC_EVENT_CONSUMER"
     assert worker.lifecycle_state == "paused"
     assert btc.lifecycle_state == "isolated"
 
@@ -317,3 +358,48 @@ async def test_stream_callback_only_enqueues_while_public_decision_is_slow() -> 
     await worker.run(stop)
 
     assert btc.quote_sequences == [2]
+
+
+@pytest.mark.asyncio
+async def test_clean_shutdown_drains_accepted_private_events() -> None:
+    stop = asyncio.Event()
+    applied: list[str] = []
+
+    async def apply_private(event: GateStreamEvent) -> None:
+        await asyncio.sleep(0)
+        applied.append(event.identifier)
+
+    async def observe(on_event, observed_stop: asyncio.Event) -> None:
+        await on_event(
+            GateStreamEvent(
+                kind="private",
+                channel="futures.positions",
+                event="update",
+                occurred_at=NOW,
+                contract="BTC_USDT",
+                identifier="position-1",
+            )
+        )
+        observed_stop.set()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=lambda _quote: (),
+        submit_market=lambda _signal: None,
+        apply_private=apply_private,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: NOW
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        reconcile=lambda: None,
+        observe=observe,
+    )
+
+    await worker.run(stop)
+
+    assert applied == ["position-1"]

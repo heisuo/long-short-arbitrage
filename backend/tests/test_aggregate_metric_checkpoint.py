@@ -64,3 +64,19 @@ def test_checkpoint_keeps_independent_deadlines_per_group() -> None:
     assert [row.group_id for row in sink.rows] == [7]
     assert checkpoint.flush_due(NOW + timedelta(milliseconds=1500)) == 1
     assert [row.group_id for row in sink.rows] == [7, 8]
+
+
+def test_shutdown_flush_writes_all_pending_metrics_immediately() -> None:
+    sink = CapturingMetricSink()
+    checkpoint = AggregateMetricCheckpoint(
+        sink=sink, interval=timedelta(seconds=1)
+    )
+    checkpoint.offer(metric(group_id=8, sequence=2))
+    checkpoint.offer(metric(group_id=7, sequence=3))
+
+    assert checkpoint.flush_all() == 2
+    assert [(row.group_id, row.quote_sequence) for row in sink.rows] == [
+        (7, 3),
+        (8, 2),
+    ]
+    assert checkpoint.flush_all() == 0

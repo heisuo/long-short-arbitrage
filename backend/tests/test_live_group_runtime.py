@@ -828,6 +828,30 @@ def test_live_group_notification_classifies_callback_failure_as_service(tmp_path
     assert "连接异常" not in event.body
 
 
+def test_live_group_notification_classifies_consumer_failure_as_service(tmp_path):
+    database, _ids, _settings = _prepare_live_group(tmp_path, "group_shadow")
+    with database.session() as session:
+        session.add(
+            NotificationSetting(
+                id=1,
+                enabled=True,
+                token_encrypted="encrypted-fixture-token",
+                token_masked="••••test",
+                service_enabled=True,
+            )
+        )
+        session.commit()
+    sink = live_group_runtime_module.LiveGroupNotificationSink(database)
+
+    sink.emit_failure("PUBLIC_EVENT_CONSUMER")
+
+    with database.session() as session:
+        event = session.scalar(select(NotificationOutbox))
+    assert event.category == "service"
+    assert event.event_code == "live_group_stream_callback_failed"
+    assert "PUBLIC_EVENT_CONSUMER" in event.body
+
+
 @pytest.mark.asyncio
 async def test_control_watcher_stops_stream_immediately_when_global_lease_is_lost() -> None:
     worker = object.__new__(LiveGroupExecutionWorker)
@@ -901,6 +925,30 @@ async def test_lane_lease_failure_stops_the_shared_stream() -> None:
 
     assert failed.is_set()
     assert local_stop.is_set()
+
+
+@pytest.mark.asyncio
+async def test_lane_close_still_releases_worker_when_metric_flush_fails() -> None:
+    closed = []
+
+    class FailingCross:
+        def flush_metrics(self):
+            raise RuntimeError("metric flush failed")
+
+    class ClosingWorker:
+        async def aclose(self):
+            closed.append(True)
+
+    worker = object.__new__(LiveGroupExecutionWorker)
+    lane = SimpleNamespace(
+        cross_executor=FailingCross(),
+        worker=ClosingWorker(),
+    )
+
+    with pytest.raises(RuntimeError, match="metric flush failed"):
+        await worker._close_lanes((lane,))
+
+    assert closed == [True]
 
 
 def test_group_returns_to_validated_after_last_active_symbol_stops(tmp_path) -> None:

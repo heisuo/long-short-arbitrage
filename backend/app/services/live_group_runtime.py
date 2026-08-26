@@ -57,6 +57,17 @@ from app.services.worker_runtime import WorkerRuntimeRepository
 _GLOBAL_LEASE = "execution-observer"
 _USER_ID_RE = re.compile(r"[1-9][0-9]{0,18}\Z")
 _STREAM_ERROR_RE = re.compile(r"[A-Z0-9_]{1,80}\Z")
+_SERVICE_STREAM_FAILURES = frozenset(
+    {
+        "STREAM_CALLBACK",
+        "PRIVATE_EVENT_BACKPRESSURE",
+        "PUBLIC_EVENT_BACKPRESSURE",
+        "PRIVATE_EVENT_CONSUMER",
+        "PUBLIC_EVENT_CONSUMER",
+        "PRIVATE_INGRESS_CONSUMER",
+        "GROUP_EVENT_CONSUMER",
+    }
+)
 _ACTIVE_SYMBOL_STATES = frozenset(
     {
         "start_requested",
@@ -96,7 +107,7 @@ class LiveGroupNotificationSink:
             and _STREAM_ERROR_RE.fullmatch(error_code) is not None
             else "STREAM_FAILURE"
         )
-        callback_failure = safe_code == "STREAM_CALLBACK"
+        callback_failure = safe_code in _SERVICE_STREAM_FAILURES
         with self._database.session() as session:
             enqueue_notification(
                 session,
@@ -525,9 +536,20 @@ class LiveGroupExecutionWorker:
         return tuple(rows)
 
     async def _close_lanes(self, lanes: tuple[_Lane, ...]) -> None:
+        flush_error: Exception | None = None
+        for item in lanes:
+            flush = getattr(item.cross_executor, "flush_metrics", None)
+            if callable(flush):
+                try:
+                    flush()
+                except Exception as error:
+                    if flush_error is None:
+                        flush_error = error
         await asyncio.gather(
             *(item.worker.aclose() for item in lanes), return_exceptions=True
         )
+        if flush_error is not None:
+            raise flush_error
 
     async def _watch_control(
         self,

@@ -62,6 +62,24 @@ class AggregateMetricCheckpoint:
             written += 1
         return written
 
+    def flush_all(self) -> int:
+        pending = sorted(
+            (
+                (group_id, deadline, metric)
+                for group_id, (deadline, metric) in self._pending.items()
+            ),
+            key=lambda item: (item[0], item[1]),
+        )
+        written = 0
+        for group_id, deadline, metric in pending:
+            current = self._pending.get(group_id)
+            if current != (deadline, metric):
+                continue
+            self._sink.write_metric(metric)
+            del self._pending[group_id]
+            written += 1
+        return written
+
     def discard(self, group_id: int) -> None:
         if type(group_id) is not int or group_id < 1:
             raise ValueError("aggregate checkpoint group identity is invalid")

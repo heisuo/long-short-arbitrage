@@ -531,3 +531,27 @@ async def test_completed_group_ignores_following_cached_tracking_snapshot(
         == "stale"
     )
     assert len(gate.orders) == 2
+
+
+@pytest.mark.asyncio
+async def test_shutdown_flushes_latest_pending_aggregate_metric(tmp_path) -> None:
+    now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+    _database, _ids, repo, group, hub, _gate, executor = build(
+        tmp_path, clock=lambda: now
+    )
+    hub.quotes["ETH_USDT"] = Quote("98", "99")
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=1,
+            observed_at=now,
+        )
+        == "tracking"
+    )
+    assert repo.group(group.id).current_profit_rate == Decimal("0")
+
+    assert executor.flush_metrics() == 1
+
+    assert repo.group(group.id).current_profit_rate != Decimal("0")

@@ -55,5 +55,11 @@ class MarketEventPump:
     async def next_private(self) -> GateStreamEvent:
         return await self._private.get()
 
+    def private_done(self) -> None:
+        self._private.task_done()
+
+    async def join_private(self) -> None:
+        await self._private.join()
+
     async def next_public(self) -> GateStreamEvent:
         return await self._public.get()

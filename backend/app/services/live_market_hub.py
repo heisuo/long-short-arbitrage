@@ -255,6 +255,15 @@ class LiveMarketHub:
         while True:
             yield await self._private.get()
 
+    async def next_account_event(self) -> GateStreamEvent:
+        return await self._private.get()
+
+    def account_event_done(self) -> None:
+        self._private.task_done()
+
+    async def join_account_events(self) -> None:
+        await self._private.join()
+
     def mark_connected(self) -> None:
         self._connected = True
 

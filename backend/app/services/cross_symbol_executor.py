@@ -516,6 +516,9 @@ class CrossSymbolExecutor:
         self._tier_cache[key] = tiers
         return tiers
 
+    def flush_metrics(self) -> int:
+        return self._checkpoint.flush_all()
+
     def _tracker(self, group) -> _AggregateTracker:
         current = self._trackers.get(group.id)
         if (

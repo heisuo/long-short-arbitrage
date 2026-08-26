@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable, Iterable
 import inspect
 from typing import Literal
 
+from app.services.gate_stream_client import GateStreamFailure
 from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.live_market_hub import LiveMarketHub, MarketDataUnavailable
 from app.services.live_symbol_executor import LiveSymbolExecutor
@@ -125,9 +126,9 @@ class LiveGroupWorker:
             return
 
     async def _dispatch_private(self) -> None:
-        stream = self._hub.account_events()
-        try:
-            async for event in stream:
+        while True:
+            event = await self._hub.next_account_event()
+            try:
                 if event.contract is None:
                     targets = tuple(self._executors.values())
                 else:
@@ -135,8 +136,8 @@ class LiveGroupWorker:
                     targets = () if executor is None else (executor,)
                 for target in targets:
                     await target.on_private_event(event)
-        finally:
-            await stream.aclose()
+            finally:
+                self._hub.account_event_done()
 
     async def _dispatch_public(self, pump: MarketEventPump) -> None:
         while True:
@@ -144,7 +145,18 @@ class LiveGroupWorker:
 
     async def _forward_private(self, pump: MarketEventPump) -> None:
         while True:
-            await self._hub.publish(await pump.next_private())
+            event = await pump.next_private()
+            try:
+                await self._hub.publish(event)
+            finally:
+                pump.private_done()
+
+    async def _drain_private(self, pump: MarketEventPump) -> None:
+        if self._public_task is not None:
+            self._public_task.cancel()
+            await asyncio.gather(self._public_task, return_exceptions=True)
+        await pump.join_private()
+        await self._hub.join_account_events()
 
     async def fail_account_private_stream(self, reason: str) -> None:
         if not isinstance(reason, str) or not reason:
@@ -184,23 +196,35 @@ class LiveGroupWorker:
                 ),
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            for task, message in (
-                (self._private_task, "private account stream consumer stopped"),
-                (self._public_task, "public market stream consumer stopped"),
-                (self._private_ingress_task, "private ingress consumer stopped"),
+            for task, code in (
+                (self._private_task, "PRIVATE_EVENT_CONSUMER"),
+                (self._public_task, "PUBLIC_EVENT_CONSUMER"),
+                (self._private_ingress_task, "PRIVATE_INGRESS_CONSUMER"),
             ):
                 if task in done:
                     error = task.exception()
                     if error is not None:
-                        raise error
-                    raise RuntimeError(message)
-            await observe_task
+                        if isinstance(error, GateStreamFailure):
+                            raise error
+                        raise GateStreamFailure(code) from None
+                    raise GateStreamFailure(code)
+            try:
+                await observe_task
+            except GateStreamFailure:
+                raise
+            except Exception:
+                raise GateStreamFailure("STREAM_CALLBACK") from None
+            await self._drain_private(pump)
         except asyncio.CancelledError:
+            raise
+        except GateStreamFailure as error:
+            failed = True
+            await self.fail_account_private_stream(error.code)
             raise
         except Exception:
             failed = True
-            await self.fail_account_private_stream("private_stream_disconnected")
-            raise
+            await self.fail_account_private_stream("GROUP_EVENT_CONSUMER")
+            raise GateStreamFailure("GROUP_EVENT_CONSUMER") from None
         finally:
             observe_task.cancel()
             consumers = tuple(
