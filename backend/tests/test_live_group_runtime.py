@@ -476,14 +476,29 @@ async def test_cross_quote_wakes_only_aggregate_groups_dependent_on_contract(
             return frozenset()
 
     class CapturingCrossExecutor:
-        calls: list[tuple[int, int, int]] = []
+        calls: list[tuple[int, int, int, object, int, datetime]] = []
 
         def __init__(self, *, owner_symbol_id, **_kwargs):
             self.owner_symbol_id = owner_symbol_id
 
-        async def on_market_change(self, group_id, source_run_id):
+        async def on_market_change(
+            self,
+            group_id,
+            source_run_id,
+            *,
+            group_snapshot=None,
+            quote_sequence=-1,
+            observed_at=None,
+        ):
             type(self).calls.append(
-                (self.owner_symbol_id, group_id, source_run_id)
+                (
+                    self.owner_symbol_id,
+                    group_id,
+                    source_run_id,
+                    group_snapshot,
+                    quote_sequence,
+                    observed_at,
+                )
             )
 
     monkeypatch.setattr(
@@ -519,7 +534,14 @@ async def test_cross_quote_wakes_only_aggregate_groups_dependent_on_contract(
         await lane.executor.on_cross_quote(quote)
 
     assert CapturingCrossExecutor.calls == [
-        (ids["BTC_USDT:symbol"], 701, ids["BTC_USDT:run"])
+        (
+            ids["BTC_USDT:symbol"],
+            701,
+            ids["BTC_USDT:run"],
+            groups[0],
+            quote.sequence,
+            quote.received_at,
+        )
     ]
 
 

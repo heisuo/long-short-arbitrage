@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import Database
 from app.domain.execution.pricing import validated_execution_decimal
+from app.services.cross_symbol_price_index import AggregateMetric
 from app.models import (
     CrossSymbolAggregateGroup,
     CrossSymbolAggregateLeg,
@@ -294,6 +295,62 @@ class GroupAggregationRepository:
             group.version += 1
             session.flush()
             return group, should_fire
+
+    def write_metric(self, metric: AggregateMetric) -> bool:
+        """Checkpoint rebuildable tracking fields without changing safety version."""
+
+        if not isinstance(metric, AggregateMetric) or metric.group_id < 1:
+            raise GroupAggregationValidationError("aggregate metric is invalid")
+        source_pnl = self._signed_decimal(
+            "source projected PnL", metric.source_pnl_usdt
+        )
+        target_pnl = self._signed_decimal(
+            "target projected PnL", metric.target_pnl_usdt
+        )
+        combined_pnl = self._signed_decimal(
+            "combined projected PnL", metric.combined_pnl_usdt
+        )
+        rate = self._signed_decimal("current profit rate", metric.rate)
+        peak = self._signed_decimal("peak profit rate", metric.peak_profit_rate)
+        if peak < ZERO:
+            raise GroupAggregationValidationError(
+                "peak profit rate must be nonnegative"
+            )
+        if metric.active_tier is None:
+            if metric.trigger_profit_rate is not None:
+                raise GroupAggregationValidationError(
+                    "aggregate metric tracker state is invalid"
+                )
+            trigger = None
+        else:
+            if (
+                type(metric.active_tier) is not int
+                or not 1 <= metric.active_tier <= 4
+                or metric.trigger_profit_rate is None
+            ):
+                raise GroupAggregationValidationError(
+                    "aggregate metric tracker state is invalid"
+                )
+            trigger = self._signed_decimal(
+                "trigger profit rate", metric.trigger_profit_rate
+            )
+        with self._database.immediate_session() as session:
+            group = self._group(session, metric.group_id)
+            if (
+                group.status != "tracking"
+                or group.version != metric.group_version
+                or group.source_notional_usdt != metric.source_notional_usdt
+            ):
+                return False
+            group.source_projected_pnl_usdt = source_pnl
+            group.target_projected_pnl_usdt = target_pnl
+            group.combined_projected_pnl_usdt = combined_pnl
+            group.current_profit_rate = rate
+            group.active_tier = metric.active_tier
+            group.peak_profit_rate = peak
+            group.trigger_profit_rate = trigger
+            session.flush()
+            return True
 
     @staticmethod
     def _group(session: Session, group_id: int) -> CrossSymbolAggregateGroup:

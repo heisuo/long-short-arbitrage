@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from decimal import Decimal
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 import inspect
 from typing import Literal, Protocol
 
@@ -22,7 +24,13 @@ from app.models import (
     ExecutionIntent,
     ManagedOrder,
     SideCycle,
+    StrategyGroupTakeProfitTier,
     StrategyRun,
+)
+from app.services.aggregate_metric_checkpoint import AggregateMetricCheckpoint
+from app.services.cross_symbol_price_index import (
+    AggregateMetric,
+    LinearAggregateFormula,
 )
 from app.services.group_aggregation_repository import (
     GroupAggregationConflict,
@@ -92,6 +100,54 @@ class CrossSymbolDispatchResult:
             raise ValueError("cross-symbol dispatch fills are invalid")
         if self.status == "unknown" and self.fills:
             raise ValueError("unknown dispatch cannot claim fills")
+
+
+@dataclass(slots=True)
+class _AggregateTracker:
+    formula: LinearAggregateFormula
+    source_run_id: int
+    tiers: tuple[tuple[int, Decimal, Decimal], ...]
+    peak_profit_rate: Decimal
+    active_tier: int | None
+    trigger_profit_rate: Decimal | None
+
+    @staticmethod
+    def _quantize(value: Decimal) -> Decimal:
+        with localcontext(Context(prec=80, rounding=ROUND_HALF_EVEN)):
+            quantized = value.quantize(Decimal("0.000000000000000001"))
+        return Decimal("0") if quantized == 0 else quantized
+
+    def advance(self, metric: AggregateMetric) -> tuple[AggregateMetric, bool]:
+        if metric.rate > self.peak_profit_rate:
+            self.peak_profit_rate = metric.rate
+        reached = [
+            tier
+            for tier in self.tiers
+            if self.peak_profit_rate >= tier[1]
+        ]
+        if reached:
+            tier_no, _activation, drawdown = reached[-1]
+            self.active_tier = tier_no
+            self.trigger_profit_rate = self._quantize(
+                self.peak_profit_rate
+                * (Decimal("100") - drawdown)
+                / Decimal("100")
+            )
+        else:
+            self.active_tier = None
+            self.trigger_profit_rate = None
+        tracked = replace(
+            metric,
+            active_tier=self.active_tier,
+            peak_profit_rate=self.peak_profit_rate,
+            trigger_profit_rate=self.trigger_profit_rate,
+        )
+        should_fire = (
+            self.active_tier is not None
+            and self.trigger_profit_rate is not None
+            and metric.rate <= self.trigger_profit_rate
+        )
+        return tracked, should_fire
 
 
 class CrossSymbolDispatcher(Protocol):
@@ -340,6 +396,7 @@ class CrossSymbolExecutor:
         owner_symbol_id: int,
         owner_contract: str,
         dispatcher: CrossSymbolDispatcher,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not isinstance(database, Database) or not isinstance(
             repository, GroupAggregationRepository
@@ -351,12 +408,70 @@ class CrossSymbolExecutor:
             raise ValueError("cross-symbol owner contract is invalid")
         if not callable(getattr(dispatcher, "submit", None)):
             raise ValueError("cross-symbol dispatcher is invalid")
+        if clock is not None and not callable(clock):
+            raise ValueError("cross-symbol clock is invalid")
         self._database = database
         self._repository = repository
         self._market_hub = market_hub
         self._owner_symbol_id = owner_symbol_id
         self._owner_contract = owner_contract
         self._dispatcher = dispatcher
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._checkpoint = AggregateMetricCheckpoint(
+            sink=repository,
+            interval=timedelta(seconds=1),
+        )
+        self._trackers: dict[int, _AggregateTracker] = {}
+        self._tier_cache: dict[
+            tuple[int, int], tuple[tuple[int, Decimal, Decimal], ...]
+        ] = {}
+
+    def _tiers(self, strategy_group_id: int, config_version: int):
+        key = (strategy_group_id, config_version)
+        cached = self._tier_cache.get(key)
+        if cached is not None:
+            return cached
+        with self._database.session() as session:
+            rows = tuple(
+                session.scalars(
+                    select(StrategyGroupTakeProfitTier)
+                    .where(StrategyGroupTakeProfitTier.group_id == strategy_group_id)
+                    .order_by(StrategyGroupTakeProfitTier.tier_no.asc())
+                )
+            )
+        if len(rows) != 4 or [item.tier_no for item in rows] != [1, 2, 3, 4]:
+            raise GroupAggregationConflict(
+                "aggregate take-profit tiers are incomplete"
+            )
+        tiers = tuple(
+            (
+                item.tier_no,
+                item.activation_profit_rate,
+                item.peak_drawdown_rate,
+            )
+            for item in rows
+        )
+        self._tier_cache[key] = tiers
+        return tiers
+
+    def _tracker(self, group) -> _AggregateTracker:
+        current = self._trackers.get(group.id)
+        if (
+            current is not None
+            and current.formula.group_version == group.version
+            and current.source_run_id == group.source_run_id
+        ):
+            return current
+        tracker = _AggregateTracker(
+            formula=LinearAggregateFormula.from_group(group),
+            source_run_id=group.source_run_id,
+            tiers=self._tiers(group.strategy_group_id, group.config_version),
+            peak_profit_rate=group.peak_profit_rate,
+            active_tier=group.active_tier,
+            trigger_profit_rate=group.trigger_profit_rate,
+        )
+        self._trackers[group.id] = tracker
+        return tracker
 
     def _run_id(self, cycle_id: int) -> int:
         with self._database.session() as session:
@@ -454,8 +569,10 @@ class CrossSymbolExecutor:
         )
         return False
 
-    async def fire(self, group_id: int) -> str:
+    async def fire(self, group_id: int, *, expected_version: int | None = None) -> str:
         group = self._repository.group(group_id)
+        if expected_version is not None and group.version != expected_version:
+            raise GroupAggregationConflict("aggregate group version conflict")
         if (
             group.owner_symbol_id != self._owner_symbol_id
             or group.source_contract != self._owner_contract
@@ -556,8 +673,18 @@ class CrossSymbolExecutor:
                 )
         return await self.fire(group.id)
 
-    async def on_market_change(self, group_id: int, source_run_id: int) -> str:
-        group = self._repository.group(group_id)
+    async def on_market_change(
+        self,
+        group_id: int,
+        source_run_id: int,
+        *,
+        group_snapshot=None,
+        quote_sequence: int = 0,
+        observed_at: datetime | None = None,
+    ) -> str:
+        group = group_snapshot or self._repository.group(group_id)
+        if group.id != group_id:
+            raise CrossSymbolOwnershipError("aggregate snapshot identity conflicts")
         if group.source_run_id != source_run_id:
             raise CrossSymbolOwnershipError("aggregate source run ownership conflicts")
         if (
@@ -576,6 +703,33 @@ class CrossSymbolExecutor:
         target_quote = self._market_hub.quote(group.target_contract)
         if source_quote is None or target_quote is None:
             raise CrossSymbolExecutionError("aggregate quote is unavailable")
+        if group_snapshot is not None:
+            if type(quote_sequence) is not int or quote_sequence < 0:
+                raise CrossSymbolExecutionError("aggregate quote sequence is invalid")
+            observed = observed_at or self._clock()
+            if not isinstance(observed, datetime) or observed.tzinfo is None:
+                raise CrossSymbolExecutionError(
+                    "aggregate quote timestamp must be timezone-aware"
+                )
+            tracker = self._tracker(group)
+            metric = replace(
+                tracker.formula.evaluate(
+                    self._close_price(group.source_side, source_quote),
+                    self._close_price(group.target_side, target_quote),
+                ),
+                quote_sequence=quote_sequence,
+                observed_at=observed,
+            )
+            metric, should_fire = tracker.advance(metric)
+            self._checkpoint.offer(metric)
+            if should_fire:
+                self._repository.write_metric(metric)
+                self._checkpoint.discard(group.id)
+                return await self.fire(
+                    group.id, expected_version=metric.group_version
+                )
+            self._checkpoint.flush_due(self._clock())
+            return "tracking"
         metrics = combined_profit_rate(
             source=PnlLeg(
                 side=Side(group.source_side),

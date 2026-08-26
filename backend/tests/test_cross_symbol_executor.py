@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -13,7 +14,10 @@ from app.services.cross_symbol_executor import (
     CrossSymbolOwnershipError,
     ReconciledCrossSymbolDispatcher,
 )
-from app.services.group_aggregation_repository import GroupAggregationRepository
+from app.services.group_aggregation_repository import (
+    GroupAggregationConflict,
+    GroupAggregationRepository,
+)
 from app.services.live_market_hub import MarketDataUnavailable
 from tests.cross_symbol_fixtures import cross_symbol_context
 from tests.test_group_aggregation_repository import plan
@@ -85,7 +89,7 @@ def test_terminal_dispatch_requires_exact_recovered_fill_quantity() -> None:
     assert result.fills == ()
 
 
-def build(tmp_path, *, owner_contract="ETH_USDT"):
+def build(tmp_path, *, owner_contract="ETH_USDT", clock=None):
     database, ids = cross_symbol_context(tmp_path)
     repo = GroupAggregationRepository(database)
     group = repo.upsert_tracking_group(plan(ids))
@@ -98,6 +102,7 @@ def build(tmp_path, *, owner_contract="ETH_USDT"):
         owner_symbol_id=ids[f"{owner_contract}:symbol"],
         owner_contract=owner_contract,
         dispatcher=dispatcher,
+        **({"clock": clock} if clock is not None else {}),
     )
     return database, ids, repo, group, hub, dispatcher, executor
 
@@ -299,3 +304,141 @@ async def test_market_changes_track_combined_rate_then_fire_on_drawdown(tmp_path
     hub.quotes["ETH_USDT"] = Quote("84", "85")
     assert await executor.on_market_change(group.id, group.source_run_id) == "completed"
     assert [item.contract for item in gate.orders] == ["ETH_USDT", "BTC_USDT"]
+
+
+@pytest.mark.asyncio
+async def test_snapshot_market_changes_avoid_per_tick_repository_io(
+    tmp_path, monkeypatch
+):
+    now = [datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)]
+    _database, _ids, repo, group, _hub, gate, executor = build(
+        tmp_path, clock=lambda: now[0]
+    )
+    calls = {"group": 0, "legacy_advance": 0, "checkpoint": 0}
+    original_group = repo.group
+    original_checkpoint = repo.write_metric
+
+    def counted_group(group_id):
+        calls["group"] += 1
+        return original_group(group_id)
+
+    def forbidden_legacy(*args, **kwargs):
+        calls["legacy_advance"] += 1
+        raise AssertionError("per-tick durable tracking must not run")
+
+    def counted_checkpoint(metric):
+        calls["checkpoint"] += 1
+        return original_checkpoint(metric)
+
+    monkeypatch.setattr(repo, "group", counted_group)
+    monkeypatch.setattr(repo, "advance_tracking_metrics", forbidden_legacy)
+    monkeypatch.setattr(repo, "write_metric", counted_checkpoint)
+
+    for sequence in range(100):
+        assert (
+            await executor.on_market_change(
+                group.id,
+                group.source_run_id,
+                group_snapshot=group,
+                quote_sequence=sequence,
+                observed_at=now[0],
+            )
+            == "tracking"
+        )
+
+    assert calls == {"group": 0, "legacy_advance": 0, "checkpoint": 0}
+    now[0] += timedelta(seconds=1)
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=100,
+            observed_at=now[0],
+        )
+        == "tracking"
+    )
+    assert calls == {"group": 0, "legacy_advance": 0, "checkpoint": 1}
+    assert gate.orders == []
+
+    persisted = original_group(group.id)
+    assert persisted.version == group.version
+    assert persisted.combined_projected_pnl_usdt == Decimal(
+        "0.016000000000000000"
+    )
+
+
+@pytest.mark.asyncio
+async def test_snapshot_trigger_freezes_version_before_first_gate_post(
+    tmp_path, monkeypatch
+):
+    _database, _ids, repo, group, hub, gate, executor = build(tmp_path)
+    original_submit = gate.submit
+
+    async def assert_frozen_before_submit(order):
+        assert repo.group(order.aggregate_group_id).status != "tracking"
+        return await original_submit(order)
+
+    monkeypatch.setattr(gate, "submit", assert_frozen_before_submit)
+    observed_at = datetime.now(timezone.utc)
+    hub.quotes["ETH_USDT"] = Quote("79", "80")
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=1,
+            observed_at=observed_at,
+        )
+        == "tracking"
+    )
+    hub.quotes["ETH_USDT"] = Quote("84", "85")
+
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=2,
+            observed_at=observed_at,
+        )
+        == "completed"
+    )
+    assert [item.contract for item in gate.orders] == ["ETH_USDT", "BTC_USDT"]
+
+
+@pytest.mark.asyncio
+async def test_stale_snapshot_trigger_fails_before_gate_post(tmp_path) -> None:
+    _database, _ids, repo, group, hub, gate, executor = build(tmp_path)
+    observed_at = datetime.now(timezone.utc)
+    hub.quotes["ETH_USDT"] = Quote("79", "80")
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=1,
+            observed_at=observed_at,
+        )
+        == "tracking"
+    )
+    repo.advance_tracking_metrics(
+        group.id,
+        expected_version=group.version,
+        source_pnl_usdt=Decimal("0"),
+        target_pnl_usdt=Decimal("0"),
+        combined_pnl_usdt=Decimal("0"),
+        current_profit_rate=Decimal("0"),
+    )
+    hub.quotes["ETH_USDT"] = Quote("84", "85")
+
+    with pytest.raises(GroupAggregationConflict, match="version conflict"):
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=2,
+            observed_at=observed_at,
+        )
+
+    assert gate.orders == []

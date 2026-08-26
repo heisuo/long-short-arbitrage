@@ -17,6 +17,7 @@ from app.services.group_aggregation_repository import (
     GroupAggregationConflict,
     GroupAggregationRepository,
 )
+from app.services.cross_symbol_price_index import AggregateMetric
 from tests.cross_symbol_fixtures import cross_symbol_context
 
 
@@ -47,6 +48,56 @@ def plan(ids: dict[str, int], *, source_batch: int | None = None, target_quantit
         target_quantity=Decimal(target_quantity),
         config_version=1,
         selection_version=1,
+    )
+
+
+def test_rebuildable_metric_checkpoint_does_not_advance_safety_version(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids))
+
+    written = repo.write_metric(
+        AggregateMetric(
+            group_id=group.id,
+            group_version=group.version,
+            source_pnl_usdt=Decimal("0.42"),
+            target_pnl_usdt=Decimal("-0.004"),
+            combined_pnl_usdt=Decimal("0.416"),
+            source_notional_usdt=Decimal("2.02"),
+            rate=Decimal("20.594059405940594059"),
+            quote_sequence=17,
+            active_tier=4,
+            peak_profit_rate=Decimal("20.594059405940594059"),
+            trigger_profit_rate=Decimal("18.534653465346534653"),
+        )
+    )
+
+    persisted = repo.group(group.id)
+    assert written is True
+    assert persisted.version == group.version
+    assert persisted.current_profit_rate == Decimal("20.594059405940594059")
+    assert persisted.active_tier == 4
+
+
+def test_stale_metric_checkpoint_is_ignored_after_freeze(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids))
+    repo.freeze_and_lock(group.id, expected_version=group.version)
+
+    assert (
+        repo.write_metric(
+            AggregateMetric(
+                group_id=group.id,
+                group_version=group.version,
+                source_pnl_usdt=Decimal("1"),
+                target_pnl_usdt=Decimal("1"),
+                combined_pnl_usdt=Decimal("2"),
+                source_notional_usdt=Decimal("2.02"),
+                rate=Decimal("99"),
+            )
+        )
+        is False
     )
 
 

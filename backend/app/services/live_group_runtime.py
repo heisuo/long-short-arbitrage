@@ -427,7 +427,11 @@ class LiveGroupExecutionWorker:
                 for aggregate in price_index.affected(quote.contract):
                     if aggregate.owner_symbol_id == current.id:
                         await executor.on_market_change(
-                            aggregate.id, aggregate.source_run_id
+                            aggregate.id,
+                            aggregate.source_run_id,
+                            group_snapshot=aggregate,
+                            quote_sequence=quote.sequence,
+                            observed_at=quote.received_at,
                         )
 
             executor = LiveSymbolExecutor(
