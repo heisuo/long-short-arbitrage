@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal
+from typing import Callable, Literal
 
 from app.services.execution_repository import (
     ExecutionRepositoryError,
@@ -139,17 +139,28 @@ class OrderReconciler:
         price,
         preflight,
         fill_recovery,
+        execution_guard: Callable[[], None] | None = None,
     ) -> None:
+        if execution_guard is not None and not callable(execution_guard):
+            raise ValueError("execution guard must be callable")
         self._repository = repository
         self._ordinary = ordinary
         self._price = price
         self._preflight = preflight
         self._fill_recovery = fill_recovery
+        self._execution_guard = execution_guard
+
+    def _assert_execution_open(self) -> None:
+        if self._execution_guard is not None:
+            result = self._execution_guard()
+            if result is not None:
+                raise TypeError("execution guard must be synchronous")
 
     async def submit_ordinary_create(
         self, request: OrdinaryCreateRequest
     ) -> CoordinationResult:
         try:
+            self._assert_execution_open()
             prepared = self._repository.prepare_ordinary_order_create(
                 request.run_id,
                 request.side_cycle_id,
@@ -173,6 +184,7 @@ class OrderReconciler:
             )
             if prepared.intent.status != "prepared" or prepared.order.status != "prepared":
                 return await self.reconcile_order(prepared.intent.id, prepared.order.id)
+            self._assert_execution_open()
             permit = self._repository.begin_intent_dispatch(
                 prepared.intent.id,
                 prepared.order.id,
@@ -180,6 +192,7 @@ class OrderReconciler:
                 expected_intent_version=prepared.intent.version,
                 expected_order_version=prepared.order.version,
             )
+            self._assert_execution_open()
             observed = await self._ordinary.create_ordinary_order(permit)
             route = self._repository.inspect_order_reconcile_route(
                 prepared.intent.id, prepared.order.id
@@ -210,6 +223,7 @@ class OrderReconciler:
         self, request: PriceCreateRequest
     ) -> CoordinationResult:
         try:
+            self._assert_execution_open()
             prepared = self._repository.prepare_price_order_create(
                 request.run_id,
                 request.side_cycle_id,
@@ -235,6 +249,7 @@ class OrderReconciler:
             )
             if prepared.intent.status != "prepared" or prepared.order.status != "prepared":
                 return await self.reconcile_order(prepared.intent.id, prepared.order.id)
+            self._assert_execution_open()
             permit = self._repository.begin_intent_dispatch(
                 prepared.intent.id,
                 prepared.order.id,
@@ -242,6 +257,7 @@ class OrderReconciler:
                 expected_intent_version=prepared.intent.version,
                 expected_order_version=prepared.order.version,
             )
+            self._assert_execution_open()
             ack = await self._price.create_price_order(permit)
             route = self._repository.inspect_order_reconcile_route(
                 prepared.intent.id, prepared.order.id
@@ -310,6 +326,7 @@ class OrderReconciler:
             )
         operation = f"cancel_{request.order_kind}"
         try:
+            self._assert_execution_open()
             if request.order_kind == "ordinary":
                 prepare = self._repository.prepare_ordinary_order_cancel
             elif request.order_kind == "price_triggered":
@@ -335,6 +352,7 @@ class OrderReconciler:
                 "partially_filled",
             }:
                 return await self.reconcile_order(intent.id, request.managed_order_id)
+            self._assert_execution_open()
             permit = self._repository.begin_intent_dispatch(
                 intent.id,
                 request.managed_order_id,
@@ -342,6 +360,7 @@ class OrderReconciler:
                 expected_intent_version=intent.version,
                 expected_order_version=route.managed_order_version,
             )
+            self._assert_execution_open()
             if request.order_kind == "ordinary":
                 observed = await self._ordinary.cancel_ordinary_order(permit)
                 gate_order_id = observed.gate_id

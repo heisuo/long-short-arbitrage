@@ -9,7 +9,8 @@ import pytest
 
 from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.gate_stream_client import GateStreamFailure
-from app.services.live_group_worker import LiveGroupWorker
+from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
+from app.services.live_group_worker import LiveGroupCleanupTimeout, LiveGroupWorker
 from app.services.live_market_hub import LiveMarketHub, MarketDataUnavailable
 from app.services.live_symbol_executor import LiveSymbolExecutor
 
@@ -563,14 +564,139 @@ async def test_cancelled_shutdown_timeout_isolates_without_lock_deadlock() -> No
 
     task = asyncio.create_task(worker.run(stop))
     await handler_started.wait()
+    private_consumer = worker._private_task
+    assert private_consumer is not None
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=0.2)
 
     assert worker.pause_reason == "PRIVATE_DRAIN_TIMEOUT"
     assert btc.lifecycle_state == "isolated"
+    assert private_consumer.done()
     release_cancelled_handler.set()
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_fences_side_effecting_decision_before_old_task_resumes(
+) -> None:
+    stop = asyncio.Event()
+    decision_started = asyncio.Event()
+    fence = ExecutionFence()
+    side_effects: list[str] = []
+
+    async def decide(_quote):
+        decision_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            with pytest.raises(ExecutionFenceClosed, match="STREAM_PROTOCOL"):
+                fence.assert_open()
+            return ()
+        fence.assert_open()
+        side_effects.append("order")
+        return ()
+
+    async def observe(on_event, _observed_stop: asyncio.Event) -> None:
+        await on_event(trade("BTC_USDT"))
+        await on_event(book("BTC_USDT"))
+        await decision_started.wait()
+        raise GateStreamFailure("STREAM_PROTOCOL")
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=decide,
+        submit_market=lambda _signal: None,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: NOW
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        reconcile=lambda: None,
+        observe=observe,
+        execution_fence=fence,
+        private_drain_timeout_seconds=0.02,
+    )
+
+    with pytest.raises(GateStreamFailure, match="STREAM_PROTOCOL"):
+        await asyncio.wait_for(worker.run(stop), timeout=0.2)
+
+    assert fence.reason == "STREAM_PROTOCOL"
+    assert side_effects == []
+    assert btc.lifecycle_state == "isolated"
+
+
+@pytest.mark.asyncio
+async def test_cleanup_timeout_retains_stubborn_task_and_forbids_worker_reuse() -> None:
+    stop = asyncio.Event()
+    handler_started = asyncio.Event()
+    release_handler = asyncio.Event()
+    cancellations = 0
+
+    async def apply_private(_event: GateStreamEvent) -> None:
+        nonlocal cancellations
+        handler_started.set()
+        while not release_handler.is_set():
+            try:
+                await release_handler.wait()
+            except asyncio.CancelledError:
+                cancellations += 1
+                if cancellations > 2:
+                    raise
+
+    async def observe(on_event, _observed_stop: asyncio.Event) -> None:
+        await on_event(
+            GateStreamEvent(
+                kind="private",
+                channel="futures.positions",
+                event="update",
+                occurred_at=NOW,
+                contract="BTC_USDT",
+                identifier="position-stubborn",
+            )
+        )
+        await asyncio.Event().wait()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=lambda _quote: (),
+        submit_market=lambda _signal: None,
+        apply_private=apply_private,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: NOW
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        reconcile=lambda: None,
+        observe=observe,
+        private_drain_timeout_seconds=0.01,
+    )
+
+    run_task = asyncio.create_task(worker.run(stop))
+    await handler_started.wait()
+    private_consumer = worker._private_task
+    assert private_consumer is not None
+    run_task.cancel()
+    with pytest.raises(LiveGroupCleanupTimeout):
+        await asyncio.wait_for(run_task, timeout=0.2)
+
+    assert cancellations == 2
+    assert not private_consumer.done()
+    assert private_consumer in worker._shutdown_pending_tasks
+    with pytest.raises(LiveGroupCleanupTimeout, match="prior live group tasks"):
+        await worker.run(stop)
+
+    release_handler.set()
+    await asyncio.gather(private_consumer, return_exceptions=True)
+    assert private_consumer.done()
 
 
 @pytest.mark.asyncio

@@ -231,6 +231,7 @@ class LiveStrategyWorker:
         strategy_id: int | None = None,
         runtime_mode: str = "legacy_polling",
         sleep: Callable[[float], object] = asyncio.sleep,
+        execution_guard: Callable[[], None] | None = None,
     ) -> None:
         if settings.execution_mode != "live" or not settings.execution_worker_enabled:
             raise ValueError("live execution worker is not enabled")
@@ -240,6 +241,8 @@ class LiveStrategyWorker:
             raise ValueError("live strategy identity is invalid")
         if runtime_mode not in {"legacy_polling", "group_websocket"}:
             raise ValueError("live strategy runtime mode is invalid")
+        if execution_guard is not None and not callable(execution_guard):
+            raise ValueError("live strategy execution guard is invalid")
         self._strategy_id = resolved_strategy_id
         self._database = database
         self._authority = authority
@@ -257,9 +260,15 @@ class LiveStrategyWorker:
             self._connection_id(),
             execution_authority=authority,
         )
-        self._price = GatePriceOrderCoordinator(self._client, self._repository)
+        self._price = GatePriceOrderCoordinator(
+            self._client,
+            self._repository,
+            execution_guard=execution_guard,
+        )
         self._ordinary = GateOrdinaryOrderCoordinator(
-            self._client, self._repository
+            self._client,
+            self._repository,
+            execution_guard=execution_guard,
         )
         self._preflight = GateTradingPreflight(self._client, self._repository)
         self._fill_recovery = GateFillRecovery(self._client, self._repository)
@@ -269,6 +278,7 @@ class LiveStrategyWorker:
             price=self._price,
             preflight=self._preflight,
             fill_recovery=self._fill_recovery,
+            execution_guard=execution_guard,
         )
         self._engine = ExecutionEngine(
             max_market_age=timedelta(seconds=300), runtime_mode=runtime_mode

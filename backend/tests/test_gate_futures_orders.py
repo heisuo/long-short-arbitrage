@@ -1139,6 +1139,57 @@ async def test_create_market_ioc_uses_exact_body_and_persists_terminal_result(
 
 
 @pytest.mark.asyncio
+async def test_execution_fence_is_rechecked_at_ordinary_http_send_boundary(
+    order_domain,
+):
+    from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
+
+    _database, repository, *_rest = order_domain
+    _connection_id, run_id, cycles = order_domain[-1]
+    fence = ExecutionFence()
+    sent_methods = []
+
+    def handler(request):
+        sent_methods.append(request.method)
+        if request.url.path.endswith("/spot/time"):
+            fence.poison("PRIVATE_STREAM_FAILED")
+            return httpx.Response(200, json={"server_time": int(time.time() * 1000)})
+        raise AssertionError("closed execution fence must block the order POST")
+
+    client, http_client = _production_client(order_domain, handler)
+    coordinator = GateOrdinaryOrderCoordinator(
+        client,
+        repository,
+        execution_guard=fence.assert_open,
+    )
+    prepared = repository.prepare_ordinary_order_create(
+        run_id,
+        cycles["long"],
+        expected_run_version=1,
+        operation="long_open",
+        purpose="initial",
+        client_tag="t-fenced-http-send",
+        requested_quantity=Decimal("2"),
+        reduce_only=False,
+        idempotency_key="fenced-http-send",
+    )
+    permit = repository.begin_intent_dispatch(
+        prepared.intent.id,
+        prepared.order.id,
+        "order-worker",
+        expected_intent_version=prepared.intent.version,
+        expected_order_version=prepared.order.version,
+    )
+    try:
+        with pytest.raises(ExecutionFenceClosed, match="PRIVATE_STREAM_FAILED"):
+            await coordinator.create_ordinary_order(permit)
+    finally:
+        await http_client.aclose()
+
+    assert sent_methods == ["GET"]
+
+
+@pytest.mark.asyncio
 async def test_create_market_ioc_maps_explicit_slippage_cap_to_gate_body(order_domain):
     sent_bodies = []
 

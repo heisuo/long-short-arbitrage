@@ -9,12 +9,17 @@ from typing import Literal
 
 from app.services.gate_stream_client import GateStreamFailure
 from app.services.gate_stream_protocol import GateStreamEvent
+from app.services.execution_fence import ExecutionFence
 from app.services.live_market_hub import LiveMarketHub, MarketDataUnavailable
 from app.services.live_symbol_executor import LiveSymbolExecutor
 from app.services.market_event_pump import MarketEventPump
 
 
 GroupLifecycle = Literal["starting", "running", "paused", "stopped"]
+
+
+class LiveGroupCleanupTimeout(RuntimeError):
+    """A prior stream generation still owns tasks and must not reconnect."""
 
 
 async def _await_result(value: object) -> object:
@@ -39,6 +44,7 @@ class LiveGroupWorker:
         contracts_changed: Callable[[frozenset[str]], object] | None = None,
         private_event_capacity: int = 4_096,
         private_drain_timeout_seconds: float = 5.0,
+        execution_fence: ExecutionFence | None = None,
     ) -> None:
         if type(group_id) is not int or group_id <= 0:
             raise ValueError("live group identity is invalid")
@@ -69,6 +75,10 @@ class LiveGroupWorker:
             or not 0.01 <= float(private_drain_timeout_seconds) <= 60
         ):
             raise ValueError("live group private drain timeout is invalid")
+        if execution_fence is not None and not isinstance(
+            execution_fence, ExecutionFence
+        ):
+            raise ValueError("live group execution fence is invalid")
         self.group_id = group_id
         self._hub = hub
         self._executors = {item.contract: item for item in rows}
@@ -87,6 +97,8 @@ class LiveGroupWorker:
         self._public_task: asyncio.Task[None] | None = None
         self._private_ingress_task: asyncio.Task[None] | None = None
         self._poison_reason: str | None = None
+        self._execution_fence = execution_fence or ExecutionFence()
+        self._shutdown_pending_tasks: set[asyncio.Task[object]] = set()
 
     @property
     def lifecycle_state(self) -> GroupLifecycle:
@@ -139,6 +151,8 @@ class LiveGroupWorker:
 
     async def _dispatch_private(self) -> None:
         while True:
+            if self._poison_reason is not None:
+                raise GateStreamFailure(self._poison_reason)
             event = await self._hub.next_account_event()
             try:
                 async with self._execution_barrier:
@@ -157,6 +171,8 @@ class LiveGroupWorker:
                         raise
             finally:
                 self._hub.account_event_done()
+            if self._poison_reason is not None:
+                raise GateStreamFailure(self._poison_reason)
 
     async def _dispatch_public(self, pump: MarketEventPump) -> None:
         while True:
@@ -194,20 +210,41 @@ class LiveGroupWorker:
     def _poison(self, reason: str) -> None:
         if self._poison_reason is None:
             self._poison_reason = reason
+        self._execution_fence.poison(reason)
+
+    def _retain_pending_tasks(
+        self, tasks: tuple[asyncio.Task[object], ...]
+    ) -> None:
+        def consume(task: asyncio.Task[object]) -> None:
+            self._shutdown_pending_tasks.discard(task)
+            if not task.cancelled():
+                task.exception()
+
+        for task in tasks:
+            self._shutdown_pending_tasks.add(task)
+            task.add_done_callback(consume)
 
     async def _cancel_tasks_bounded(
         self, tasks: tuple[asyncio.Task[object], ...]
-    ) -> None:
+    ) -> tuple[asyncio.Task[object], ...]:
         if not tasks:
-            return
+            return ()
         for task in tasks:
             task.cancel()
-        done, _pending = await asyncio.wait(
+        done, pending = await asyncio.wait(
             tasks, timeout=self._private_drain_timeout_seconds
         )
+        if pending:
+            for task in pending:
+                task.cancel()
+            second_done, pending = await asyncio.wait(
+                pending, timeout=self._private_drain_timeout_seconds
+            )
+            done.update(second_done)
         for task in done:
             if not task.cancelled():
                 task.exception()
+        return tuple(task for task in tasks if task in pending)
 
     async def fail_account_private_stream(self, reason: str) -> None:
         if not isinstance(reason, str) or not reason:
@@ -224,6 +261,16 @@ class LiveGroupWorker:
             raise ValueError("live group stop event is invalid")
         if self._reconcile is None or self._observe is None:
             raise RuntimeError("live group runtime dependencies are unavailable")
+        if self._shutdown_pending_tasks or any(
+            task is not None
+            for task in (
+                self._private_task,
+                self._public_task,
+                self._private_ingress_task,
+            )
+        ):
+            raise LiveGroupCleanupTimeout("prior live group tasks are still active")
+        self._execution_fence.assert_open()
         self._lifecycle_state = "starting"
         self._poison_reason = None
         await _await_result(self._reconcile())
@@ -239,6 +286,7 @@ class LiveGroupWorker:
         )
         self._lifecycle_state = "running"
         failed = False
+        drain_task: asyncio.Task[None] | None = None
         try:
             done, _pending = await asyncio.wait(
                 (
@@ -291,6 +339,7 @@ class LiveGroupWorker:
             await self.fail_account_private_stream("GROUP_EVENT_CONSUMER")
             raise GateStreamFailure("GROUP_EVENT_CONSUMER") from None
         finally:
+            self._poison(self._poison_reason or "GROUP_STOPPED")
             consumers = tuple(
                 task
                 for task in (
@@ -300,15 +349,27 @@ class LiveGroupWorker:
                 )
                 if task is not None
             )
-            await self._cancel_tasks_bounded(
-                (observe_task, *consumers)
+            cleanup_tasks = (
+                observe_task,
+                *consumers,
+                *((drain_task,) if drain_task is not None else ()),
             )
-            self._private_task = None
-            self._public_task = None
-            self._private_ingress_task = None
+            pending = await self._cancel_tasks_bounded(cleanup_tasks)
+            if pending:
+                failed = True
+                await self.fail_account_private_stream("GROUP_CLEANUP_TIMEOUT")
+                self._retain_pending_tasks(pending)
+            else:
+                self._private_task = None
+                self._public_task = None
+                self._private_ingress_task = None
             if not failed:
                 self._hub.mark_disconnected()
                 self._lifecycle_state = "stopped"
+            if pending:
+                raise LiveGroupCleanupTimeout(
+                    "live group cleanup exceeded its bounded deadline"
+                )
 
 
-__all__ = ["LiveGroupWorker"]
+__all__ = ["LiveGroupCleanupTimeout", "LiveGroupWorker"]

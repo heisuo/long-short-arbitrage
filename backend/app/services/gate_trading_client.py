@@ -158,6 +158,7 @@ class _SignedTransport(Protocol):
         *,
         params: dict[str, str | int] | None = None,
         json_body: object | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> Any: ...
 
     async def delete(
@@ -166,6 +167,7 @@ class _SignedTransport(Protocol):
         *,
         params: dict[str, str | int] | None = None,
         json_body: object | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> Any: ...
 
 
@@ -1053,6 +1055,8 @@ class GateTradingClient:
         self,
         binding: IntentDispatchBinding,
         capability: ConsumedIntentDispatch,
+        *,
+        before_send: Callable[[], None] | None = None,
     ) -> GateFuturesOrder:
         self._assert_trading_write()
         if (
@@ -1118,6 +1122,7 @@ class GateTradingClient:
         response = await self._transport.post_decimal_response(
             f"/futures/{settle}/orders",
             json_body=body,
+            before_send=before_send,
         )
         return self._parse_ordinary_order(
             _mapping(response, name="ordinary create"),
@@ -1131,6 +1136,8 @@ class GateTradingClient:
         self,
         binding: IntentDispatchBinding,
         capability: ConsumedIntentDispatch,
+        *,
+        before_send: Callable[[], None] | None = None,
     ) -> GateFuturesOrder:
         self._assert_trading_write()
         if (
@@ -1169,7 +1176,8 @@ class GateTradingClient:
             capability, expected_binding=binding
         )
         response = await self._transport.delete_decimal_response(
-            f"/futures/{settle}/orders/{gate_order_id}"
+            f"/futures/{settle}/orders/{gate_order_id}",
+            before_send=before_send,
         )
         return self._parse_ordinary_order(
             _mapping(response, name="ordinary cancel"),
@@ -1187,6 +1195,7 @@ class GateTradingClient:
         latest: GateLatestTrade,
         *,
         now: datetime,
+        before_send: Callable[[], None] | None = None,
     ) -> GatePriceOrderCreateAck:
         self._assert_trading_write()
         if (
@@ -1279,6 +1288,10 @@ class GateTradingClient:
         if order_type is not None:
             body["order_type"] = order_type
         def final_claim() -> None:
+            if before_send is not None:
+                result = before_send()
+                if result is not None:
+                    raise TypeError("execution guard must be synchronous")
             try:
                 claimed = self._repository.claim_price_create_dispatch(
                     capability,
@@ -1345,6 +1358,8 @@ class GateTradingClient:
         self,
         binding: IntentDispatchBinding,
         capability: ConsumedIntentDispatch,
+        *,
+        before_send: Callable[[], None] | None = None,
     ) -> GatePriceTriggeredOrder:
         self._assert_trading_write()
         if (
@@ -1377,7 +1392,8 @@ class GateTradingClient:
         )
         response = _mapping(
             await self._transport.delete_decimal_response(
-                f"/futures/{settle}/price_orders/{parent_id}"
+                f"/futures/{settle}/price_orders/{parent_id}",
+                before_send=before_send,
             ),
             name="price cancel",
         )
@@ -2647,7 +2663,11 @@ class GateOrdinaryOrderCoordinator:
     """Repository-first ordinary order create coordination without ORM access."""
 
     def __init__(
-        self, client: GateTradingClient, repository: ExecutionRepository
+        self,
+        client: GateTradingClient,
+        repository: ExecutionRepository,
+        *,
+        execution_guard: Callable[[], None] | None = None,
     ) -> None:
         if not isinstance(client, GateTradingClient):
             raise ValueError("client must be a GateTradingClient")
@@ -2655,12 +2675,22 @@ class GateOrdinaryOrderCoordinator:
             raise ValueError("repository must be an ExecutionRepository")
         if client._repository is not repository:
             raise ValueError("client and coordinator must share one repository")
+        if execution_guard is not None and not callable(execution_guard):
+            raise ValueError("execution guard must be callable")
         self._client = client
         self._repository = repository
+        self._execution_guard = execution_guard
+
+    def _assert_execution_open(self) -> None:
+        if self._execution_guard is not None:
+            result = self._execution_guard()
+            if result is not None:
+                raise TypeError("execution guard must be synchronous")
 
     async def create_ordinary_order(
         self, permit: IntentDispatchPermit
     ) -> GateFuturesOrder:
+        self._assert_execution_open()
         binding = self._repository.inspect_intent_dispatch(permit)
         capability = self._repository.consume_intent_dispatch(
             permit,
@@ -2668,7 +2698,15 @@ class GateOrdinaryOrderCoordinator:
             lease_ttl_seconds=self._client._binding.write_lease_seconds,
         )
         try:
-            order = await self._client._create_ordinary_order(binding, capability)
+            order = await self._client._create_ordinary_order(
+                binding,
+                capability,
+                before_send=(
+                    self._assert_execution_open
+                    if self._execution_guard is not None
+                    else None
+                ),
+            )
         except GateOutcomeUnknown:
             self._persist_unknown(binding)
             raise
@@ -2750,6 +2788,7 @@ class GateOrdinaryOrderCoordinator:
     async def cancel_ordinary_order(
         self, permit: IntentDispatchPermit
     ) -> GateFuturesOrder:
+        self._assert_execution_open()
         binding = self._repository.inspect_intent_dispatch(permit)
         capability = self._repository.consume_intent_dispatch(
             permit,
@@ -2757,7 +2796,15 @@ class GateOrdinaryOrderCoordinator:
             lease_ttl_seconds=self._client._binding.write_lease_seconds,
         )
         try:
-            deleted = await self._client._cancel_ordinary_order(binding, capability)
+            deleted = await self._client._cancel_ordinary_order(
+                binding,
+                capability,
+                before_send=(
+                    self._assert_execution_open
+                    if self._execution_guard is not None
+                    else None
+                ),
+            )
             payload = json.loads(binding.payload_json)
             expected_size = _canonical_order_integer(
                 payload.get("signed_size"), field="size"
@@ -2867,6 +2914,7 @@ class GatePriceOrderCoordinator:
         repository: ExecutionRepository,
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        execution_guard: Callable[[], None] | None = None,
     ) -> None:
         if not isinstance(client, GateTradingClient):
             raise ValueError("client must be a GateTradingClient")
@@ -2876,9 +2924,18 @@ class GatePriceOrderCoordinator:
             raise ValueError("client and coordinator must share one repository")
         if not callable(sleep):
             raise ValueError("sleep must be an async callable")
+        if execution_guard is not None and not callable(execution_guard):
+            raise ValueError("execution guard must be callable")
         self._client = client
         self._repository = repository
         self._sleep = sleep
+        self._execution_guard = execution_guard
+
+    def _assert_execution_open(self) -> None:
+        if self._execution_guard is not None:
+            result = self._execution_guard()
+            if result is not None:
+                raise TypeError("execution guard must be synchronous")
 
     @staticmethod
     def _assert_order_matches_binding(
@@ -2983,6 +3040,7 @@ class GatePriceOrderCoordinator:
     async def create_price_order(
         self, permit: IntentDispatchPermit
     ) -> GatePriceOrderCreateAck:
+        self._assert_execution_open()
         binding = self._repository.inspect_intent_dispatch(permit)
         if binding.kind != "create_price_triggered":
             raise StateConflict("price create permit kind conflicts")
@@ -3012,6 +3070,11 @@ class GatePriceOrderCoordinator:
                 # Read the real clock after consume.  The client validates this
                 # value before it claims the irreversible POST capability.
                 now=self._repository._now(),
+                before_send=(
+                    self._assert_execution_open
+                    if self._execution_guard is not None
+                    else None
+                ),
             )
         except _PriceCreateFinalClaimError as error:
             try:
@@ -3082,6 +3145,7 @@ class GatePriceOrderCoordinator:
     async def cancel_price_order(
         self, permit: IntentDispatchPermit
     ) -> GatePriceTriggeredOrder:
+        self._assert_execution_open()
         binding = self._repository.inspect_intent_dispatch(permit)
         if binding.kind != "cancel_price_triggered":
             raise StateConflict("price cancel permit kind conflicts")
@@ -3091,7 +3155,15 @@ class GatePriceOrderCoordinator:
             lease_ttl_seconds=self._client._binding.write_lease_seconds,
         )
         try:
-            deleted = await self._client._cancel_price_order(binding, capability)
+            deleted = await self._client._cancel_price_order(
+                binding,
+                capability,
+                before_send=(
+                    self._assert_execution_open
+                    if self._execution_guard is not None
+                    else None
+                ),
+            )
             payload = json.loads(binding.payload_json)
             parent_id = parse_gate_int64_id(
                 payload.get("gate_price_order_id"), field="price order id"

@@ -532,6 +532,7 @@ class GateSignedTransport:
         *,
         params: Mapping[str, str | int] | None = None,
         json_body: object | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> Any:
         """Decode bounded decimal fields on an authenticated Gate order DELETE."""
 
@@ -542,6 +543,7 @@ class GateSignedTransport:
             params=params,
             json_body=json_body,
             _allow_decimal_response=True,
+            _before_send=before_send,
         )
 
     async def post(
@@ -578,9 +580,15 @@ class GateSignedTransport:
         *,
         params: Mapping[str, str | int] | None = None,
         json_body: object | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> Any:
         return await self.request(
-            "DELETE", endpoint, authenticated=True, params=params, json_body=json_body
+            "DELETE",
+            endpoint,
+            authenticated=True,
+            params=params,
+            json_body=json_body,
+            _before_send=before_send,
         )
 
     async def request(

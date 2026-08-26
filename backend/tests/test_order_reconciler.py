@@ -6,6 +6,7 @@ from decimal import Decimal
 import pytest
 
 from app.services.gate_client import GateClockError
+from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
 from app.services.gate_trading_client import (
     GatePreSendValidationError,
     GatePriceTriggerCrossed,
@@ -244,13 +245,14 @@ def _prepared(*, kind="ordinary", intent_status="prepared", order_status="prepar
     )
 
 
-def _service(repository, ordinary=None, price=None):
+def _service(repository, ordinary=None, price=None, execution_guard=None):
     return OrderReconciler(
         repository=repository,
         ordinary=ordinary or _Ordinary(),
         price=price or _Price(),
         preflight=_Record(),
         fill_recovery=_Record(),
+        execution_guard=execution_guard,
     )
 
 
@@ -349,6 +351,64 @@ async def test_submit_ordinary_create_owns_prepare_begin_and_dispatch():
     assert ordinary.created == ["permit"]
     assert result.intent_id == 11
     assert result.managed_order_id == 22
+
+
+@pytest.mark.asyncio
+async def test_closed_execution_fence_blocks_before_order_prepare():
+    repository = _Repository(_prepared())
+    fence = ExecutionFence()
+    fence.poison("PRIVATE_STREAM_FAILED")
+    service = _service(repository, execution_guard=fence.assert_open)
+
+    with pytest.raises(ExecutionFenceClosed, match="PRIVATE_STREAM_FAILED"):
+        await service.submit_ordinary_create(
+            OrdinaryCreateRequest(
+                run_id=1,
+                side_cycle_id=2,
+                expected_run_version=1,
+                operation="long_open",
+                purpose="initial",
+                client_tag="t-fenced-before-prepare",
+                requested_quantity=Decimal("2"),
+                reduce_only=False,
+                idempotency_key="fenced-before-prepare",
+                holder_id="worker-1",
+            )
+        )
+
+    assert repository.calls == []
+
+
+@pytest.mark.asyncio
+async def test_execution_fence_rechecks_before_begin_intent_dispatch():
+    fence = ExecutionFence()
+
+    class PoisoningRepository(_Repository):
+        def prepare_ordinary_order_create(self, *args, **kwargs):
+            prepared = super().prepare_ordinary_order_create(*args, **kwargs)
+            fence.poison("PRIVATE_STREAM_FAILED")
+            return prepared
+
+    repository = PoisoningRepository(_prepared())
+    service = _service(repository, execution_guard=fence.assert_open)
+
+    with pytest.raises(ExecutionFenceClosed, match="PRIVATE_STREAM_FAILED"):
+        await service.submit_ordinary_create(
+            OrdinaryCreateRequest(
+                run_id=1,
+                side_cycle_id=2,
+                expected_run_version=1,
+                operation="long_open",
+                purpose="initial",
+                client_tag="t-fenced-before-dispatch",
+                requested_quantity=Decimal("2"),
+                reduce_only=False,
+                idempotency_key="fenced-before-dispatch",
+                holder_id="worker-1",
+            )
+        )
+
+    assert [call[0] for call in repository.calls] == ["prepare_ordinary"]
 
 
 @pytest.mark.asyncio

@@ -509,6 +509,8 @@ git commit -m "feat: gate hot path with replay performance checks"
 
 ### Task 8: 条件式 Rust 公共行情侧车
 
+> 复审补充：组运行时已加入连接代际级执行栅栏。私有流失败会在数据库意图准备、dispatch permit 和 Gate HTTP 发送边界拒绝旧任务；清理连续两次取消仍超时则升级为致命失败并禁止原地重连。对应回归位于 `test_live_group_worker.py`、`test_order_reconciler.py`、`test_gate_futures_orders.py` 与 `test_gate_price_orders.py`。
+
 **Files:**
 - Create: `rust/market-hot-path/Cargo.toml`
 - Create: `rust/market-hot-path/src/main.rs`

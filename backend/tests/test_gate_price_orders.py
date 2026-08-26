@@ -919,6 +919,49 @@ async def test_create_checks_fresh_latest_trade_then_sends_exact_market_ioc(pric
 
 
 @pytest.mark.asyncio
+async def test_execution_fence_is_rechecked_at_price_http_send_boundary(price_domain):
+    from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
+
+    prepared = _prepare(price_domain)
+    permit = _permit(price_domain, prepared)
+    fence = ExecutionFence()
+    sent_methods = []
+
+    def handler(request):
+        sent_methods.append(request.method)
+        if request.method == "GET" and request.url.path.endswith("/trades"):
+            return httpx.Response(
+                200,
+                json=[{
+                    "id": 91,
+                    "create_time": NOW.timestamp() - 0.125,
+                    "create_time_ms": NOW.timestamp() - 0.125,
+                    "contract": "BTC_USDT",
+                    "size": 1,
+                    "price": "100",
+                }],
+            )
+        if request.url.path.endswith("/spot/time"):
+            fence.poison("PRIVATE_STREAM_FAILED")
+            return httpx.Response(200, json={"server_time": int(time.time() * 1000)})
+        raise AssertionError("closed execution fence must block the price-order POST")
+
+    client, http_client = _client(price_domain, handler)
+    coordinator = GatePriceOrderCoordinator(
+        client,
+        price_domain[1],
+        execution_guard=fence.assert_open,
+    )
+    try:
+        with pytest.raises(ExecutionFenceClosed, match="PRIVATE_STREAM_FAILED"):
+            await coordinator.create_price_order(permit)
+    finally:
+        await http_client.aclose()
+
+    assert "POST" not in sent_methods
+
+
+@pytest.mark.asyncio
 async def test_post_create_confirmation_retries_exact_parent_after_transient_404(
     price_domain
 ):

@@ -28,6 +28,7 @@ from app.services.connections import (
 from app.services.cross_symbol_executor import CrossSymbolExecutor
 from app.services.cross_symbol_price_index import CrossSymbolPriceIndex
 from app.services.execution_authority import ExecutionAuthority
+from app.services.execution_fence import ExecutionFence
 from app.services.execution_repository import ExecutionRepository
 from app.services.gate_client import GateReadOnlyClient
 from app.services.gate_stream_client import (
@@ -345,7 +346,9 @@ class LiveGroupExecutionWorker:
         self,
         symbols: tuple[StrategyGroupSymbol, ...],
         hub: LiveMarketHub,
+        execution_fence: ExecutionFence | None = None,
     ) -> tuple[_Lane, ...]:
+        fence = execution_fence or ExecutionFence()
         coordinator = GroupCrossSymbolCoordinator(
             database=self._database,
             repository=self._aggregation,
@@ -395,6 +398,7 @@ class LiveGroupExecutionWorker:
                 holder_id=f"live-strategy-{symbol.strategy_id}",
                 strategy_id=symbol.strategy_id,
                 runtime_mode="group_websocket",
+                execution_guard=fence.assert_open,
             )
             run = await lane.prepare_group_lane(
                 managed_position_contracts=frozenset(
@@ -439,6 +443,7 @@ class LiveGroupExecutionWorker:
                 )
 
                 def candidate_guard(contract=current.contract):
+                    fence.assert_open()
                     hub.assert_fresh((contract,))
                     validate_candidate(
                         candidate,
@@ -447,6 +452,7 @@ class LiveGroupExecutionWorker:
                         ),
                         datetime.now(timezone.utc),
                     )
+                    fence.assert_open()
 
                 frame = frame_cache.for_quote(quote)
                 try:
@@ -485,8 +491,10 @@ class LiveGroupExecutionWorker:
                 frame_cache.invalidate()
 
             async def cross_change(quote, *, current=symbol, executor=cross):
+                fence.assert_open()
                 frame_cache.for_quote(quote)
                 for aggregate in price_index.affected(quote.contract):
+                    fence.assert_open()
                     if aggregate.owner_symbol_id == current.id:
                         outcome = await executor.on_market_change(
                             aggregate.id,
@@ -740,6 +748,7 @@ class LiveGroupExecutionWorker:
                 )
                 lane_renewal: asyncio.Task[None] | None = None
                 lane_lease_failed = asyncio.Event()
+                execution_fence = ExecutionFence()
                 try:
                     if self._settings.execution_runtime_mode == "group_shadow":
                         coordinator = GroupCrossSymbolCoordinator(
@@ -764,7 +773,11 @@ class LiveGroupExecutionWorker:
                             local_stop=local_stop,
                         )
                     else:
-                        lanes = await self._build_lanes(active_symbols, hub)
+                        lanes = await self._build_lanes(
+                            active_symbols,
+                            hub,
+                            execution_fence,
+                        )
                         if not lanes:
                             local_stop.set()
                             continue
@@ -789,6 +802,7 @@ class LiveGroupExecutionWorker:
                             executors=tuple(item.executor for item in lanes),
                             reconcile=lambda: None,
                             observe=observe,
+                            execution_fence=execution_fence,
                         )
                         await worker.run(local_stop)
                         if lane_lease_failed.is_set():
