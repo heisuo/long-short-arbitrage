@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -12,6 +13,13 @@ from app.cli.market_replay_benchmark import (
 
 CAPTURE = Path(__file__).parent / "fixtures" / "live_group_market_capture.ndjson"
 GOLDEN = Path(__file__).parent / "fixtures" / "live_group_market_candidates.json"
+
+
+def test_replay_golden_uses_cross_platform_canonical_capture_digest() -> None:
+    golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    canonical = CAPTURE.read_text(encoding="utf-8").encode("utf-8")
+
+    assert golden["capture_sha256"] == hashlib.sha256(canonical).hexdigest()
 
 
 def test_replay_benchmark_reports_required_performance_fields() -> None:

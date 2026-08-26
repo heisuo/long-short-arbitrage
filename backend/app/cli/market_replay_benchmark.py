@@ -260,7 +260,9 @@ def _validate_golden(path: Path, measured: dict[str, object]) -> None:
         "sha256",
     }:
         raise ValueError("replay candidate golden is invalid")
-    capture_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    capture_digest = hashlib.sha256(
+        path.read_text(encoding="utf-8").encode("utf-8")
+    ).hexdigest()
     if golden["capture_sha256"] != capture_digest:
         raise RuntimeError("replay capture golden digest mismatch")
     if (
