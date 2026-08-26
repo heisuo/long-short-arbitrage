@@ -623,6 +623,19 @@ def decode_gate_message(raw: str | bytes) -> tuple[GateStreamEvent, ...]:
     return tuple(events)
 
 
+def decode_public_market_message(raw: str) -> tuple[GateStreamEvent, ...]:
+    """Decode one capture-safe public update and reject every private envelope."""
+
+    events = decode_gate_message(raw)
+    if not events or any(
+        event.channel not in PUBLIC_CHANNELS
+        or event.kind not in {"trade", "ticker", "book_ticker"}
+        for event in events
+    ):
+        raise _protocol_error()
+    return events
+
+
 class MarketSnapshotStore:
     """One latest validated event per active contract/channel."""
 

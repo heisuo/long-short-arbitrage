@@ -14,6 +14,7 @@ from app.services.gate_stream_protocol import (
     build_ping,
     build_subscription,
     decode_gate_message,
+    decode_public_market_message,
 )
 
 
@@ -216,6 +217,17 @@ def test_decodes_latest_trades_and_tickers_into_bounded_snapshot() -> None:
     )[0]
     assert store.apply(older) is False
     assert store.trade("BTC_USDT") == trades[0]
+
+
+def test_public_capture_decoder_rejects_private_channels() -> None:
+    raw = _message(
+        "futures.positions",
+        "update",
+        [{"contract": "BTC_USDT", "update_id": 170919}],
+    )
+
+    with pytest.raises(GateStreamProtocolError):
+        decode_public_market_message(raw)
 
 
 def test_decodes_actionable_best_bid_and_ask() -> None:
