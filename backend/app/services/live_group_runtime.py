@@ -471,6 +471,7 @@ class LiveGroupExecutionWorker:
 
             async def private(event, *, worker=lane, active_run=run):
                 await worker.apply_group_private_event(active_run, event)
+                frame_cache.invalidate()
 
             async def cross_change(quote, *, current=symbol, executor=cross):
                 frame_cache.for_quote(quote)

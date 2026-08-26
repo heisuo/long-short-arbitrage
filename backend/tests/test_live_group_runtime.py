@@ -565,6 +565,57 @@ def test_group_runtime_signature_changes_with_group_config_version(tmp_path) -> 
 
 
 @pytest.mark.asyncio
+async def test_private_fill_invalidates_shared_group_market_frame(
+    tmp_path, monkeypatch
+) -> None:
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    real_cache = live_group_runtime_module.GroupMarketFrameCache
+
+    class TrackingFrameCache(real_cache):
+        instances = []
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.invalidations = 0
+            type(self).instances.append(self)
+
+        def invalidate(self):
+            self.invalidations += 1
+            super().invalidate()
+
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "GroupMarketFrameCache",
+        TrackingFrameCache,
+    )
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        lane_factory=lambda **kwargs: _Lane(**kwargs),
+    )
+    _group, _connection, symbols = worker._records()
+    hub = LiveMarketHub(
+        {"BTC_USDT", "ETH_USDT"},
+        stale_after=timedelta(seconds=3),
+    )
+    lanes = await worker._build_lanes(symbols, hub)
+    eth = next(item for item in lanes if item.contract == "ETH_USDT")
+
+    await eth.executor.on_private_event(
+        GateStreamEvent(
+            kind="private",
+            channel="futures.positions",
+            event="update",
+            occurred_at=datetime.now(timezone.utc),
+            contract="ETH_USDT",
+        )
+    )
+
+    assert TrackingFrameCache.instances[0].invalidations == 1
+
+
+@pytest.mark.asyncio
 async def test_group_runtime_prepares_later_existing_run_before_earlier_new_symbol(
     tmp_path,
 ) -> None:

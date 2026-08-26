@@ -11,15 +11,21 @@ from app.services.cross_symbol_price_index import CrossSymbolPriceIndex
 from app.services.live_market_hub import ExecutableQuote, MarketDataUnavailable
 
 
-def _quote(sequence: int, *, received_offset_ms: int = 0) -> ExecutableQuote:
+def _quote(
+    sequence: int,
+    *,
+    received_offset_ms: int = 0,
+    bid: str = "99.9",
+    ask: str = "100.1",
+) -> ExecutableQuote:
     now = datetime(2026, 8, 26, tzinfo=timezone.utc) + timedelta(
         milliseconds=received_offset_ms
     )
     return ExecutableQuote(
         contract="SOXL_USDT",
         last=Decimal("100"),
-        bid=Decimal("99.9"),
-        ask=Decimal("100.1"),
+        bid=Decimal(bid),
+        ask=Decimal(ask),
         exchange_at=now,
         received_at=now,
         sequence=sequence,
@@ -29,6 +35,7 @@ def _quote(sequence: int, *, received_offset_ms: int = 0) -> ExecutableQuote:
 class CountingCoordinator:
     def __init__(self) -> None:
         self.refresh_count = 0
+        self.boundaries = {"SOXL_USDT": (("long", Decimal("100")),)}
 
     def active_source_batch_ids(self) -> frozenset[int]:
         return frozenset({100 + self.refresh_count})
@@ -42,6 +49,9 @@ class CountingCoordinator:
                 target_contract="BNB_USDT",
             ),
         )
+
+    def price_boundaries(self):
+        return self.boundaries
 
 
 def test_frame_cache_refreshes_once_per_quote_sequence() -> None:
@@ -87,4 +97,31 @@ def test_frame_cache_limits_non_trigger_safety_refresh_to_ten_per_second() -> No
 
     assert first is second
     assert third is not second
+    assert coordinator.refresh_count == 2
+
+
+def test_loss_layer_boundary_cross_forces_immediate_group_refresh() -> None:
+    coordinator = CountingCoordinator()
+    cache = GroupMarketFrameCache(
+        coordinator, refresh_interval=timedelta(milliseconds=100)
+    )
+
+    first = cache.for_quote(_quote(1, received_offset_ms=0, bid="101"))
+    second = cache.for_quote(_quote(2, received_offset_ms=50, bid="99"))
+
+    assert second is not first
+    assert coordinator.refresh_count == 2
+
+
+def test_explicit_invalidation_forces_refresh_before_next_evaluation() -> None:
+    coordinator = CountingCoordinator()
+    cache = GroupMarketFrameCache(
+        coordinator, refresh_interval=timedelta(milliseconds=100)
+    )
+    first = cache.for_quote(_quote(1, received_offset_ms=0))
+
+    cache.invalidate()
+    second = cache.for_quote(_quote(2, received_offset_ms=1))
+
+    assert second is not first
     assert coordinator.refresh_count == 2

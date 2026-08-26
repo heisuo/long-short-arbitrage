@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Protocol
 
 from app.models import CrossSymbolAggregateGroup
@@ -15,6 +16,9 @@ from app.services.live_market_hub import ExecutableQuote, MarketDataUnavailable
 class _Coordinator(Protocol):
     refresh: Callable[[], tuple[CrossSymbolAggregateGroup, ...]]
     active_source_batch_ids: Callable[[], frozenset[int]]
+
+
+PriceBoundaries = Mapping[str, tuple[tuple[str, Decimal], ...]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +51,58 @@ class GroupMarketFrameCache:
         self._sequence = -1
         self._frame: GroupMarketFrame | None = None
         self._last_refresh_at: datetime | None = None
+        self._boundaries: dict[str, tuple[tuple[str, Decimal], ...]] = {}
+        self._last_close_prices: dict[tuple[str, str], Decimal] = {}
+        self._invalidated = False
+
+    @staticmethod
+    def _close_price(quote: ExecutableQuote, side: str) -> Decimal:
+        if side == "long":
+            return quote.bid
+        if side == "short":
+            return quote.ask
+        raise ValueError("group market boundary side is invalid")
+
+    def _crossed_boundary(self, quote: ExecutableQuote) -> bool:
+        crossed = False
+        for side, boundary in self._boundaries.get(quote.contract, ()):
+            current = self._close_price(quote, side)
+            prior = self._last_close_prices.get((quote.contract, side))
+            if prior is not None:
+                prior_losing = prior < boundary if side == "long" else prior > boundary
+                current_losing = (
+                    current < boundary if side == "long" else current > boundary
+                )
+                crossed = crossed or prior_losing != current_losing
+            self._last_close_prices[(quote.contract, side)] = current
+        return crossed
+
+    def _load_boundaries(self) -> None:
+        provider = getattr(self._coordinator, "price_boundaries", None)
+        raw = {} if not callable(provider) else provider()
+        if not isinstance(raw, Mapping):
+            raise ValueError("group market price boundaries are invalid")
+        loaded: dict[str, tuple[tuple[str, Decimal], ...]] = {}
+        for contract, rows in raw.items():
+            if not isinstance(contract, str) or not isinstance(rows, tuple):
+                raise ValueError("group market price boundaries are invalid")
+            normalized: list[tuple[str, Decimal]] = []
+            for row in rows:
+                if (
+                    not isinstance(row, tuple)
+                    or len(row) != 2
+                    or row[0] not in {"long", "short"}
+                    or not isinstance(row[1], Decimal)
+                    or not row[1].is_finite()
+                    or row[1] <= 0
+                ):
+                    raise ValueError("group market price boundary is invalid")
+                normalized.append((row[0], row[1]))
+            loaded[contract] = tuple(normalized)
+        self._boundaries = loaded
+
+    def invalidate(self) -> None:
+        self._invalidated = True
 
     def for_quote(self, quote: ExecutableQuote) -> GroupMarketFrame:
         if not isinstance(quote, ExecutableQuote):
@@ -59,8 +115,11 @@ class GroupMarketFrameCache:
                 and quote.received_at < self._last_refresh_at
             ):
                 raise MarketDataUnavailable("quote receipt time moved backwards")
+            boundary_crossed = self._crossed_boundary(quote)
             refresh_due = (
-                self._frame is None
+                self._invalidated
+                or boundary_crossed
+                or self._frame is None
                 or self._last_refresh_at is None
                 or self._refresh_interval == timedelta(0)
                 or quote.received_at - self._last_refresh_at >= self._refresh_interval
@@ -74,6 +133,8 @@ class GroupMarketFrameCache:
             after = self._coordinator.active_source_batch_ids()
             if self._price_index is not None:
                 self._price_index.replace(groups)
+            self._load_boundaries()
+            self._crossed_boundary(quote)
             self._frame = GroupMarketFrame(
                 quote.sequence,
                 groups,
@@ -82,5 +143,6 @@ class GroupMarketFrameCache:
             )
             self._sequence = quote.sequence
             self._last_refresh_at = quote.received_at
+            self._invalidated = False
         assert self._frame is not None
         return self._frame

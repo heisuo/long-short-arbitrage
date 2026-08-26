@@ -92,6 +92,9 @@ class GroupCrossSymbolCoordinator:
         self._repository = repository
         self._hub = market_hub
         self._group_id = strategy_group_id
+        self._price_boundaries: dict[
+            str, tuple[tuple[str, Decimal], ...]
+        ] = {}
 
     @staticmethod
     def _close_price(context: _SideContext, quote) -> Decimal:
@@ -336,6 +339,20 @@ class GroupCrossSymbolCoordinator:
         """Refresh target choice and source plans without reserving target quantity."""
 
         group, contexts = self._contexts()
+        boundaries: dict[str, set[tuple[str, Decimal]]] = {}
+        for context in contexts:
+            if not context.target_enabled:
+                continue
+            rows = boundaries.setdefault(context.contract, set())
+            rows.update(
+                (context.side, batch.average_price)
+                for batch in context.batches
+                if batch.remaining_quantity > ZERO
+            )
+        self._price_boundaries = {
+            contract: tuple(sorted(rows, key=lambda item: (item[0], item[1])))
+            for contract, rows in boundaries.items()
+        }
         active = {
             item.source_batch_id: item
             for item in self._repository.active_groups(self._group_id)
@@ -457,6 +474,9 @@ class GroupCrossSymbolCoordinator:
             for item in self._repository.active_groups(self._group_id)
             if item.status in _ACTIVE_GROUP_STATES
         )
+
+    def price_boundaries(self) -> dict[str, tuple[tuple[str, Decimal], ...]]:
+        return dict(self._price_boundaries)
 
     def locked_cycle_sides(self, run_id: int) -> frozenset[str]:
         return self._repository.locked_cycle_sides(run_id)
