@@ -251,6 +251,36 @@ async def test_applies_updates_after_all_acknowledgements_and_reports_message_ti
 
 
 @pytest.mark.asyncio
+async def test_preserves_update_interleaved_with_subscription_acknowledgements() -> None:
+    trade = _message(
+        "futures.trades",
+        "update",
+        [{
+            "size": "1",
+            "id": 27753479,
+            "create_time": NOW_SECONDS,
+            "create_time_ms": NOW_MS,
+            "price": "96.4",
+            "contract": "BTC_USDT",
+        }],
+    )
+    acknowledgements = _acks()
+    socket = FakeSocket(acknowledgements[:1] + [trade] + acknowledgements[1:])
+    client, _connector = _client(socket)
+    stop = asyncio.Event()
+    seen: list[datetime] = []
+
+    def on_message(at: datetime) -> None:
+        seen.append(at)
+        stop.set()
+
+    store = await _observe(client, stop, on_message=on_message)
+
+    assert store.trade("BTC_USDT") is not None
+    assert seen == [datetime.fromtimestamp(NOW_SECONDS, tz=timezone.utc)]
+
+
+@pytest.mark.asyncio
 async def test_reports_monotonic_message_time_across_out_of_order_channels() -> None:
     def bbo(timestamp_ms: int, update_id: int) -> str:
         return _message(

@@ -16,12 +16,15 @@ from app.models import (
     ContractCache,
     ExecutionIntent,
     GroupTargetSelection,
+    NotificationOutbox,
+    NotificationSetting,
     StrategyConfig,
     StrategyGroup,
     StrategyGroupSymbol,
     StrategyRun,
 )
 from app.services.execution_authority import build_execution_authority
+from app.services.gate_stream_client import GateStreamFailure
 from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.live_group_runtime import LiveGroupExecutionWorker
 from app.services.live_market_hub import LiveMarketHub
@@ -528,6 +531,70 @@ async def test_group_shadow_computes_selection_without_opening_execution_lanes(t
         )
     assert selection is not None
     assert selection.selected_contract == "BTC_USDT"
+
+
+@pytest.mark.asyncio
+async def test_group_runtime_notifies_when_live_stream_pauses(tmp_path):
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+    stop = asyncio.Event()
+
+    class FailingStream:
+        async def observe(self, *, on_ready, **_kwargs):
+            on_ready()
+            stop.set()
+            raise GateStreamFailure("STREAM_PROTOCOL")
+
+    class Notifications:
+        failures: list[str] = []
+
+        def emit_failure(self, error_code: str) -> None:
+            self.failures.append(error_code)
+
+    notifications = Notifications()
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        holder_id="group-stream-notification-test",
+        stream_factory=FailingStream,
+        notification_sink=notifications,
+    )
+
+    async def account(_connection, _contracts):
+        return "1", "key", "secret"
+
+    worker._account = account
+    await worker.run(stop)
+
+    assert notifications.failures == ["STREAM_PROTOCOL"]
+
+
+def test_live_group_notification_sink_persists_formal_stream_failure(tmp_path):
+    database, _ids, _settings = _prepare_live_group(tmp_path, "group_shadow")
+    with database.session() as session:
+        session.add(
+            NotificationSetting(
+                id=1,
+                enabled=True,
+                token_encrypted="encrypted-fixture-token",
+                token_masked="••••test",
+                network_enabled=True,
+            )
+        )
+        session.commit()
+
+    sink = live_group_runtime_module.LiveGroupNotificationSink(database)
+    sink.emit_failure("STREAM_PROTOCOL")
+
+    with database.session() as session:
+        event = session.scalar(select(NotificationOutbox))
+
+    assert event is not None
+    assert event.category == "network"
+    assert event.environment == "live"
+    assert event.event_code == "live_group_stream_disconnected"
+    assert "STREAM_PROTOCOL" in event.body
+    assert event.status == "pending"
 
 
 @pytest.mark.asyncio

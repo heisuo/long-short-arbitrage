@@ -168,9 +168,10 @@ class GateStreamClient:
         self,
         websocket: Any,
         expected_channels: tuple[str, ...],
-    ) -> None:
+    ) -> tuple[GateStreamEvent, ...]:
         expected = Counter(expected_channels)
         received: Counter[str] = Counter()
+        pending_events: list[GateStreamEvent] = []
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._ack_timeout
         while received != expected:
@@ -182,12 +183,15 @@ class GateStreamClient:
             except asyncio.TimeoutError:
                 raise GateStreamFailure("STREAM_SUBSCRIBE_TIMEOUT") from None
             events = decode_gate_message(raw)
-            if len(events) != 1 or events[0].kind != "ack":
-                raise GateStreamFailure("STREAM_PROTOCOL")
-            channel = events[0].channel
-            if channel not in expected or received[channel] >= expected[channel]:
-                raise GateStreamFailure("STREAM_PROTOCOL")
-            received[channel] += 1
+            for event in events:
+                if event.kind != "ack":
+                    pending_events.append(event)
+                    continue
+                channel = event.channel
+                if channel not in expected or received[channel] >= expected[channel]:
+                    raise GateStreamFailure("STREAM_PROTOCOL")
+                received[channel] += 1
+        return tuple(pending_events)
 
     async def _consume(
         self,
@@ -197,11 +201,28 @@ class GateStreamClient:
         on_message: Callable[[datetime], None],
         on_event: Callable[[GateStreamEvent], None | Awaitable[None]] | None,
         stop: asyncio.Event,
+        initial_events: tuple[GateStreamEvent, ...] = (),
     ) -> None:
         loop = asyncio.get_running_loop()
         last_valid = loop.time()
         next_ping = last_valid + self._ping_interval
         latest_event_at: datetime | None = None
+        if initial_events:
+            for event in initial_events:
+                accepted = store.apply(event)
+                if (
+                    (accepted or event.kind == "private")
+                    and on_event is not None
+                ):
+                    event_result = on_event(event)
+                    if inspect.isawaitable(event_result):
+                        await event_result
+                    elif event_result is not None:
+                        raise GateStreamFailure("STREAM_CALLBACK")
+            latest_event_at = max(event.occurred_at for event in initial_events)
+            callback_result = on_message(latest_event_at)
+            if callback_result is not None:
+                raise GateStreamFailure("STREAM_CALLBACK")
         while not stop.is_set():
             now = loop.time()
             timeout = min(
@@ -300,7 +321,7 @@ class GateStreamClient:
             ) as websocket:
                 for _channel, request in subscriptions:
                     await websocket.send(request)
-                await self._await_acknowledgements(
+                initial_events = await self._await_acknowledgements(
                     websocket, tuple(channel for channel, _request in subscriptions)
                 )
                 ready_result = on_ready()
@@ -312,6 +333,7 @@ class GateStreamClient:
                     on_message=on_message,
                     on_event=on_event,
                     stop=stop,
+                    initial_events=initial_events,
                 )
         except asyncio.CancelledError:
             raise

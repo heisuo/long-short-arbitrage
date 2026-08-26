@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import re
-from typing import Callable
+from typing import Callable, Protocol
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -42,11 +42,13 @@ from app.services.live_execution_worker import LiveExecutionError, LiveStrategyW
 from app.services.live_group_worker import LiveGroupWorker
 from app.services.live_market_hub import LiveMarketHub
 from app.services.live_symbol_executor import LiveSymbolExecutor
+from app.services.notifications import NotificationEvent, enqueue_notification
 from app.services.worker_runtime import WorkerRuntimeRepository
 
 
 _GLOBAL_LEASE = "execution-observer"
 _USER_ID_RE = re.compile(r"[1-9][0-9]{0,18}\Z")
+_STREAM_ERROR_RE = re.compile(r"[A-Z0-9_]{1,80}\Z")
 _ACTIVE_SYMBOL_STATES = frozenset(
     {
         "start_requested",
@@ -69,6 +71,40 @@ class _Lane:
     cross_executor: CrossSymbolExecutor
 
 
+class _NotificationSink(Protocol):
+    def emit_failure(self, error_code: str) -> None: ...
+
+
+class LiveGroupNotificationSink:
+    def __init__(self, database: Database) -> None:
+        if not isinstance(database, Database):
+            raise ValueError("live group notification database is invalid")
+        self._database = database
+
+    def emit_failure(self, error_code: str) -> None:
+        safe_code = (
+            error_code
+            if isinstance(error_code, str)
+            and _STREAM_ERROR_RE.fullmatch(error_code) is not None
+            else "STREAM_FAILURE"
+        )
+        with self._database.session() as session:
+            enqueue_notification(
+                session,
+                NotificationEvent(
+                    category="network",
+                    notification_type="network",
+                    environment="live",
+                    event_code="live_group_stream_disconnected",
+                    headline="Gate 实盘行情暂停",
+                    summary=f"Gate 实盘行情连接异常：{safe_code}",
+                    action="执行器已暂停开平仓并自动重新连接，请关注恢复状态",
+                    evictable=True,
+                ),
+            )
+            session.commit()
+
+
 class LiveGroupExecutionWorker:
     """Acquire the account lease, recover lanes, then fan one WS into them."""
 
@@ -81,6 +117,7 @@ class LiveGroupExecutionWorker:
         holder_id: str | None = None,
         stream_factory: Callable[[], GateStreamClient] | None = None,
         lane_factory: Callable[..., LiveStrategyWorker] | None = None,
+        notification_sink: _NotificationSink | None = None,
     ) -> None:
         if (
             settings.execution_mode != "live"
@@ -116,6 +153,7 @@ class LiveGroupExecutionWorker:
         self._lane_factory = lane_factory or (
             lambda **kwargs: LiveStrategyWorker(**kwargs)
         )
+        self._notifications = notification_sink or LiveGroupNotificationSink(database)
 
     async def aclose(self) -> None:
         """Lanes and stream clients are scoped and closed inside ``run``."""
@@ -661,6 +699,10 @@ class LiveGroupExecutionWorker:
                         active_contracts=len(contracts),
                         error_code=error.code,
                     )
+                    try:
+                        self._notifications.emit_failure(error.code)
+                    except Exception:
+                        pass
                     attempt += 1
                 finally:
                     local_stop.set()
@@ -700,4 +742,4 @@ class LiveGroupExecutionWorker:
                     self._runtime.release_holder(self._holder)
 
 
-__all__ = ["LiveGroupExecutionWorker"]
+__all__ = ["LiveGroupExecutionWorker", "LiveGroupNotificationSink"]
