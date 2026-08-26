@@ -408,7 +408,7 @@ async def test_snapshot_trigger_freezes_version_before_first_gate_post(
 
 
 @pytest.mark.asyncio
-async def test_stale_snapshot_trigger_fails_before_gate_post(tmp_path) -> None:
+async def test_stale_snapshot_trigger_is_rejected_before_gate_post(tmp_path) -> None:
     _database, _ids, repo, group, hub, gate, executor = build(tmp_path)
     observed_at = datetime.now(timezone.utc)
     hub.quotes["ETH_USDT"] = Quote("79", "80")
@@ -432,7 +432,7 @@ async def test_stale_snapshot_trigger_fails_before_gate_post(tmp_path) -> None:
     )
     hub.quotes["ETH_USDT"] = Quote("84", "85")
 
-    with pytest.raises(GroupAggregationConflict, match="version conflict"):
+    assert (
         await executor.on_market_change(
             group.id,
             group.source_run_id,
@@ -440,5 +440,94 @@ async def test_stale_snapshot_trigger_fails_before_gate_post(tmp_path) -> None:
             quote_sequence=2,
             observed_at=observed_at,
         )
+        == "stale"
+    )
 
     assert gate.orders == []
+
+
+@pytest.mark.asyncio
+async def test_expired_snapshot_trigger_is_rejected_before_metric_write(
+    tmp_path, monkeypatch
+) -> None:
+    now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+    _database, _ids, repo, group, hub, gate, executor = build(
+        tmp_path, clock=lambda: now
+    )
+    writes = []
+    original = repo.write_metric
+
+    def counted(metric):
+        writes.append(metric)
+        return original(metric)
+
+    monkeypatch.setattr(repo, "write_metric", counted)
+    hub.quotes["ETH_USDT"] = Quote("79", "80")
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=1,
+            observed_at=now - timedelta(milliseconds=201),
+        )
+        == "tracking"
+    )
+    hub.quotes["ETH_USDT"] = Quote("84", "85")
+
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=2,
+            observed_at=now - timedelta(milliseconds=201),
+        )
+        == "stale"
+    )
+    assert writes == []
+    assert gate.orders == []
+
+
+@pytest.mark.asyncio
+async def test_completed_group_ignores_following_cached_tracking_snapshot(
+    tmp_path,
+) -> None:
+    now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+    _database, _ids, _repo, group, hub, gate, executor = build(
+        tmp_path, clock=lambda: now
+    )
+    hub.quotes["ETH_USDT"] = Quote("79", "80")
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=1,
+            observed_at=now,
+        )
+        == "tracking"
+    )
+    hub.quotes["ETH_USDT"] = Quote("84", "85")
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=2,
+            observed_at=now,
+        )
+        == "completed"
+    )
+
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=3,
+            observed_at=now,
+        )
+        == "stale"
+    )
+    assert len(gate.orders) == 2

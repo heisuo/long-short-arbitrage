@@ -71,6 +71,7 @@ async def test_public_ticks_coalesce_and_waiters_receive_latest_quote() -> None:
     assert latest.bid == Decimal("67999")
     assert latest.ask == Decimal("68001")
     assert hub.quote("BTC_USDT") == latest
+    assert hub.latest_sequence == latest.sequence
 
 
 @pytest.mark.asyncio

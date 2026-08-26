@@ -106,6 +106,10 @@ class LiveMarketHub:
     def private_queue_depth(self) -> int:
         return self._private.qsize()
 
+    @property
+    def latest_sequence(self) -> int:
+        return self._sequence
+
     def add_contract(self, contract: str) -> None:
         if not isinstance(contract, str) or _CONTRACT_RE.fullmatch(contract) is None:
             raise ValueError("market hub contract is invalid")

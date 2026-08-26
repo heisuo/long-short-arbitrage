@@ -503,6 +503,21 @@ async def test_cross_quote_wakes_only_aggregate_groups_dependent_on_contract(
                     observed_at,
                 )
             )
+            return "completed"
+
+    real_cache = live_group_runtime_module.GroupMarketFrameCache
+
+    class TrackingFrameCache(real_cache):
+        instances = []
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.invalidations = 0
+            type(self).instances.append(self)
+
+        def invalidate(self):
+            self.invalidations += 1
+            super().invalidate()
 
     monkeypatch.setattr(
         live_group_runtime_module,
@@ -513,6 +528,11 @@ async def test_cross_quote_wakes_only_aggregate_groups_dependent_on_contract(
         live_group_runtime_module,
         "CrossSymbolExecutor",
         CapturingCrossExecutor,
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "GroupMarketFrameCache",
+        TrackingFrameCache,
     )
     CapturingCrossExecutor.calls = []
     worker = LiveGroupExecutionWorker(
@@ -546,6 +566,7 @@ async def test_cross_quote_wakes_only_aggregate_groups_dependent_on_contract(
             quote.received_at,
         )
     ]
+    assert TrackingFrameCache.instances[0].invalidations == 1
 
 
 def test_group_runtime_signature_changes_with_group_config_version(tmp_path) -> None:

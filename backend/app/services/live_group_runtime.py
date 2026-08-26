@@ -415,7 +415,7 @@ class LiveGroupExecutionWorker:
                 settlement=exit_state,
             ):
                 candidate_state = self._trigger_candidate_state(
-                    active_run.id, quote.sequence
+                    active_run.id, hub.latest_sequence
                 )
                 candidate = TriggerCandidate(
                     kind="safety_review",
@@ -432,7 +432,7 @@ class LiveGroupExecutionWorker:
                     validate_candidate(
                         candidate,
                         self._trigger_candidate_state(
-                            active_run.id, quote.sequence
+                            active_run.id, hub.latest_sequence
                         ),
                         datetime.now(timezone.utc),
                     )
@@ -477,13 +477,15 @@ class LiveGroupExecutionWorker:
                 frame_cache.for_quote(quote)
                 for aggregate in price_index.affected(quote.contract):
                     if aggregate.owner_symbol_id == current.id:
-                        await executor.on_market_change(
+                        outcome = await executor.on_market_change(
                             aggregate.id,
                             aggregate.source_run_id,
                             group_snapshot=aggregate,
                             quote_sequence=quote.sequence,
                             observed_at=quote.received_at,
                         )
+                        if outcome != "tracking":
+                            frame_cache.invalidate()
 
             executor = LiveSymbolExecutor(
                 contract=symbol.contract,

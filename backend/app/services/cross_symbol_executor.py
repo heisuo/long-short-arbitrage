@@ -422,9 +422,71 @@ class CrossSymbolExecutor:
             interval=timedelta(seconds=1),
         )
         self._trackers: dict[int, _AggregateTracker] = {}
+        self._invalid_snapshot_versions: dict[int, int] = {}
         self._tier_cache: dict[
             tuple[int, int], tuple[tuple[int, Decimal, Decimal], ...]
         ] = {}
+
+    def _discard_snapshot_state(
+        self, group_id: int, *, snapshot_version: int | None = None
+    ) -> None:
+        self._checkpoint.discard(group_id)
+        self._trackers.pop(group_id, None)
+        if snapshot_version is not None:
+            self._invalid_snapshot_versions[group_id] = snapshot_version
+
+    def _snapshot_candidate_is_current(
+        self,
+        group,
+        *,
+        quote_sequence: int,
+        observed_at: datetime,
+        source_quote,
+        target_quote,
+    ) -> bool:
+        now = self._clock()
+        if not isinstance(now, datetime) or now.tzinfo is None:
+            raise CrossSymbolExecutionError(
+                "aggregate validation clock must be timezone-aware"
+            )
+        now = now.astimezone(timezone.utc)
+        received = [observed_at.astimezone(timezone.utc)]
+        for quote in (source_quote, target_quote):
+            quote_received = getattr(quote, "received_at", None)
+            if isinstance(quote_received, datetime) and quote_received.tzinfo is not None:
+                received.append(quote_received.astimezone(timezone.utc))
+        age = now - min(received)
+        if age < timedelta(0) or age > timedelta(milliseconds=200):
+            return False
+
+        independent_sequences = tuple(
+            value
+            for value in (
+                getattr(source_quote, "sequence", None),
+                getattr(target_quote, "sequence", None),
+            )
+            if type(value) is int and value >= 1
+        )
+        if independent_sequences and quote_sequence != max(independent_sequences):
+            return False
+
+        current = self._repository.group(group.id)
+        if current.status != "tracking":
+            return False
+        return all(
+            getattr(current, field) == getattr(group, field)
+            for field in (
+                "version",
+                "config_version",
+                "selection_version",
+                "target_reference_version",
+                "source_run_id",
+                "source_batch_id",
+                "target_cycle_id",
+                "source_quantity",
+                "target_quantity",
+            )
+        )
 
     def _tiers(self, strategy_group_id: int, config_version: int):
         key = (strategy_group_id, config_version)
@@ -687,6 +749,11 @@ class CrossSymbolExecutor:
             raise CrossSymbolOwnershipError("aggregate snapshot identity conflicts")
         if group.source_run_id != source_run_id:
             raise CrossSymbolOwnershipError("aggregate source run ownership conflicts")
+        invalid_version = self._invalid_snapshot_versions.get(group.id)
+        if invalid_version is not None:
+            if group.version == invalid_version:
+                return "stale"
+            del self._invalid_snapshot_versions[group.id]
         if (
             group.owner_symbol_id != self._owner_symbol_id
             or group.source_contract != self._owner_contract
@@ -723,11 +790,37 @@ class CrossSymbolExecutor:
             metric, should_fire = tracker.advance(metric)
             self._checkpoint.offer(metric)
             if should_fire:
-                self._repository.write_metric(metric)
+                if not self._snapshot_candidate_is_current(
+                    group,
+                    quote_sequence=quote_sequence,
+                    observed_at=observed,
+                    source_quote=source_quote,
+                    target_quote=target_quote,
+                ):
+                    self._discard_snapshot_state(
+                        group.id, snapshot_version=group.version
+                    )
+                    return "stale"
+                if not self._repository.write_metric(metric):
+                    self._discard_snapshot_state(
+                        group.id, snapshot_version=group.version
+                    )
+                    return "stale"
                 self._checkpoint.discard(group.id)
-                return await self.fire(
-                    group.id, expected_version=metric.group_version
-                )
+                try:
+                    result = await self.fire(
+                        group.id, expected_version=metric.group_version
+                    )
+                except GroupAggregationConflict:
+                    self._discard_snapshot_state(
+                        group.id, snapshot_version=group.version
+                    )
+                    return "stale"
+                if result != "tracking":
+                    self._discard_snapshot_state(
+                        group.id, snapshot_version=group.version
+                    )
+                return result
             self._checkpoint.flush_due(self._clock())
             return "tracking"
         metrics = combined_profit_rate(
