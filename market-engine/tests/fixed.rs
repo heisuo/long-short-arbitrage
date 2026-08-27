@@ -115,3 +115,15 @@ fn fixed18_serde_uses_a_string_and_rejects_json_numbers() {
     );
     assert!(serde_json::from_str::<Fixed18>("42.5").is_err());
 }
+
+#[test]
+fn fixed18_serde_round_trips_the_minimum_value() {
+    let minimum = Fixed18::parse("-170141183460469231731.687303715884105727")
+        .unwrap()
+        .checked_sub(Fixed18::parse("0.000000000000000001").unwrap())
+        .unwrap();
+    let encoded = serde_json::to_string(&minimum).unwrap();
+
+    assert_eq!(encoded, "\"-170141183460469231731.687303715884105728\"");
+    assert_eq!(serde_json::from_str::<Fixed18>(&encoded).unwrap(), minimum);
+}

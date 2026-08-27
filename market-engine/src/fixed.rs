@@ -41,17 +41,22 @@ impl Fixed18 {
         let whole: i128 = whole.parse().map_err(|_| FixedError::Overflow)?;
         let padded = format!("{fraction:0<18}");
         let fraction: i128 = padded.parse().map_err(|_| FixedError::Overflow)?;
-        let magnitude = whole
-            .checked_mul(Self::SCALE)
-            .and_then(|value| value.checked_add(fraction))
-            .ok_or(FixedError::Overflow)?;
-
-        let value = if negative {
-            magnitude.checked_neg().ok_or(FixedError::Overflow)?
+        let signed_whole = if negative {
+            whole.checked_neg().ok_or(FixedError::Overflow)?
         } else {
-            magnitude
+            whole
         };
-        Ok(Self(value))
+        let signed_fraction = if negative {
+            fraction.checked_neg().ok_or(FixedError::Overflow)?
+        } else {
+            fraction
+        };
+
+        signed_whole
+            .checked_mul(Self::SCALE)
+            .and_then(|value| value.checked_add(signed_fraction))
+            .map(Self)
+            .ok_or(FixedError::Overflow)
     }
 
     pub fn checked_add(self, rhs: Self) -> Result<Self, FixedError> {
