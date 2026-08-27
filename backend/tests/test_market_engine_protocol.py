@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+import pytest
+
+from app.services.market_engine_protocol import (
+    CalculationEvidence,
+    FrameHeader,
+    OrderCandidate,
+    decode_engine_frame,
+    encode_frame,
+    order_candidate,
+)
+
+
+PYTHON_ORDER_CANDIDATE_BODY = (
+    b'{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,'
+    b'"message_id":"123e4567-e89b-12d3-a456-426614174000",'
+    b'"sent_at":1786330923123,"type":"order_candidate","payload":'
+    b'{"candidate_id":"cand-7","trigger_identity":"trigger-7",'
+    b'"purpose":"entry","contract":"BTC_USDT","side":"buy",'
+    b'"quantity":"1.250000000000000000","reduce_only":false,'
+    b'"layer_no":2,"quote_sequence":17,"quote_received_at":1786330923123,'
+    b'"config_version":4,"position_version":8,"aggregate_group_version":3,'
+    b'"calculation_evidence":{"trigger_price":"101.000000000000000000",'
+    b'"bid":"100.000000000000000000","ask":"101.000000000000000000",'
+    b'"batch_ids":["batch-1"]}}}'
+)
+
+
+def test_order_candidate_golden_frame_is_length_prefixed_and_decimal_safe() -> None:
+    candidate = OrderCandidate(
+        candidate_id="cand-7",
+        trigger_identity="trigger-7",
+        purpose="entry",
+        contract="BTC_USDT",
+        side="buy",
+        quantity="1.250000000000000000",
+        reduce_only=False,
+        layer_no=2,
+        quote_sequence=17,
+        quote_received_at=1_786_330_923_123,
+        config_version=4,
+        position_version=8,
+        aggregate_group_version=3,
+        calculation_evidence=CalculationEvidence(
+            trigger_price="101.000000000000000000",
+            bid="100.000000000000000000",
+            ask="101.000000000000000000",
+            batch_ids=("batch-1",),
+        ),
+    )
+    encoded = encode_frame(
+        order_candidate(
+            FrameHeader(
+                protocol_version=1,
+                engine_generation="gen-1",
+                strategy_group_id=7,
+                message_id="123e4567-e89b-12d3-a456-426614174000",
+                sent_at=1_786_330_923_123,
+            ),
+            candidate,
+        )
+    )
+
+    assert int.from_bytes(encoded[:4], "big") == len(encoded) - 4
+    assert b'"quantity":"1.250000000000000000"' in encoded
+    assert encoded[4:] == PYTHON_ORDER_CANDIDATE_BODY
+    assert decode_engine_frame(encoded[4:]).candidate_id == "cand-7"
+
+
+def test_protocol_rejects_duplicate_keys_floats_bad_ids_and_unknown_types() -> None:
+    invalid_bodies = (
+        b'{"protocol_version":1,"protocol_version":1}',
+        b'{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"bad","sent_at":1,"type":"engine_ready","payload":{}}',
+        b'{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1,"type":"not_a_message","payload":{}}',
+        b'{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1,"type":"order_candidate","payload":{"candidate_id":"cand-7","trigger_identity":"trigger-7","purpose":"entry","contract":"BTC_USDT","side":"buy","quantity":1.25,"reduce_only":false,"layer_no":2,"quote_sequence":17,"quote_received_at":1,"config_version":4,"position_version":8,"aggregate_group_version":3,"calculation_evidence":{"trigger_price":"1.000000000000000000","bid":"1.000000000000000000","ask":"1.000000000000000000","batch_ids":[]}}}',
+    )
+
+    for body in invalid_bodies:
+        try:
+            decode_engine_frame(body)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted invalid protocol body: {body!r}")
+
+
+def test_encoder_rejects_floats_in_decimal_fields() -> None:
+    candidate = OrderCandidate(
+        candidate_id="cand-7",
+        trigger_identity="trigger-7",
+        purpose="entry",
+        contract="BTC_USDT",
+        side="buy",
+        quantity=1.25,  # type: ignore[arg-type]
+        reduce_only=False,
+        layer_no=2,
+        quote_sequence=17,
+        quote_received_at=1,
+        config_version=4,
+        position_version=8,
+        aggregate_group_version=3,
+        calculation_evidence=CalculationEvidence(
+            trigger_price="1.000000000000000000",
+            bid="1.000000000000000000",
+            ask="1.000000000000000000",
+        ),
+    )
+
+    with pytest.raises(ValueError):
+        encode_frame(
+            order_candidate(
+                FrameHeader(
+                    1,
+                    "gen-1",
+                    7,
+                    "123e4567-e89b-12d3-a456-426614174000",
+                    1,
+                ),
+                candidate,
+            )
+        )

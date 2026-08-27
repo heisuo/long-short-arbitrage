@@ -1,0 +1,76 @@
+use market_engine::{
+    Fixed18,
+    protocol::{
+        CalculationEvidence, EngineFrame, EngineMessage, FrameHeader, OrderCandidate, decode_frame,
+        encode_frame,
+    },
+};
+
+const PYTHON_ORDER_CANDIDATE_BODY: &[u8] = br#"{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1786330923123,"type":"order_candidate","payload":{"candidate_id":"cand-7","trigger_identity":"trigger-7","purpose":"entry","contract":"BTC_USDT","side":"buy","quantity":"1.250000000000000000","reduce_only":false,"layer_no":2,"quote_sequence":17,"quote_received_at":1786330923123,"config_version":4,"position_version":8,"aggregate_group_version":3,"calculation_evidence":{"trigger_price":"101.000000000000000000","bid":"100.000000000000000000","ask":"101.000000000000000000","batch_ids":["batch-1"]}}}"#;
+
+#[test]
+fn python_order_candidate_fixture_decodes_exactly() {
+    let frame: EngineFrame = decode_frame(PYTHON_ORDER_CANDIDATE_BODY).unwrap();
+
+    assert_eq!(
+        frame.order_candidate().quantity.to_string(),
+        "1.250000000000000000"
+    );
+    assert_eq!(frame.order_candidate().candidate_id, "cand-7");
+}
+
+#[test]
+fn rust_order_candidate_encoding_matches_python_golden_body() {
+    let frame = EngineFrame {
+        header: FrameHeader {
+            protocol_version: 1,
+            engine_generation: "gen-1".to_owned(),
+            strategy_group_id: 7,
+            message_id: "123e4567-e89b-12d3-a456-426614174000".to_owned(),
+            sent_at: 1_786_330_923_123,
+        },
+        message: EngineMessage::OrderCandidate(Box::new(OrderCandidate {
+            candidate_id: "cand-7".to_owned(),
+            trigger_identity: "trigger-7".to_owned(),
+            purpose: "entry".to_owned(),
+            contract: "BTC_USDT".to_owned(),
+            side: "buy".to_owned(),
+            quantity: Fixed18::parse("1.250000000000000000").unwrap(),
+            reduce_only: false,
+            layer_no: 2,
+            quote_sequence: 17,
+            quote_received_at: 1_786_330_923_123,
+            config_version: 4,
+            position_version: 8,
+            aggregate_group_version: 3,
+            calculation_evidence: CalculationEvidence {
+                trigger_price: Fixed18::parse("101.000000000000000000").unwrap(),
+                bid: Fixed18::parse("100.000000000000000000").unwrap(),
+                ask: Fixed18::parse("101.000000000000000000").unwrap(),
+                interval_peak: None,
+                callback_price: None,
+                actual_layer: None,
+                share: None,
+                source_value: None,
+                target_reference_price: None,
+                quantity_before_rounding: None,
+                quantity_after_rounding: None,
+                batch_ids: vec!["batch-1".to_owned()],
+            },
+        })),
+    };
+
+    let encoded = encode_frame(&frame).unwrap();
+    assert_eq!(&encoded[4..], PYTHON_ORDER_CANDIDATE_BODY);
+}
+
+#[test]
+fn protocol_rejects_duplicate_keys_unknown_types_and_decimal_floats() {
+    let duplicate = br#"{"protocol_version":1,"protocol_version":1}"#;
+    let unknown = br#"{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1,"type":"not_a_message","payload":{}}"#;
+    let decimal_float = br#"{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1,"type":"order_candidate","payload":{"candidate_id":"cand-7","trigger_identity":"trigger-7","purpose":"entry","contract":"BTC_USDT","side":"buy","quantity":1.25,"reduce_only":false,"layer_no":2,"quote_sequence":17,"quote_received_at":1,"config_version":4,"position_version":8,"aggregate_group_version":3,"calculation_evidence":{"trigger_price":"1.000000000000000000","bid":"1.000000000000000000","ask":"1.000000000000000000","batch_ids":[]}}}"#;
+
+    assert!(decode_frame::<EngineFrame>(duplicate).is_err());
+    assert!(decode_frame::<EngineFrame>(unknown).is_err());
+    assert!(decode_frame::<EngineFrame>(decimal_float).is_err());
+}
