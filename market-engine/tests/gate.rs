@@ -1,0 +1,250 @@
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
+
+use market_engine::gate::{Contract, GateFault, GateInbound, GatePublicStream, SocketControl};
+
+const RECEIVED_AT: u64 = 1_786_330_923_223;
+
+fn contract(raw: &str) -> Contract {
+    Contract::parse(raw).unwrap()
+}
+
+fn contracts(values: &[&str]) -> BTreeSet<Contract> {
+    values.iter().map(|value| contract(value)).collect()
+}
+
+fn bbo(contract: &str, bid: &str, ask: &str, exchange_time_ms: u64) -> String {
+    format!(
+        r#"{{"time":1786330923,"time_ms":1786330923223,"channel":"futures.book_ticker","event":"update","result":{{"t":{exchange_time_ms},"u":2517661076,"s":"{contract}","b":"{bid}","B":"2.5","a":"{ask}","A":"3.5"}}}}"#
+    )
+}
+
+fn ack(event: &str, status: &str) -> String {
+    format!(
+        r#"{{"time":1786330923,"time_ms":1786330923223,"channel":"futures.book_ticker","event":"{event}","result":{{"status":"{status}"}}}}"#
+    )
+}
+
+#[test]
+fn connection_settings_use_the_fixed_gate_origin_and_decimal_size_header() {
+    let settings = GatePublicStream::connection_settings();
+
+    assert_eq!(settings.endpoint, "wss://fx-ws.gateio.ws/v4/ws/usdt");
+    assert_eq!(
+        settings.headers,
+        [("X-Gate-Size-Decimal", "1")].into_iter().collect()
+    );
+}
+
+#[test]
+fn strict_decoder_assigns_one_local_sequence_before_each_valid_bbo() {
+    let mut stream = GatePublicStream::new();
+    let requests = stream
+        .replace_contracts_at(contracts(&["BTC_USDT", "ETH_USDT"]), 1_786_330_923)
+        .unwrap();
+    assert_eq!(requests.len(), 1);
+    stream
+        .decode_text(&ack("subscribe", "success"), Instant::now())
+        .unwrap();
+
+    let first = stream
+        .decode_text(
+            &bbo("BTC_USDT", "68000", "68001", RECEIVED_AT),
+            Instant::now(),
+        )
+        .unwrap();
+    let second = stream
+        .decode_text(
+            &bbo("ETH_USDT", "4000", "4001", RECEIVED_AT - 100),
+            Instant::now(),
+        )
+        .unwrap();
+
+    let GateInbound::Bbo(first) = first else {
+        panic!("expected first BBO");
+    };
+    let GateInbound::Bbo(second) = second else {
+        panic!("expected second BBO");
+    };
+    assert_eq!(first.receive_sequence, 1);
+    assert_eq!(second.receive_sequence, 2);
+    assert_eq!(first.contract, contract("BTC_USDT"));
+    assert_eq!(first.bid.to_string(), "68000.000000000000000000");
+    assert_eq!(first.ask.to_string(), "68001.000000000000000000");
+    assert_eq!(first.exchange_time_ms, RECEIVED_AT);
+}
+
+#[test]
+fn decoder_rejects_invalid_or_non_bbo_messages_without_spending_a_sequence() {
+    let mut stream = GatePublicStream::new();
+    stream
+        .replace_contracts_at(contracts(&["BTC_USDT"]), 1_786_330_923)
+        .unwrap();
+    stream
+        .decode_text(&ack("subscribe", "success"), Instant::now())
+        .unwrap();
+
+    let valid = bbo("BTC_USDT", "68000", "68001", RECEIVED_AT);
+    let invalid_messages = [
+        bbo("BTC_USDT", "0", "68001", RECEIVED_AT),
+        bbo("BTC_USDT", "68002", "68001", RECEIVED_AT),
+        bbo("btc_usdt", "68000", "68001", RECEIVED_AT),
+        valid.replace("\"68000\"", "68000.0"),
+        valid.replace("\"b\":\"68000\"", "\"b\":\"68000\",\"b\":\"68000\""),
+        valid.replace("\"time_ms\":1786330923223", "\"time_ms\":1"),
+        valid.replace("\"A\":\"3.5\"", "\"A\":\"3.5\",\"extra\":1"),
+        valid.replace("futures.book_ticker", "futures.trades"),
+    ];
+    for raw in invalid_messages {
+        assert_eq!(
+            stream.decode_text(&raw, Instant::now()),
+            Err(GateFault::Protocol),
+            "{raw}"
+        );
+    }
+
+    let GateInbound::Bbo(event) = stream.decode_text(&valid, Instant::now()).unwrap() else {
+        panic!("expected BBO");
+    };
+    assert_eq!(event.receive_sequence, 1);
+}
+
+#[test]
+fn decoder_rejects_exchange_timestamp_rollback_per_contract_only() {
+    let mut stream = GatePublicStream::new();
+    stream
+        .replace_contracts_at(contracts(&["BTC_USDT", "ETH_USDT"]), 1_786_330_923)
+        .unwrap();
+    stream
+        .decode_text(&ack("subscribe", "success"), Instant::now())
+        .unwrap();
+    stream
+        .decode_text(&bbo("BTC_USDT", "100", "101", 200), Instant::now())
+        .unwrap();
+    stream
+        .decode_text(&bbo("ETH_USDT", "50", "51", 100), Instant::now())
+        .unwrap();
+
+    assert_eq!(
+        stream.decode_text(&bbo("BTC_USDT", "99", "100", 199), Instant::now()),
+        Err(GateFault::ExchangeTimeRollback)
+    );
+}
+
+#[test]
+fn replacement_sends_only_deltas_and_changes_effective_set_after_success_acks() {
+    let mut stream = GatePublicStream::new();
+    let initial = stream
+        .replace_contracts_at(contracts(&["BTC_USDT", "ETH_USDT"]), 100)
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&initial[0]).unwrap(),
+        serde_json::json!({
+            "time": 100,
+            "channel": "futures.book_ticker",
+            "event": "subscribe",
+            "payload": ["BTC_USDT", "ETH_USDT"]
+        })
+    );
+    assert!(stream.subscribed_contracts().is_empty());
+    assert_eq!(
+        stream.replace_contracts_at(contracts(&["ETH_USDT"]), 101),
+        Err(GateFault::SubscriptionsPending)
+    );
+
+    stream
+        .decode_text(&ack("subscribe", "success"), Instant::now())
+        .unwrap();
+    assert_eq!(
+        stream.subscribed_contracts(),
+        &contracts(&["BTC_USDT", "ETH_USDT"])
+    );
+
+    let changed = stream
+        .replace_contracts_at(contracts(&["ETH_USDT", "SOXL_USDT"]), 102)
+        .unwrap();
+    assert_eq!(changed.len(), 2);
+    let messages: Vec<serde_json::Value> = changed
+        .iter()
+        .map(|raw| serde_json::from_str(raw).unwrap())
+        .collect();
+    assert_eq!(messages[0]["event"], "subscribe");
+    assert_eq!(messages[0]["payload"], serde_json::json!(["SOXL_USDT"]));
+    assert_eq!(messages[1]["event"], "unsubscribe");
+    assert_eq!(messages[1]["payload"], serde_json::json!(["BTC_USDT"]));
+
+    stream
+        .decode_text(&ack("unsubscribe", "success"), Instant::now())
+        .unwrap();
+    stream
+        .decode_text(&ack("subscribe", "success"), Instant::now())
+        .unwrap();
+    assert_eq!(
+        stream.subscribed_contracts(),
+        &contracts(&["ETH_USDT", "SOXL_USDT"])
+    );
+}
+
+#[test]
+fn subscription_acknowledgements_are_required_and_rejections_fail_closed() {
+    let mut stream = GatePublicStream::new();
+    stream
+        .replace_contracts_at(contracts(&["SOXL_USDT"]), 100)
+        .unwrap();
+
+    assert_eq!(
+        stream.decode_text(&bbo("SOXL_USDT", "10", "11", RECEIVED_AT), Instant::now()),
+        Err(GateFault::SubscriptionNotAcknowledged)
+    );
+    assert_eq!(
+        stream.decode_text(&ack("subscribe", "failed"), Instant::now()),
+        Err(GateFault::SubscriptionRejected)
+    );
+    assert!(stream.is_faulted());
+    assert_eq!(
+        stream.decode_text(&ack("subscribe", "success"), Instant::now()),
+        Err(GateFault::SubscriptionRejected)
+    );
+    assert_eq!(
+        stream.replace_contracts_at(contracts(&["BTC_USDT"]), 101),
+        Err(GateFault::SubscriptionRejected)
+    );
+}
+
+#[test]
+fn gate_error_envelope_rejects_the_pending_subscription_fail_closed() {
+    let mut stream = GatePublicStream::new();
+    stream
+        .replace_contracts_at(contracts(&["SOXL_USDT"]), 100)
+        .unwrap();
+    let rejection = r#"{"time":1786330923,"time_ms":1786330923223,"channel":"futures.book_ticker","event":"subscribe","error":{"code":2,"message":"invalid argument"}}"#;
+
+    assert_eq!(
+        stream.decode_text(rejection, Instant::now()),
+        Err(GateFault::SubscriptionRejected)
+    );
+    assert!(stream.is_faulted());
+}
+
+#[test]
+fn websocket_ping_pong_controls_liveness_and_quiet_symbols_do_not() {
+    let mut stream = GatePublicStream::new();
+    let started = Instant::now();
+    assert!(!stream.socket_alive(started, Duration::from_secs(5)));
+
+    assert_eq!(
+        stream.observe_socket_control(SocketControl::Ping(vec![1, 2]), started),
+        Some(SocketControl::Pong(vec![1, 2]))
+    );
+    assert!(stream.socket_alive(started + Duration::from_secs(5), Duration::from_secs(5)));
+    assert!(!stream.socket_alive(started + Duration::from_secs(6), Duration::from_secs(5)));
+
+    stream.observe_socket_control(
+        SocketControl::Pong(Vec::new()),
+        started + Duration::from_secs(7),
+    );
+    assert!(stream.socket_alive(started + Duration::from_secs(12), Duration::from_secs(5)));
+}
