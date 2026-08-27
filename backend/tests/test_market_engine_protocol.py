@@ -138,3 +138,84 @@ def test_tracker_rolls_back_mixed_version_frame() -> None:
     with pytest.raises(ValueError):
         tracker.observe_payload({"config_version": 5, "position_version": 7})
     tracker.observe_payload({"config_version": 4, "position_version": 8})
+
+
+def _snapshot_version_probe(symbols, dependencies=()):
+    return {
+        "type": "state_snapshot",
+        "config_version": 4,
+        "payload": {
+            "state_version": 9,
+            "symbols": list(symbols),
+            "aggregate_dependencies": list(dependencies),
+        },
+    }
+
+
+def test_snapshot_tracker_uses_record_identity_across_reorder_add_and_remove() -> None:
+    tracker = FrameTracker()
+    tracker.observe_payload(
+        _snapshot_version_probe(
+            ({"id": 1, "version": 10}, {"id": 2, "version": 20})
+        )
+    )
+
+    tracker.observe_payload(
+        _snapshot_version_probe(
+            (
+                {"id": 3, "version": 1},
+                {"id": 2, "version": 21},
+                {"id": 1, "version": 11},
+            )
+        )
+    )
+    tracker.observe_payload(
+        _snapshot_version_probe(({"id": 1, "version": 12},))
+    )
+
+
+def test_snapshot_tracker_cannot_hide_record_rollback_behind_addition() -> None:
+    tracker = FrameTracker()
+    tracker.observe_payload(
+        _snapshot_version_probe(({"id": 1, "version": 10},))
+    )
+
+    with pytest.raises(ValueError, match="non-monotonic"):
+        tracker.observe_payload(
+            _snapshot_version_probe(
+                ({"id": 2, "version": 11}, {"id": 1, "version": 9})
+            )
+        )
+
+
+def test_snapshot_tracker_keys_dependencies_by_kind_and_id() -> None:
+    tracker = FrameTracker()
+    tracker.observe_payload(
+        _snapshot_version_probe(
+            (),
+            (
+                {"kind": "same_symbol", "id": 1, "version": 8},
+                {"kind": "cross_symbol", "id": 1, "version": 3},
+            ),
+        )
+    )
+    tracker.observe_payload(
+        _snapshot_version_probe(
+            (),
+            (
+                {"kind": "cross_symbol", "id": 1, "version": 4},
+                {"kind": "same_symbol", "id": 1, "version": 9},
+            ),
+        )
+    )
+
+    with pytest.raises(ValueError, match="non-monotonic"):
+        tracker.observe_payload(
+            _snapshot_version_probe(
+                (),
+                (
+                    {"kind": "same_symbol", "id": 1, "version": 8},
+                    {"kind": "cross_symbol", "id": 1, "version": 5},
+                ),
+            )
+        )

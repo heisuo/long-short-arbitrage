@@ -6,7 +6,8 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 import json
 import re
-from typing import Literal, Mapping
+import types
+from typing import Literal, Mapping, Union, get_args, get_origin, get_type_hints
 
 
 PROTOCOL_VERSION = 1
@@ -452,7 +453,11 @@ class FrameTracker:
         self.observe_payload(_frame_to_wire(message))
 
     def observe_payload(self, wire: Mapping[str, object]) -> None:
-        updates = _version_values(wire)
+        updates = (
+            _snapshot_version_values(wire)
+            if wire.get("type") == "state_snapshot"
+            else _version_values(wire)
+        )
         for path, value in updates:
             previous = self._seen.get(path)
             if previous is not None and value < previous:
@@ -735,6 +740,38 @@ def _version_values(value: object, path: str = "") -> list[tuple[str, int]]:
     return result
 
 
+def _snapshot_version_values(
+    value: object, path: str = ""
+) -> list[tuple[str, int]]:
+    """Collect snapshot versions at paths stable across collection mutations."""
+
+    result: list[tuple[str, int]] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            item_path = f"{path}.{key}"
+            if key == "version" or key.endswith("_version") or key.endswith("_sequence"):
+                result.append((item_path, _positive_int(item)))
+            result.extend(_snapshot_version_values(item, item_path))
+    elif isinstance(value, list):
+        records = [item for item in value if isinstance(item, dict)]
+        identity_keyed = bool(records) and len(records) == len(value) and all(
+            "id" in item for item in records
+        )
+        for index, item in enumerate(value):
+            if identity_keyed:
+                record = _mapping(item)
+                record_id = _positive_int(record.get("id"))
+                if path.endswith(".aggregate_dependencies"):
+                    identity = f"kind={_identifier(record.get('kind'))},id={record_id}"
+                else:
+                    identity = f"id={record_id}"
+                item_path = f"{path}[{identity}]"
+            else:
+                item_path = f"{path}[{index}]"
+            result.extend(_snapshot_version_values(item, item_path))
+    return result
+
+
 def _mapping(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
         raise ValueError("expected JSON object")
@@ -903,6 +940,192 @@ _SNAPSHOT_FORBIDDEN_KEY_PARTS = (
     "source_namespace",
     "token_encrypted",
 )
+_SNAPSHOT_ENUM_FIELDS: dict[tuple[type[object], str], frozenset[str]] = {
+    (StateSnapshot, "group_status"): frozenset(
+        {"draft", "validated", "start_requested", "running", "paused", "error", "disabled"}
+    ),
+    (StrategySymbolSnapshot, "lifecycle_state"): frozenset(
+        {
+            "stopped",
+            "start_requested",
+            "running",
+            "exit_only_requested",
+            "exit_only",
+            "close_requested",
+            "isolated",
+            "error",
+        }
+    ),
+    (StrategySymbolSnapshot, "direction"): frozenset({"long", "short", "both"}),
+    (StrategySymbolSnapshot, "cycle_mode"): frozenset({"single", "cycle"}),
+    (ContractMetadataSnapshot, "status"): frozenset(
+        {"trading", "delisting", "unknown"}
+    ),
+    (StrategyRunSnapshot, "status"): frozenset(
+        {"starting", "running", "paused", "stopped", "reconciling", "error"}
+    ),
+    (StrategyRunSnapshot, "desired_state"): frozenset(
+        {"running", "paused", "stopped"}
+    ),
+    (SideCycleSnapshot, "side"): frozenset({"long", "short"}),
+    (SideCycleSnapshot, "status"): frozenset(
+        {"opening", "running", "paused", "complete", "error"}
+    ),
+    (RunTrackerSnapshot, "command_kind"): frozenset(
+        {"start", "pause", "stop", "emergency_close"}
+    ),
+    (RunTrackerSnapshot, "risk_action"): frozenset(
+        {"normal", "warn", "stop_adds", "pause", "critical"}
+    ),
+    (RunTrackerSnapshot, "cross_first_order_aggregate_status"): frozenset(
+        {"disabled", "enabled_waiting_cycle", "enabled", "draining"}
+    ),
+    (PendingIntentSnapshot, "kind"): frozenset(
+        {
+            "create_ordinary",
+            "cancel_ordinary",
+            "create_price_triggered",
+            "cancel_price_triggered",
+        }
+    ),
+    (PendingIntentSnapshot, "status"): frozenset(
+        {"prepared", "dispatching", "submitted", "unknown"}
+    ),
+    (PendingOrderLockSnapshot, "side"): frozenset({"long", "short"}),
+    (PendingOrderLockSnapshot, "purpose"): frozenset(
+        {
+            "initial",
+            "replenishment",
+            "base_refill",
+            "take_profit",
+            "cross_take_profit",
+            "emergency_close",
+        }
+    ),
+    (PendingOrderLockSnapshot, "kind"): frozenset(
+        {"ordinary", "price_triggered"}
+    ),
+    (PendingOrderLockSnapshot, "status"): frozenset(
+        {"prepared", "submitted", "open", "partially_filled", "cancel_pending", "unknown"}
+    ),
+    (SameSymbolAggregateSnapshot, "initiator_side"): frozenset({"long", "short"}),
+    (SameSymbolAggregateSnapshot, "status"): frozenset(
+        {"planned", "prepared", "active", "draining"}
+    ),
+    (SameSymbolAllocationSnapshot, "leg"): frozenset({"initiator", "opposite"}),
+    (TargetSelectionSnapshot, "side"): frozenset({"long", "short"}),
+    (CrossSymbolAggregateSnapshot, "source_side"): frozenset({"long", "short"}),
+    (CrossSymbolAggregateSnapshot, "target_side"): frozenset({"long", "short"}),
+    (CrossSymbolAggregateSnapshot, "status"): frozenset(
+        {"tracking", "prepared", "submitting", "draining"}
+    ),
+    (CrossSymbolLegSnapshot, "role"): frozenset({"source", "target"}),
+    (CrossSymbolLegSnapshot, "side"): frozenset({"long", "short"}),
+    (CrossSymbolLegSnapshot, "status"): frozenset(
+        {
+            "pending",
+            "prepared",
+            "submitted",
+            "unknown",
+            "partially_filled",
+            "filled",
+            "canceled",
+            "error",
+        }
+    ),
+    (QuantityLockSnapshot, "role"): frozenset({"source", "target"}),
+    (QuantityLockSnapshot, "side"): frozenset({"long", "short"}),
+    (QuantityLockSnapshot, "status"): frozenset({"active", "error"}),
+    (AggregateDependencySnapshot, "kind"): frozenset(
+        {"same_symbol", "cross_symbol"}
+    ),
+}
+_SNAPSHOT_INT_RANGES: dict[tuple[type[object], str], tuple[int, int]] = {
+    (StrategyRuleSnapshot, "layer_no"): (1, 30),
+    (TakeProfitTierSnapshot, "tier_no"): (1, 4),
+    (StrategySymbolSnapshot, "max_layers"): (1, 30),
+    (StrategySymbolSnapshot, "risk_warning_layer"): (1, 30),
+    (SideCycleSnapshot, "cycle_no"): (1, _MAX_U64),
+    (SideCycleSnapshot, "next_layer"): (1, 31),
+    (SideCycleSnapshot, "active_tier"): (1, 4),
+    (RunTrackerSnapshot, "consecutive_rest_failures"): (0, 3),
+    (CycleTrackerSnapshot, "active_tier_snapshot"): (1, 4),
+    (VirtualBatchSnapshot, "sequence_no"): (1, _MAX_U64),
+    (VirtualBatchSnapshot, "layer_no"): (0, 30),
+    (PendingIntentSnapshot, "attempt_no"): (1, _MAX_U64),
+    (PendingOrderLockSnapshot, "layer_no"): (0, 30),
+    (SameSymbolAggregateSnapshot, "opposite_layer_count"): (1, 30),
+    (SameSymbolAggregateSnapshot, "total_layer_count"): (1, 60),
+    (SameSymbolAggregateSnapshot, "active_tier"): (1, 4),
+    (TargetSelectionSnapshot, "max_loss_layers"): (1, 31),
+    (TargetSelectionSnapshot, "target_active_layers"): (1, 31),
+    (CrossSymbolAggregateSnapshot, "target_loss_layers"): (1, 31),
+    (CrossSymbolAggregateSnapshot, "target_active_layers"): (1, 31),
+    (CrossSymbolAggregateSnapshot, "active_tier"): (1, 4),
+}
+_SNAPSHOT_POSITIVE_DECIMAL_FIELDS = frozenset(
+    {
+        "activation_profit_rate",
+        "aggregate_quantity",
+        "average_fill_price",
+        "average_price",
+        "base_margin_usdt",
+        "callback_rate",
+        "first_order_share",
+        "initiator_quantity",
+        "initiator_reference_price",
+        "last_fill_price",
+        "leverage",
+        "leverage_max",
+        "local_long_average_price",
+        "local_short_average_price",
+        "multiplier",
+        "net_quantity",
+        "opposite_reference_price",
+        "opposite_reference_quantity",
+        "original_quantity",
+        "peak_drawdown_rate",
+        "planned_quantity",
+        "price_gap_rate",
+        "price_step",
+        "quantity",
+        "quantity_max",
+        "quantity_min",
+        "quantity_multiple",
+        "quantity_step",
+        "raw_target_quantity",
+        "replenishment_target_price",
+        "requested_quantity",
+        "rolling_base_reference_average_price",
+        "rolling_base_reference_quantity",
+        "selection_share",
+        "source_contract_multiplier",
+        "source_entry_price",
+        "source_notional_usdt",
+        "source_quantity",
+        "take_profit_target_price",
+        "target_contract_multiplier",
+        "target_quantity",
+        "target_reference_price",
+        "target_reference_quantity",
+        "trigger_price",
+        "virtual_price",
+    }
+)
+_SNAPSHOT_NONNEGATIVE_DECIMAL_FIELDS = frozenset(
+    {
+        "applied_quantity",
+        "base_exit_entitlement_carry",
+        "consumed_quantity",
+        "filled_quantity",
+        "gate_long_size",
+        "gate_short_size",
+        "local_long_size",
+        "local_short_size",
+        "peak_profit_rate",
+        "remaining_quantity",
+    }
+)
 
 
 def _snapshot_to_wire(value: object) -> object:
@@ -921,6 +1144,7 @@ def _snapshot_to_wire(value: object) -> object:
 
 
 def _validate_state_snapshot_payload(payload: Mapping[str, object]) -> None:
+    _validate_snapshot_dataclass_payload(payload, StateSnapshot, "state_snapshot")
     expected_top = {item.name for item in fields(StateSnapshot)}
     if set(payload) != expected_top:
         raise ValueError("state snapshot schema is invalid")
@@ -978,6 +1202,148 @@ def _validate_state_snapshot_payload(payload: Mapping[str, object]) -> None:
         raise ValueError("state snapshot contract coverage is incomplete")
 
     _validate_snapshot_value(payload)
+
+
+def _validate_snapshot_dataclass_payload(
+    value: object, record_type: type[object], path: str
+) -> None:
+    record = _mapping(value)
+    expected = {item.name for item in fields(record_type)}
+    if set(record) != expected:
+        raise ValueError(f"{path} schema is invalid")
+    type_hints = get_type_hints(record_type)
+    for item in fields(record_type):
+        field_path = f"{path}.{item.name}"
+        _validate_snapshot_typed_value(
+            record[item.name], type_hints[item.name], field_path
+        )
+        allowed = _SNAPSHOT_ENUM_FIELDS.get((record_type, item.name))
+        if allowed is not None and record[item.name] not in allowed:
+            raise ValueError(f"{field_path} enum value is invalid")
+        limits = _SNAPSHOT_INT_RANGES.get((record_type, item.name))
+        if limits is not None and record[item.name] is not None:
+            number = record[item.name]
+            if type(number) is not int or not limits[0] <= number <= limits[1]:
+                raise ValueError(f"{field_path} is outside its valid range")
+        if item.name in _SNAPSHOT_DECIMAL_FIELDS and record[item.name] is not None:
+            number = Decimal(canonical_decimal_text(record[item.name]))
+            if item.name in _SNAPSHOT_POSITIVE_DECIMAL_FIELDS and number <= 0:
+                raise ValueError(f"{field_path} must be positive")
+            if item.name in _SNAPSHOT_NONNEGATIVE_DECIMAL_FIELDS and number < 0:
+                raise ValueError(f"{field_path} must be nonnegative")
+    _validate_snapshot_record_relations(record, record_type, path)
+
+
+def _validate_snapshot_typed_value(value: object, annotation: object, path: str) -> None:
+    origin = get_origin(annotation)
+    arguments = get_args(annotation)
+    if origin in (Union, types.UnionType):
+        if value is None and type(None) in arguments:
+            return
+        for option in arguments:
+            if option is type(None):
+                continue
+            try:
+                _validate_snapshot_typed_value(value, option, path)
+            except ValueError:
+                continue
+            return
+        raise ValueError(f"{path} has an invalid optional type")
+    if origin is Literal:
+        if value not in arguments or type(value) not in {type(item) for item in arguments}:
+            raise ValueError(f"{path} has an invalid literal value")
+        return
+    if origin is tuple:
+        items = _list(value)
+        element_type = arguments[0]
+        for index, item in enumerate(items):
+            _validate_snapshot_typed_value(item, element_type, f"{path}[{index}]")
+        return
+    if isinstance(annotation, type) and is_dataclass(annotation):
+        _validate_snapshot_dataclass_payload(value, annotation, path)
+        return
+    if annotation is bool:
+        if type(value) is not bool:
+            raise ValueError(f"{path} must be a boolean")
+        return
+    if annotation is int:
+        if type(value) is not int or not 0 <= value <= _MAX_U64:
+            raise ValueError(f"{path} must be a bounded integer")
+        return
+    if annotation is str:
+        _text(value)
+        return
+    raise ValueError(f"{path} uses an unsupported snapshot type")
+
+
+def _validate_snapshot_record_relations(
+    record: Mapping[str, object], record_type: type[object], path: str
+) -> None:
+    if record_type is StateSnapshot:
+        _identifier(record["engine_generation"])
+    elif record_type is StrategySymbolSnapshot:
+        if record["risk_warning_layer"] > record["max_layers"]:
+            raise ValueError(f"{path} layer bounds are invalid")
+    elif record_type is ContractMetadataSnapshot:
+        if (
+            record["quantity_max"] is not None
+            and Decimal(record["quantity_max"]) < Decimal(record["quantity_min"])
+        ):
+            raise ValueError(f"{path} quantity bounds are invalid")
+        if record["contract_revision"] is not None:
+            _identifier(record["contract_revision"])
+    elif record_type is CycleTrackerSnapshot:
+        if (record["active_tier_snapshot"] is None) != (
+            record["take_profit_target_price"] is None
+        ):
+            raise ValueError(f"{path} take-profit tracker pair is invalid")
+        rolling_fields = (
+            record["rolling_base_batch_id"],
+            record["rolling_base_reference_quantity"],
+            record["rolling_base_reference_average_price"],
+        )
+        if any(item is None for item in rolling_fields) and not all(
+            item is None for item in rolling_fields
+        ):
+            raise ValueError(f"{path} rolling-base tracker tuple is invalid")
+    elif record_type is PositionSnapshot:
+        gate_fields = (record["gate_long_size"], record["gate_short_size"])
+        if (record["gate_observation_id"] is None) != all(
+            item is None for item in gate_fields
+        ):
+            raise ValueError(f"{path} Gate observation tuple is invalid")
+    elif record_type is VirtualBatchSnapshot:
+        if Decimal(record["remaining_quantity"]) > Decimal(record["original_quantity"]):
+            raise ValueError(f"{path} batch quantity bounds are invalid")
+    elif record_type is PendingOrderLockSnapshot:
+        _identifier(record["client_tag"])
+        if Decimal(record["filled_quantity"]) > Decimal(record["requested_quantity"]):
+            raise ValueError(f"{path} order quantity bounds are invalid")
+    elif record_type is SameSymbolAggregateSnapshot:
+        if Decimal(record["aggregate_quantity"]) >= Decimal(record["initiator_quantity"]):
+            raise ValueError(f"{path} aggregate quantity bounds are invalid")
+        if (record["active_tier"] is None) != (record["trigger_price"] is None):
+            raise ValueError(f"{path} aggregate tracker pair is invalid")
+    elif record_type is SameSymbolAllocationSnapshot:
+        if Decimal(record["applied_quantity"]) > Decimal(record["planned_quantity"]):
+            raise ValueError(f"{path} allocation quantity bounds are invalid")
+    elif record_type is TargetSelectionSnapshot:
+        if record["max_loss_layers"] > record["target_active_layers"]:
+            raise ValueError(f"{path} target layer bounds are invalid")
+        if re.fullmatch(r"[0-9a-f]{64}", record["candidate_digest"]) is None:
+            raise ValueError(f"{path} candidate digest is invalid")
+    elif record_type is CrossSymbolAggregateSnapshot:
+        if record["target_loss_layers"] > record["target_active_layers"]:
+            raise ValueError(f"{path} target layer bounds are invalid")
+        if record["trigger_profit_rate"] is not None and record["active_tier"] is None:
+            raise ValueError(f"{path} aggregate tracker pair is invalid")
+    elif record_type is CrossSymbolLegSnapshot:
+        _identifier(record["client_tag"])
+        if Decimal(record["filled_quantity"]) > Decimal(record["planned_quantity"]):
+            raise ValueError(f"{path} leg quantity bounds are invalid")
+    elif record_type is QuantityLockSnapshot:
+        if Decimal(record["consumed_quantity"]) > Decimal(record["quantity"]):
+            raise ValueError(f"{path} lock quantity bounds are invalid")
 
 
 def _snapshot_contract_list(value: object) -> list[str]:

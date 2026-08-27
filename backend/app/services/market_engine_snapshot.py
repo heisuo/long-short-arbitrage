@@ -7,25 +7,32 @@ from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, load_only, selectinload
 
 from app.core.database import Database
 from app.models import (
     ApiConnection,
     ContractCache,
+    CrossAggregateAllocation,
     CrossAggregateGroup,
     CrossSymbolAggregateGroup,
+    CrossSymbolAggregateLeg,
     CrossSymbolBatchAllocation,
     ExecutionCycleRuntime,
     ExecutionIntent,
     ExecutionQuantityLock,
     ExecutionRunRuntime,
     GroupTargetSelection,
+    ManagedOrder,
     PositionAuditSnapshot,
     SideCycle,
+    StrategyConfig,
     StrategyGroup,
+    StrategyGroupReplenishmentRule,
     StrategyGroupSymbol,
+    StrategyGroupTakeProfitTier,
     StrategyRun,
+    VirtualBatch,
 )
 from app.services.market_engine_protocol import (
     AggregateDependencySnapshot,
@@ -134,11 +141,56 @@ class MarketEngineSnapshotBuilder:
         group = session.scalar(
             select(StrategyGroup)
             .options(
-                selectinload(StrategyGroup.symbols).selectinload(
-                    StrategyGroupSymbol.strategy
+                load_only(
+                    StrategyGroup.id,
+                    StrategyGroup.api_connection_id,
+                    StrategyGroup.cross_symbol_aggregate_enabled,
+                    StrategyGroup.config_version,
+                    StrategyGroup.status,
+                    StrategyGroup.version,
                 ),
-                selectinload(StrategyGroup.replenishment_rules),
-                selectinload(StrategyGroup.take_profit_tiers),
+                selectinload(StrategyGroup.symbols).load_only(
+                    StrategyGroupSymbol.id,
+                    StrategyGroupSymbol.group_id,
+                    StrategyGroupSymbol.strategy_id,
+                    StrategyGroupSymbol.contract,
+                    StrategyGroupSymbol.leverage,
+                    StrategyGroupSymbol.base_margin_usdt,
+                    StrategyGroupSymbol.lifecycle_state,
+                    StrategyGroupSymbol.replenishment_enabled,
+                    StrategyGroupSymbol.source_enabled,
+                    StrategyGroupSymbol.target_enabled,
+                    StrategyGroupSymbol.version,
+                ),
+                selectinload(StrategyGroup.symbols)
+                .selectinload(StrategyGroupSymbol.strategy)
+                .load_only(
+                    StrategyConfig.id,
+                    StrategyConfig.symbol,
+                    StrategyConfig.settle,
+                    StrategyConfig.direction,
+                    StrategyConfig.cycle_mode,
+                    StrategyConfig.opening_double_enabled,
+                    StrategyConfig.cross_first_order_aggregate_enabled,
+                    StrategyConfig.first_order_share,
+                    StrategyConfig.max_layers,
+                    StrategyConfig.risk_warning_layer,
+                ),
+                selectinload(StrategyGroup.replenishment_rules).load_only(
+                    StrategyGroupReplenishmentRule.id,
+                    StrategyGroupReplenishmentRule.group_id,
+                    StrategyGroupReplenishmentRule.layer_no,
+                    StrategyGroupReplenishmentRule.quantity_multiple,
+                    StrategyGroupReplenishmentRule.price_gap_rate,
+                    StrategyGroupReplenishmentRule.callback_rate,
+                ),
+                selectinload(StrategyGroup.take_profit_tiers).load_only(
+                    StrategyGroupTakeProfitTier.id,
+                    StrategyGroupTakeProfitTier.group_id,
+                    StrategyGroupTakeProfitTier.tier_no,
+                    StrategyGroupTakeProfitTier.activation_profit_rate,
+                    StrategyGroupTakeProfitTier.peak_drawdown_rate,
+                ),
             )
             .where(StrategyGroup.id == group_id)
         )
@@ -164,11 +216,67 @@ class MarketEngineSnapshotBuilder:
             session.scalars(
                 select(StrategyRun)
                 .options(
-                    selectinload(StrategyRun.side_cycles).selectinload(
-                        SideCycle.batches
+                    load_only(
+                        StrategyRun.id,
+                        StrategyRun.strategy_id,
+                        StrategyRun.api_connection_id,
+                        StrategyRun.environment,
+                        StrategyRun.settle,
+                        StrategyRun.contract,
+                        StrategyRun.status,
+                        StrategyRun.desired_state,
+                        StrategyRun.version,
                     ),
-                    selectinload(StrategyRun.orders),
-                    selectinload(StrategyRun.intents),
+                    selectinload(StrategyRun.side_cycles).load_only(
+                        SideCycle.id,
+                        SideCycle.run_id,
+                        SideCycle.side,
+                        SideCycle.cycle_no,
+                        SideCycle.status,
+                        SideCycle.next_layer,
+                        SideCycle.last_fill_price,
+                        SideCycle.armed,
+                        SideCycle.extremum_price,
+                        SideCycle.peak_profit_rate,
+                        SideCycle.active_tier,
+                        SideCycle.version,
+                    ),
+                    selectinload(StrategyRun.side_cycles)
+                    .selectinload(SideCycle.batches)
+                    .load_only(
+                        VirtualBatch.id,
+                        VirtualBatch.side_cycle_id,
+                        VirtualBatch.sequence_no,
+                        VirtualBatch.layer_no,
+                        VirtualBatch.source_order_id,
+                        VirtualBatch.original_quantity,
+                        VirtualBatch.remaining_quantity,
+                        VirtualBatch.average_price,
+                    ),
+                    selectinload(StrategyRun.orders).load_only(
+                        ManagedOrder.id,
+                        ManagedOrder.run_id,
+                        ManagedOrder.side_cycle_id,
+                        ManagedOrder.side,
+                        ManagedOrder.purpose,
+                        ManagedOrder.kind,
+                        ManagedOrder.client_tag,
+                        ManagedOrder.status,
+                        ManagedOrder.requested_quantity,
+                        ManagedOrder.filled_quantity,
+                        ManagedOrder.reduce_only,
+                        ManagedOrder.layer_no,
+                        ManagedOrder.version,
+                    ),
+                    selectinload(StrategyRun.intents).load_only(
+                        ExecutionIntent.id,
+                        ExecutionIntent.run_id,
+                        ExecutionIntent.managed_order_id,
+                        ExecutionIntent.kind,
+                        ExecutionIntent.status,
+                        ExecutionIntent.attempt_no,
+                        ExecutionIntent.version,
+                    ),
                 )
                 .where(StrategyRun.strategy_id.in_(strategy_ids))
                 .order_by(StrategyRun.id)
@@ -183,17 +291,46 @@ class MarketEngineSnapshotBuilder:
 
         run_tracker_rows = self._rows_by_id(
             session,
-            select(ExecutionRunRuntime).where(
-                ExecutionRunRuntime.run_id.in_(all_run_ids)
+            select(ExecutionRunRuntime)
+            .options(
+                load_only(
+                    ExecutionRunRuntime.id,
+                    ExecutionRunRuntime.run_id,
+                    ExecutionRunRuntime.command_kind,
+                    ExecutionRunRuntime.command_seq,
+                    ExecutionRunRuntime.risk_action,
+                    ExecutionRunRuntime.consecutive_rest_failures,
+                    ExecutionRunRuntime.cross_first_order_aggregate_status,
+                    ExecutionRunRuntime.last_market_at,
+                    ExecutionRunRuntime.version,
+                )
             )
+            .where(ExecutionRunRuntime.run_id.in_(all_run_ids))
             if all_run_ids
             else None,
         )
         cycle_tracker_rows = self._rows_by_id(
             session,
-            select(ExecutionCycleRuntime).where(
-                ExecutionCycleRuntime.side_cycle_id.in_(all_cycle_ids)
+            select(ExecutionCycleRuntime)
+            .options(
+                load_only(
+                    ExecutionCycleRuntime.id,
+                    ExecutionCycleRuntime.side_cycle_id,
+                    ExecutionCycleRuntime.replenishment_armed,
+                    ExecutionCycleRuntime.replenishment_target_price,
+                    ExecutionCycleRuntime.active_tier_snapshot,
+                    ExecutionCycleRuntime.take_profit_target_price,
+                    ExecutionCycleRuntime.base_exit_entitlement_carry,
+                    ExecutionCycleRuntime.rolling_base_batch_id,
+                    ExecutionCycleRuntime.rolling_base_reference_quantity,
+                    ExecutionCycleRuntime.rolling_base_reference_average_price,
+                    ExecutionCycleRuntime.rolling_base_refill_order_id,
+                    ExecutionCycleRuntime.rolling_base_reference_version,
+                    ExecutionCycleRuntime.last_market_at,
+                    ExecutionCycleRuntime.version,
+                )
             )
+            .where(ExecutionCycleRuntime.side_cycle_id.in_(all_cycle_ids))
             if all_cycle_ids
             else None,
         )
@@ -201,13 +338,69 @@ class MarketEngineSnapshotBuilder:
         cycle_trackers = {
             item.side_cycle_id: item for item in cycle_tracker_rows.values()
         }
-        latest_audit = self._latest_position_audits(session, all_run_ids)
+        latest_audit, last_available_audit = self._latest_position_audits(
+            session, all_run_ids
+        )
+        run_by_all_id = {item.id: item for item in runs}
+        for run_id, audit in latest_audit.items():
+            run = run_by_all_id.get(run_id)
+            if (
+                run is None
+                or audit.run_id != run.id
+                or audit.strategy_id != run.strategy_id
+                or audit.api_connection_id != run.api_connection_id
+                or audit.environment != run.environment
+                or audit.environment != environment
+                or audit.settle != run.settle
+                or audit.contract != run.contract
+            ):
+                raise MarketEngineSnapshotError(
+                    "latest Gate observation identity does not match its strategy run"
+                )
+            if audit.consistency_status != "unavailable" and (
+                audit.gate_long_size is None or audit.gate_short_size is None
+            ):
+                raise MarketEngineSnapshotError(
+                    "latest Gate observation cannot establish current Gate position"
+                )
 
         same_symbol_groups = (
             list(
                 session.scalars(
                     select(CrossAggregateGroup)
-                    .options(selectinload(CrossAggregateGroup.allocations))
+                    .options(
+                        load_only(
+                            CrossAggregateGroup.id,
+                            CrossAggregateGroup.run_id,
+                            CrossAggregateGroup.initiator_cycle_id,
+                            CrossAggregateGroup.opposite_cycle_id,
+                            CrossAggregateGroup.initiator_side,
+                            CrossAggregateGroup.status,
+                            CrossAggregateGroup.opposite_layer_count,
+                            CrossAggregateGroup.total_layer_count,
+                            CrossAggregateGroup.replan_requested,
+                            CrossAggregateGroup.selection_share,
+                            CrossAggregateGroup.initiator_quantity,
+                            CrossAggregateGroup.aggregate_quantity,
+                            CrossAggregateGroup.net_quantity,
+                            CrossAggregateGroup.initiator_reference_price,
+                            CrossAggregateGroup.opposite_reference_quantity,
+                            CrossAggregateGroup.opposite_reference_price,
+                            CrossAggregateGroup.virtual_price,
+                            CrossAggregateGroup.active_tier,
+                            CrossAggregateGroup.peak_profit_rate,
+                            CrossAggregateGroup.trigger_price,
+                            CrossAggregateGroup.version,
+                        ),
+                        selectinload(CrossAggregateGroup.allocations).load_only(
+                            CrossAggregateAllocation.id,
+                            CrossAggregateAllocation.group_id,
+                            CrossAggregateAllocation.leg,
+                            CrossAggregateAllocation.batch_id,
+                            CrossAggregateAllocation.planned_quantity,
+                            CrossAggregateAllocation.applied_quantity,
+                        ),
+                    )
                     .where(
                         CrossAggregateGroup.run_id.in_(all_run_ids),
                         CrossAggregateGroup.status.in_(
@@ -223,7 +416,60 @@ class MarketEngineSnapshotBuilder:
         cross_symbol_groups = list(
             session.scalars(
                 select(CrossSymbolAggregateGroup)
-                .options(selectinload(CrossSymbolAggregateGroup.legs))
+                .options(
+                    load_only(
+                        CrossSymbolAggregateGroup.id,
+                        CrossSymbolAggregateGroup.owner_symbol_id,
+                        CrossSymbolAggregateGroup.source_symbol_id,
+                        CrossSymbolAggregateGroup.target_symbol_id,
+                        CrossSymbolAggregateGroup.source_run_id,
+                        CrossSymbolAggregateGroup.source_cycle_id,
+                        CrossSymbolAggregateGroup.source_batch_id,
+                        CrossSymbolAggregateGroup.target_cycle_id,
+                        CrossSymbolAggregateGroup.source_contract,
+                        CrossSymbolAggregateGroup.source_side,
+                        CrossSymbolAggregateGroup.target_contract,
+                        CrossSymbolAggregateGroup.target_side,
+                        CrossSymbolAggregateGroup.target_loss_layers,
+                        CrossSymbolAggregateGroup.target_active_layers,
+                        CrossSymbolAggregateGroup.target_reference_version,
+                        CrossSymbolAggregateGroup.config_version,
+                        CrossSymbolAggregateGroup.selection_version,
+                        CrossSymbolAggregateGroup.selection_share,
+                        CrossSymbolAggregateGroup.source_quantity,
+                        CrossSymbolAggregateGroup.target_reference_quantity,
+                        CrossSymbolAggregateGroup.source_entry_price,
+                        CrossSymbolAggregateGroup.target_reference_price,
+                        CrossSymbolAggregateGroup.source_contract_multiplier,
+                        CrossSymbolAggregateGroup.target_contract_multiplier,
+                        CrossSymbolAggregateGroup.raw_target_quantity,
+                        CrossSymbolAggregateGroup.target_quantity,
+                        CrossSymbolAggregateGroup.source_notional_usdt,
+                        CrossSymbolAggregateGroup.source_projected_pnl_usdt,
+                        CrossSymbolAggregateGroup.target_projected_pnl_usdt,
+                        CrossSymbolAggregateGroup.combined_projected_pnl_usdt,
+                        CrossSymbolAggregateGroup.current_profit_rate,
+                        CrossSymbolAggregateGroup.status,
+                        CrossSymbolAggregateGroup.active_tier,
+                        CrossSymbolAggregateGroup.peak_profit_rate,
+                        CrossSymbolAggregateGroup.trigger_profit_rate,
+                        CrossSymbolAggregateGroup.version,
+                    ),
+                    selectinload(CrossSymbolAggregateGroup.legs).load_only(
+                        CrossSymbolAggregateLeg.id,
+                        CrossSymbolAggregateLeg.aggregate_group_id,
+                        CrossSymbolAggregateLeg.role,
+                        CrossSymbolAggregateLeg.contract,
+                        CrossSymbolAggregateLeg.side,
+                        CrossSymbolAggregateLeg.cycle_id,
+                        CrossSymbolAggregateLeg.planned_quantity,
+                        CrossSymbolAggregateLeg.filled_quantity,
+                        CrossSymbolAggregateLeg.average_fill_price,
+                        CrossSymbolAggregateLeg.client_tag,
+                        CrossSymbolAggregateLeg.status,
+                        CrossSymbolAggregateLeg.version,
+                    ),
+                )
                 .where(
                     CrossSymbolAggregateGroup.strategy_group_id == group.id,
                     CrossSymbolAggregateGroup.status.in_(
@@ -236,15 +482,38 @@ class MarketEngineSnapshotBuilder:
         cross_group_ids = tuple(item.id for item in cross_symbol_groups)
         cross_allocations = self._rows_by_id(
             session,
-            select(CrossSymbolBatchAllocation).where(
-                CrossSymbolBatchAllocation.aggregate_group_id.in_(cross_group_ids)
+            select(CrossSymbolBatchAllocation)
+            .options(
+                load_only(
+                    CrossSymbolBatchAllocation.id,
+                    CrossSymbolBatchAllocation.aggregate_group_id,
+                    CrossSymbolBatchAllocation.leg_id,
+                    CrossSymbolBatchAllocation.batch_id,
+                    CrossSymbolBatchAllocation.applied_quantity,
+                )
             )
+            .where(CrossSymbolBatchAllocation.aggregate_group_id.in_(cross_group_ids))
             if cross_group_ids
             else None,
         )
         quantity_locks = list(
             session.scalars(
                 select(ExecutionQuantityLock)
+                .options(
+                    load_only(
+                        ExecutionQuantityLock.id,
+                        ExecutionQuantityLock.strategy_group_id,
+                        ExecutionQuantityLock.aggregate_group_id,
+                        ExecutionQuantityLock.cycle_id,
+                        ExecutionQuantityLock.role,
+                        ExecutionQuantityLock.contract,
+                        ExecutionQuantityLock.side,
+                        ExecutionQuantityLock.quantity,
+                        ExecutionQuantityLock.consumed_quantity,
+                        ExecutionQuantityLock.status,
+                        ExecutionQuantityLock.version,
+                    )
+                )
                 .where(
                     ExecutionQuantityLock.strategy_group_id == group.id,
                     ExecutionQuantityLock.status.in_(_ACTIVE_QUANTITY_LOCK_STATUSES),
@@ -255,6 +524,20 @@ class MarketEngineSnapshotBuilder:
         target_selections = list(
             session.scalars(
                 select(GroupTargetSelection)
+                .options(
+                    load_only(
+                        GroupTargetSelection.id,
+                        GroupTargetSelection.strategy_group_id,
+                        GroupTargetSelection.selected_symbol_id,
+                        GroupTargetSelection.selected_contract,
+                        GroupTargetSelection.selected_side,
+                        GroupTargetSelection.max_loss_layers,
+                        GroupTargetSelection.target_active_layers,
+                        GroupTargetSelection.candidate_digest,
+                        GroupTargetSelection.target_reference_version,
+                        GroupTargetSelection.version,
+                    )
+                )
                 .where(GroupTargetSelection.strategy_group_id == group.id)
                 .order_by(GroupTargetSelection.id)
             ).all()
@@ -299,6 +582,18 @@ class MarketEngineSnapshotBuilder:
                 for value in (audit.gate_long_size, audit.gate_short_size)
             )
         }
+        uncertain_gate_position_run_ids = {
+            run_id
+            for run_id, audit in latest_audit.items()
+            if audit.consistency_status == "unavailable"
+            and (
+                (known := last_available_audit.get(run_id)) is not None
+                and any(
+                    value is not None and value != 0
+                    for value in (known.gate_long_size, known.gate_short_size)
+                )
+            )
+        }
         pending_run_ids = {item.run_id for item in pending_orders}
         cycle_run_id_by_id = {item.id: item.run_id for item in all_cycles}
         aggregate_run_ids = (
@@ -322,11 +617,18 @@ class MarketEngineSnapshotBuilder:
             protected_run_ids
             | nonzero_batch_run_ids
             | gate_position_run_ids
+            | uncertain_gate_position_run_ids
             | pending_run_ids
             | aggregate_run_ids
         )
         relevant_runs = [item for item in runs if item.id in relevant_run_ids]
         relevant_run_id_set = {item.id for item in relevant_runs}
+        for run in relevant_runs:
+            audit = latest_audit.get(run.id)
+            if audit is None or audit.consistency_status == "unavailable":
+                raise MarketEngineSnapshotError(
+                    f"latest Gate position is unavailable for retained run {run.id}"
+                )
 
         referenced_cycle_ids = {
             value
@@ -608,24 +910,66 @@ class MarketEngineSnapshotBuilder:
     @staticmethod
     def _latest_position_audits(
         session: Session, run_ids: tuple[int, ...]
-    ) -> dict[int, PositionAuditSnapshot]:
+    ) -> tuple[
+        dict[int, PositionAuditSnapshot], dict[int, PositionAuditSnapshot]
+    ]:
         if not run_ids:
-            return {}
-        latest_ids = (
-            select(
-                PositionAuditSnapshot.run_id.label("run_id"),
-                func.max(PositionAuditSnapshot.id).label("snapshot_id"),
+            return {}, {}
+
+        def selected_rows(*, available_only: bool) -> list[PositionAuditSnapshot]:
+            ranked = select(
+                PositionAuditSnapshot.id.label("snapshot_id"),
+                func.row_number()
+                .over(
+                    partition_by=PositionAuditSnapshot.run_id,
+                    order_by=(
+                        PositionAuditSnapshot.observed_at.desc(),
+                        PositionAuditSnapshot.id.desc(),
+                    ),
+                )
+                .label("observation_rank"),
+            ).where(PositionAuditSnapshot.run_id.in_(run_ids))
+            if available_only:
+                ranked = ranked.where(
+                    PositionAuditSnapshot.consistency_status != "unavailable"
+                )
+            ranked_observations = ranked.subquery()
+            return list(
+                session.scalars(
+                    select(PositionAuditSnapshot)
+                    .options(
+                        load_only(
+                            PositionAuditSnapshot.id,
+                            PositionAuditSnapshot.run_id,
+                            PositionAuditSnapshot.strategy_id,
+                            PositionAuditSnapshot.api_connection_id,
+                            PositionAuditSnapshot.environment,
+                            PositionAuditSnapshot.settle,
+                            PositionAuditSnapshot.contract,
+                            PositionAuditSnapshot.observed_at,
+                            PositionAuditSnapshot.consistency_status,
+                            PositionAuditSnapshot.gate_long_size,
+                            PositionAuditSnapshot.gate_long_entry_price,
+                            PositionAuditSnapshot.gate_short_size,
+                            PositionAuditSnapshot.gate_short_entry_price,
+                        )
+                    )
+                    .join(
+                        ranked_observations,
+                        PositionAuditSnapshot.id
+                        == ranked_observations.c.snapshot_id,
+                    )
+                    .where(ranked_observations.c.observation_rank == 1)
+                    .order_by(PositionAuditSnapshot.run_id)
+                ).all()
             )
-            .where(PositionAuditSnapshot.run_id.in_(run_ids))
-            .group_by(PositionAuditSnapshot.run_id)
-            .subquery()
+
+        latest_rows = selected_rows(available_only=False)
+        available_rows = selected_rows(available_only=True)
+        return (
+            {item.run_id: item for item in latest_rows},
+            {item.run_id: item for item in available_rows},
         )
-        rows = session.scalars(
-            select(PositionAuditSnapshot)
-            .join(latest_ids, PositionAuditSnapshot.id == latest_ids.c.snapshot_id)
-            .order_by(PositionAuditSnapshot.run_id)
-        ).all()
-        return {item.run_id: item for item in rows}
 
     def _contract_metadata(
         self, session: Session, environment: str, desired: tuple[str, ...]
@@ -635,6 +979,22 @@ class MarketEngineSnapshotBuilder:
         rows = list(
             session.scalars(
                 select(ContractCache)
+                .options(
+                    load_only(
+                        ContractCache.id,
+                        ContractCache.environment,
+                        ContractCache.settle,
+                        ContractCache.symbol,
+                        ContractCache.status,
+                        ContractCache.quanto_multiplier,
+                        ContractCache.order_size_min,
+                        ContractCache.order_size_max,
+                        ContractCache.order_size_step,
+                        ContractCache.price_precision,
+                        ContractCache.leverage_max,
+                        ContractCache.raw_version,
+                    )
+                )
                 .where(
                     ContractCache.environment == environment,
                     ContractCache.settle == "usdt",

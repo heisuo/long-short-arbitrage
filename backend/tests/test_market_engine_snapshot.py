@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, event, select
 
 from app.core.database import Database
 from app.models import (
@@ -61,6 +61,46 @@ def _run_snapshot(contract: str) -> str:
         },
         separators=(",", ":"),
         sort_keys=True,
+    )
+
+
+def _position_audit(
+    *,
+    run_id: int,
+    strategy_id: int,
+    connection_id: int,
+    contract: str,
+    observed_at: datetime,
+    consistency_status: str = "matched",
+    gate_long_size: Decimal | None = ZERO,
+    gate_short_size: Decimal | None = ZERO,
+    environment: str = "live",
+) -> PositionAuditSnapshot:
+    unavailable = consistency_status == "unavailable"
+    return PositionAuditSnapshot(
+        run_id=run_id,
+        strategy_id=strategy_id,
+        api_connection_id=connection_id,
+        environment=environment,
+        settle="usdt",
+        contract=contract,
+        observed_at=observed_at,
+        reason="startup_reconcile",
+        consistency_status=consistency_status,
+        safe_error_code="GATE_POSITION_UNAVAILABLE" if unavailable else None,
+        event_fingerprint=format(uuid4().int, "064x"),
+        gate_long_size=None if unavailable else gate_long_size,
+        gate_short_size=None if unavailable else gate_short_size,
+        gate_short_entry_price=(
+            Decimal("102")
+            if not unavailable and gate_short_size is not None and gate_short_size > 0
+            else None
+        ),
+        local_long_size=ZERO,
+        local_short_size=ZERO,
+        open_ordinary_orders=0,
+        open_condition_orders=0,
+        created_at=observed_at,
     )
 
 
@@ -192,7 +232,7 @@ def snapshot_context(tmp_path):
             "ETH_USDT": ("0.001", 2),
             "SOXL_USDT": ("0.01", 4),
         }
-        ids: dict[str, int] = {"group": group.id}
+        ids: dict[str, int] = {"group": group.id, "connection": connection.id}
         for index, contract in enumerate(("BTC_USDT", "ETH_USDT", "SOXL_USDT")):
             multiplier, precision = contract_details[contract]
             session.add(
@@ -402,27 +442,32 @@ def snapshot_context(tmp_path):
                 updated_at=NOW,
             )
         )
-        session.add(
-            PositionAuditSnapshot(
-                run_id=ids["ETH_USDT:run"],
-                strategy_id=ids["ETH_USDT:strategy"],
-                api_connection_id=connection.id,
-                environment="live",
-                settle="usdt",
-                contract="ETH_USDT",
-                observed_at=NOW,
-                reason="startup_reconcile",
-                consistency_status="mismatch",
-                event_fingerprint="b" * 64,
-                gate_long_size=ZERO,
-                gate_short_size=Decimal("2"),
-                gate_short_entry_price=Decimal("102"),
-                local_long_size=ZERO,
-                local_short_size=ZERO,
-                open_ordinary_orders=1,
-                open_condition_orders=0,
-                created_at=NOW,
-            )
+        session.add_all(
+            [
+                _position_audit(
+                    run_id=ids["BTC_USDT:run"],
+                    strategy_id=ids["BTC_USDT:strategy"],
+                    connection_id=connection.id,
+                    contract="BTC_USDT",
+                    observed_at=NOW,
+                ),
+                _position_audit(
+                    run_id=ids["ETH_USDT:run"],
+                    strategy_id=ids["ETH_USDT:strategy"],
+                    connection_id=connection.id,
+                    contract="ETH_USDT",
+                    observed_at=NOW,
+                    consistency_status="mismatch",
+                    gate_short_size=Decimal("2"),
+                ),
+                _position_audit(
+                    run_id=ids["SOXL_USDT:run"],
+                    strategy_id=ids["SOXL_USDT:strategy"],
+                    connection_id=connection.id,
+                    contract="SOXL_USDT",
+                    observed_at=NOW,
+                ),
+            ]
         )
 
         aggregate = CrossSymbolAggregateGroup(
@@ -642,3 +687,172 @@ def test_snapshot_schema_rejects_noncanonical_decimal_text(snapshot_context):
     )
     with pytest.raises(ValueError, match="Fixed18"):
         replace(snapshot, contracts=(overflow_contract, *snapshot.contracts[1:]))
+
+
+def test_snapshot_uses_observation_time_before_surrogate_id(snapshot_context):
+    database, ids, _secrets = snapshot_context
+    with database.session() as session:
+        session.add(
+            _position_audit(
+                run_id=ids["ETH_USDT:run"],
+                strategy_id=ids["ETH_USDT:strategy"],
+                connection_id=ids["connection"],
+                contract="ETH_USDT",
+                observed_at=NOW - timedelta(seconds=1),
+            )
+        )
+        session.commit()
+
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+    eth = next(item for item in snapshot.positions if item.contract == "ETH_USDT")
+
+    assert eth.gate_short_size == "2.000000000000000000"
+
+
+def test_snapshot_fails_closed_when_latest_stopped_run_observation_is_unavailable(
+    snapshot_context,
+):
+    database, ids, _secrets = snapshot_context
+    with database.session() as session:
+        session.execute(
+            delete(ExecutionIntent).where(
+                ExecutionIntent.run_id == ids["ETH_USDT:run"]
+            )
+        )
+        session.execute(
+            delete(ManagedOrder).where(ManagedOrder.run_id == ids["ETH_USDT:run"])
+        )
+        session.add(
+            _position_audit(
+                run_id=ids["ETH_USDT:run"],
+                strategy_id=ids["ETH_USDT:strategy"],
+                connection_id=ids["connection"],
+                contract="ETH_USDT",
+                observed_at=NOW + timedelta(seconds=1),
+                consistency_status="unavailable",
+            )
+        )
+        session.commit()
+
+    with pytest.raises(MarketEngineSnapshotError, match="Gate position"):
+        MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+
+
+def test_snapshot_breaks_equal_observation_time_ties_by_descending_id(
+    snapshot_context,
+):
+    database, ids, _secrets = snapshot_context
+    with database.session() as session:
+        session.add(
+            _position_audit(
+                run_id=ids["ETH_USDT:run"],
+                strategy_id=ids["ETH_USDT:strategy"],
+                connection_id=ids["connection"],
+                contract="ETH_USDT",
+                observed_at=NOW,
+                consistency_status="mismatch",
+                gate_short_size=Decimal("3"),
+            )
+        )
+        session.commit()
+
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+    eth = next(item for item in snapshot.positions if item.contract == "ETH_USDT")
+
+    assert eth.gate_short_size == "3.000000000000000000"
+
+
+@pytest.mark.parametrize(
+    ("contract", "environment"),
+    (("BTC_USDT", "live"), ("ETH_USDT", "testnet")),
+)
+def test_snapshot_rejects_latest_observation_identity_mismatch(
+    snapshot_context, contract, environment
+):
+    database, ids, _secrets = snapshot_context
+    with database.session() as session:
+        session.add(
+            _position_audit(
+                run_id=ids["ETH_USDT:run"],
+                strategy_id=ids["ETH_USDT:strategy"],
+                connection_id=ids["connection"],
+                contract=contract,
+                environment=environment,
+                observed_at=NOW + timedelta(seconds=1),
+            )
+        )
+        session.commit()
+
+    with pytest.raises(MarketEngineSnapshotError, match="observation identity"):
+        MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+
+
+def test_snapshot_schema_rejects_wrong_types_enums_and_ranges(snapshot_context):
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+
+    invalid_symbols = (
+        replace(snapshot.symbols[0], replenishment_enabled="yes"),
+        replace(snapshot.symbols[0], max_layers="thirty"),
+        replace(snapshot.symbols[0], lifecycle_state="sleeping"),
+        replace(snapshot.symbols[0], max_layers=31),
+    )
+    for symbol in invalid_symbols:
+        with pytest.raises(ValueError):
+            replace(snapshot, symbols=(symbol, *snapshot.symbols[1:]))
+
+    invalid_cycle = replace(snapshot.cycles[0], status=42)
+    with pytest.raises(ValueError):
+        replace(snapshot, cycles=(invalid_cycle, *snapshot.cycles[1:]))
+
+    with pytest.raises(ValueError):
+        replace(snapshot, group_status="mystery")
+
+
+def test_decoder_rejects_wrong_nested_snapshot_field_type(snapshot_context):
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+    payload = snapshot.to_payload()
+    payload["symbols"][0]["replenishment_enabled"] = "yes"
+    wire = {
+        "protocol_version": 1,
+        "engine_generation": "gen-1",
+        "strategy_group_id": ids["group"],
+        "message_id": "123e4567-e89b-12d3-a456-426614174000",
+        "sent_at": 1,
+        "type": "state_snapshot",
+        "payload": payload,
+    }
+
+    with pytest.raises(ValueError):
+        decode_client_frame(json.dumps(wire, separators=(",", ":")).encode())
+
+
+def test_snapshot_selects_do_not_load_sensitive_execution_columns(snapshot_context):
+    database, ids, _secrets = snapshot_context
+    statements: list[str] = []
+
+    def capture_selects(_conn, _cursor, statement, _parameters, _context, _many):
+        if statement.lstrip().lower().startswith("select"):
+            statements.append(statement.lower())
+
+    event.listen(database.engine, "before_cursor_execute", capture_selects)
+    try:
+        MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+    finally:
+        event.remove(database.engine, "before_cursor_execute", capture_selects)
+
+    selected_columns = "\n".join(
+        statement.split("\nfrom ", 1)[0] for statement in statements
+    )
+    for forbidden_column in (
+        "strategy_runs.source_namespace",
+        "managed_orders.source_namespace",
+        "execution_intents.idempotency_key",
+        "execution_intents.payload_json",
+        "api_connections.account_identity",
+        "api_connections.api_key_masked",
+        "api_connections.api_key_encrypted",
+        "api_connections.api_secret_encrypted",
+    ):
+        assert forbidden_column not in selected_columns
