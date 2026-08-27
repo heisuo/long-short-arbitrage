@@ -1,8 +1,8 @@
 use market_engine::{
     Fixed18,
     protocol::{
-        CalculationEvidence, EngineFrame, EngineMessage, FrameHeader, FrameTracker, OrderCandidate, decode_frame,
-        encode_frame,
+        CalculationEvidence, EngineFrame, EngineMessage, FrameHeader, FrameTracker, OrderCandidate,
+        decode_frame, encode_frame,
     },
 };
 
@@ -29,14 +29,20 @@ fn strict_candidate_validation_and_tracker_are_atomic() {
     ] {
         let body = std::str::from_utf8(PYTHON_ORDER_CANDIDATE_BODY)
             .unwrap()
-            .replacen(std::str::from_utf8(replacement.0).unwrap(), std::str::from_utf8(replacement.1).unwrap(), 1);
+            .replacen(
+                std::str::from_utf8(replacement.0).unwrap(),
+                std::str::from_utf8(replacement.1).unwrap(),
+                1,
+            );
         assert!(decode_frame::<EngineFrame>(body.as_bytes()).is_err());
     }
     assert!(decode_frame::<EngineFrame>(&[PYTHON_ORDER_CANDIDATE_BODY, b" "].concat()).is_err());
     assert!(encode_frame(&serde_json::json!({"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1,"type":"unknown","payload":{}})).is_err());
     let mut tracker = FrameTracker::default();
-    let valid = serde_json::json!({"config_version": 4, "position_version": 8, "quote_sequence": 17});
-    let mixed = serde_json::json!({"config_version": 5, "position_version": 7, "quote_sequence": 18});
+    let valid =
+        serde_json::json!({"config_version": 4, "position_version": 8, "quote_sequence": 17});
+    let mixed =
+        serde_json::json!({"config_version": 5, "position_version": 7, "quote_sequence": 18});
     tracker.observe(&valid).unwrap();
     assert!(tracker.observe(&mixed).is_err());
     tracker.observe(&valid).unwrap();

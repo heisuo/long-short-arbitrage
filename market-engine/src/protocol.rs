@@ -1,4 +1,7 @@
-use std::{collections::{BTreeMap, BTreeSet}, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
@@ -118,7 +121,9 @@ pub struct EngineFrame {
 }
 
 #[derive(Default)]
-pub struct FrameTracker { seen: BTreeMap<String, u64> }
+pub struct FrameTracker {
+    seen: BTreeMap<String, u64>,
+}
 
 impl FrameTracker {
     pub fn observe<T: Serialize>(&mut self, frame: &T) -> Result<(), ProtocolError> {
@@ -127,7 +132,13 @@ impl FrameTracker {
         let mut found = Vec::new();
         collect_versions(&value, "", &mut found);
         for (path, value) in &found {
-            if self.seen.get(path).is_some_and(|previous| *value < *previous) { return Err(ProtocolError::InvalidHeader); }
+            if self
+                .seen
+                .get(path)
+                .is_some_and(|previous| *value < *previous)
+            {
+                return Err(ProtocolError::InvalidHeader);
+            }
         }
         for (path, value) in found {
             self.seen.insert(path, value);
@@ -169,7 +180,9 @@ fn validate_body(body: &[u8]) -> Result<(), ProtocolError> {
         return Err(ProtocolError::FrameTooLarge);
     }
 
-    if body.last().is_some_and(u8::is_ascii_whitespace) { return Err(ProtocolError::InvalidJson("trailing bytes".into())); }
+    if body.last().is_some_and(u8::is_ascii_whitespace) {
+        return Err(ProtocolError::InvalidJson("trailing bytes".into()));
+    }
     let _: RejectDuplicateKeys = serde_json::from_slice(body).map_err(json_error)?;
     let value: Value = serde_json::from_slice(body).map_err(json_error)?;
     validate_header(&value)?;
@@ -178,22 +191,87 @@ fn validate_body(body: &[u8]) -> Result<(), ProtocolError> {
 
 fn validate_type_and_candidate(value: &Value) -> Result<(), ProtocolError> {
     let object = value.as_object().ok_or(ProtocolError::InvalidHeader)?;
-    let typ = object.get("type").and_then(Value::as_str).ok_or(ProtocolError::InvalidHeader)?;
-    if !matches!(typ, "hello"|"state_snapshot"|"replace_config"|"apply_fill"|"candidate_prepared"|"candidate_rejected"|"order_dispatch_result"|"engine_ready"|"order_candidate"|"engine_health"|"resnapshot_required") { return Err(ProtocolError::InvalidHeader); }
-    if typ == "order_candidate" { validate_candidate(object.get("payload").ok_or(ProtocolError::InvalidHeader)?)?; }
+    let typ = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or(ProtocolError::InvalidHeader)?;
+    if !matches!(
+        typ,
+        "hello"
+            | "state_snapshot"
+            | "replace_config"
+            | "apply_fill"
+            | "candidate_prepared"
+            | "candidate_rejected"
+            | "order_dispatch_result"
+            | "engine_ready"
+            | "order_candidate"
+            | "engine_health"
+            | "resnapshot_required"
+    ) {
+        return Err(ProtocolError::InvalidHeader);
+    }
+    if typ == "order_candidate" {
+        validate_candidate(object.get("payload").ok_or(ProtocolError::InvalidHeader)?)?;
+    }
     Ok(())
 }
 
 fn validate_candidate(value: &Value) -> Result<(), ProtocolError> {
     let o = value.as_object().ok_or(ProtocolError::InvalidHeader)?;
-    for key in ["candidate_id", "trigger_identity", "purpose"] { if !o.get(key).and_then(Value::as_str).is_some_and(valid_identifier) { return Err(ProtocolError::InvalidHeader); } }
-    if !o.get("contract").and_then(Value::as_str).is_some_and(valid_contract) || !matches!(o.get("side").and_then(Value::as_str), Some("buy"|"sell")) || !positive_integer(o.get("layer_no")) { return Err(ProtocolError::InvalidHeader); }
-    let evidence=o.get("calculation_evidence").and_then(Value::as_object).ok_or(ProtocolError::InvalidHeader)?;
-    if !evidence.get("batch_ids").and_then(Value::as_array).is_some_and(|ids| ids.iter().all(|v| v.as_str().is_some_and(valid_identifier))) { return Err(ProtocolError::InvalidHeader); }
+    for key in ["candidate_id", "trigger_identity", "purpose"] {
+        if !o
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(valid_identifier)
+        {
+            return Err(ProtocolError::InvalidHeader);
+        }
+    }
+    if !o
+        .get("contract")
+        .and_then(Value::as_str)
+        .is_some_and(valid_contract)
+        || !matches!(o.get("side").and_then(Value::as_str), Some("buy" | "sell"))
+        || !positive_integer(o.get("layer_no"))
+    {
+        return Err(ProtocolError::InvalidHeader);
+    }
+    let evidence = o
+        .get("calculation_evidence")
+        .and_then(Value::as_object)
+        .ok_or(ProtocolError::InvalidHeader)?;
+    if !evidence
+        .get("batch_ids")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| ids.iter().all(|v| v.as_str().is_some_and(valid_identifier)))
+    {
+        return Err(ProtocolError::InvalidHeader);
+    }
     Ok(())
 }
 
-fn collect_versions(value: &Value, path: &str, out: &mut Vec<(String,u64)>) { match value { Value::Object(map) => for (key,value) in map { let next=format!("{path}.{key}"); if (key.ends_with("_version")||key.ends_with("_sequence")) && value.as_u64().is_some() { out.push((next.clone(), value.as_u64().unwrap())); } collect_versions(value,&next,out); }, Value::Array(values) => for (i,value) in values.iter().enumerate() { collect_versions(value,&format!("{path}[{i}]"),out); }, _=>{} } }
+fn collect_versions(value: &Value, path: &str, out: &mut Vec<(String, u64)>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                let next = format!("{path}.{key}");
+                if (key.ends_with("_version") || key.ends_with("_sequence"))
+                    && value.as_u64().is_some()
+                {
+                    out.push((next.clone(), value.as_u64().unwrap()));
+                }
+                collect_versions(value, &next, out);
+            }
+        }
+        Value::Array(values) => {
+            for (i, value) in values.iter().enumerate() {
+                collect_versions(value, &format!("{path}[{i}]"), out);
+            }
+        }
+        _ => {}
+    }
+}
 
 fn validate_header(value: &Value) -> Result<(), ProtocolError> {
     let object = value.as_object().ok_or(ProtocolError::InvalidHeader)?;
@@ -226,7 +304,10 @@ fn valid_uuid(value: Option<&Value>) -> bool {
 fn valid_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
-        && value.bytes().next().is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
