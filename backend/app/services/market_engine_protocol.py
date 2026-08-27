@@ -1293,6 +1293,10 @@ def _validate_snapshot_record_relations(
         if record["contract_revision"] is not None:
             _identifier(record["contract_revision"])
     elif record_type is CycleTrackerSnapshot:
+        if record["replenishment_armed"] != (
+            record["replenishment_target_price"] is not None
+        ):
+            raise ValueError(f"{path} replenishment tracker pair is invalid")
         if (record["active_tier_snapshot"] is None) != (
             record["take_profit_target_price"] is None
         ):
@@ -1306,12 +1310,29 @@ def _validate_snapshot_record_relations(
             item is None for item in rolling_fields
         ):
             raise ValueError(f"{path} rolling-base tracker tuple is invalid")
+        if record["rolling_base_refill_order_id"] is not None and not all(
+            item is not None for item in rolling_fields
+        ):
+            raise ValueError(f"{path} rolling-base refill tuple is invalid")
     elif record_type is PositionSnapshot:
-        gate_fields = (record["gate_long_size"], record["gate_short_size"])
-        if (record["gate_observation_id"] is None) != all(
-            item is None for item in gate_fields
+        for side in ("long", "short"):
+            size = Decimal(record[f"local_{side}_size"])
+            average_missing = record[f"local_{side}_average_price"] is None
+            if (size == 0) != average_missing:
+                raise ValueError(f"{path} local {side} position tuple is invalid")
+        gate_sizes_present = (
+            record["gate_long_size"] is not None,
+            record["gate_short_size"] is not None,
+        )
+        if gate_sizes_present[0] != gate_sizes_present[1] or (
+            (record["gate_observation_id"] is not None)
+            != all(gate_sizes_present)
         ):
             raise ValueError(f"{path} Gate observation tuple is invalid")
+    elif record_type is TakeProfitTierSnapshot:
+        drawdown = Decimal(record["peak_drawdown_rate"])
+        if not 0 < drawdown < 100:
+            raise ValueError(f"{path} peak drawdown rate is outside its valid range")
     elif record_type is VirtualBatchSnapshot:
         if Decimal(record["remaining_quantity"]) > Decimal(record["original_quantity"]):
             raise ValueError(f"{path} batch quantity bounds are invalid")

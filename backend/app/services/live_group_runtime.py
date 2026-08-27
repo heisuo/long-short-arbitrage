@@ -573,7 +573,7 @@ class LiveGroupExecutionWorker:
 
     async def _watch_control(
         self,
-        initial: tuple[tuple[int, str, int], ...],
+        initial: tuple[tuple[object, ...], ...],
         local_stop: asyncio.Event,
         global_stop: asyncio.Event,
         lease_lost: asyncio.Event,

@@ -35,6 +35,7 @@ from app.services.market_engine_snapshot import (
     MarketEngineSnapshotError,
 )
 from app.services.market_engine_protocol import (
+    ClientFrame,
     FrameHeader,
     decode_client_frame,
     encode_frame,
@@ -49,6 +50,9 @@ from app.schemas.strategy_groups import StrategyGroupSymbolUpdate
 
 NOW = datetime(2026, 8, 28, 1, 2, 3, tzinfo=timezone.utc)
 ZERO = Decimal("0")
+ZERO_FIXED = "0.000000000000000000"
+ONE_FIXED = "1.000000000000000000"
+PRICE_FIXED = "100.000000000000000000"
 
 
 def _run_snapshot(contract: str) -> str:
@@ -102,6 +106,43 @@ def _position_audit(
         open_condition_orders=0,
         created_at=observed_at,
     )
+
+
+def _assert_snapshot_record_rejected_at_both_boundaries(
+    snapshot,
+    *,
+    collection: str,
+    index: int,
+    changes: dict[str, object],
+) -> None:
+    records = list(getattr(snapshot, collection))
+    records[index] = replace(records[index], **changes)
+    with pytest.raises(ValueError):
+        replace(snapshot, **{collection: tuple(records)})
+
+    payload = snapshot.to_payload()
+    payload[collection][index].update(changes)
+    header = FrameHeader(
+        protocol_version=1,
+        engine_generation=snapshot.engine_generation,
+        strategy_group_id=snapshot.strategy_group_id,
+        message_id="123e4567-e89b-12d3-a456-426614174000",
+        sent_at=1,
+    )
+    with pytest.raises(ValueError):
+        encode_frame(ClientFrame(header, "state_snapshot", payload))
+
+    wire = {
+        "protocol_version": header.protocol_version,
+        "engine_generation": header.engine_generation,
+        "strategy_group_id": header.strategy_group_id,
+        "message_id": header.message_id,
+        "sent_at": header.sent_at,
+        "type": "state_snapshot",
+        "payload": payload,
+    }
+    with pytest.raises(ValueError):
+        decode_client_frame(json.dumps(wire, separators=(",", ":")).encode())
 
 
 @pytest.fixture
@@ -856,3 +897,187 @@ def test_snapshot_selects_do_not_load_sensitive_execution_columns(snapshot_conte
         "api_connections.api_secret_encrypted",
     ):
         assert forbidden_column not in selected_columns
+
+
+@pytest.mark.parametrize(
+    ("tracker_index", "changes"),
+    (
+        (0, {"replenishment_target_price": None}),
+        (1, {"replenishment_target_price": PRICE_FIXED}),
+    ),
+)
+def test_snapshot_rejects_inconsistent_replenishment_tracker_pair(
+    snapshot_context, tracker_index, changes
+):
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+
+    _assert_snapshot_record_rejected_at_both_boundaries(
+        snapshot,
+        collection="cycle_trackers",
+        index=tracker_index,
+        changes=changes,
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    (
+        {"rolling_base_refill_order_id": 1},
+        {"rolling_base_batch_id": 1},
+        {"rolling_base_reference_quantity": ONE_FIXED},
+        {"rolling_base_reference_average_price": PRICE_FIXED},
+        {
+            "rolling_base_batch_id": 1,
+            "rolling_base_reference_quantity": ONE_FIXED,
+        },
+        {
+            "rolling_base_batch_id": 1,
+            "rolling_base_reference_average_price": PRICE_FIXED,
+        },
+        {
+            "rolling_base_reference_quantity": ONE_FIXED,
+            "rolling_base_reference_average_price": PRICE_FIXED,
+        },
+    ),
+)
+def test_snapshot_rejects_incomplete_rolling_base_tracker_tuple(
+    snapshot_context, changes
+):
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+
+    _assert_snapshot_record_rejected_at_both_boundaries(
+        snapshot,
+        collection="cycle_trackers",
+        index=1,
+        changes=changes,
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    (
+        {"local_long_size": ONE_FIXED, "local_long_average_price": None},
+        {"local_long_size": ZERO_FIXED, "local_long_average_price": PRICE_FIXED},
+        {"local_short_size": ONE_FIXED, "local_short_average_price": None},
+        {"local_short_size": ZERO_FIXED, "local_short_average_price": PRICE_FIXED},
+        {
+            "local_long_size": ONE_FIXED,
+            "local_long_average_price": "-100.000000000000000000",
+        },
+        {
+            "local_short_size": "-1.000000000000000000",
+            "local_short_average_price": PRICE_FIXED,
+        },
+    ),
+)
+def test_snapshot_rejects_inconsistent_local_position_size_and_average(
+    snapshot_context, changes
+):
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+
+    _assert_snapshot_record_rejected_at_both_boundaries(
+        snapshot,
+        collection="positions",
+        index=0,
+        changes=changes,
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    (
+        {"gate_long_size": None},
+        {"gate_short_size": None},
+        {"gate_long_size": None, "gate_short_size": None},
+        {"gate_observation_id": None},
+        {"gate_observation_id": None, "gate_long_size": None},
+        {"gate_observation_id": None, "gate_short_size": None},
+    ),
+)
+def test_snapshot_rejects_partial_gate_position_observation_tuple(
+    snapshot_context, changes
+):
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+
+    _assert_snapshot_record_rejected_at_both_boundaries(
+        snapshot,
+        collection="positions",
+        index=0,
+        changes=changes,
+    )
+
+
+@pytest.mark.parametrize(
+    "drawdown",
+    (ZERO_FIXED, "100.000000000000000000"),
+)
+def test_snapshot_rejects_take_profit_drawdown_boundaries(
+    snapshot_context, drawdown
+):
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+
+    _assert_snapshot_record_rejected_at_both_boundaries(
+        snapshot,
+        collection="take_profit_tiers",
+        index=0,
+        changes={"peak_drawdown_rate": drawdown},
+    )
+
+
+@pytest.mark.parametrize(
+    "drawdown",
+    ("0.000000000000000001", "99.999999999999999999"),
+)
+def test_snapshot_accepts_take_profit_drawdown_strictly_inside_bounds(
+    snapshot_context, drawdown
+):
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+    tiers = list(snapshot.take_profit_tiers)
+    tiers[0] = replace(tiers[0], peak_drawdown_rate=drawdown)
+
+    replaced = replace(snapshot, take_profit_tiers=tuple(tiers))
+    header = FrameHeader(
+        1,
+        "gen-1",
+        ids["group"],
+        "123e4567-e89b-12d3-a456-426614174000",
+        1,
+    )
+    encoded = encode_frame(state_snapshot_frame(header, replaced))
+
+    assert replaced.take_profit_tiers[0].peak_drawdown_rate == drawdown
+    assert decode_client_frame(encoded[4:]).message_type == "state_snapshot"
+
+
+def test_snapshot_accepts_complete_persisted_state_pairs(snapshot_context):
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+    trackers = list(snapshot.cycle_trackers)
+    trackers[0] = replace(
+        trackers[0],
+        rolling_base_refill_order_id=snapshot.pending_order_locks[0].id,
+    )
+    positions = list(snapshot.positions)
+    positions[0] = replace(
+        positions[0],
+        local_short_size=ONE_FIXED,
+        local_short_average_price=PRICE_FIXED,
+        gate_observation_id=None,
+        gate_long_size=None,
+        gate_short_size=None,
+    )
+
+    replaced = replace(
+        snapshot,
+        cycle_trackers=tuple(trackers),
+        positions=tuple(positions),
+    )
+
+    assert replaced.cycle_trackers[0].rolling_base_refill_order_id is not None
+    assert replaced.positions[0].local_short_average_price == PRICE_FIXED
