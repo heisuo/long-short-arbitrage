@@ -27,6 +27,15 @@ from app.schemas.strategies import ReplenishmentRuleSchema, TakeProfitTierSchema
 
 
 ACTIVE_GROUP_STATUSES = ("start_requested", "running", "paused")
+ACTIVE_GROUP_SYMBOL_STATES = frozenset(
+    {
+        "start_requested",
+        "running",
+        "exit_only_requested",
+        "exit_only",
+        "close_requested",
+    }
+)
 
 
 class StrategyGroupError(ValueError):
@@ -50,6 +59,20 @@ def load_strategy_group(session: Session, group_id: int) -> StrategyGroup:
     if group is None:
         raise StrategyGroupError("策略组不存在")
     return group
+
+
+def strategy_group_state_signature(
+    group: StrategyGroup, symbols: list[StrategyGroupSymbol] | tuple[StrategyGroupSymbol, ...]
+) -> tuple[tuple[object, ...], ...]:
+    """Return the complete monotonic identity watched by group runtimes."""
+
+    return (
+        (-group.id, group.status, group.config_version, group.version),
+        *(
+            (item.id, item.lifecycle_state, item.version)
+            for item in sorted(symbols, key=lambda row: row.id)
+        ),
+    )
 
 
 def _default_rule_schemas() -> list[ReplenishmentRuleSchema]:
@@ -238,7 +261,11 @@ def add_strategy_group_symbol(
         for item in group.replenishment_rules
     ]
     tiers = [TakeProfitTierSchema.model_validate(item) for item in group.take_profit_tiers]
-    return _add_symbol(session, group, connection, payload, rules, tiers)
+    symbol = _add_symbol(session, group, connection, payload, rules, tiers)
+    group.config_version += 1
+    group.version += 1
+    session.flush()
+    return symbol
 
 
 def update_strategy_group_symbol(
@@ -288,6 +315,7 @@ def update_strategy_group_symbol(
     legacy.leverage = leverage
     legacy.base_margin_usdt = margin
     symbol.version += 1
+    group.config_version += 1
     group.version += 1
     session.flush()
     return symbol

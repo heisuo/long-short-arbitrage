@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from dataclasses import dataclass, field, fields, is_dataclass
+from decimal import Decimal, InvalidOperation, localcontext
 import json
 import re
 from typing import Literal, Mapping
@@ -12,6 +12,8 @@ from typing import Literal, Mapping
 PROTOCOL_VERSION = 1
 MAX_CONTROL_FRAME_BYTES = 1_048_576
 _MAX_U64 = (1 << 64) - 1
+_MIN_FIXED18_SCALED = -(1 << 127)
+_MAX_FIXED18_SCALED = (1 << 127) - 1
 _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
 )
@@ -77,6 +79,349 @@ class OrderCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class StrategyRuleSnapshot:
+    id: int
+    layer_no: int
+    quantity_multiple: str
+    price_gap_rate: str
+    callback_rate: str
+
+
+@dataclass(frozen=True, slots=True)
+class TakeProfitTierSnapshot:
+    id: int
+    tier_no: int
+    activation_profit_rate: str
+    peak_drawdown_rate: str
+
+
+@dataclass(frozen=True, slots=True)
+class StrategySymbolSnapshot:
+    id: int
+    strategy_id: int
+    contract: str
+    lifecycle_state: str
+    direction: str
+    cycle_mode: str
+    leverage: str
+    base_margin_usdt: str
+    opening_double_enabled: bool
+    cross_first_order_aggregate_enabled: bool
+    first_order_share: str
+    max_layers: int
+    risk_warning_layer: int
+    replenishment_enabled: bool
+    source_enabled: bool
+    target_enabled: bool
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class ContractMetadataSnapshot:
+    id: int
+    contract: str
+    status: str
+    multiplier: str
+    quantity_min: str
+    quantity_max: str | None
+    quantity_step: str
+    price_step: str
+    leverage_max: str
+    contract_revision: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyRunSnapshot:
+    id: int
+    symbol_id: int
+    strategy_id: int
+    contract: str
+    status: str
+    desired_state: str
+    position_version: int
+
+
+@dataclass(frozen=True, slots=True)
+class SideCycleSnapshot:
+    id: int
+    run_id: int
+    side: str
+    cycle_no: int
+    status: str
+    next_layer: int
+    last_fill_price: str | None
+    armed: bool
+    extremum_price: str | None
+    peak_profit_rate: str
+    active_tier: int | None
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class RunTrackerSnapshot:
+    id: int
+    run_id: int
+    command_kind: str
+    command_sequence: int
+    risk_action: str
+    consecutive_rest_failures: int
+    cross_first_order_aggregate_status: str
+    last_market_at_ms: int | None
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class CycleTrackerSnapshot:
+    id: int
+    cycle_id: int
+    replenishment_armed: bool
+    replenishment_target_price: str | None
+    active_tier_snapshot: int | None
+    take_profit_target_price: str | None
+    base_exit_entitlement_carry: str
+    rolling_base_batch_id: int | None
+    rolling_base_reference_quantity: str | None
+    rolling_base_reference_average_price: str | None
+    rolling_base_refill_order_id: int | None
+    rolling_base_reference_version: int
+    last_market_at_ms: int | None
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class PositionSnapshot:
+    id: int
+    run_id: int
+    contract: str
+    position_version: int
+    local_long_size: str
+    local_long_average_price: str | None
+    local_short_size: str
+    local_short_average_price: str | None
+    gate_observation_id: int | None
+    gate_long_size: str | None
+    gate_long_entry_price: str | None
+    gate_short_size: str | None
+    gate_short_entry_price: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class VirtualBatchSnapshot:
+    id: int
+    cycle_id: int
+    sequence_no: int
+    layer_no: int
+    source_order_id: int
+    original_quantity: str
+    remaining_quantity: str
+    average_price: str
+
+
+@dataclass(frozen=True, slots=True)
+class PendingIntentSnapshot:
+    id: int
+    kind: str
+    status: str
+    attempt_no: int
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class PendingOrderLockSnapshot:
+    id: int
+    run_id: int
+    cycle_id: int
+    contract: str
+    side: str
+    purpose: str
+    kind: str
+    client_tag: str
+    status: str
+    requested_quantity: str
+    filled_quantity: str
+    reduce_only: bool
+    layer_no: int | None
+    version: int
+    intents: tuple[PendingIntentSnapshot, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SameSymbolAggregateSnapshot:
+    id: int
+    run_id: int
+    initiator_cycle_id: int
+    opposite_cycle_id: int
+    initiator_side: str
+    status: str
+    opposite_layer_count: int
+    total_layer_count: int
+    replan_requested: bool
+    selection_share: str
+    initiator_quantity: str
+    aggregate_quantity: str
+    net_quantity: str
+    initiator_reference_price: str
+    opposite_reference_quantity: str | None
+    opposite_reference_price: str
+    virtual_price: str
+    active_tier: int | None
+    peak_profit_rate: str
+    trigger_price: str | None
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class SameSymbolAllocationSnapshot:
+    id: int
+    aggregate_group_id: int
+    leg: str
+    batch_id: int
+    planned_quantity: str
+    applied_quantity: str
+
+
+@dataclass(frozen=True, slots=True)
+class TargetSelectionSnapshot:
+    id: int
+    symbol_id: int
+    contract: str
+    side: str
+    max_loss_layers: int
+    target_active_layers: int
+    candidate_digest: str
+    target_reference_version: int
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class CrossSymbolAggregateSnapshot:
+    id: int
+    owner_symbol_id: int
+    source_symbol_id: int
+    target_symbol_id: int
+    source_run_id: int
+    source_cycle_id: int
+    source_batch_id: int
+    target_cycle_id: int
+    source_contract: str
+    source_side: str
+    target_contract: str
+    target_side: str
+    target_loss_layers: int
+    target_active_layers: int
+    target_reference_version: int
+    config_version: int
+    selection_version: int
+    selection_share: str
+    source_quantity: str
+    target_reference_quantity: str
+    source_entry_price: str
+    target_reference_price: str
+    source_contract_multiplier: str
+    target_contract_multiplier: str
+    raw_target_quantity: str
+    target_quantity: str
+    source_notional_usdt: str
+    source_projected_pnl_usdt: str
+    target_projected_pnl_usdt: str
+    combined_projected_pnl_usdt: str
+    current_profit_rate: str
+    status: str
+    active_tier: int | None
+    peak_profit_rate: str
+    trigger_profit_rate: str | None
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class CrossSymbolLegSnapshot:
+    id: int
+    aggregate_group_id: int
+    role: str
+    contract: str
+    side: str
+    cycle_id: int
+    planned_quantity: str
+    filled_quantity: str
+    average_fill_price: str | None
+    client_tag: str
+    status: str
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class CrossSymbolAllocationSnapshot:
+    id: int
+    aggregate_group_id: int
+    leg_id: int
+    batch_id: int
+    applied_quantity: str
+
+
+@dataclass(frozen=True, slots=True)
+class QuantityLockSnapshot:
+    id: int
+    aggregate_group_id: int
+    cycle_id: int
+    role: str
+    contract: str
+    side: str
+    quantity: str
+    consumed_quantity: str
+    status: str
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class AggregateDependencySnapshot:
+    id: int
+    kind: str
+    contracts: tuple[str, ...]
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class StateSnapshot:
+    engine_generation: str
+    strategy_group_id: int
+    config_version: int
+    state_version: int
+    group_status: str
+    cross_symbol_aggregate_enabled: bool
+    desired_contracts: tuple[str, ...]
+    replenishment_rules: tuple[StrategyRuleSnapshot, ...]
+    take_profit_tiers: tuple[TakeProfitTierSnapshot, ...]
+    symbols: tuple[StrategySymbolSnapshot, ...]
+    contracts: tuple[ContractMetadataSnapshot, ...]
+    runs: tuple[StrategyRunSnapshot, ...]
+    cycles: tuple[SideCycleSnapshot, ...]
+    run_trackers: tuple[RunTrackerSnapshot, ...]
+    cycle_trackers: tuple[CycleTrackerSnapshot, ...]
+    positions: tuple[PositionSnapshot, ...]
+    virtual_batches: tuple[VirtualBatchSnapshot, ...]
+    pending_order_locks: tuple[PendingOrderLockSnapshot, ...]
+    same_symbol_aggregate_groups: tuple[SameSymbolAggregateSnapshot, ...]
+    same_symbol_allocations: tuple[SameSymbolAllocationSnapshot, ...]
+    target_selections: tuple[TargetSelectionSnapshot, ...]
+    cross_symbol_aggregate_groups: tuple[CrossSymbolAggregateSnapshot, ...]
+    cross_symbol_legs: tuple[CrossSymbolLegSnapshot, ...]
+    cross_symbol_allocations: tuple[CrossSymbolAllocationSnapshot, ...]
+    quantity_locks: tuple[QuantityLockSnapshot, ...]
+    aggregate_dependencies: tuple[AggregateDependencySnapshot, ...]
+
+    def __post_init__(self) -> None:
+        _validate_state_snapshot_payload(self.to_payload())
+
+    def to_payload(self) -> dict[str, object]:
+        return _snapshot_to_wire(self)
+
+    def decimal_values(self) -> tuple[str, ...]:
+        values: list[str] = []
+        _collect_snapshot_decimals(self.to_payload(), values)
+        return tuple(values)
+
+
+@dataclass(frozen=True, slots=True)
 class ClientFrame:
     header: FrameHeader
     message_type: str
@@ -124,6 +469,56 @@ def order_candidate(header: FrameHeader, candidate: OrderCandidate) -> EngineFra
     )
 
 
+def state_snapshot_frame(header: FrameHeader, snapshot: StateSnapshot) -> ClientFrame:
+    if not isinstance(snapshot, StateSnapshot):
+        raise ValueError("state snapshot is invalid")
+    if (
+        header.engine_generation != snapshot.engine_generation
+        or header.strategy_group_id != snapshot.strategy_group_id
+    ):
+        raise ValueError("state snapshot frame identity conflicts")
+    return ClientFrame(
+        header=header,
+        message_type="state_snapshot",
+        payload=snapshot.to_payload(),
+    )
+
+
+def canonical_decimal_text(value: Decimal | str) -> str:
+    """Return exact Fixed18 protocol text, rejecting lossy or non-finite values."""
+
+    if isinstance(value, str):
+        canonical = _decimal(value)
+        if canonical != value:
+            raise ValueError("decimal is not canonical Fixed18 text")
+        _validate_fixed18_range(canonical)
+        return canonical
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise ValueError("decimal value is invalid")
+    if value.as_tuple().exponent < -18:
+        raise ValueError("decimal exceeds Fixed18 precision")
+    try:
+        with localcontext() as context:
+            context.prec = max(80, len(value.as_tuple().digits) + 20)
+            canonical = format(
+                value.quantize(Decimal("0.000000000000000001")), "f"
+            )
+    except InvalidOperation as error:
+        raise ValueError("decimal cannot be represented as Fixed18") from error
+    _decimal(canonical)
+    _validate_fixed18_range(canonical)
+    return canonical
+
+
+def _validate_fixed18_range(value: str) -> None:
+    parsed = Decimal(value)
+    if parsed.is_zero() and value.startswith("-"):
+        raise ValueError("decimal is not canonical Fixed18 text")
+    scaled = int(parsed.scaleb(18))
+    if not _MIN_FIXED18_SCALED <= scaled <= _MAX_FIXED18_SCALED:
+        raise ValueError("decimal is outside the Fixed18 range")
+
+
 def encode_frame(message: ClientFrame | EngineFrame) -> bytes:
     body = _canonical_json(_frame_to_wire(message))
     if len(body) > MAX_CONTROL_FRAME_BYTES:
@@ -165,6 +560,14 @@ def _frame_to_wire(message: ClientFrame | EngineFrame) -> dict[str, object]:
         )
     else:
         wire["payload"] = dict(message.payload)
+    if message.message_type == "state_snapshot":
+        payload = _mapping(wire["payload"])
+        _validate_state_snapshot_payload(payload)
+        if (
+            payload["engine_generation"] != header.engine_generation
+            or payload["strategy_group_id"] != header.strategy_group_id
+        ):
+            raise ValueError("state snapshot frame identity conflicts")
     _validate_wire(wire, _ENGINE_TYPES | _CLIENT_TYPES)
     return wire
 
@@ -242,6 +645,15 @@ def _validate_wire(wire: Mapping[str, object], allowed_types: frozenset[str]) ->
     message_type = wire.get("type")
     if message_type not in allowed_types or not isinstance(wire.get("payload"), dict):
         raise ValueError("invalid protocol frame")
+    if message_type == "state_snapshot":
+        _validate_state_snapshot_payload(_mapping(wire.get("payload")))
+        if (
+            wire["payload"].get("engine_generation")
+            != wire.get("engine_generation")
+            or wire["payload"].get("strategy_group_id")
+            != wire.get("strategy_group_id")
+        ):
+            raise ValueError("state snapshot frame identity conflicts")
     _validate_versions(wire)
 
 
@@ -376,10 +788,246 @@ def _decimal(value: object) -> str:
         raise ValueError("invalid decimal") from error
     if not parsed.is_finite() or format(parsed, "f") != value or parsed.as_tuple().exponent < -18:
         raise ValueError("decimal is not canonical 18-place fixed point text")
-    return format(parsed.quantize(Decimal("0.000000000000000001")), "f")
+    try:
+        with localcontext() as context:
+            context.prec = max(80, len(parsed.as_tuple().digits) + 20)
+            return format(
+                parsed.quantize(Decimal("0.000000000000000001")), "f"
+            )
+    except InvalidOperation as error:
+        raise ValueError("decimal cannot be represented as Fixed18") from error
 
 
 def _optional_decimal(value: object) -> str | None:
     if value is None:
         return None
     return _decimal(value)
+
+
+_SNAPSHOT_RECORD_TYPES = {
+    "replenishment_rules": StrategyRuleSnapshot,
+    "take_profit_tiers": TakeProfitTierSnapshot,
+    "symbols": StrategySymbolSnapshot,
+    "contracts": ContractMetadataSnapshot,
+    "runs": StrategyRunSnapshot,
+    "cycles": SideCycleSnapshot,
+    "run_trackers": RunTrackerSnapshot,
+    "cycle_trackers": CycleTrackerSnapshot,
+    "positions": PositionSnapshot,
+    "virtual_batches": VirtualBatchSnapshot,
+    "pending_order_locks": PendingOrderLockSnapshot,
+    "same_symbol_aggregate_groups": SameSymbolAggregateSnapshot,
+    "same_symbol_allocations": SameSymbolAllocationSnapshot,
+    "target_selections": TargetSelectionSnapshot,
+    "cross_symbol_aggregate_groups": CrossSymbolAggregateSnapshot,
+    "cross_symbol_legs": CrossSymbolLegSnapshot,
+    "cross_symbol_allocations": CrossSymbolAllocationSnapshot,
+    "quantity_locks": QuantityLockSnapshot,
+    "aggregate_dependencies": AggregateDependencySnapshot,
+}
+_SNAPSHOT_DECIMAL_FIELDS = frozenset(
+    {
+        "activation_profit_rate",
+        "aggregate_quantity",
+        "applied_quantity",
+        "average_fill_price",
+        "average_price",
+        "base_exit_entitlement_carry",
+        "base_margin_usdt",
+        "callback_rate",
+        "combined_projected_pnl_usdt",
+        "consumed_quantity",
+        "current_profit_rate",
+        "extremum_price",
+        "filled_quantity",
+        "first_order_share",
+        "gate_long_entry_price",
+        "gate_long_size",
+        "gate_short_entry_price",
+        "gate_short_size",
+        "initiator_quantity",
+        "initiator_reference_price",
+        "last_fill_price",
+        "leverage",
+        "leverage_max",
+        "local_long_average_price",
+        "local_long_size",
+        "local_short_average_price",
+        "local_short_size",
+        "multiplier",
+        "net_quantity",
+        "opposite_reference_price",
+        "opposite_reference_quantity",
+        "original_quantity",
+        "peak_drawdown_rate",
+        "peak_profit_rate",
+        "planned_quantity",
+        "price_gap_rate",
+        "price_step",
+        "quantity",
+        "quantity_max",
+        "quantity_min",
+        "quantity_multiple",
+        "quantity_step",
+        "raw_target_quantity",
+        "remaining_quantity",
+        "replenishment_target_price",
+        "requested_quantity",
+        "rolling_base_reference_average_price",
+        "rolling_base_reference_quantity",
+        "selection_share",
+        "source_contract_multiplier",
+        "source_entry_price",
+        "source_notional_usdt",
+        "source_projected_pnl_usdt",
+        "source_quantity",
+        "take_profit_target_price",
+        "target_contract_multiplier",
+        "target_projected_pnl_usdt",
+        "target_quantity",
+        "target_reference_price",
+        "target_reference_quantity",
+        "trigger_price",
+        "trigger_profit_rate",
+        "virtual_price",
+    }
+)
+_SNAPSHOT_FORBIDDEN_KEY_PARTS = (
+    "api_key",
+    "api_secret",
+    "account_identity",
+    "user_id",
+    "session_cookie",
+    "master_key",
+    "payload_json",
+    "source_namespace",
+    "token_encrypted",
+)
+
+
+def _snapshot_to_wire(value: object) -> object:
+    if is_dataclass(value):
+        return {
+            item.name: _snapshot_to_wire(getattr(value, item.name))
+            for item in fields(value)
+        }
+    if isinstance(value, tuple):
+        return [_snapshot_to_wire(item) for item in value]
+    if isinstance(value, list):
+        return [_snapshot_to_wire(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _snapshot_to_wire(item) for key, item in value.items()}
+    return value
+
+
+def _validate_state_snapshot_payload(payload: Mapping[str, object]) -> None:
+    expected_top = {item.name for item in fields(StateSnapshot)}
+    if set(payload) != expected_top:
+        raise ValueError("state snapshot schema is invalid")
+    generation = _identifier(payload.get("engine_generation"))
+    if generation != payload["engine_generation"]:
+        raise ValueError("state snapshot generation is invalid")
+    _positive_int(payload.get("strategy_group_id"))
+    _positive_int(payload.get("config_version"))
+    _positive_int(payload.get("state_version"))
+    _text(payload.get("group_status"))
+    if type(payload.get("cross_symbol_aggregate_enabled")) is not bool:
+        raise ValueError("state snapshot aggregation flag is invalid")
+
+    desired = _snapshot_contract_list(payload.get("desired_contracts"))
+    if desired != sorted(set(desired)):
+        raise ValueError("desired contracts are not deterministically ordered")
+
+    for collection_name, record_type in _SNAPSHOT_RECORD_TYPES.items():
+        raw_records = _list(payload.get(collection_name))
+        expected_fields = {item.name for item in fields(record_type)}
+        for raw_record in raw_records:
+            record = _mapping(raw_record)
+            if set(record) != expected_fields:
+                raise ValueError(f"{collection_name} snapshot schema is invalid")
+            if collection_name == "pending_order_locks":
+                intents = _list(record.get("intents"))
+                intent_fields = {item.name for item in fields(PendingIntentSnapshot)}
+                for raw_intent in intents:
+                    if set(_mapping(raw_intent)) != intent_fields:
+                        raise ValueError("pending intent snapshot schema is invalid")
+                _assert_identity_order(intents, "pending intents")
+            elif collection_name == "aggregate_dependencies":
+                record["contracts"] = _snapshot_contract_list(
+                    record.get("contracts")
+                )
+        if collection_name == "aggregate_dependencies":
+            identities = [
+                (_text(_mapping(item).get("kind")), _positive_int(_mapping(item).get("id")))
+                for item in raw_records
+            ]
+            if identities != sorted(set(identities)):
+                raise ValueError("aggregate dependencies are not deterministically ordered")
+        else:
+            _assert_identity_order(raw_records, collection_name)
+
+    symbol_contracts = {
+        _text(_mapping(item).get("contract"))
+        for item in _list(payload.get("symbols"))
+    }
+    metadata_contracts = [
+        _text(_mapping(item).get("contract"))
+        for item in _list(payload.get("contracts"))
+    ]
+    if not set(desired) <= symbol_contracts or set(metadata_contracts) != set(desired):
+        raise ValueError("state snapshot contract coverage is incomplete")
+
+    _validate_snapshot_value(payload)
+
+
+def _snapshot_contract_list(value: object) -> list[str]:
+    contracts = [_text(item) for item in _list(value)]
+    if any(_CONTRACT_RE.fullmatch(contract) is None for contract in contracts):
+        raise ValueError("state snapshot contract is invalid")
+    return contracts
+
+
+def _assert_identity_order(values: list[object], label: str) -> None:
+    identities = [_positive_int(_mapping(item).get("id")) for item in values]
+    if identities != sorted(set(identities)):
+        raise ValueError(f"{label} are not deterministically ordered")
+
+
+def _validate_snapshot_value(value: object, key: str = "") -> None:
+    if isinstance(value, dict):
+        for item_key, item in value.items():
+            lowered = item_key.lower()
+            if any(part in lowered for part in _SNAPSHOT_FORBIDDEN_KEY_PARTS):
+                raise ValueError("state snapshot contains a forbidden field")
+            if item_key in _SNAPSHOT_DECIMAL_FIELDS and item is not None:
+                canonical_decimal_text(item)
+            if item_key == "contract" or item_key.endswith("_contract"):
+                if _CONTRACT_RE.fullmatch(_text(item)) is None:
+                    raise ValueError("state snapshot contract is invalid")
+            if item_key == "id" or item_key.endswith("_id"):
+                if item is not None:
+                    _positive_int(item)
+            if item_key == "version" or item_key.endswith("_version"):
+                _positive_int(item)
+            if item_key.endswith("_sequence"):
+                _positive_int(item)
+            _validate_snapshot_value(item, item_key)
+        return
+    if isinstance(value, list):
+        for item in value:
+            _validate_snapshot_value(item, key)
+        return
+    if isinstance(value, (float, Decimal)):
+        raise ValueError("state snapshot numeric fields must not use JSON floats")
+
+
+def _collect_snapshot_decimals(value: object, output: list[str]) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in _SNAPSHOT_DECIMAL_FIELDS and item is not None:
+                canonical = canonical_decimal_text(item)
+                output.append("0" if Decimal(canonical) == 0 else canonical)
+            _collect_snapshot_decimals(item, output)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_snapshot_decimals(item, output)

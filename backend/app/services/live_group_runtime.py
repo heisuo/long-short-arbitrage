@@ -46,6 +46,7 @@ from app.services.live_group_worker import LiveGroupWorker
 from app.services.live_market_hub import LiveMarketHub
 from app.services.live_symbol_executor import LiveSymbolExecutor
 from app.services.notifications import NotificationEvent, enqueue_notification
+from app.services.strategy_groups import strategy_group_state_signature
 from app.services.trigger_candidate import (
     StaleTriggerCandidate,
     TriggerCandidate,
@@ -305,16 +306,9 @@ class LiveGroupExecutionWorker:
             raise LiveExecutionError("group_account_identity_conflicts")
         return user_id, api_key, api_secret
 
-    def _signature(self) -> tuple[tuple[int, str, int], ...]:
+    def _signature(self) -> tuple[tuple[object, ...], ...]:
         group, _connection, symbols = self._records()
-        return (
-            (-group.id, group.status, group.config_version),
-            *(
-                (item.id, item.lifecycle_state, item.version)
-                for item in symbols
-                if item.lifecycle_state in _ACTIVE_SYMBOL_STATES
-            ),
-        )
+        return strategy_group_state_signature(group, symbols)
 
     def _set_symbol_state(self, symbol_id: int, state: str) -> None:
         with self._database.immediate_session() as session:
