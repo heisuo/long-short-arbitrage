@@ -301,16 +301,6 @@ impl GatePublicStream {
         if &echoed != expected {
             return self.latch(GateFault::UnexpectedAcknowledgement);
         }
-        if let Some(error) = error {
-            if result.is_some()
-                || error.code == 0
-                || error.message.is_empty()
-                || error.message.len() > 1_024
-            {
-                return self.latch(GateFault::Protocol);
-            }
-            return self.latch(GateFault::SubscriptionRejected);
-        }
         let Some(result) = result else {
             return self.latch(GateFault::Protocol);
         };
@@ -318,8 +308,14 @@ impl GatePublicStream {
             Ok(acknowledgement) => acknowledgement,
             Err(_) => return self.latch(GateFault::Protocol),
         };
-        if acknowledgement.status != "success" {
-            return self.latch(GateFault::SubscriptionRejected);
+        match (error, acknowledgement.status.as_str()) {
+            (None, "success") => {}
+            (Some(error), "fail")
+                if error.code != 0 && !error.message.is_empty() && error.message.len() <= 1_024 =>
+            {
+                return self.latch(GateFault::SubscriptionRejected);
+            }
+            _ => return self.latch(GateFault::Protocol),
         }
         let delta = self
             .pending

@@ -35,7 +35,7 @@ fn ack(event: &str, status: &str, payload: &[&str]) -> String {
     .to_string()
 }
 
-fn rejected_ack(event: &str, payload: &[&str]) -> String {
+fn ack_with_error(event: &str, status: &str, payload: &[&str]) -> String {
     serde_json::json!({
         "time": 1_786_330_923,
         "time_ms": 1_786_330_923_223_u64,
@@ -44,9 +44,14 @@ fn rejected_ack(event: &str, payload: &[&str]) -> String {
         "channel": "futures.book_ticker",
         "event": event,
         "payload": payload,
+        "result": {"status": status},
         "error": {"code": 2, "message": "invalid argument"}
     })
     .to_string()
+}
+
+fn rejected_ack(event: &str, payload: &[&str]) -> String {
+    ack_with_error(event, "fail", payload)
 }
 
 #[test]
@@ -234,17 +239,17 @@ fn subscription_acknowledgements_are_required_and_rejections_fail_closed() {
         Err(GateFault::SubscriptionNotAcknowledged)
     );
     assert_eq!(
-        stream.decode_text(&ack("subscribe", "failed", &["SOXL_USDT"]), Instant::now()),
-        Err(GateFault::SubscriptionRejected)
+        stream.decode_text(&ack("subscribe", "fail", &["SOXL_USDT"]), Instant::now()),
+        Err(GateFault::Protocol)
     );
     assert!(stream.is_faulted());
     assert_eq!(
         stream.decode_text(&ack("subscribe", "success", &["SOXL_USDT"]), Instant::now()),
-        Err(GateFault::SubscriptionRejected)
+        Err(GateFault::Protocol)
     );
     assert_eq!(
         stream.replace_contracts_at(contracts(&["BTC_USDT"]), 101),
-        Err(GateFault::SubscriptionRejected)
+        Err(GateFault::Protocol)
     );
 }
 
@@ -261,6 +266,33 @@ fn gate_error_envelope_rejects_the_pending_subscription_fail_closed() {
         Err(GateFault::SubscriptionRejected)
     );
     assert!(stream.is_faulted());
+}
+
+#[test]
+fn inconsistent_rejection_result_combinations_latch_protocol_without_mutation() {
+    let malformed = ack("subscribe", "success", &["SOXL_USDT"]).replace(
+        "\"status\":\"success\"",
+        "\"status\":\"success\",\"extra\":true",
+    );
+    let inconsistent = [
+        ack("subscribe", "fail", &["SOXL_USDT"]),
+        ack_with_error("subscribe", "success", &["SOXL_USDT"]),
+        malformed,
+    ];
+
+    for raw in inconsistent {
+        let mut stream = GatePublicStream::new();
+        stream
+            .replace_contracts_at(contracts(&["SOXL_USDT"]), 100)
+            .unwrap();
+        assert_eq!(
+            stream.decode_text(&raw, Instant::now()),
+            Err(GateFault::Protocol),
+            "{raw}"
+        );
+        assert!(stream.is_faulted());
+        assert!(stream.subscribed_contracts().is_empty());
+    }
 }
 
 #[test]
