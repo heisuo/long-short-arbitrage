@@ -107,10 +107,12 @@ class FrameTracker:
         self.observe_payload(_frame_to_wire(message))
 
     def observe_payload(self, wire: Mapping[str, object]) -> None:
-        for path, value in _version_values(wire):
+        updates = _version_values(wire)
+        for path, value in updates:
             previous = self._seen.get(path)
             if previous is not None and value < previous:
                 raise ValueError("non-monotonic protocol version")
+        for path, value in updates:
             self._seen[path] = value
 
 

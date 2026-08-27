@@ -130,3 +130,11 @@ def test_protocol_boundary_and_tracker_guards() -> None:
     tracker = FrameTracker()
     tracker.observe_payload(json.loads(body))
     with pytest.raises(ValueError): tracker.observe_payload(json.loads(body.replace(b'"config_version":4', b'"config_version":3')))
+
+
+def test_tracker_rolls_back_mixed_version_frame() -> None:
+    tracker = FrameTracker()
+    tracker.observe_payload({"config_version": 4, "position_version": 8})
+    with pytest.raises(ValueError):
+        tracker.observe_payload({"config_version": 5, "position_version": 7})
+    tracker.observe_payload({"config_version": 4, "position_version": 8})

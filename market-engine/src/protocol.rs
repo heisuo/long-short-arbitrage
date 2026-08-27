@@ -126,8 +126,10 @@ impl FrameTracker {
         validate_versions(&value)?;
         let mut found = Vec::new();
         collect_versions(&value, "", &mut found);
+        for (path, value) in &found {
+            if self.seen.get(path).is_some_and(|previous| *value < *previous) { return Err(ProtocolError::InvalidHeader); }
+        }
         for (path, value) in found {
-            if self.seen.get(&path).is_some_and(|previous| value < *previous) { return Err(ProtocolError::InvalidHeader); }
             self.seen.insert(path, value);
         }
         Ok(())
@@ -185,7 +187,7 @@ fn validate_type_and_candidate(value: &Value) -> Result<(), ProtocolError> {
 fn validate_candidate(value: &Value) -> Result<(), ProtocolError> {
     let o = value.as_object().ok_or(ProtocolError::InvalidHeader)?;
     for key in ["candidate_id", "trigger_identity", "purpose"] { if !o.get(key).and_then(Value::as_str).is_some_and(valid_identifier) { return Err(ProtocolError::InvalidHeader); } }
-    if !o.get("contract").and_then(Value::as_str).is_some_and(|s| { let mut p=s.split('_'); p.next().is_some_and(|x| x.len()>=2&&x.bytes().all(|b| b.is_ascii_uppercase()||b.is_ascii_digit())) && p.next().is_some_and(|x| x.len()>=2&&x.bytes().all(|b| b.is_ascii_uppercase()||b.is_ascii_digit())) && p.next().is_none() }) || !matches!(o.get("side").and_then(Value::as_str), Some("buy"|"sell")) || !positive_integer(o.get("layer_no")) { return Err(ProtocolError::InvalidHeader); }
+    if !o.get("contract").and_then(Value::as_str).is_some_and(valid_contract) || !matches!(o.get("side").and_then(Value::as_str), Some("buy"|"sell")) || !positive_integer(o.get("layer_no")) { return Err(ProtocolError::InvalidHeader); }
     let evidence=o.get("calculation_evidence").and_then(Value::as_object).ok_or(ProtocolError::InvalidHeader)?;
     if !evidence.get("batch_ids").and_then(Value::as_array).is_some_and(|ids| ids.iter().all(|v| v.as_str().is_some_and(valid_identifier))) { return Err(ProtocolError::InvalidHeader); }
     Ok(())
@@ -224,9 +226,23 @@ fn valid_uuid(value: Option<&Value>) -> bool {
 fn valid_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
+        && value.bytes().next().is_some_and(|byte| byte.is_ascii_alphanumeric())
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+}
+
+fn valid_contract(value: &str) -> bool {
+    let mut parts = value.split('_');
+    let valid_part = |part: &str| {
+        (2..=20).contains(&part.len())
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    };
+    parts.next().is_some_and(valid_part)
+        && parts.next().is_some_and(valid_part)
+        && parts.next().is_none()
 }
 
 fn positive_integer(value: Option<&Value>) -> bool {
