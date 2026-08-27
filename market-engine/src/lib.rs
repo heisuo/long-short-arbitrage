@@ -1,3 +1,4 @@
+pub mod domain;
 pub mod fixed;
 pub mod gate;
 pub mod market;

@@ -1,0 +1,1276 @@
+{
+  "cases": [
+    {
+      "expected": {
+        "ok": "405.000000000000000000"
+      },
+      "input": {
+        "leverage": "20",
+        "margin": "2.5",
+        "price": "12.34",
+        "quanto_multiplier": "0.01",
+        "size_max": "100000",
+        "size_min": "1",
+        "size_step": "1"
+      },
+      "name": "pricing.contracts.standard",
+      "operation": "pricing_contracts",
+      "source": "contracts_for_margin"
+    },
+    {
+      "expected": {
+        "ok": "2.000000000000000000"
+      },
+      "input": {
+        "leverage": "1",
+        "margin": "1.5",
+        "price": "1",
+        "quanto_multiplier": "1",
+        "size_max": null,
+        "size_min": "1",
+        "size_step": "1"
+      },
+      "name": "pricing.contracts.half_up",
+      "operation": "pricing_contracts",
+      "source": "contracts_for_margin"
+    },
+    {
+      "expected": {
+        "ok": "3.000000000000000000"
+      },
+      "input": {
+        "leverage": "3",
+        "margin": "1",
+        "price": "2",
+        "quanto_multiplier": "0.5",
+        "size_max": null,
+        "size_min": "0.25",
+        "size_step": "0.25"
+      },
+      "name": "pricing.contracts.fractional_step",
+      "operation": "pricing_contracts",
+      "source": "contracts_for_margin"
+    },
+    {
+      "expected": {
+        "ok": "999999999999999999.999999999999999999"
+      },
+      "input": {
+        "leverage": "1",
+        "margin": "999999999999999999.999999999999999999",
+        "price": "1",
+        "quanto_multiplier": "1",
+        "size_max": null,
+        "size_min": "0.000000000000000001",
+        "size_step": "0.000000000000000001"
+      },
+      "name": "pricing.contracts.execution_max",
+      "operation": "pricing_contracts",
+      "source": "contracts_for_margin"
+    },
+    {
+      "expected": {
+        "ok": "1.100000000000000000"
+      },
+      "input": {
+        "step": "0.05",
+        "value": "1.13"
+      },
+      "name": "pricing.floor.non_power_step",
+      "operation": "pricing_floor",
+      "source": "floor_to_step"
+    },
+    {
+      "expected": {
+        "ok": "999999999999999999.999999999999999999"
+      },
+      "input": {
+        "step": "0.000000000000000001",
+        "value": "999999999999999999.999999999999999999"
+      },
+      "name": "pricing.floor.execution_boundary",
+      "operation": "pricing_floor",
+      "source": "floor_to_step"
+    },
+    {
+      "expected": {
+        "ok": "3.000000000000000000"
+      },
+      "input": {
+        "step": "1",
+        "value": "2.5"
+      },
+      "name": "pricing.half_up.midpoint",
+      "operation": "pricing_half_up",
+      "source": "round_half_up_to_step"
+    },
+    {
+      "expected": {
+        "ok": "1.235000000000000000"
+      },
+      "input": {
+        "price": "1.23456",
+        "rule": "gte",
+        "tick": "0.001"
+      },
+      "name": "pricing.trigger.gte",
+      "operation": "pricing_trigger",
+      "source": "round_trigger_price"
+    },
+    {
+      "expected": {
+        "ok": "1.234000000000000000"
+      },
+      "input": {
+        "price": "1.23456",
+        "rule": "lte",
+        "tick": "0.001"
+      },
+      "name": "pricing.trigger.lte",
+      "operation": "pricing_trigger",
+      "source": "round_trigger_price"
+    },
+    {
+      "expected": {
+        "error": "invalid_input",
+        "python_exception": "ValueError"
+      },
+      "input": {
+        "leverage": "20",
+        "margin": "0",
+        "price": "12.34",
+        "quanto_multiplier": "0.01",
+        "size_max": "100000",
+        "size_min": "1",
+        "size_step": "1"
+      },
+      "name": "pricing.invalid.zero_margin",
+      "operation": "pricing_contracts",
+      "source": "contracts_for_margin"
+    },
+    {
+      "expected": {
+        "error": "invalid_input",
+        "python_exception": "ValueError"
+      },
+      "input": {
+        "step": "1",
+        "value": "-170141183460469231731.687303715884105728"
+      },
+      "name": "pricing.invalid.fixed18_minimum",
+      "operation": "pricing_floor",
+      "source": "floor_to_step"
+    },
+    {
+      "expected": {
+        "error": "invalid_input",
+        "python_exception": "ValueError"
+      },
+      "input": {
+        "step": "1",
+        "value": "999999999999999999.999999999999999999"
+      },
+      "name": "pricing.invalid.half_up_overflow",
+      "operation": "pricing_half_up",
+      "source": "round_half_up_to_step"
+    },
+    {
+      "expected": {
+        "error": "invalid_input",
+        "python_exception": "ValueError"
+      },
+      "input": {
+        "price": "0.09",
+        "rule": "lte",
+        "tick": "0.1"
+      },
+      "name": "pricing.invalid.lte_below_tick",
+      "operation": "pricing_trigger",
+      "source": "round_trigger_price"
+    },
+    {
+      "expected": {
+        "ok": {
+          "armed": false,
+          "extremum_price": null,
+          "target_price": null
+        }
+      },
+      "input": {
+        "callback_rate": "0.5",
+        "current_price": "98.1",
+        "gap_rate": "2",
+        "last_fill_price": "100",
+        "side": "long"
+      },
+      "name": "replenishment.long.wait",
+      "operation": "replenishment_advance",
+      "source": "advance_replenishment"
+    },
+    {
+      "expected": {
+        "ok": {
+          "armed": true,
+          "extremum_price": "98.000000000000000000",
+          "target_price": "98.490000000000000000"
+        }
+      },
+      "input": {
+        "callback_rate": "0.5",
+        "current_price": "98",
+        "gap_rate": "2",
+        "last_fill_price": "100",
+        "side": "long"
+      },
+      "name": "replenishment.long.arm",
+      "operation": "replenishment_advance",
+      "source": "advance_replenishment"
+    },
+    {
+      "expected": {
+        "ok": {
+          "armed": true,
+          "extremum_price": "96.000000000000000000",
+          "target_price": "96.480000000000000000"
+        }
+      },
+      "input": {
+        "callback_rate": "0.5",
+        "current_price": "96",
+        "gap_rate": "2",
+        "last_fill_price": "100",
+        "previous": {
+          "armed": true,
+          "extremum_price": "98",
+          "target_price": "98.49"
+        },
+        "side": "long"
+      },
+      "name": "replenishment.long.new_extremum",
+      "operation": "replenishment_advance",
+      "source": "advance_replenishment"
+    },
+    {
+      "expected": {
+        "ok": {
+          "armed": true,
+          "extremum_price": "102.000000000000000000",
+          "target_price": "101.490000000000000000"
+        }
+      },
+      "input": {
+        "callback_rate": "0.5",
+        "current_price": "102",
+        "gap_rate": "2",
+        "last_fill_price": "100",
+        "side": "short"
+      },
+      "name": "replenishment.short.arm",
+      "operation": "replenishment_advance",
+      "source": "advance_replenishment"
+    },
+    {
+      "expected": {
+        "ok": {
+          "armed": true,
+          "extremum_price": "0.500000000000000000",
+          "target_price": "0.750000000000000000"
+        }
+      },
+      "input": {
+        "callback_rate": "50",
+        "current_price": "0.500000000000000000",
+        "gap_rate": "50",
+        "last_fill_price": "1.000000000000000001",
+        "side": "long"
+      },
+      "name": "replenishment.boundary.18_places",
+      "operation": "replenishment_advance",
+      "source": "advance_replenishment"
+    },
+    {
+      "expected": {
+        "error": "invalid_input",
+        "python_exception": "ValueError"
+      },
+      "input": {
+        "callback_rate": "0.5",
+        "current_price": "98",
+        "gap_rate": "100",
+        "last_fill_price": "100",
+        "side": "long"
+      },
+      "name": "replenishment.invalid.rate_100",
+      "operation": "replenishment_advance",
+      "source": "advance_replenishment"
+    },
+    {
+      "expected": {
+        "ok": {
+          "fired_steps": [
+            0
+          ],
+          "recross_ready": false,
+          "triggered": true,
+          "waiting_for_recross": false
+        }
+      },
+      "input": {
+        "actions": [
+          {
+            "method": "advance",
+            "quote": {
+              "ask": "91",
+              "bid": "90.9",
+              "last": "91"
+            }
+          }
+        ],
+        "state": {
+          "signal": {
+            "layer_no": 2,
+            "purpose": "replenishment",
+            "quantity": "2",
+            "reduce_only": false,
+            "side": "long"
+          },
+          "trigger_price": "91",
+          "trigger_rule": "gte"
+        }
+      },
+      "name": "local_trigger.long_open.fire",
+      "operation": "local_trigger_sequence",
+      "source": "LocalTriggerEngine.advance"
+    },
+    {
+      "expected": {
+        "ok": {
+          "fired_steps": [
+            2
+          ],
+          "recross_ready": false,
+          "triggered": true,
+          "waiting_for_recross": false
+        }
+      },
+      "input": {
+        "actions": [
+          {
+            "method": "restore",
+            "quote": {
+              "ask": "100",
+              "bid": "99.9",
+              "last": "100"
+            }
+          },
+          {
+            "method": "advance",
+            "quote": {
+              "ask": "90",
+              "bid": "89.9",
+              "last": "90"
+            }
+          },
+          {
+            "method": "advance",
+            "quote": {
+              "ask": "91",
+              "bid": "90.9",
+              "last": "91"
+            }
+          }
+        ],
+        "state": {
+          "signal": {
+            "layer_no": 2,
+            "purpose": "replenishment",
+            "quantity": "2",
+            "reduce_only": false,
+            "side": "long"
+          },
+          "trigger_price": "91",
+          "trigger_rule": "gte"
+        }
+      },
+      "name": "local_trigger.reconnect_recross",
+      "operation": "local_trigger_sequence",
+      "source": "LocalTriggerEngine.restore/advance"
+    },
+    {
+      "expected": {
+        "ok": {
+          "fired_steps": [
+            0
+          ],
+          "recross_ready": false,
+          "triggered": true,
+          "waiting_for_recross": false
+        }
+      },
+      "input": {
+        "actions": [
+          {
+            "method": "advance",
+            "quote": {
+              "ask": "95",
+              "bid": "94.8",
+              "last": "94.9"
+            }
+          }
+        ],
+        "state": {
+          "signal": {
+            "layer_no": 2,
+            "purpose": "take_profit",
+            "quantity": "2",
+            "reduce_only": true,
+            "side": "short"
+          },
+          "trigger_price": "95",
+          "trigger_rule": "gte"
+        }
+      },
+      "name": "local_trigger.short_close.uses_ask",
+      "operation": "local_trigger_sequence",
+      "source": "LocalTriggerEngine.advance"
+    },
+    {
+      "expected": {
+        "ok": {
+          "fired_steps": [],
+          "recross_ready": false,
+          "triggered": false,
+          "waiting_for_recross": false
+        }
+      },
+      "input": {
+        "actions": [
+          {
+            "method": "advance",
+            "quote": {
+              "ask": "93",
+              "bid": "90.9",
+              "last": "91"
+            }
+          }
+        ],
+        "state": {
+          "signal": {
+            "layer_no": 2,
+            "purpose": "replenishment",
+            "quantity": "2",
+            "reduce_only": false,
+            "side": "long"
+          },
+          "trigger_price": "91",
+          "trigger_rule": "gte"
+        }
+      },
+      "name": "local_trigger.long_open.slippage_block",
+      "operation": "local_trigger_sequence",
+      "source": "LocalTriggerEngine.advance"
+    },
+    {
+      "expected": {
+        "error": "invalid_input",
+        "python_exception": "ValueError"
+      },
+      "input": {
+        "actions": [],
+        "state": {
+          "signal": {
+            "layer_no": 2,
+            "purpose": "replenishment",
+            "quantity": "2",
+            "reduce_only": false,
+            "side": "long"
+          },
+          "trigger_price": "0",
+          "trigger_rule": "gte"
+        }
+      },
+      "name": "local_trigger.invalid.zero_trigger",
+      "operation": "local_trigger_sequence",
+      "source": "LocalTriggerState"
+    },
+    {
+      "expected": {
+        "ok": [
+          {
+            "active_tier": 1,
+            "peak_rate": "1.500000000000000000",
+            "rules_key": "tp1:5ce114844586bf6bc18fd24a73ae86214c9a734e5b429509e46d61fc864b1472",
+            "trigger_rate": "1.275000000000000000"
+          },
+          {
+            "active_tier": 2,
+            "peak_rate": "2.200000000000000000",
+            "rules_key": "tp1:5ce114844586bf6bc18fd24a73ae86214c9a734e5b429509e46d61fc864b1472",
+            "trigger_rate": "1.980000000000000000"
+          },
+          {
+            "active_tier": 3,
+            "peak_rate": "3.500000000000000000",
+            "rules_key": "tp1:5ce114844586bf6bc18fd24a73ae86214c9a734e5b429509e46d61fc864b1472",
+            "trigger_rate": "3.150000000000000000"
+          },
+          {
+            "active_tier": 4,
+            "peak_rate": "4.000000000000000000",
+            "rules_key": "tp1:5ce114844586bf6bc18fd24a73ae86214c9a734e5b429509e46d61fc864b1472",
+            "trigger_rate": "3.600000000000000000"
+          }
+        ]
+      },
+      "input": {
+        "rates": [
+          "1.5",
+          "2.2",
+          "3.5",
+          "4.0"
+        ]
+      },
+      "name": "take_profit.all_four_tiers",
+      "operation": "take_profit_advance",
+      "source": "advance_take_profit"
+    },
+    {
+      "expected": {
+        "ok": [
+          {
+            "active_tier": 1,
+            "peak_rate": "1.000000000000000000",
+            "rules_key": "tp1:5a2fabb0bd277bf5336164278f2d56839396a894aa83d2f54ce41587371c6f7c",
+            "trigger_rate": "0.800000000000000000"
+          },
+          {
+            "active_tier": 2,
+            "peak_rate": "2.000000000000000000",
+            "rules_key": "tp1:5a2fabb0bd277bf5336164278f2d56839396a894aa83d2f54ce41587371c6f7c",
+            "trigger_rate": "1.700000000000000000"
+          },
+          {
+            "active_tier": 3,
+            "peak_rate": "3.000000000000000000",
+            "rules_key": "tp1:5a2fabb0bd277bf5336164278f2d56839396a894aa83d2f54ce41587371c6f7c",
+            "trigger_rate": "2.700000000000000000"
+          },
+          {
+            "active_tier": 4,
+            "peak_rate": "5.000000000000000000",
+            "rules_key": "tp1:5a2fabb0bd277bf5336164278f2d56839396a894aa83d2f54ce41587371c6f7c",
+            "trigger_rate": "4.750000000000000000"
+          }
+        ]
+      },
+      "input": {
+        "rates": [
+          "1",
+          "2",
+          "3",
+          "5"
+        ],
+        "tiers": [
+          {
+            "activation_profit_rate": "1",
+            "peak_drawdown_rate": "20",
+            "tier_no": 1
+          },
+          {
+            "activation_profit_rate": "2",
+            "peak_drawdown_rate": "15",
+            "tier_no": 2
+          },
+          {
+            "activation_profit_rate": "3",
+            "peak_drawdown_rate": "10",
+            "tier_no": 3
+          },
+          {
+            "activation_profit_rate": "5",
+            "peak_drawdown_rate": "5",
+            "tier_no": 4
+          }
+        ]
+      },
+      "name": "take_profit.custom_four_tiers",
+      "operation": "take_profit_advance",
+      "source": "advance_take_profit"
+    },
+    {
+      "expected": {
+        "error": "invalid_input",
+        "python_exception": "ValueError"
+      },
+      "input": {
+        "current_rate": "1.6",
+        "initial_rate": "1.5",
+        "tiers": [
+          {
+            "activation_profit_rate": "1",
+            "peak_drawdown_rate": "20",
+            "tier_no": 1
+          },
+          {
+            "activation_profit_rate": "2",
+            "peak_drawdown_rate": "15",
+            "tier_no": 2
+          },
+          {
+            "activation_profit_rate": "3",
+            "peak_drawdown_rate": "10",
+            "tier_no": 3
+          },
+          {
+            "activation_profit_rate": "5",
+            "peak_drawdown_rate": "5",
+            "tier_no": 4
+          }
+        ]
+      },
+      "name": "take_profit.invalid.rules_key_mismatch",
+      "operation": "take_profit_rule_mismatch",
+      "source": "advance_take_profit"
+    },
+    {
+      "expected": {
+        "ok": [
+          {
+            "active_tier": 1,
+            "peak_rate": "1.500000000000000000",
+            "rules_key": "tp1:5ce114844586bf6bc18fd24a73ae86214c9a734e5b429509e46d61fc864b1472",
+            "trigger_rate": "1.275000000000000000"
+          }
+        ]
+      },
+      "input": {
+        "rates": [
+          "1.500000009999999999"
+        ]
+      },
+      "name": "take_profit.peak_floor_8_places",
+      "operation": "take_profit_advance",
+      "source": "advance_take_profit"
+    },
+    {
+      "expected": {
+        "ok": {
+          "tracker": {
+            "active_tier": 4,
+            "peak_rate": "4.000000000000000000",
+            "rules_key": "tp1:5ce114844586bf6bc18fd24a73ae86214c9a734e5b429509e46d61fc864b1472",
+            "trigger_rate": "3.600000000000000000"
+          },
+          "triggered": true
+        }
+      },
+      "input": {
+        "average_price": "100",
+        "current_price": "103.6",
+        "peak_rate": "4",
+        "side": "long"
+      },
+      "name": "take_profit.long.executable_bid",
+      "operation": "take_profit_price_check",
+      "source": "advance_take_profit/should_take_profit_from_prices"
+    },
+    {
+      "expected": {
+        "ok": {
+          "tracker": {
+            "active_tier": 4,
+            "peak_rate": "4.000000000000000000",
+            "rules_key": "tp1:5ce114844586bf6bc18fd24a73ae86214c9a734e5b429509e46d61fc864b1472",
+            "trigger_rate": "3.600000000000000000"
+          },
+          "triggered": true
+        }
+      },
+      "input": {
+        "average_price": "100",
+        "current_price": "96.4",
+        "peak_rate": "4",
+        "side": "short"
+      },
+      "name": "take_profit.short.executable_ask",
+      "operation": "take_profit_price_check",
+      "source": "advance_take_profit/should_take_profit_from_prices"
+    },
+    {
+      "expected": {
+        "error": "invalid_input",
+        "python_exception": "ValueError"
+      },
+      "input": {
+        "rates": [
+          "10000000000"
+        ]
+      },
+      "name": "take_profit.invalid.persisted_peak_overflow",
+      "operation": "take_profit_advance",
+      "source": "advance_take_profit"
+    },
+    {
+      "expected": {
+        "ok": 1
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "100",
+            "id": 1,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "100",
+            "id": 2,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 2
+          }
+        ]
+      },
+      "name": "ledger.layer.one",
+      "operation": "ledger_tail_layer",
+      "source": "effective_aggregate_tail_layer"
+    },
+    {
+      "expected": {
+        "ok": 30
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "100",
+            "id": 1,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 10
+          },
+          {
+            "average_price": "100",
+            "id": 2,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 20
+          },
+          {
+            "average_price": "100",
+            "id": 3,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 30
+          },
+          {
+            "average_price": "100",
+            "id": 4,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 40
+          },
+          {
+            "average_price": "100",
+            "id": 5,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 50
+          },
+          {
+            "average_price": "100",
+            "id": 6,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 60
+          },
+          {
+            "average_price": "100",
+            "id": 7,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 70
+          },
+          {
+            "average_price": "100",
+            "id": 8,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 80
+          },
+          {
+            "average_price": "100",
+            "id": 9,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 90
+          },
+          {
+            "average_price": "100",
+            "id": 10,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 100
+          },
+          {
+            "average_price": "100",
+            "id": 11,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 110
+          },
+          {
+            "average_price": "100",
+            "id": 12,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 120
+          },
+          {
+            "average_price": "100",
+            "id": 13,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 130
+          },
+          {
+            "average_price": "100",
+            "id": 14,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 140
+          },
+          {
+            "average_price": "100",
+            "id": 15,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 150
+          },
+          {
+            "average_price": "100",
+            "id": 16,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 160
+          },
+          {
+            "average_price": "100",
+            "id": 17,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 170
+          },
+          {
+            "average_price": "100",
+            "id": 18,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 180
+          },
+          {
+            "average_price": "100",
+            "id": 19,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 190
+          },
+          {
+            "average_price": "100",
+            "id": 20,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 200
+          },
+          {
+            "average_price": "100",
+            "id": 21,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 210
+          },
+          {
+            "average_price": "100",
+            "id": 22,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 220
+          },
+          {
+            "average_price": "100",
+            "id": 23,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 230
+          },
+          {
+            "average_price": "100",
+            "id": 24,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 240
+          },
+          {
+            "average_price": "100",
+            "id": 25,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 250
+          },
+          {
+            "average_price": "100",
+            "id": 26,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 260
+          },
+          {
+            "average_price": "100",
+            "id": 27,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 270
+          },
+          {
+            "average_price": "100",
+            "id": 28,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 280
+          },
+          {
+            "average_price": "100",
+            "id": 29,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 290
+          },
+          {
+            "average_price": "100",
+            "id": 30,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 300
+          },
+          {
+            "average_price": "100",
+            "id": 31,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 310
+          }
+        ]
+      },
+      "name": "ledger.layer.thirty",
+      "operation": "ledger_tail_layer",
+      "source": "effective_aggregate_tail_layer"
+    },
+    {
+      "expected": {
+        "error": "invalid_input",
+        "python_exception": "ValueError"
+      },
+      "input": {
+        "batches": []
+      },
+      "name": "ledger.layer.invalid_zero",
+      "operation": "ledger_tail_layer",
+      "source": "effective_aggregate_tail_layer"
+    },
+    {
+      "expected": {
+        "ok": {
+          "average_price": "95.000000000000000000",
+          "base_batch_id": 7,
+          "base_quantity": "0.000000000000000000",
+          "quantity": "1.400000000000000000",
+          "selection_share": "0.100000000000000000",
+          "tail_batch_id": 7,
+          "tail_quantity": "1.400000000000000000"
+        }
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "95",
+            "id": 7,
+            "original_quantity": "3",
+            "remaining_quantity": "1.4",
+            "sequence_no": 7
+          }
+        ],
+        "share": "0.10"
+      },
+      "name": "ledger.select.layer_zero",
+      "operation": "ledger_select",
+      "source": "select_aggregate_slice"
+    },
+    {
+      "expected": {
+        "ok": {
+          "average_price": "92.000000000000000000",
+          "base_batch_id": 2,
+          "base_quantity": "0.200000000000000000",
+          "quantity": "1.000000000000000000",
+          "selection_share": "0.100000000000000000",
+          "tail_batch_id": 3,
+          "tail_quantity": "0.800000000000000000"
+        }
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "110",
+            "id": 1,
+            "original_quantity": "2",
+            "remaining_quantity": "0",
+            "sequence_no": 10
+          },
+          {
+            "average_price": "100",
+            "id": 2,
+            "original_quantity": "2",
+            "remaining_quantity": "0.2",
+            "sequence_no": 20
+          },
+          {
+            "average_price": "90",
+            "id": 3,
+            "original_quantity": "0.8",
+            "remaining_quantity": "0.8",
+            "sequence_no": 30
+          }
+        ],
+        "share": "0.10"
+      },
+      "name": "ledger.select.consumed_base",
+      "operation": "ledger_select",
+      "source": "select_aggregate_slice"
+    },
+    {
+      "expected": {
+        "ok": {
+          "average_price": "999999999999999999.999999999999999999",
+          "base_batch_id": 1,
+          "base_quantity": "0.000000000000000001",
+          "quantity": "0.000000000000000002",
+          "selection_share": "0.100000000000000000",
+          "tail_batch_id": 2,
+          "tail_quantity": "0.000000000000000001"
+        }
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "999999999999999999.999999999999999999",
+            "id": 1,
+            "original_quantity": "0.000000000000000010",
+            "remaining_quantity": "0.000000000000000010",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "999999999999999999.999999999999999999",
+            "id": 2,
+            "original_quantity": "0.000000000000000001",
+            "remaining_quantity": "0.000000000000000001",
+            "sequence_no": 2
+          }
+        ],
+        "share": "0.10"
+      },
+      "name": "ledger.select.18_place_quantity",
+      "operation": "ledger_select",
+      "source": "select_aggregate_slice"
+    },
+    {
+      "expected": {
+        "ok": {
+          "aggregate": {
+            "average_price": "92.000000000000000000",
+            "base_batch_id": 1,
+            "base_quantity": "0.200000000000000000",
+            "quantity": "1.000000000000000000",
+            "selection_share": "0.100000000000000000",
+            "tail_batch_id": 3,
+            "tail_quantity": "0.800000000000000000"
+          },
+          "allocations": [
+            {
+              "batch_id": 3,
+              "quantity": "0.400000000000000000"
+            }
+          ],
+          "updated_batches": [
+            {
+              "average_price": "100.000000000000000000",
+              "id": 1,
+              "original_quantity": "2.000000000000000000",
+              "remaining_quantity": "0.200000000000000000",
+              "sequence_no": 1
+            },
+            {
+              "average_price": "95.000000000000000000",
+              "id": 2,
+              "original_quantity": "1.000000000000000000",
+              "remaining_quantity": "1.000000000000000000",
+              "sequence_no": 2
+            },
+            {
+              "average_price": "90.000000000000000000",
+              "id": 3,
+              "original_quantity": "0.800000000000000000",
+              "remaining_quantity": "0.400000000000000000",
+              "sequence_no": 3
+            }
+          ]
+        }
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "100",
+            "id": 1,
+            "original_quantity": "2",
+            "remaining_quantity": "0.2",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "95",
+            "id": 2,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 2
+          },
+          {
+            "average_price": "90",
+            "id": 3,
+            "original_quantity": "0.8",
+            "remaining_quantity": "0.8",
+            "sequence_no": 3
+          }
+        ],
+        "filled_quantity": "0.4",
+        "share": "0.10"
+      },
+      "name": "ledger.allocate.partial_tail",
+      "operation": "ledger_allocate",
+      "source": "select_aggregate_slice/allocate_exit"
+    },
+    {
+      "expected": {
+        "ok": {
+          "aggregate": {
+            "average_price": "92.000000000000000000",
+            "base_batch_id": 1,
+            "base_quantity": "0.200000000000000000",
+            "quantity": "1.000000000000000000",
+            "selection_share": "0.100000000000000000",
+            "tail_batch_id": 3,
+            "tail_quantity": "0.800000000000000000"
+          },
+          "allocations": [
+            {
+              "batch_id": 3,
+              "quantity": "0.800000000000000000"
+            },
+            {
+              "batch_id": 1,
+              "quantity": "0.100000000000000000"
+            }
+          ],
+          "updated_batches": [
+            {
+              "average_price": "100.000000000000000000",
+              "id": 1,
+              "original_quantity": "2.000000000000000000",
+              "remaining_quantity": "0.100000000000000000",
+              "sequence_no": 1
+            },
+            {
+              "average_price": "95.000000000000000000",
+              "id": 2,
+              "original_quantity": "1.000000000000000000",
+              "remaining_quantity": "1.000000000000000000",
+              "sequence_no": 2
+            },
+            {
+              "average_price": "90.000000000000000000",
+              "id": 3,
+              "original_quantity": "0.800000000000000000",
+              "remaining_quantity": "0.000000000000000000",
+              "sequence_no": 3
+            }
+          ]
+        }
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "100",
+            "id": 1,
+            "original_quantity": "2",
+            "remaining_quantity": "0.2",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "95",
+            "id": 2,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 2
+          },
+          {
+            "average_price": "90",
+            "id": 3,
+            "original_quantity": "0.8",
+            "remaining_quantity": "0.8",
+            "sequence_no": 3
+          }
+        ],
+        "filled_quantity": "0.9",
+        "share": "0.10"
+      },
+      "name": "ledger.allocate.tail_then_base",
+      "operation": "ledger_allocate",
+      "source": "select_aggregate_slice/allocate_exit"
+    },
+    {
+      "expected": {
+        "error": "invalid_input",
+        "python_exception": "ValueError"
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "100",
+            "id": 1,
+            "original_quantity": "2",
+            "remaining_quantity": "0.2",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "95",
+            "id": 2,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 2
+          },
+          {
+            "average_price": "90",
+            "id": 3,
+            "original_quantity": "0.8",
+            "remaining_quantity": "0.8",
+            "sequence_no": 3
+          }
+        ],
+        "filled_quantity": "1.000000000000000001",
+        "share": "0.10"
+      },
+      "name": "ledger.allocate.invalid_overfill",
+      "operation": "ledger_allocate",
+      "source": "select_aggregate_slice/allocate_exit"
+    }
+  ],
+  "decimal_scale": 18,
+  "schema_version": 1
+}

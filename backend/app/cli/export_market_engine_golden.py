@@ -1,0 +1,479 @@
+"""Export deterministic production-domain vectors for the Rust market engine."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from app.domain.execution.ledger import (
+    allocate_exit,
+    effective_aggregate_tail_layer,
+    select_aggregate_slice,
+)
+from app.domain.execution.pricing import (
+    contracts_for_margin,
+    floor_to_step,
+    round_half_up_to_step,
+    round_trigger_price,
+)
+from app.domain.execution.replenishment import advance_replenishment
+from app.domain.execution.take_profit import (
+    DEFAULT_TIERS,
+    advance_take_profit,
+    should_take_profit_from_prices,
+)
+from app.domain.execution.types import (
+    ReplenishmentTracker,
+    Side,
+    TakeProfitTracker,
+    VirtualBatchView,
+)
+from app.services.live_market_hub import ExecutableQuote
+from app.services.local_trigger_engine import (
+    LocalTriggerEngine,
+    LocalTriggerState,
+    MarketSignal,
+)
+
+
+NOW = datetime(2026, 8, 28, tzinfo=timezone.utc)
+ZERO = Decimal("0")
+
+
+def _decimal(value: Decimal) -> str:
+    """Render the fixed-18 IPC representation without changing the calculation."""
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise TypeError("golden output must be a finite Decimal")
+    if value.as_tuple().exponent < -18:
+        raise ValueError("golden output exceeds the Rust fixed-18 boundary")
+    return format(value, ".18f")
+
+
+def _side(value: str) -> Side:
+    return Side(value)
+
+
+def _tracker(value: dict[str, Any] | None) -> ReplenishmentTracker:
+    if value is None:
+        return ReplenishmentTracker()
+    return ReplenishmentTracker(
+        armed=value["armed"],
+        extremum_price=(
+            None if value["extremum_price"] is None else Decimal(value["extremum_price"])
+        ),
+        target_price=(
+            None if value["target_price"] is None else Decimal(value["target_price"])
+        ),
+    )
+
+
+def _replenishment_result(value: ReplenishmentTracker) -> dict[str, Any]:
+    return {
+        "armed": value.armed,
+        "extremum_price": (
+            None if value.extremum_price is None else _decimal(value.extremum_price)
+        ),
+        "target_price": (
+            None if value.target_price is None else _decimal(value.target_price)
+        ),
+    }
+
+
+def _run_replenishment(value: dict[str, Any]) -> dict[str, Any]:
+    result = advance_replenishment(
+        _side(value["side"]),
+        Decimal(value["last_fill_price"]),
+        Decimal(value["gap_rate"]),
+        Decimal(value["callback_rate"]),
+        Decimal(value["current_price"]),
+        _tracker(value.get("previous")),
+    )
+    return _replenishment_result(result)
+
+
+def _signal(value: dict[str, Any]) -> MarketSignal:
+    return MarketSignal(
+        purpose=value["purpose"],
+        side=_side(value["side"]),
+        quantity=Decimal(value["quantity"]),
+        reduce_only=value["reduce_only"],
+        layer_no=value["layer_no"],
+    )
+
+
+def _trigger_state(value: dict[str, Any]) -> LocalTriggerState:
+    return LocalTriggerState(
+        trigger_price=Decimal(value["trigger_price"]),
+        trigger_rule=value["trigger_rule"],
+        signal=_signal(value["signal"]),
+        waiting_for_recross=value.get("waiting_for_recross", False),
+        recross_ready=value.get("recross_ready", False),
+        triggered=value.get("triggered", False),
+    )
+
+
+def _quote(value: dict[str, Any], sequence: int) -> ExecutableQuote:
+    return ExecutableQuote(
+        contract="SOXL_USDT",
+        last=Decimal(value["last"]),
+        bid=Decimal(value["bid"]),
+        ask=Decimal(value["ask"]),
+        exchange_at=NOW,
+        received_at=NOW,
+        sequence=sequence,
+    )
+
+
+def _run_local_trigger(value: dict[str, Any]) -> dict[str, Any]:
+    engine = LocalTriggerEngine(
+        max_reconnect_overshoot=Decimal(value.get("max_reconnect_overshoot", "0.01")),
+        max_execution_slippage=Decimal(value.get("max_execution_slippage", "0.01")),
+    )
+    state = _trigger_state(value["state"])
+    fired_steps: list[int] = []
+    for index, action in enumerate(value["actions"]):
+        quote = _quote(action["quote"], index + 1)
+        decision = (
+            engine.restore(state, quote)
+            if action["method"] == "restore"
+            else engine.advance(state, quote)
+        )
+        state = decision.state
+        if decision.market_signal is not None:
+            fired_steps.append(index)
+    return {
+        "waiting_for_recross": state.waiting_for_recross,
+        "recross_ready": state.recross_ready,
+        "triggered": state.triggered,
+        "fired_steps": fired_steps,
+    }
+
+
+def _take_profit_result(value: TakeProfitTracker) -> dict[str, Any]:
+    return {
+        "active_tier": value.active_tier,
+        "peak_rate": _decimal(value.peak_rate),
+        "trigger_rate": (
+            None if value.trigger_rate is None else _decimal(value.trigger_rate)
+        ),
+        "rules_key": value.rules_key,
+    }
+
+
+def _run_take_profit_advance(value: dict[str, Any]) -> list[dict[str, Any]]:
+    tiers = _take_profit_tiers(value)
+    state: TakeProfitTracker | None = None
+    results: list[dict[str, Any]] = []
+    for rate in value["rates"]:
+        state = advance_take_profit(state, Decimal(rate), tiers=tiers)
+        results.append(_take_profit_result(state))
+    return results
+
+
+def _take_profit_tiers(value: dict[str, Any]) -> tuple[tuple[int, Decimal, Decimal], ...]:
+    configured = value.get("tiers")
+    if configured is None:
+        return DEFAULT_TIERS
+    return tuple(
+        (
+            item["tier_no"],
+            Decimal(item["activation_profit_rate"]),
+            Decimal(item["peak_drawdown_rate"]),
+        )
+        for item in configured
+    )
+
+
+def _run_take_profit_price_check(value: dict[str, Any]) -> dict[str, Any]:
+    tiers = _take_profit_tiers(value)
+    state = advance_take_profit(None, Decimal(value["peak_rate"]), tiers=tiers)
+    triggered = should_take_profit_from_prices(
+        _side(value["side"]),
+        Decimal(value["average_price"]),
+        Decimal(value["current_price"]),
+        state,
+        tiers=tiers,
+    )
+    return {"tracker": _take_profit_result(state), "triggered": triggered}
+
+
+def _run_take_profit_rule_mismatch(value: dict[str, Any]) -> dict[str, Any]:
+    previous = advance_take_profit(None, Decimal(value["initial_rate"]))
+    result = advance_take_profit(
+        previous,
+        Decimal(value["current_rate"]),
+        tiers=_take_profit_tiers(value),
+    )
+    return _take_profit_result(result)
+
+
+def _batch(value: dict[str, Any]) -> VirtualBatchView:
+    return VirtualBatchView(
+        id=value["id"],
+        sequence_no=value["sequence_no"],
+        original_quantity=Decimal(value["original_quantity"]),
+        remaining_quantity=Decimal(value["remaining_quantity"]),
+        average_price=Decimal(value["average_price"]),
+    )
+
+
+def _batches(value: dict[str, Any]) -> tuple[VirtualBatchView, ...]:
+    return tuple(_batch(item) for item in value["batches"])
+
+
+def _batch_result(value: VirtualBatchView) -> dict[str, Any]:
+    return {
+        "id": value.id,
+        "sequence_no": value.sequence_no,
+        "original_quantity": _decimal(value.original_quantity),
+        "remaining_quantity": _decimal(value.remaining_quantity),
+        "average_price": _decimal(value.average_price),
+    }
+
+
+def _slice_result(value: Any) -> dict[str, Any]:
+    return {
+        "base_batch_id": value.base_batch_id,
+        "tail_batch_id": value.tail_batch_id,
+        "base_quantity": _decimal(value.base_quantity),
+        "tail_quantity": _decimal(value.tail_quantity),
+        "quantity": _decimal(value.quantity),
+        "average_price": _decimal(value.average_price),
+        "selection_share": _decimal(value.selection_share),
+    }
+
+
+def _run_ledger_tail_layer(value: dict[str, Any]) -> int:
+    return effective_aggregate_tail_layer(_batches(value))
+
+
+def _run_ledger_select(value: dict[str, Any]) -> dict[str, Any]:
+    return _slice_result(
+        select_aggregate_slice(_batches(value), Decimal(value["share"]))
+    )
+
+
+def _run_ledger_allocate(value: dict[str, Any]) -> dict[str, Any]:
+    batches = _batches(value)
+    aggregate = select_aggregate_slice(batches, Decimal(value["share"]))
+    updated, allocations = allocate_exit(
+        batches, aggregate, Decimal(value["filled_quantity"])
+    )
+    return {
+        "aggregate": _slice_result(aggregate),
+        "updated_batches": [_batch_result(item) for item in updated],
+        "allocations": [
+            {"batch_id": batch_id, "quantity": _decimal(quantity)}
+            for batch_id, quantity in allocations
+        ],
+    }
+
+
+def _pricing_contracts(value: dict[str, Any]) -> str:
+    result = contracts_for_margin(
+        Decimal(value["margin"]),
+        Decimal(value["leverage"]),
+        Decimal(value["price"]),
+        Decimal(value["quanto_multiplier"]),
+        Decimal(value["size_step"]),
+        Decimal(value["size_min"]),
+        None if value["size_max"] is None else Decimal(value["size_max"]),
+    )
+    return _decimal(result)
+
+
+def _pricing_floor(value: dict[str, Any]) -> str:
+    return _decimal(floor_to_step(Decimal(value["value"]), Decimal(value["step"])))
+
+
+def _pricing_half_up(value: dict[str, Any]) -> str:
+    return _decimal(
+        round_half_up_to_step(Decimal(value["value"]), Decimal(value["step"]))
+    )
+
+
+def _pricing_trigger(value: dict[str, Any]) -> str:
+    return _decimal(
+        round_trigger_price(
+            Decimal(value["price"]), Decimal(value["tick"]), rule=value["rule"]
+        )
+    )
+
+
+RUNNERS: dict[str, Callable[[dict[str, Any]], Any]] = {
+    "pricing_contracts": _pricing_contracts,
+    "pricing_floor": _pricing_floor,
+    "pricing_half_up": _pricing_half_up,
+    "pricing_trigger": _pricing_trigger,
+    "replenishment_advance": _run_replenishment,
+    "local_trigger_sequence": _run_local_trigger,
+    "take_profit_advance": _run_take_profit_advance,
+    "take_profit_price_check": _run_take_profit_price_check,
+    "take_profit_rule_mismatch": _run_take_profit_rule_mismatch,
+    "ledger_tail_layer": _run_ledger_tail_layer,
+    "ledger_select": _run_ledger_select,
+    "ledger_allocate": _run_ledger_allocate,
+}
+
+
+def _batch_input(
+    batch_id: int,
+    sequence_no: int,
+    original: str,
+    remaining: str,
+    price: str,
+) -> dict[str, Any]:
+    return {
+        "id": batch_id,
+        "sequence_no": sequence_no,
+        "original_quantity": original,
+        "remaining_quantity": remaining,
+        "average_price": price,
+    }
+
+
+def _signal_input(purpose: str, side: str, *, reduce_only: bool) -> dict[str, Any]:
+    return {
+        "purpose": purpose,
+        "side": side,
+        "quantity": "2",
+        "reduce_only": reduce_only,
+        "layer_no": 2,
+    }
+
+
+def _case_definitions() -> list[tuple[str, str, str, dict[str, Any]]]:
+    max_value = "999999999999999999.999999999999999999"
+    contracts = {
+        "margin": "2.5",
+        "leverage": "20",
+        "price": "12.34",
+        "quanto_multiplier": "0.01",
+        "size_step": "1",
+        "size_min": "1",
+        "size_max": "100000",
+    }
+    local_long_open = {
+        "trigger_price": "91",
+        "trigger_rule": "gte",
+        "signal": _signal_input("replenishment", "long", reduce_only=False),
+    }
+    local_short_close = {
+        "trigger_price": "95",
+        "trigger_rule": "gte",
+        "signal": _signal_input("take_profit", "short", reduce_only=True),
+    }
+    allocation_batches = [
+        _batch_input(1, 1, "2", "0.2", "100"),
+        _batch_input(2, 2, "1", "1", "95"),
+        _batch_input(3, 3, "0.8", "0.8", "90"),
+    ]
+    thirty_layers = [
+        _batch_input(index, index * 10, "1", "1", "100")
+        for index in range(1, 32)
+    ]
+    custom_tiers = [
+        {"tier_no": 1, "activation_profit_rate": "1", "peak_drawdown_rate": "20"},
+        {"tier_no": 2, "activation_profit_rate": "2", "peak_drawdown_rate": "15"},
+        {"tier_no": 3, "activation_profit_rate": "3", "peak_drawdown_rate": "10"},
+        {"tier_no": 4, "activation_profit_rate": "5", "peak_drawdown_rate": "5"},
+    ]
+    return [
+        ("pricing.contracts.standard", "pricing_contracts", "contracts_for_margin", contracts),
+        ("pricing.contracts.half_up", "pricing_contracts", "contracts_for_margin", {**contracts, "margin": "1.5", "leverage": "1", "price": "1", "quanto_multiplier": "1", "size_max": None}),
+        ("pricing.contracts.fractional_step", "pricing_contracts", "contracts_for_margin", {"margin": "1", "leverage": "3", "price": "2", "quanto_multiplier": "0.5", "size_step": "0.25", "size_min": "0.25", "size_max": None}),
+        ("pricing.contracts.execution_max", "pricing_contracts", "contracts_for_margin", {"margin": max_value, "leverage": "1", "price": "1", "quanto_multiplier": "1", "size_step": "0.000000000000000001", "size_min": "0.000000000000000001", "size_max": None}),
+        ("pricing.floor.non_power_step", "pricing_floor", "floor_to_step", {"value": "1.13", "step": "0.05"}),
+        ("pricing.floor.execution_boundary", "pricing_floor", "floor_to_step", {"value": max_value, "step": "0.000000000000000001"}),
+        ("pricing.half_up.midpoint", "pricing_half_up", "round_half_up_to_step", {"value": "2.5", "step": "1"}),
+        ("pricing.trigger.gte", "pricing_trigger", "round_trigger_price", {"price": "1.23456", "tick": "0.001", "rule": "gte"}),
+        ("pricing.trigger.lte", "pricing_trigger", "round_trigger_price", {"price": "1.23456", "tick": "0.001", "rule": "lte"}),
+        ("pricing.invalid.zero_margin", "pricing_contracts", "contracts_for_margin", {**contracts, "margin": "0"}),
+        ("pricing.invalid.fixed18_minimum", "pricing_floor", "floor_to_step", {"value": "-170141183460469231731.687303715884105728", "step": "1"}),
+        ("pricing.invalid.half_up_overflow", "pricing_half_up", "round_half_up_to_step", {"value": max_value, "step": "1"}),
+        ("pricing.invalid.lte_below_tick", "pricing_trigger", "round_trigger_price", {"price": "0.09", "tick": "0.1", "rule": "lte"}),
+        ("replenishment.long.wait", "replenishment_advance", "advance_replenishment", {"side": "long", "last_fill_price": "100", "gap_rate": "2", "callback_rate": "0.5", "current_price": "98.1"}),
+        ("replenishment.long.arm", "replenishment_advance", "advance_replenishment", {"side": "long", "last_fill_price": "100", "gap_rate": "2", "callback_rate": "0.5", "current_price": "98"}),
+        ("replenishment.long.new_extremum", "replenishment_advance", "advance_replenishment", {"side": "long", "last_fill_price": "100", "gap_rate": "2", "callback_rate": "0.5", "current_price": "96", "previous": {"armed": True, "extremum_price": "98", "target_price": "98.49"}}),
+        ("replenishment.short.arm", "replenishment_advance", "advance_replenishment", {"side": "short", "last_fill_price": "100", "gap_rate": "2", "callback_rate": "0.5", "current_price": "102"}),
+        ("replenishment.boundary.18_places", "replenishment_advance", "advance_replenishment", {"side": "long", "last_fill_price": "1.000000000000000001", "gap_rate": "50", "callback_rate": "50", "current_price": "0.500000000000000000"}),
+        ("replenishment.invalid.rate_100", "replenishment_advance", "advance_replenishment", {"side": "long", "last_fill_price": "100", "gap_rate": "100", "callback_rate": "0.5", "current_price": "98"}),
+        ("local_trigger.long_open.fire", "local_trigger_sequence", "LocalTriggerEngine.advance", {"state": local_long_open, "actions": [{"method": "advance", "quote": {"last": "91", "bid": "90.9", "ask": "91"}}]}),
+        ("local_trigger.reconnect_recross", "local_trigger_sequence", "LocalTriggerEngine.restore/advance", {"state": local_long_open, "actions": [{"method": "restore", "quote": {"last": "100", "bid": "99.9", "ask": "100"}}, {"method": "advance", "quote": {"last": "90", "bid": "89.9", "ask": "90"}}, {"method": "advance", "quote": {"last": "91", "bid": "90.9", "ask": "91"}}]}),
+        ("local_trigger.short_close.uses_ask", "local_trigger_sequence", "LocalTriggerEngine.advance", {"state": local_short_close, "actions": [{"method": "advance", "quote": {"last": "94.9", "bid": "94.8", "ask": "95"}}]}),
+        ("local_trigger.long_open.slippage_block", "local_trigger_sequence", "LocalTriggerEngine.advance", {"state": local_long_open, "actions": [{"method": "advance", "quote": {"last": "91", "bid": "90.9", "ask": "93"}}]}),
+        ("local_trigger.invalid.zero_trigger", "local_trigger_sequence", "LocalTriggerState", {"state": {**local_long_open, "trigger_price": "0"}, "actions": []}),
+        ("take_profit.all_four_tiers", "take_profit_advance", "advance_take_profit", {"rates": ["1.5", "2.2", "3.5", "4.0"]}),
+        ("take_profit.custom_four_tiers", "take_profit_advance", "advance_take_profit", {"rates": ["1", "2", "3", "5"], "tiers": custom_tiers}),
+        ("take_profit.invalid.rules_key_mismatch", "take_profit_rule_mismatch", "advance_take_profit", {"initial_rate": "1.5", "current_rate": "1.6", "tiers": custom_tiers}),
+        ("take_profit.peak_floor_8_places", "take_profit_advance", "advance_take_profit", {"rates": ["1.500000009999999999"]}),
+        ("take_profit.long.executable_bid", "take_profit_price_check", "advance_take_profit/should_take_profit_from_prices", {"side": "long", "peak_rate": "4", "average_price": "100", "current_price": "103.6"}),
+        ("take_profit.short.executable_ask", "take_profit_price_check", "advance_take_profit/should_take_profit_from_prices", {"side": "short", "peak_rate": "4", "average_price": "100", "current_price": "96.4"}),
+        ("take_profit.invalid.persisted_peak_overflow", "take_profit_advance", "advance_take_profit", {"rates": ["10000000000"]}),
+        ("ledger.layer.one", "ledger_tail_layer", "effective_aggregate_tail_layer", {"batches": [_batch_input(1, 1, "1", "1", "100"), _batch_input(2, 2, "1", "1", "100")]}),
+        ("ledger.layer.thirty", "ledger_tail_layer", "effective_aggregate_tail_layer", {"batches": thirty_layers}),
+        ("ledger.layer.invalid_zero", "ledger_tail_layer", "effective_aggregate_tail_layer", {"batches": []}),
+        ("ledger.select.layer_zero", "ledger_select", "select_aggregate_slice", {"share": "0.10", "batches": [_batch_input(7, 7, "3", "1.4", "95")]}),
+        ("ledger.select.consumed_base", "ledger_select", "select_aggregate_slice", {"share": "0.10", "batches": [_batch_input(1, 10, "2", "0", "110"), _batch_input(2, 20, "2", "0.2", "100"), _batch_input(3, 30, "0.8", "0.8", "90")]}),
+        ("ledger.select.18_place_quantity", "ledger_select", "select_aggregate_slice", {"share": "0.10", "batches": [_batch_input(1, 1, "0.000000000000000010", "0.000000000000000010", max_value), _batch_input(2, 2, "0.000000000000000001", "0.000000000000000001", max_value)]}),
+        ("ledger.allocate.partial_tail", "ledger_allocate", "select_aggregate_slice/allocate_exit", {"share": "0.10", "filled_quantity": "0.4", "batches": allocation_batches}),
+        ("ledger.allocate.tail_then_base", "ledger_allocate", "select_aggregate_slice/allocate_exit", {"share": "0.10", "filled_quantity": "0.9", "batches": allocation_batches}),
+        ("ledger.allocate.invalid_overfill", "ledger_allocate", "select_aggregate_slice/allocate_exit", {"share": "0.10", "filled_quantity": "1.000000000000000001", "batches": allocation_batches}),
+    ]
+
+
+def build_fixture() -> dict[str, Any]:
+    cases: list[dict[str, Any]] = []
+    names: set[str] = set()
+    for name, operation, source, inputs in _case_definitions():
+        if name in names:
+            raise RuntimeError(f"duplicate golden case name: {name}")
+        names.add(name)
+        try:
+            value = RUNNERS[operation](inputs)
+        except (TypeError, ValueError) as exc:
+            expected: dict[str, Any] = {
+                "error": "invalid_input",
+                "python_exception": type(exc).__name__,
+            }
+        else:
+            expected = {"ok": value}
+        cases.append(
+            {
+                "name": name,
+                "operation": operation,
+                "source": source,
+                "input": inputs,
+                "expected": expected,
+            }
+        )
+    return {"schema_version": 1, "decimal_scale": 18, "cases": cases}
+
+
+def write_fixture(output: Path) -> None:
+    encoded = json.dumps(
+        build_fixture(), ensure_ascii=True, indent=2, sort_keys=True
+    ).encode("utf-8") + b"\n"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(encoded)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True, type=Path)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    arguments = _parser().parse_args(argv)
+    write_fixture(arguments.output)
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

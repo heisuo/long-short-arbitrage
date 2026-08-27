@@ -24,6 +24,14 @@ pub enum FixedError {
 impl Fixed18 {
     pub const SCALE: i128 = 1_000_000_000_000_000_000;
 
+    pub(crate) const fn scaled(self) -> i128 {
+        self.0
+    }
+
+    pub(crate) const fn from_scaled(scaled: i128) -> Self {
+        Self(scaled)
+    }
+
     pub fn parse(raw: &str) -> Result<Self, FixedError> {
         let (negative, unsigned) = match raw.strip_prefix('-') {
             Some(value) => (true, value),
