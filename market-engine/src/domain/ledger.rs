@@ -106,7 +106,10 @@ fn weighted_average(
         checked_mul(base_quantity, I256::from(units(base_price)))?,
         checked_mul(tail_quantity, I256::from(units(tail_price)))?,
     )?;
-    let average = from_units(divide(numerator, denominator, DivisionRounding::HalfEven)?)?;
+    // Python first calculates this rational at its 28..36 significant-digit
+    // source boundary. Crossing into Fixed18 is deliberately stricter: an
+    // average with any remainder beyond 18 places is not silently rounded.
+    let average = from_units(divide(numerator, denominator, DivisionRounding::Exact)?)?;
     validate_execution(average, false)?;
     if average < base_price.min(tail_price) || average > base_price.max(tail_price) {
         return Err(DomainError::InvalidInput(
@@ -168,7 +171,6 @@ pub fn select_aggregate_slice(
         base_units,
         I256::from(units(tail.remaining_quantity)),
     )?)?;
-    validate_execution(quantity, false)?;
     Ok(AggregateSlice {
         base_batch_id: base.id,
         tail_batch_id: tail.id,

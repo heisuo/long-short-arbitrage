@@ -106,6 +106,18 @@
     },
     {
       "expected": {
+        "ok": "0.000000000000000000"
+      },
+      "input": {
+        "step": "1",
+        "value": "0.4"
+      },
+      "name": "pricing.half_up.below_midpoint_zero",
+      "operation": "pricing_half_up",
+      "source": "round_half_up_to_step"
+    },
+    {
+      "expected": {
         "ok": "1.235000000000000000"
       },
       "input": {
@@ -702,6 +714,21 @@
         "python_exception": "ValueError"
       },
       "input": {
+        "average_price": "100",
+        "current_price": "96.4",
+        "peak_rate": "100",
+        "side": "short"
+      },
+      "name": "take_profit.short.invalid_peak_100",
+      "operation": "take_profit_price_check",
+      "source": "advance_take_profit/should_take_profit_from_prices"
+    },
+    {
+      "expected": {
+        "error": "invalid_input",
+        "python_exception": "ValueError"
+      },
+      "input": {
         "rates": [
           "10000000000"
         ]
@@ -1080,6 +1107,77 @@
       },
       "name": "ledger.select.18_place_quantity",
       "operation": "ledger_select",
+      "source": "select_aggregate_slice"
+    },
+    {
+      "expected": {
+        "ok": {
+          "average_price": "100.000000000000000000",
+          "base_batch_id": 1,
+          "base_quantity": "999999999999999999.999999999999999999",
+          "quantity": "1999999999999999999.999999999999999998",
+          "selection_share": "1.000000000000000000",
+          "tail_batch_id": 2,
+          "tail_quantity": "999999999999999999.999999999999999999"
+        }
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "100",
+            "id": 1,
+            "original_quantity": "999999999999999999.999999999999999999",
+            "remaining_quantity": "999999999999999999.999999999999999999",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "100",
+            "id": 2,
+            "original_quantity": "999999999999999999.999999999999999999",
+            "remaining_quantity": "999999999999999999.999999999999999999",
+            "sequence_no": 2
+          }
+        ],
+        "share": "1"
+      },
+      "name": "ledger.select.19_integer_digit_candidate",
+      "operation": "ledger_select",
+      "source": "select_aggregate_slice"
+    },
+    {
+      "expected": {
+        "error": "non_representable",
+        "python_source": {
+          "average_price": "1.833333333333333333333333333",
+          "base_batch_id": 1,
+          "base_quantity": "0.2",
+          "quantity": "1.2",
+          "selection_share": "0.1",
+          "tail_batch_id": 2,
+          "tail_quantity": "1"
+        }
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "1",
+            "id": 1,
+            "original_quantity": "2",
+            "remaining_quantity": "2",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "2",
+            "id": 2,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 2
+          }
+        ],
+        "share": "0.10"
+      },
+      "name": "ledger.select.repeating_average_fixed18_boundary",
+      "operation": "ledger_select_nonrepresentable",
       "source": "select_aggregate_slice"
     },
     {

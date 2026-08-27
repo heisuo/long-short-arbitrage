@@ -32,7 +32,7 @@ pub fn round_half_up_to_step(value: Fixed18, step: Fixed18) -> DomainResult<Fixe
         DivisionRounding::HalfUp,
     )?;
     let result = from_units(checked_mul(steps, I256::from(step))?)?;
-    validate_execution(result, false)?;
+    validate_execution(result, true)?;
     Ok(result)
 }
 

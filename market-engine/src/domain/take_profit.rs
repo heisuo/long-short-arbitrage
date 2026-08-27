@@ -298,7 +298,10 @@ pub fn should_take_profit_from_prices(
     let Some(trigger) = tracker.trigger_rate else {
         return Ok(false);
     };
-    if side == Side::Short && units(trigger) >= 100 * Fixed18::SCALE {
+    if side == Side::Short
+        && (units(tracker.peak_rate) >= 100 * Fixed18::SCALE
+            || units(trigger) >= 100 * Fixed18::SCALE)
+    {
         return Err(DomainError::InvalidInput(
             "short take-profit rate must remain below one hundred",
         ));

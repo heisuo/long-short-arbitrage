@@ -3,7 +3,7 @@ use std::fs;
 use market_engine::{
     Fixed18,
     domain::{
-        Side,
+        DomainError, Side,
         ledger::{
             AggregateSlice, VirtualBatch, allocate_exit, effective_aggregate_tail_layer,
             select_aggregate_slice,
@@ -306,12 +306,20 @@ fn evaluate_case(case: &GoldenCase) -> Value {
             select_aggregate_slice(&batches, input.share.expect("select cases include share"))
                 .map(|value| aggregate(&value))
         }
+        "ledger_select_nonrepresentable" => {
+            let input: LedgerInput = parse(&case.input);
+            let batches: Vec<_> = input.batches.into_iter().map(Into::into).collect();
+            select_aggregate_slice(&batches, input.share.expect("select cases include share"))
+                .map(|value| aggregate(&value))
+        }
         "ledger_allocate" => evaluate_ledger_allocate(case),
         operation => panic!("unknown golden operation {operation}"),
     };
-    result
-        .map(|value| json!({"ok": value}))
-        .unwrap_or_else(|_| invalid())
+    match result {
+        Ok(value) => json!({"ok": value}),
+        Err(DomainError::NonRepresentable) => json!({"error": "non_representable"}),
+        Err(_) => invalid(),
+    }
 }
 
 fn evaluate_local_trigger(case: &GoldenCase) -> market_engine::domain::DomainResult<Value> {
@@ -449,13 +457,69 @@ fn rust_domain_matches_python_golden_vectors() {
     .expect("the committed golden fixture is valid JSON");
     assert_eq!(fixture.schema_version, 1);
     assert_eq!(fixture.decimal_scale, 18);
-    assert_eq!(fixture.cases.len(), 40);
+    assert_eq!(fixture.cases.len(), 44);
     for case in fixture.cases {
         assert!(
             !case.source.is_empty(),
             "{} has no Python provenance",
             case.name
         );
-        assert_eq!(evaluate_case(&case), case.expected, "{}", case.name);
+        let actual = evaluate_case(&case);
+        if case.expected.get("error") == Some(&json!("non_representable")) {
+            assert_eq!(
+                actual,
+                json!({"error": "non_representable"}),
+                "{}",
+                case.name
+            );
+            assert!(
+                case.expected
+                    .get("python_source")
+                    .and_then(|value| value.get("average_price"))
+                    .is_some(),
+                "{} has no production Python source output",
+                case.name
+            );
+        } else {
+            assert_eq!(actual, case.expected, "{}", case.name);
+        }
     }
+}
+
+#[test]
+fn public_local_trigger_api_rejects_fixed18_minimum_without_panicking() {
+    let minimum = Fixed18::parse("-170141183460469231731.687303715884105728")
+        .expect("the Fixed18 minimum is representable");
+    let one = Fixed18::parse("1").expect("one is representable");
+    let signal = MarketSignal::new(SignalPurpose::Replenishment, Side::Long, one, false, 1)
+        .expect("the signal is valid");
+    let engine = LocalTriggerEngine::new(
+        Fixed18::parse("0.01").expect("constant is valid"),
+        Fixed18::parse("0.01").expect("constant is valid"),
+    )
+    .expect("the engine is valid");
+
+    let invalid_state = LocalTriggerState {
+        trigger_price: minimum,
+        trigger_rule: TriggerRule::Gte,
+        signal,
+        waiting_for_recross: false,
+        recross_ready: false,
+        triggered: false,
+    };
+    let valid_quote = Quote::new(one, one, one).expect("the quote is valid");
+    let state_attempt = std::panic::catch_unwind(|| engine.advance(&invalid_state, &valid_quote));
+    assert!(state_attempt.is_ok(), "invalid public state must not panic");
+    assert!(state_attempt.expect("checked above").is_err());
+
+    let valid_state = LocalTriggerState::new(one, TriggerRule::Lte, signal, false, false, false)
+        .expect("the state is valid");
+    let invalid_quote = Quote {
+        last: minimum,
+        bid: one,
+        ask: one,
+    };
+    let quote_attempt = std::panic::catch_unwind(|| engine.advance(&valid_state, &invalid_quote));
+    assert!(quote_attempt.is_ok(), "invalid public quote must not panic");
+    assert!(quote_attempt.expect("checked above").is_err());
 }

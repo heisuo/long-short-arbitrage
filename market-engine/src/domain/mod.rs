@@ -17,6 +17,7 @@ pub type DomainResult<T> = Result<T, DomainError>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DomainError {
     InvalidInput(&'static str),
+    NonRepresentable,
     Overflow,
 }
 
@@ -24,6 +25,8 @@ impl Display for DomainError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidInput(message) => formatter.write_str(message),
+            Self::NonRepresentable => formatter
+                .write_str("source-domain result is not exactly representable at fixed-18 scale"),
             Self::Overflow => formatter.write_str("checked strategy arithmetic overflow"),
         }
     }
@@ -54,7 +57,6 @@ pub(crate) enum DivisionRounding {
     Floor,
     Ceil,
     HalfUp,
-    HalfEven,
     Exact,
 }
 
@@ -105,9 +107,7 @@ pub(crate) fn divide(
         return Ok(quotient);
     }
     match rounding {
-        DivisionRounding::Exact => Err(DomainError::InvalidInput(
-            "result is not representable at fixed-18 scale",
-        )),
+        DivisionRounding::Exact => Err(DomainError::NonRepresentable),
         DivisionRounding::Floor => {
             if remainder < I256::ZERO {
                 quotient.checked_sub(I256::ONE).ok_or(DomainError::Overflow)
@@ -122,7 +122,7 @@ pub(crate) fn divide(
                 Ok(quotient)
             }
         }
-        DivisionRounding::HalfUp | DivisionRounding::HalfEven => {
+        DivisionRounding::HalfUp => {
             let magnitude = remainder.abs();
             let doubled = magnitude
                 .checked_mul(I256::from(2))
@@ -132,11 +132,7 @@ pub(crate) fn divide(
             } else {
                 quotient.checked_sub(I256::ONE)
             };
-            if doubled > denominator
-                || (doubled == denominator
-                    && (matches!(rounding, DivisionRounding::HalfUp)
-                        || quotient % I256::from(2) != I256::ZERO))
-            {
+            if doubled >= denominator {
                 away.ok_or(DomainError::Overflow)
             } else {
                 Ok(quotient)

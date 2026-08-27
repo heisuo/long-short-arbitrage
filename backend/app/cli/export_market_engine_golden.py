@@ -54,6 +54,13 @@ def _decimal(value: Decimal) -> str:
     return format(value, ".18f")
 
 
+def _source_decimal(value: Decimal) -> str:
+    """Render the exact Decimal returned by the production Python function."""
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise TypeError("golden source output must be a finite Decimal")
+    return format(value, "f")
+
+
 def _side(value: str) -> Side:
     return Side(value)
 
@@ -236,15 +243,17 @@ def _batch_result(value: VirtualBatchView) -> dict[str, Any]:
     }
 
 
-def _slice_result(value: Any) -> dict[str, Any]:
+def _slice_result(
+    value: Any, *, decimal: Callable[[Decimal], str] = _decimal
+) -> dict[str, Any]:
     return {
         "base_batch_id": value.base_batch_id,
         "tail_batch_id": value.tail_batch_id,
-        "base_quantity": _decimal(value.base_quantity),
-        "tail_quantity": _decimal(value.tail_quantity),
-        "quantity": _decimal(value.quantity),
-        "average_price": _decimal(value.average_price),
-        "selection_share": _decimal(value.selection_share),
+        "base_quantity": decimal(value.base_quantity),
+        "tail_quantity": decimal(value.tail_quantity),
+        "quantity": decimal(value.quantity),
+        "average_price": decimal(value.average_price),
+        "selection_share": decimal(value.selection_share),
     }
 
 
@@ -256,6 +265,11 @@ def _run_ledger_select(value: dict[str, Any]) -> dict[str, Any]:
     return _slice_result(
         select_aggregate_slice(_batches(value), Decimal(value["share"]))
     )
+
+
+def _run_ledger_select_nonrepresentable(value: dict[str, Any]) -> dict[str, Any]:
+    selected = select_aggregate_slice(_batches(value), Decimal(value["share"]))
+    return _slice_result(selected, decimal=_source_decimal)
 
 
 def _run_ledger_allocate(value: dict[str, Any]) -> dict[str, Any]:
@@ -317,6 +331,7 @@ RUNNERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "take_profit_rule_mismatch": _run_take_profit_rule_mismatch,
     "ledger_tail_layer": _run_ledger_tail_layer,
     "ledger_select": _run_ledger_select,
+    "ledger_select_nonrepresentable": _run_ledger_select_nonrepresentable,
     "ledger_allocate": _run_ledger_allocate,
 }
 
@@ -391,6 +406,7 @@ def _case_definitions() -> list[tuple[str, str, str, dict[str, Any]]]:
         ("pricing.floor.non_power_step", "pricing_floor", "floor_to_step", {"value": "1.13", "step": "0.05"}),
         ("pricing.floor.execution_boundary", "pricing_floor", "floor_to_step", {"value": max_value, "step": "0.000000000000000001"}),
         ("pricing.half_up.midpoint", "pricing_half_up", "round_half_up_to_step", {"value": "2.5", "step": "1"}),
+        ("pricing.half_up.below_midpoint_zero", "pricing_half_up", "round_half_up_to_step", {"value": "0.4", "step": "1"}),
         ("pricing.trigger.gte", "pricing_trigger", "round_trigger_price", {"price": "1.23456", "tick": "0.001", "rule": "gte"}),
         ("pricing.trigger.lte", "pricing_trigger", "round_trigger_price", {"price": "1.23456", "tick": "0.001", "rule": "lte"}),
         ("pricing.invalid.zero_margin", "pricing_contracts", "contracts_for_margin", {**contracts, "margin": "0"}),
@@ -414,6 +430,7 @@ def _case_definitions() -> list[tuple[str, str, str, dict[str, Any]]]:
         ("take_profit.peak_floor_8_places", "take_profit_advance", "advance_take_profit", {"rates": ["1.500000009999999999"]}),
         ("take_profit.long.executable_bid", "take_profit_price_check", "advance_take_profit/should_take_profit_from_prices", {"side": "long", "peak_rate": "4", "average_price": "100", "current_price": "103.6"}),
         ("take_profit.short.executable_ask", "take_profit_price_check", "advance_take_profit/should_take_profit_from_prices", {"side": "short", "peak_rate": "4", "average_price": "100", "current_price": "96.4"}),
+        ("take_profit.short.invalid_peak_100", "take_profit_price_check", "advance_take_profit/should_take_profit_from_prices", {"side": "short", "peak_rate": "100", "average_price": "100", "current_price": "96.4"}),
         ("take_profit.invalid.persisted_peak_overflow", "take_profit_advance", "advance_take_profit", {"rates": ["10000000000"]}),
         ("ledger.layer.one", "ledger_tail_layer", "effective_aggregate_tail_layer", {"batches": [_batch_input(1, 1, "1", "1", "100"), _batch_input(2, 2, "1", "1", "100")]}),
         ("ledger.layer.thirty", "ledger_tail_layer", "effective_aggregate_tail_layer", {"batches": thirty_layers}),
@@ -421,6 +438,8 @@ def _case_definitions() -> list[tuple[str, str, str, dict[str, Any]]]:
         ("ledger.select.layer_zero", "ledger_select", "select_aggregate_slice", {"share": "0.10", "batches": [_batch_input(7, 7, "3", "1.4", "95")]}),
         ("ledger.select.consumed_base", "ledger_select", "select_aggregate_slice", {"share": "0.10", "batches": [_batch_input(1, 10, "2", "0", "110"), _batch_input(2, 20, "2", "0.2", "100"), _batch_input(3, 30, "0.8", "0.8", "90")]}),
         ("ledger.select.18_place_quantity", "ledger_select", "select_aggregate_slice", {"share": "0.10", "batches": [_batch_input(1, 1, "0.000000000000000010", "0.000000000000000010", max_value), _batch_input(2, 2, "0.000000000000000001", "0.000000000000000001", max_value)]}),
+        ("ledger.select.19_integer_digit_candidate", "ledger_select", "select_aggregate_slice", {"share": "1", "batches": [_batch_input(1, 1, max_value, max_value, "100"), _batch_input(2, 2, max_value, max_value, "100")]}),
+        ("ledger.select.repeating_average_fixed18_boundary", "ledger_select_nonrepresentable", "select_aggregate_slice", {"share": "0.10", "batches": [_batch_input(1, 1, "2", "2", "1"), _batch_input(2, 2, "1", "1", "2")]}),
         ("ledger.allocate.partial_tail", "ledger_allocate", "select_aggregate_slice/allocate_exit", {"share": "0.10", "filled_quantity": "0.4", "batches": allocation_batches}),
         ("ledger.allocate.tail_then_base", "ledger_allocate", "select_aggregate_slice/allocate_exit", {"share": "0.10", "filled_quantity": "0.9", "batches": allocation_batches}),
         ("ledger.allocate.invalid_overfill", "ledger_allocate", "select_aggregate_slice/allocate_exit", {"share": "0.10", "filled_quantity": "1.000000000000000001", "batches": allocation_batches}),
@@ -442,7 +461,11 @@ def build_fixture() -> dict[str, Any]:
                 "python_exception": type(exc).__name__,
             }
         else:
-            expected = {"ok": value}
+            expected = (
+                {"error": "non_representable", "python_source": value}
+                if operation == "ledger_select_nonrepresentable"
+                else {"ok": value}
+            )
         cases.append(
             {
                 "name": name,
@@ -455,12 +478,15 @@ def build_fixture() -> dict[str, Any]:
     return {"schema_version": 1, "decimal_scale": 18, "cases": cases}
 
 
-def write_fixture(output: Path) -> None:
-    encoded = json.dumps(
+def encode_fixture() -> bytes:
+    return json.dumps(
         build_fixture(), ensure_ascii=True, indent=2, sort_keys=True
     ).encode("utf-8") + b"\n"
+
+
+def write_fixture(output: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(encoded)
+    output.write_bytes(encode_fixture())
 
 
 def _parser() -> argparse.ArgumentParser:

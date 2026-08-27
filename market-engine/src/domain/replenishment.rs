@@ -161,25 +161,31 @@ impl MarketSignal {
         reduce_only: bool,
         layer_no: u8,
     ) -> DomainResult<Self> {
-        validate_execution(quantity, false)?;
-        let close = matches!(
-            purpose,
-            SignalPurpose::TakeProfit
-                | SignalPurpose::CrossTakeProfit
-                | SignalPurpose::EmergencyClose
-        );
-        if close != reduce_only {
-            return Err(DomainError::InvalidInput(
-                "signal reduce-only flag conflicts with its purpose",
-            ));
-        }
-        Ok(Self {
+        let result = Self {
             purpose,
             side,
             quantity,
             reduce_only,
             layer_no,
-        })
+        };
+        result.validate()?;
+        Ok(result)
+    }
+
+    fn validate(&self) -> DomainResult<()> {
+        validate_execution(self.quantity, false)?;
+        let close = matches!(
+            self.purpose,
+            SignalPurpose::TakeProfit
+                | SignalPurpose::CrossTakeProfit
+                | SignalPurpose::EmergencyClose
+        );
+        if close != self.reduce_only {
+            return Err(DomainError::InvalidInput(
+                "signal reduce-only flag conflicts with its purpose",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -192,13 +198,19 @@ pub struct Quote {
 
 impl Quote {
     pub fn new(last: Fixed18, bid: Fixed18, ask: Fixed18) -> DomainResult<Self> {
-        validate_execution(last, false)?;
-        validate_execution(bid, false)?;
-        validate_execution(ask, false)?;
-        if bid > ask {
+        let result = Self { last, bid, ask };
+        result.validate()?;
+        Ok(result)
+    }
+
+    fn validate(&self) -> DomainResult<()> {
+        validate_execution(self.last, false)?;
+        validate_execution(self.bid, false)?;
+        validate_execution(self.ask, false)?;
+        if self.bid > self.ask {
             return Err(DomainError::InvalidInput("quote bid exceeds ask"));
         }
-        Ok(Self { last, bid, ask })
+        Ok(())
     }
 }
 
@@ -222,20 +234,27 @@ impl LocalTriggerState {
         recross_ready: bool,
         triggered: bool,
     ) -> DomainResult<Self> {
-        validate_execution(trigger_price, false)?;
-        if recross_ready && !waiting_for_recross {
-            return Err(DomainError::InvalidInput(
-                "recross-ready trigger must be waiting",
-            ));
-        }
-        Ok(Self {
+        let result = Self {
             trigger_price,
             trigger_rule,
             signal,
             waiting_for_recross,
             recross_ready,
             triggered,
-        })
+        };
+        result.validate()?;
+        Ok(result)
+    }
+
+    fn validate(&self) -> DomainResult<()> {
+        validate_execution(self.trigger_price, false)?;
+        self.signal.validate()?;
+        if self.recross_ready && !self.waiting_for_recross {
+            return Err(DomainError::InvalidInput(
+                "recross-ready trigger must be waiting",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -309,16 +328,28 @@ impl LocalTriggerEngine {
 
     fn overshoot_safe(&self, state: &LocalTriggerState, price: Fixed18) -> DomainResult<bool> {
         let distance = match state.trigger_rule {
-            TriggerRule::Gte => I256::from(units(price) - units(state.trigger_price)),
-            TriggerRule::Lte => I256::from(units(state.trigger_price) - units(price)),
+            TriggerRule::Gte => {
+                I256::from(units(price)).checked_sub(I256::from(units(state.trigger_price)))
+            }
+            TriggerRule::Lte => {
+                I256::from(units(state.trigger_price)).checked_sub(I256::from(units(price)))
+            }
         }
+        .ok_or(DomainError::Overflow)?
         .max(I256::from(0));
         Self::within_ratio(distance, state.trigger_price, self.max_reconnect_overshoot)
     }
 
     fn slippage_safe(&self, state: &LocalTriggerState, quote: &Quote) -> DomainResult<bool> {
         let executable = Self::executable_price(state, quote);
-        let distance = I256::from((units(executable) - units(quote.last)).abs());
+        let difference = I256::from(units(executable))
+            .checked_sub(I256::from(units(quote.last)))
+            .ok_or(DomainError::Overflow)?;
+        let distance = if difference < I256::from(0) {
+            difference.checked_neg().ok_or(DomainError::Overflow)?
+        } else {
+            difference
+        };
         Self::within_ratio(distance, quote.last, self.max_execution_slippage)
     }
 
@@ -347,6 +378,8 @@ impl LocalTriggerEngine {
         state: &LocalTriggerState,
         quote: &Quote,
     ) -> DomainResult<LocalTriggerDecision> {
+        state.validate()?;
+        quote.validate()?;
         if state.triggered {
             return Ok(LocalTriggerDecision {
                 state: *state,
@@ -393,6 +426,8 @@ impl LocalTriggerEngine {
         state: &LocalTriggerState,
         quote: &Quote,
     ) -> DomainResult<LocalTriggerDecision> {
+        state.validate()?;
+        quote.validate()?;
         if state.triggered {
             return Ok(LocalTriggerDecision {
                 state: *state,
