@@ -122,6 +122,7 @@ class SideExecutionState:
     replenishment_armed: bool = False
     replenishment_extremum: Decimal | None = None
     take_profit_tracker: TakeProfitTracker | None = None
+    take_profit_peak_price: Decimal | None = None
     base_exit_entitlement_carry: Decimal = Decimal("0")
     rolling_base_batch_id: int | None = None
     rolling_base_reference_quantity: Decimal | None = None

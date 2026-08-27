@@ -263,6 +263,55 @@ def test_execution_head_migrates_empty_database_with_frozen_schema_and_metadata_
         }
 
 
+def test_take_profit_peak_price_revision_adds_nullable_column_and_downgrades_cleanly(
+    tmp_path,
+):
+    database = Database(f"sqlite:///{tmp_path / 'take-profit-peak-price.db'}")
+    config = _alembic_config(str(database.engine.url))
+    with database.engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "20260825_19")
+        assert "take_profit_peak_price" not in {
+            item["name"]
+            for item in inspect(connection).get_columns("execution_cycle_runtime")
+        }
+
+        command.upgrade(config, "head")
+        columns = {
+            item["name"]: item
+            for item in inspect(connection).get_columns("execution_cycle_runtime")
+        }
+        assert columns["take_profit_peak_price"]["nullable"] is True
+
+        command.downgrade(config, "20260825_19")
+        downgraded_columns = {
+            item["name"]
+            for item in inspect(connection).get_columns("execution_cycle_runtime")
+        }
+        assert "take_profit_peak_price" not in downgraded_columns
+        assert {
+            "replenishment_target_price",
+            "take_profit_target_price",
+            "rolling_base_reference_version",
+        } <= downgraded_columns
+
+
+def test_database_migrate_accepts_deployed_take_profit_peak_revision(tmp_path):
+    database = Database(f"sqlite:///{tmp_path / 'deployed-20260827-20.db'}")
+    config = _alembic_config(str(database.engine.url))
+    with database.engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "20260827_20")
+
+    database.migrate()
+
+    with database.engine.connect() as connection:
+        assert connection.exec_driver_sql(
+            "SELECT version_num FROM alembic_version"
+        ).scalar_one() == "20260829_23"
+        assert trading_connection_schema_mismatch(connection) is None
+
+
 def test_rounded_aggregate_revision_clears_carry_and_adds_unbound_runtime_pair(tmp_path):
     database = Database(f"sqlite:///{tmp_path / 'rounded-aggregate-upgrade.db'}")
     config = _alembic_config(str(database.engine.url))
@@ -2177,6 +2226,7 @@ def test_sqlite_migration_failure_rolls_back_all_ddl_and_retries(tmp_path):
         "20260825_17_cross_aggregate_reference_identity.py",
         "20260825_18_strategy_groups.py",
         "20260825_19_cross_symbol_aggregates.py",
+        "20260827_20_take_profit_peak_price.py",
         "20260828_20_target_selection_seed.py",
         "20260829_21_target_selection_material.py",
         "20260829_22_cross_symbol_allocation_plans.py",

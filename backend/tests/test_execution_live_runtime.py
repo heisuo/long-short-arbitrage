@@ -35,7 +35,10 @@ from app.models import (
 from app.services.connections import execution_source_namespace, gate_account_identity_hash
 from app.services.execution_repository import AllocationConflict, ExecutionRepository
 from app.services.execution_projection import ExecutionProjectionLoader
-from app.services.execution_actions import ExecutionActionExecutor
+from app.services.execution_actions import (
+    ExecutionActionExecutor,
+    take_profit_peak_price_after_projection,
+)
 from app.services.execution_engine import (
     ApplyCrossAggregateReplanAction,
     CancelPriceOrderAction,
@@ -71,6 +74,33 @@ from app.services.local_trigger_engine import (
 
 
 NOW = datetime(2026, 8, 11, 0, 0, tzinfo=timezone.utc)
+
+
+def test_take_profit_peak_price_projection_tracks_exact_market_peak_and_reset():
+    assert take_profit_peak_price_after_projection(
+        prior_peak_rate=Decimal("1"),
+        prior_peak_price=Decimal("110"),
+        projected_peak_rate=Decimal("2"),
+        market_price=Decimal("112"),
+    ) == Decimal("112")
+    assert take_profit_peak_price_after_projection(
+        prior_peak_rate=Decimal("2"),
+        prior_peak_price=Decimal("112"),
+        projected_peak_rate=Decimal("2"),
+        market_price=Decimal("111"),
+    ) == Decimal("112")
+    assert take_profit_peak_price_after_projection(
+        prior_peak_rate=Decimal("2"),
+        prior_peak_price=Decimal("112"),
+        projected_peak_rate=Decimal("0"),
+        market_price=Decimal("100"),
+    ) is None
+    assert take_profit_peak_price_after_projection(
+        prior_peak_rate=Decimal("2"),
+        prior_peak_price=None,
+        projected_peak_rate=Decimal("2"),
+        market_price=Decimal("111"),
+    ) == Decimal("111")
 
 
 def test_initial_fill_recovery_request_uses_maximum_bounded_lookback() -> None:
@@ -3591,6 +3621,7 @@ def test_entry_completion_advances_layer_once_and_resets_trackers(tmp_path):
         runtime.replenishment_armed = True
         runtime.replenishment_target_price = Decimal("95.5")
         runtime.active_tier_snapshot = 1
+        runtime.take_profit_peak_price = Decimal("102")
         runtime.take_profit_target_price = Decimal("101")
         session.commit()
 
@@ -3612,6 +3643,7 @@ def test_entry_completion_advances_layer_once_and_resets_trackers(tmp_path):
     assert advanced.cycle.extremum_price is None
     assert advanced.cycle.peak_profit_rate == Decimal("0")
     assert advanced.runtime.replenishment_armed is False
+    assert advanced.runtime.take_profit_peak_price is None
     assert advanced.runtime.take_profit_target_price is None
     assert advanced.runtime.rolling_base_batch_id == initial_batch.id
     assert advanced.runtime.rolling_base_reference_quantity == Decimal("7")
@@ -4564,8 +4596,9 @@ def test_action_executor_submits_exact_trigger_and_persists_projection(tmp_path)
             SideProjection(
                 long_state,
                 ReplenishmentTracker(True, Decimal("98"), Decimal("98.49")),
-                TakeProfitTracker(),
+                TakeProfitTracker(1, Decimal("2"), Decimal("1.7")),
                 desired_replenishment_trigger=Decimal("98.49"),
+                desired_take_profit_trigger=Decimal("101.7"),
             ),
             SideProjection(
                 short_state,
@@ -4605,6 +4638,26 @@ def test_action_executor_submits_exact_trigger_and_persists_projection(tmp_path)
         assert cycle.armed is True
         assert cycle.extremum_price == Decimal("98")
         assert runtime.replenishment_target_price == Decimal("98.49")
+        assert runtime.take_profit_peak_price == Decimal("98")
+
+    reloaded = ExecutionProjectionLoader(database).load(
+        run_id,
+        latest=GateLatestTrade("1", "SOXL_USDT", Decimal("97"), NOW),
+        contract=GateFuturesContract(
+            "SOXL_USDT",
+            "trading",
+            False,
+            quanto_multiplier=Decimal("0.01"),
+            order_size_min=Decimal("1"),
+            market_order_slip_ratio=Decimal("0.05"),
+            order_price_round=Decimal("0.01"),
+        ),
+        now=NOW,
+    )
+    reloaded_long = next(
+        item for item in reloaded.state.sides if item.side is Side.LONG
+    )
+    assert reloaded_long.take_profit_peak_price == Decimal("98")
 
 
 @pytest.mark.parametrize(
@@ -5945,6 +5998,7 @@ def test_aggregate_exit_hands_off_to_standalone_tracker_at_fill_price(tmp_path):
     assert result.cycle.active_tier == 1
     assert result.cycle.peak_profit_rate == Decimal("2.00000000")
     assert result.runtime.active_tier_snapshot == 1
+    assert result.runtime.take_profit_peak_price == Decimal("102")
     assert result.runtime.take_profit_target_price == Decimal("101.7")
     assert result.runtime.last_market_at == NOW
 

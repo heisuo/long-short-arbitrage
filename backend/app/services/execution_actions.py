@@ -36,6 +36,20 @@ from app.services.order_reconciler import (
 _CROSS_LIFECYCLE_AUDIT_REASON = "order_reconciled"
 
 
+def take_profit_peak_price_after_projection(
+    *,
+    prior_peak_rate: Decimal,
+    prior_peak_price: Decimal | None,
+    projected_peak_rate: Decimal,
+    market_price: Decimal,
+) -> Decimal | None:
+    if projected_peak_rate == Decimal("0"):
+        return None
+    if projected_peak_rate > prior_peak_rate or prior_peak_price is None:
+        return market_price
+    return prior_peak_price
+
+
 class ExecutionActionError(RuntimeError):
     """One external action could not be durably confirmed."""
 
@@ -548,7 +562,9 @@ class ExecutionActionExecutor:
                     f"intent:{result.intent_id}:{result.operation}:{result.code}",
                 )
 
+        prior_sides = {item.side: item for item in loaded.state.sides}
         for projection in decision.projections:
+            prior_side = prior_sides[projection.side_state.side]
             side = projection.side_state.side.value
             tracker = projection.take_profit_tracker
             peak = (
@@ -571,6 +587,16 @@ class ExecutionActionExecutor:
                 ),
                 peak_profit_rate=peak,
                 active_tier=active_tier,
+                take_profit_peak_price=take_profit_peak_price_after_projection(
+                    prior_peak_rate=(
+                        prior_side.take_profit_tracker.peak_rate
+                        if prior_side.take_profit_tracker is not None
+                        else Decimal("0")
+                    ),
+                    prior_peak_price=prior_side.take_profit_peak_price,
+                    projected_peak_rate=peak,
+                    market_price=loaded.state.market.last_price,
+                ),
                 take_profit_target_price=(
                     projection.desired_take_profit_trigger
                     if active_tier is not None

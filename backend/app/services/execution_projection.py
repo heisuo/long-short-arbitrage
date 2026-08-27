@@ -534,6 +534,7 @@ class ExecutionProjectionLoader:
                         replenishment_armed=cycle.armed,
                         replenishment_extremum=cycle.extremum_price,
                         take_profit_tracker=tracker,
+                        take_profit_peak_price=runtime.take_profit_peak_price,
                         base_exit_entitlement_carry=(
                             runtime.base_exit_entitlement_carry
                         ),

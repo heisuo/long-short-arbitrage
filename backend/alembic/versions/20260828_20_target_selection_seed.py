@@ -1,7 +1,7 @@
 """Persist deterministic cross-symbol tie selection outcome.
 
 Revision ID: 20260828_20
-Revises: 20260825_19
+Revises: 20260827_20
 """
 
 from alembic import op
@@ -9,7 +9,7 @@ import sqlalchemy as sa
 
 
 revision = "20260828_20"
-down_revision = "20260825_19"
+down_revision = "20260827_20"
 branch_labels = None
 depends_on = None
 

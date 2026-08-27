@@ -6,7 +6,11 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.database import Database
 from app.models import ExecutionCycleRuntime, ExecutionRunRuntime
-from app.services.execution_repository import ExecutionRepository, StateConflict
+from app.services.execution_repository import (
+    ExecutionRepository,
+    RepositoryValidationError,
+    StateConflict,
+)
 
 
 NOW = datetime(2026, 8, 11, 3, 0, tzinfo=timezone.utc)
@@ -68,6 +72,7 @@ def test_runtime_rows_are_idempotently_created_with_safe_defaults(tmp_path) -> N
     assert cycle_runtime.id == repeated_cycle.id
     assert cycle_runtime.replenishment_target_price is None
     assert cycle_runtime.take_profit_target_price is None
+    assert cycle_runtime.take_profit_peak_price is None
     assert cycle_runtime.base_exit_entitlement_carry == Decimal("0")
     assert cycle_runtime.rolling_base_batch_id is None
     assert cycle_runtime.rolling_base_reference_quantity is None
@@ -93,6 +98,7 @@ def test_cycle_state_persists_exact_replenishment_and_take_profit_targets(tmp_pa
         replenishment_target_price=Decimal("120.60"),
         peak_profit_rate=Decimal("2.20"),
         active_tier=2,
+        take_profit_peak_price=Decimal("121.42"),
         take_profit_target_price=Decimal("118.80"),
         base_exit_entitlement_carry=Decimal("0"),
         last_market_at=NOW,
@@ -102,6 +108,7 @@ def test_cycle_state_persists_exact_replenishment_and_take_profit_targets(tmp_pa
     assert updated.cycle.armed is True
     assert updated.cycle.extremum_price == Decimal("120")
     assert updated.runtime.replenishment_target_price == Decimal("120.60")
+    assert updated.runtime.take_profit_peak_price == Decimal("121.42")
     assert updated.runtime.take_profit_target_price == Decimal("118.80")
     assert updated.runtime.base_exit_entitlement_carry == Decimal("0")
     assert updated.runtime.last_market_at == NOW
@@ -117,7 +124,42 @@ def test_cycle_state_persists_exact_replenishment_and_take_profit_targets(tmp_pa
             replenishment_target_price=Decimal("119.595"),
             peak_profit_rate=Decimal("2.20"),
             active_tier=2,
+            take_profit_peak_price=Decimal("121.42"),
             take_profit_target_price=Decimal("118.80"),
+            base_exit_entitlement_carry=Decimal("0"),
+            last_market_at=NOW,
+        )
+
+    with pytest.raises(RepositoryValidationError, match="peak price"):
+        repository.update_cycle_trackers(
+            1,
+            expected_cycle_version=2,
+            expected_runtime_version=runtime.version + 1,
+            next_layer=2,
+            armed=True,
+            extremum_price=Decimal("120"),
+            replenishment_target_price=Decimal("120.60"),
+            peak_profit_rate=Decimal("2.20"),
+            active_tier=2,
+            take_profit_peak_price=None,
+            take_profit_target_price=Decimal("118.80"),
+            base_exit_entitlement_carry=Decimal("0"),
+            last_market_at=NOW,
+        )
+
+    with pytest.raises(RepositoryValidationError, match="zero peak"):
+        repository.update_cycle_trackers(
+            1,
+            expected_cycle_version=2,
+            expected_runtime_version=runtime.version + 1,
+            next_layer=2,
+            armed=True,
+            extremum_price=Decimal("120"),
+            replenishment_target_price=Decimal("120.60"),
+            peak_profit_rate=Decimal("0"),
+            active_tier=None,
+            take_profit_peak_price=Decimal("121"),
+            take_profit_target_price=None,
             base_exit_entitlement_carry=Decimal("0"),
             last_market_at=NOW,
         )

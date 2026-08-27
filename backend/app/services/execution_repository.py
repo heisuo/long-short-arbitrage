@@ -2492,6 +2492,7 @@ class ExecutionRepository:
                     replenishment_armed=False,
                     replenishment_target_price=None,
                     active_tier_snapshot=None,
+                    take_profit_peak_price=None,
                     take_profit_target_price=None,
                     base_exit_entitlement_carry=ZERO,
                     rolling_base_batch_id=None,
@@ -4131,6 +4132,7 @@ class ExecutionRepository:
                 runtime.replenishment_armed = False
                 runtime.replenishment_target_price = None
                 runtime.active_tier_snapshot = None
+                runtime.take_profit_peak_price = None
                 runtime.take_profit_target_price = None
                 runtime.base_exit_entitlement_carry = ZERO
                 runtime.last_market_at = None
@@ -4325,6 +4327,7 @@ class ExecutionRepository:
         replenishment_target_price: Decimal | None,
         peak_profit_rate: Decimal,
         active_tier: int | None,
+        take_profit_peak_price: Decimal | None,
         take_profit_target_price: Decimal | None,
         base_exit_entitlement_carry: Decimal,
         last_market_at: datetime,
@@ -4359,6 +4362,20 @@ class ExecutionRepository:
         if peak != peak.quantize(Decimal("0.00000001")):
             raise RepositoryValidationError(
                 "peak_profit_rate exceeds persisted scale"
+            )
+        if peak == ZERO:
+            if take_profit_peak_price is not None:
+                raise RepositoryValidationError(
+                    "zero peak cannot retain a peak price"
+                )
+            take_profit_peak = None
+        else:
+            if take_profit_peak_price is None:
+                raise RepositoryValidationError(
+                    "positive peak requires a peak price"
+                )
+            take_profit_peak = _canonical_positive_decimal(
+                "take_profit_peak_price", take_profit_peak_price
             )
         if active_tier is None:
             if take_profit_target_price is not None:
@@ -4411,6 +4428,7 @@ class ExecutionRepository:
             runtime.replenishment_armed = armed
             runtime.replenishment_target_price = replenishment_target
             runtime.active_tier_snapshot = active_tier
+            runtime.take_profit_peak_price = take_profit_peak
             runtime.take_profit_target_price = take_profit_target
             runtime.base_exit_entitlement_carry = base_exit_carry
             runtime.last_market_at = market_at
@@ -4669,6 +4687,7 @@ class ExecutionRepository:
             runtime.replenishment_armed = False
             runtime.replenishment_target_price = None
             runtime.active_tier_snapshot = None
+            runtime.take_profit_peak_price = None
             runtime.take_profit_target_price = None
             runtime.base_exit_entitlement_carry = ZERO
             runtime.last_market_at = None
@@ -11875,6 +11894,7 @@ class ExecutionRepository:
             runtime.replenishment_armed = False
             runtime.replenishment_target_price = None
             runtime.active_tier_snapshot = None
+            runtime.take_profit_peak_price = None
             runtime.take_profit_target_price = None
             runtime.last_market_at = None
             runtime.version += 1
@@ -11921,6 +11941,8 @@ class ExecutionRepository:
                 cycle.peak_profit_rate = handoff.peak_rate
                 cycle.active_tier = handoff.active_tier
                 runtime.active_tier_snapshot = handoff.active_tier
+                if handoff.peak_rate > ZERO:
+                    runtime.take_profit_peak_price = order.average_fill_price
                 runtime.take_profit_target_price = (
                     None
                     if handoff.trigger_rate is None
@@ -12118,6 +12140,7 @@ class ExecutionRepository:
             runtime.replenishment_armed = False
             runtime.replenishment_target_price = None
             runtime.active_tier_snapshot = None
+            runtime.take_profit_peak_price = None
             runtime.take_profit_target_price = None
             runtime.base_exit_entitlement_carry = ZERO
             runtime.rolling_base_batch_id = None
@@ -12276,6 +12299,7 @@ class ExecutionRepository:
                     runtime.replenishment_armed = False
                     runtime.replenishment_target_price = None
                     runtime.active_tier_snapshot = None
+                    runtime.take_profit_peak_price = None
                     runtime.take_profit_target_price = None
                     runtime.base_exit_entitlement_carry = ZERO
                     runtime.rolling_base_batch_id = None

@@ -754,6 +754,9 @@ class ExecutionCycleRuntime(Base, ExecutionTimestampMixin):
     take_profit_target_price: Mapped[Decimal | None] = mapped_column(
         CanonicalDecimal(), nullable=True
     )
+    take_profit_peak_price: Mapped[Decimal | None] = mapped_column(
+        CanonicalDecimal(), nullable=True
+    )
     base_exit_entitlement_carry: Mapped[Decimal] = mapped_column(
         CanonicalDecimal(),
         default=Decimal("0"),

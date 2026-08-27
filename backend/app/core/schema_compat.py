@@ -2527,10 +2527,15 @@ def _cross_symbol_aggregate_metadata(
     include_selection_seed: bool,
     include_candidate_material: bool = False,
     include_allocation_plans: bool = False,
+    include_take_profit_peak_price: bool = True,
 ) -> MetaData:
     metadata = MetaData()
     for table in STRATEGY_GROUP_METADATA.tables.values():
         table.to_metadata(metadata)
+    if include_take_profit_peak_price:
+        metadata.tables["execution_cycle_runtime"].append_column(
+            Column("take_profit_peak_price", String(38), nullable=True)
+        )
     from app.models import Base
 
     for table_name in (
@@ -2704,7 +2709,10 @@ def _cross_symbol_aggregate_metadata(
 def cross_symbol_aggregate_schema_mismatch(connection: Connection) -> str | None:
     return _frozen_schema_mismatch(
         connection,
-        _cross_symbol_aggregate_metadata(include_selection_seed=False),
+        _cross_symbol_aggregate_metadata(
+            include_selection_seed=False,
+            include_take_profit_peak_price=False,
+        ),
         versioned=True,
         sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
     )
@@ -2775,6 +2783,18 @@ def market_engine_recovery_schema_mismatch(
     )
 
 
+def trigger_audit_health_schema_mismatch(connection: Connection) -> str | None:
+    return _frozen_schema_mismatch(
+        connection,
+        _cross_symbol_aggregate_metadata(
+            include_selection_seed=False,
+            include_take_profit_peak_price=True,
+        ),
+        versioned=True,
+        sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
+    )
+
+
 trading_connection_schema_mismatch = market_engine_recovery_schema_mismatch
 
 
@@ -2801,6 +2821,7 @@ REVISION_SCHEMA_VALIDATORS: dict[str, SchemaValidator] = {
     "20260825_17": reference_identity_schema_mismatch,
     "20260825_18": strategy_group_schema_mismatch,
     "20260825_19": cross_symbol_aggregate_schema_mismatch,
+    "20260827_20": trigger_audit_health_schema_mismatch,
     "20260828_20": target_selection_seed_schema_mismatch,
     "20260829_21": target_selection_material_schema_mismatch,
     "20260829_22": cross_symbol_allocation_plan_schema_mismatch,
