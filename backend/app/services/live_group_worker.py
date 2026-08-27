@@ -7,7 +7,10 @@ from collections.abc import Awaitable, Callable, Iterable
 import inspect
 from typing import Literal
 
-from app.services.gate_stream_client import GateStreamFailure
+from app.services.gate_stream_client import (
+    GateStreamFailure,
+    exception_diagnostic_code,
+)
 from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.execution_fence import ExecutionFence
 from app.services.live_market_hub import LiveMarketHub, MarketDataUnavailable
@@ -166,9 +169,15 @@ class LiveGroupWorker:
                             await target.on_private_event(event)
                     except asyncio.CancelledError:
                         raise
-                    except Exception:
-                        self._poison("PRIVATE_EVENT_CONSUMER")
+                    except GateStreamFailure as error:
+                        self._poison(error.code)
                         raise
+                    except Exception as error:
+                        self._poison("PRIVATE_EVENT_CONSUMER")
+                        raise GateStreamFailure(
+                            "PRIVATE_EVENT_CONSUMER",
+                            diagnostic_code=exception_diagnostic_code(error),
+                        ) from None
             finally:
                 self._hub.account_event_done()
             if self._poison_reason is not None:
@@ -307,14 +316,20 @@ class LiveGroupWorker:
                     if error is not None:
                         if isinstance(error, GateStreamFailure):
                             raise error
-                        raise GateStreamFailure(code) from None
+                        raise GateStreamFailure(
+                            code,
+                            diagnostic_code=exception_diagnostic_code(error),
+                        ) from None
                     raise GateStreamFailure(code)
             try:
                 await observe_task
             except GateStreamFailure:
                 raise
-            except Exception:
-                raise GateStreamFailure("STREAM_CALLBACK") from None
+            except Exception as error:
+                raise GateStreamFailure(
+                    "STREAM_CALLBACK",
+                    diagnostic_code=exception_diagnostic_code(error),
+                ) from None
             await self._drain_private(pump)
         except asyncio.CancelledError:
             await self._cancel_tasks_bounded((observe_task,))
@@ -334,10 +349,13 @@ class LiveGroupWorker:
             failed = True
             await self.fail_account_private_stream(error.code)
             raise
-        except Exception:
+        except Exception as error:
             failed = True
             await self.fail_account_private_stream("GROUP_EVENT_CONSUMER")
-            raise GateStreamFailure("GROUP_EVENT_CONSUMER") from None
+            raise GateStreamFailure(
+                "GROUP_EVENT_CONSUMER",
+                diagnostic_code=exception_diagnostic_code(error),
+            ) from None
         finally:
             self._poison(self._poison_reason or "GROUP_STOPPED")
             consumers = tuple(

@@ -268,6 +268,8 @@ async def test_private_consumer_failure_is_supervised_and_pauses_group() -> None
         await asyncio.wait_for(worker.run(stop), timeout=0.2)
 
     assert caught.value.code == "PRIVATE_EVENT_CONSUMER"
+    assert caught.value.diagnostic_code == "RUNTIME_ERROR"
+    assert "private ledger failed" not in str(caught.value)
     assert worker.pause_reason == "PRIVATE_EVENT_CONSUMER"
     assert worker.lifecycle_state == "paused"
     assert btc.lifecycle_state == "isolated"
@@ -366,6 +368,8 @@ async def test_public_consumer_failure_has_stable_failure_code() -> None:
         await asyncio.wait_for(worker.run(stop), timeout=0.2)
 
     assert caught.value.code == "PUBLIC_EVENT_CONSUMER"
+    assert caught.value.diagnostic_code == "RUNTIME_ERROR"
+    assert "public decision failed" not in str(caught.value)
     assert worker.pause_reason == "PUBLIC_EVENT_CONSUMER"
     assert worker.lifecycle_state == "paused"
     assert btc.lifecycle_state == "isolated"

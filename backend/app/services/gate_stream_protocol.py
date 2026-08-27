@@ -119,6 +119,10 @@ def _positive_decimal(value: object, *, field: str) -> Decimal:
 
 
 def _decimal(value: object, *, field: str) -> Decimal:
+    if type(value) is int:
+        value = str(value)
+    elif isinstance(value, Decimal):
+        value = format(value, "f")
     try:
         return parse_gate_decimal(value, field=field)
     except (GateApiError, ValueError):

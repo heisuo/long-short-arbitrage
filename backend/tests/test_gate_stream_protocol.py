@@ -397,6 +397,53 @@ def test_complete_private_events_preserve_execution_fields() -> None:
     }
 
 
+def test_private_execution_decimals_accept_official_json_numbers() -> None:
+    order = decode_gate_message(
+        _message(
+            "futures.orders",
+            "update",
+            [
+                {
+                    "id": 7_857_016,
+                    "contract": "SOXL_USDT",
+                    "size": "-25",
+                    "price": 0,
+                    "left": "0",
+                    "fill_price": 121.86,
+                    "status": "finished",
+                    "finish_as": "filled",
+                    "is_reduce_only": False,
+                    "is_close": False,
+                    "text": "t-r12-s-repl-3",
+                    "update_time": NOW_MS,
+                }
+            ],
+        )
+    )[0]
+    fill = decode_gate_message(
+        _message(
+            "futures.usertrades",
+            "update",
+            [
+                {
+                    "id": 7_857_017,
+                    "order_id": 7_857_016,
+                    "contract": "SOXL_USDT",
+                    "create_time_ms": NOW_MS,
+                    "size": "-25",
+                    "price": 121.86,
+                    "role": "taker",
+                    "text": "t-r12-s-repl-3",
+                }
+            ],
+        )
+    )[0]
+
+    assert order.payload["price"] == Decimal("0")
+    assert order.payload["fill_price"] == Decimal("121.86")
+    assert fill.payload["price"] == Decimal("121.86")
+
+
 @pytest.mark.parametrize(
     ("channel", "result", "contract", "identifier"),
     [

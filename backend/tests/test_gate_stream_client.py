@@ -467,6 +467,29 @@ async def test_private_backpressure_keeps_its_fail_closed_error_code() -> None:
 
 
 @pytest.mark.asyncio
+async def test_idle_stream_probes_liveness_before_declaring_stale() -> None:
+    stop = asyncio.Event()
+
+    class PongSocket(FakeSocket):
+        async def send(self, message: str) -> None:
+            await super().send(message)
+            if json.loads(message)["channel"] == "futures.ping":
+                self.messages.put_nowait(_message("futures.pong", "", None))
+
+    socket = PongSocket(_acks())
+    client, _connector = _client(
+        socket,
+        ack_timeout=0.05,
+        stale_seconds=0.01,
+        ping_interval=0.02,
+    )
+
+    await _observe(client, stop, on_message=lambda _at: stop.set())
+
+    assert any(json.loads(item)["channel"] == "futures.ping" for item in socket.sent)
+
+
+@pytest.mark.asyncio
 async def test_stream_becomes_stale_without_valid_messages() -> None:
     socket = FakeSocket(_acks())
     client, _connector = _client(socket, stale_seconds=0.01)
@@ -505,6 +528,7 @@ async def test_gate_subscription_error_and_disconnect_are_local_stable_codes() -
     with pytest.raises(GateStreamFailure) as caught:
         await _observe(second, asyncio.Event())
     assert caught.value.code == "STREAM_DISCONNECTED"
+    assert caught.value.diagnostic_code == "CONNECTION_ERROR"
     assert "remote secret" not in str(caught.value)
 
 

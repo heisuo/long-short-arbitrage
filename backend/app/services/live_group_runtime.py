@@ -92,7 +92,9 @@ class _Lane:
 
 
 class _NotificationSink(Protocol):
-    def emit_failure(self, error_code: str) -> None: ...
+    def emit_failure(
+        self, error_code: str, diagnostic_code: str | None = None
+    ) -> None: ...
 
 
 class LiveGroupNotificationSink:
@@ -101,12 +103,28 @@ class LiveGroupNotificationSink:
             raise ValueError("live group notification database is invalid")
         self._database = database
 
-    def emit_failure(self, error_code: str) -> None:
+    def emit_failure(
+        self, error_code: str, diagnostic_code: str | None = None
+    ) -> None:
         safe_code = (
             error_code
             if isinstance(error_code, str)
             and _STREAM_ERROR_RE.fullmatch(error_code) is not None
             else "STREAM_FAILURE"
+        )
+        safe_diagnostic = (
+            diagnostic_code
+            if isinstance(diagnostic_code, str)
+            and _STREAM_ERROR_RE.fullmatch(diagnostic_code) is not None
+            else None
+        )
+        diagnostic_label = (
+            safe_diagnostic.replace("_", " ")
+            if safe_diagnostic is not None
+            else None
+        )
+        diagnostic_suffix = (
+            f"；诊断：{diagnostic_label}" if diagnostic_label is not None else ""
         )
         callback_failure = safe_code in _SERVICE_STREAM_FAILURES
         with self._database.session() as session:
@@ -127,9 +145,9 @@ class LiveGroupNotificationSink:
                         else "Gate 实盘行情暂停"
                     ),
                     summary=(
-                        f"本地行情处理回调异常：{safe_code}"
+                        f"本地行情处理回调异常：{safe_code}{diagnostic_suffix}"
                         if callback_failure
-                        else f"Gate 实盘行情连接异常：{safe_code}"
+                        else f"Gate 实盘行情连接异常：{safe_code}{diagnostic_suffix}"
                     ),
                     action=(
                         "执行器已安全停写并等待进程恢复，请检查服务错误日志"
@@ -598,6 +616,7 @@ class LiveGroupExecutionWorker:
         hub: LiveMarketHub,
         on_event,
         local_stop: asyncio.Event,
+        ready: asyncio.Event | None = None,
     ) -> None:
         user_id, api_key, api_secret = account
         client = self._stream_factory()
@@ -611,6 +630,8 @@ class LiveGroupExecutionWorker:
                 active_contracts=len(contracts),
                 rest_failures=0,
             )
+            if ready is not None:
+                ready.set()
 
         def on_message(_at) -> None:
             # Runtime health is about local receipt freshness. Gate channel
@@ -749,6 +770,7 @@ class LiveGroupExecutionWorker:
                 lane_renewal: asyncio.Task[None] | None = None
                 lane_lease_failed = asyncio.Event()
                 execution_fence = ExecutionFence()
+                stream_ready = asyncio.Event()
                 try:
                     if self._settings.execution_runtime_mode == "group_shadow":
                         coordinator = GroupCrossSymbolCoordinator(
@@ -771,6 +793,7 @@ class LiveGroupExecutionWorker:
                             hub=hub,
                             on_event=shadow_event,
                             local_stop=local_stop,
+                            ready=stream_ready,
                         )
                     else:
                         lanes = await self._build_lanes(
@@ -794,6 +817,7 @@ class LiveGroupExecutionWorker:
                                 hub=hub,
                                 on_event=handler,
                                 local_stop=observed_stop,
+                                ready=stream_ready,
                             )
 
                         worker = LiveGroupWorker(
@@ -809,6 +833,8 @@ class LiveGroupExecutionWorker:
                             raise LiveExecutionError("execution_lease_lost")
                     attempt = 0
                 except GateStreamFailure as error:
+                    if stream_ready.is_set():
+                        attempt = 0
                     self._runtime.transition(
                         self._holder,
                         "paused",
@@ -817,7 +843,9 @@ class LiveGroupExecutionWorker:
                         error_code=error.code,
                     )
                     try:
-                        self._notifications.emit_failure(error.code)
+                        self._notifications.emit_failure(
+                            error.code, error.diagnostic_code
+                        )
                     except Exception:
                         pass
                     attempt += 1

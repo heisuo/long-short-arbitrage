@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import inspect
 import math
+import re
 import time
 from typing import Any
 
@@ -28,12 +29,37 @@ TESTNET_WS_URL = "wss://ws-testnet.gate.com/v4/ws/futures/usdt"
 LIVE_WS_URL = "wss://fx-ws.gateio.ws/v4/ws/usdt"
 ALLOWED_WS_URLS = frozenset({TESTNET_WS_URL, LIVE_WS_URL})
 _RECONNECT_DELAYS = (1.0, 2.0, 5.0, 10.0, 30.0)
+_DIAGNOSTIC_CODE_RE = re.compile(r"[A-Z][A-Z0-9_]{0,79}\Z")
 
 
 class GateStreamFailure(RuntimeError):
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, diagnostic_code: str | None = None) -> None:
         self.code = code
+        self.diagnostic_code = (
+            diagnostic_code
+            if isinstance(diagnostic_code, str)
+            and _DIAGNOSTIC_CODE_RE.fullmatch(diagnostic_code) is not None
+            else None
+        )
         super().__init__(code)
+
+
+def exception_diagnostic_code(error: BaseException) -> str:
+    """Return bounded exception metadata without copying exception messages."""
+
+    name = type(error).__name__
+    words = re.sub(r"(?<!^)(?=[A-Z])", "_", name).upper()
+    safe_name = re.sub(r"[^A-Z0-9_]", "_", words).strip("_") or "EXCEPTION"
+    close_code: int | None = None
+    for attribute in ("rcvd", "sent"):
+        frame = getattr(error, attribute, None)
+        candidate = getattr(frame, "code", None)
+        if type(candidate) is int and 1000 <= candidate <= 4999:
+            close_code = candidate
+            break
+    diagnostic = safe_name if close_code is None else f"{safe_name}_{close_code}"
+    diagnostic = diagnostic[:80].rstrip("_")
+    return diagnostic if _DIAGNOSTIC_CODE_RE.fullmatch(diagnostic) else "EXCEPTION"
 
 
 def reconnect_delay(attempt: int) -> float:
@@ -72,8 +98,11 @@ async def _invoke_callback(callback: Callable[..., object], *args: object) -> No
         raise
     except GateStreamFailure:
         raise
-    except Exception:
-        raise GateStreamFailure("STREAM_CALLBACK") from None
+    except Exception as error:
+        raise GateStreamFailure(
+            "STREAM_CALLBACK",
+            diagnostic_code=exception_diagnostic_code(error),
+        ) from None
 
 
 class GateStreamClient:
@@ -235,7 +264,9 @@ class GateStreamClient:
     ) -> None:
         loop = asyncio.get_running_loop()
         last_valid = loop.time()
-        next_ping = last_valid + self._ping_interval
+        probe_interval = min(self._ping_interval, self._stale_after)
+        next_ping = last_valid + probe_interval
+        ping_sent_at: float | None = None
         latest_event_at: datetime | None = None
         if initial_events:
             for event in initial_events:
@@ -249,10 +280,12 @@ class GateStreamClient:
             await _invoke_callback(on_message, latest_event_at)
         while not stop.is_set():
             now = loop.time()
-            timeout = min(
-                max(0.0, last_valid + self._stale_after - now),
-                max(0.0, next_ping - now),
+            deadline = (
+                ping_sent_at + self._ack_timeout
+                if ping_sent_at is not None
+                else next_ping
             )
+            timeout = max(0.0, deadline - now)
             recv_task = asyncio.create_task(websocket.recv())
             stop_task = asyncio.create_task(stop.wait())
             done, _pending = await asyncio.wait(
@@ -268,6 +301,8 @@ class GateStreamClient:
                 raw = recv_task.result()
                 events = self._decode_received(raw)
                 last_valid = loop.time()
+                ping_sent_at = None
+                next_ping = last_valid + probe_interval
                 if events:
                     for event in events:
                         accepted = store.apply(event)
@@ -289,11 +324,14 @@ class GateStreamClient:
             await _cancel_task(recv_task)
             await _cancel_task(stop_task)
             now = loop.time()
-            if now - last_valid >= self._stale_after:
+            if (
+                ping_sent_at is not None
+                and now - ping_sent_at >= self._ack_timeout
+            ):
                 raise GateStreamFailure("STREAM_STALE")
-            if now >= next_ping:
+            if ping_sent_at is None and now >= next_ping:
                 await websocket.send(build_ping(now_seconds=self._now_seconds()))
-                next_ping = now + self._ping_interval
+                ping_sent_at = now
 
     async def observe(
         self,
@@ -357,5 +395,8 @@ class GateStreamClient:
             raise
         except GateStreamProtocolError:
             raise GateStreamFailure("STREAM_PROTOCOL") from None
-        except Exception:
-            raise GateStreamFailure("STREAM_DISCONNECTED") from None
+        except Exception as error:
+            raise GateStreamFailure(
+                "STREAM_DISCONNECTED",
+                diagnostic_code=exception_diagnostic_code(error),
+            ) from None

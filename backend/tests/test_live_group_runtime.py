@@ -751,7 +751,9 @@ async def test_group_runtime_notifies_when_live_stream_pauses(tmp_path):
     class Notifications:
         failures: list[str] = []
 
-        def emit_failure(self, error_code: str) -> None:
+        def emit_failure(
+            self, error_code: str, _diagnostic_code: str | None = None
+        ) -> None:
             self.failures.append(error_code)
 
     notifications = Notifications()
@@ -771,6 +773,57 @@ async def test_group_runtime_notifies_when_live_stream_pauses(tmp_path):
     await worker.run(stop)
 
     assert notifications.failures == ["STREAM_PROTOCOL"]
+
+
+@pytest.mark.asyncio
+async def test_group_runtime_resets_reconnect_backoff_after_stream_is_ready(
+    tmp_path, monkeypatch
+):
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+    stop = asyncio.Event()
+    generations = 0
+    reconnect_attempts: list[int] = []
+
+    class FailingStream:
+        async def observe(self, *, on_ready, **_kwargs):
+            nonlocal generations
+            generations += 1
+            if generations >= 2:
+                on_ready()
+            if generations == 3:
+                stop.set()
+            raise GateStreamFailure("STREAM_DISCONNECTED")
+
+    class Notifications:
+        def emit_failure(
+            self, _error_code: str, _diagnostic_code: str | None = None
+        ) -> None:
+            return None
+
+    def fast_reconnect(attempt: int) -> float:
+        reconnect_attempts.append(attempt)
+        return 0.001
+
+    monkeypatch.setattr(
+        live_group_runtime_module, "reconnect_delay", fast_reconnect
+    )
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        holder_id="group-reconnect-reset-test",
+        stream_factory=FailingStream,
+        notification_sink=Notifications(),
+    )
+
+    async def account(_connection, _contracts):
+        return "1", "key", "secret"
+
+    worker._account = account
+    await worker.run(stop)
+
+    assert generations == 3
+    assert reconnect_attempts == [0, 0]
 
 
 def test_live_group_notification_sink_persists_formal_stream_failure(tmp_path):
@@ -799,6 +852,31 @@ def test_live_group_notification_sink_persists_formal_stream_failure(tmp_path):
     assert event.event_code == "live_group_stream_disconnected"
     assert "STREAM_PROTOCOL" in event.body
     assert event.status == "pending"
+
+
+def test_live_group_notification_persists_only_sanitized_diagnostic_code(tmp_path):
+    database, _ids, _settings = _prepare_live_group(tmp_path, "group_shadow")
+    with database.session() as session:
+        session.add(
+            NotificationSetting(
+                id=1,
+                enabled=True,
+                token_encrypted="encrypted-fixture-token",
+                token_masked="••••test",
+                network_enabled=True,
+            )
+        )
+        session.commit()
+
+    sink = live_group_runtime_module.LiveGroupNotificationSink(database)
+    sink.emit_failure("STREAM_DISCONNECTED", "CONNECTION_ERROR_1006")
+
+    with database.session() as session:
+        event = session.scalar(select(NotificationOutbox))
+
+    assert event is not None
+    assert "CONNECTION ERROR 1006" in event.body
+    assert "remote secret" not in event.body
 
 
 def test_live_group_notification_classifies_callback_failure_as_service(tmp_path):
