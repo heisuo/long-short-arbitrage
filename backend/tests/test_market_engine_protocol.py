@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+import json
 
 from app.services.market_engine_protocol import (
     CalculationEvidence,
@@ -9,6 +10,7 @@ from app.services.market_engine_protocol import (
     decode_engine_frame,
     encode_frame,
     order_candidate,
+    FrameTracker,
 )
 
 
@@ -119,3 +121,12 @@ def test_encoder_rejects_floats_in_decimal_fields() -> None:
                 candidate,
             )
         )
+
+
+def test_protocol_boundary_and_tracker_guards() -> None:
+    body = PYTHON_ORDER_CANDIDATE_BODY
+    for invalid in (body + b" ", body.replace(b'"cand-7"', b'"bad id"'), body.replace(b'"buy"', b'"hold"'), body.replace(b'"BTC_USDT"', b'"bad"'), body.replace(b'"batch-1"', b'"bad id"'), body.replace(b'"layer_no":2', b'"layer_no":0'), body.replace(b'"quote_sequence":17', b'"quote_sequence":0'), body.replace(b'"strategy_group_id":7', b'"strategy_group_id":18446744073709551616'), body.replace(b'"ask":"101.000000000000000000"', b'"ask":NaN')):
+        with pytest.raises(ValueError): decode_engine_frame(invalid)
+    tracker = FrameTracker()
+    tracker.observe_payload(json.loads(body))
+    with pytest.raises(ValueError): tracker.observe_payload(json.loads(body.replace(b'"config_version":4', b'"config_version":3')))

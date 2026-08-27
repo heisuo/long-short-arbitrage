@@ -6,11 +6,12 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 import json
 import re
-from typing import Any, Literal, Mapping
+from typing import Literal, Mapping
 
 
 PROTOCOL_VERSION = 1
 MAX_CONTROL_FRAME_BYTES = 1_048_576
+_MAX_U64 = (1 << 64) - 1
 _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
 )
@@ -94,6 +95,23 @@ class EngineFrame:
         if self.order_candidate is None:
             raise ValueError("engine frame is not an order candidate")
         return self.order_candidate.candidate_id
+
+
+@dataclass(slots=True)
+class FrameTracker:
+    """Per-socket monotonic version/sequence guard; decoding remains stateless."""
+
+    _seen: dict[str, int] = field(default_factory=dict)
+
+    def observe(self, message: ClientFrame | EngineFrame) -> None:
+        self.observe_payload(_frame_to_wire(message))
+
+    def observe_payload(self, wire: Mapping[str, object]) -> None:
+        for path, value in _version_values(wire):
+            previous = self._seen.get(path)
+            if previous is not None and value < previous:
+                raise ValueError("non-monotonic protocol version")
+            self._seen[path] = value
 
 
 def order_candidate(header: FrameHeader, candidate: OrderCandidate) -> EngineFrame:
@@ -193,8 +211,10 @@ def _evidence_to_wire(evidence: CalculationEvidence) -> dict[str, object]:
 def _decode_wire(payload: bytes, *, allowed_types: frozenset[str]) -> dict[str, object]:
     if len(payload) > MAX_CONTROL_FRAME_BYTES:
         raise ValueError("control frame exceeds 1 MiB")
+    if payload[-1:].isspace():
+        raise ValueError("trailing protocol bytes")
     try:
-        parsed = json.loads(payload.decode("utf-8"), object_pairs_hook=_no_duplicate_object)
+        parsed = json.loads(payload.decode("utf-8"), object_pairs_hook=_no_duplicate_object, parse_constant=_reject_constant)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
         raise ValueError("invalid protocol JSON") from error
     wire = _mapping(parsed)
@@ -209,6 +229,10 @@ def _no_duplicate_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
             raise ValueError("duplicate JSON object key")
         value[key] = item
     return value
+
+
+def _reject_constant(_: str) -> object:
+    raise ValueError("non-finite JSON number")
 
 
 def _validate_wire(wire: Mapping[str, object], allowed_types: frozenset[str]) -> None:
@@ -278,14 +302,23 @@ def _canonical_json(value: Mapping[str, object]) -> bytes:
 
 
 def _validate_versions(value: object) -> None:
+    for _, _ in _version_values(value):
+        pass
+
+
+def _version_values(value: object, path: str = "") -> list[tuple[str, int]]:
+    result: list[tuple[str, int]] = []
     if isinstance(value, dict):
         for key, item in value.items():
             if (key.endswith("_version") or key.endswith("_sequence")) and _optional_positive_int(item) is None:
                 raise ValueError("non-monotonic protocol version")
-            _validate_versions(item)
+            if key.endswith("_version") or key.endswith("_sequence"):
+                result.append((f"{path}.{key}", _positive_int(item)))
+            result.extend(_version_values(item, f"{path}.{key}"))
     elif isinstance(value, list):
-        for item in value:
-            _validate_versions(item)
+        for index, item in enumerate(value):
+            result.extend(_version_values(item, f"{path}[{index}]"))
+    return result
 
 
 def _mapping(value: object) -> dict[str, object]:
@@ -321,7 +354,7 @@ def _uuid(value: object) -> str:
 
 
 def _positive_int(value: object) -> int:
-    if type(value) is not int or value <= 0:
+    if type(value) is not int or not 0 < value <= _MAX_U64:
         raise ValueError("expected positive integer")
     return value
 
