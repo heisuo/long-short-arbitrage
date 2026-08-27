@@ -17,3 +17,4 @@ vite.config.d.ts
 *.sqlite3
 .DS_Store
 .worktrees/
+/market-engine/target/
