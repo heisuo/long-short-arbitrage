@@ -94,7 +94,18 @@ impl MicroBatchBuffer {
     }
 
     pub fn swap(&self) -> Vec<BboEvent> {
-        mem::replace(&mut self.lock().active, Vec::with_capacity(self.capacity))
+        self.take_batch().unwrap_or_default()
+    }
+
+    pub fn take_batch(&self) -> Result<Vec<BboEvent>, MarketFault> {
+        let mut state = self.lock();
+        if let Some(fault) = state.fault {
+            return Err(fault);
+        }
+        Ok(mem::replace(
+            &mut state.active,
+            Vec::with_capacity(self.capacity),
+        ))
     }
 
     pub fn depth(&self) -> usize {
@@ -144,7 +155,7 @@ where
                 }
             }
             _ = interval.tick() => {
-                let batch = buffer.swap();
+                let batch = buffer.take_batch()?;
                 if !batch.is_empty() {
                     processor(batch)?;
                 }

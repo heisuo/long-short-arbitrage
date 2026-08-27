@@ -21,10 +21,32 @@ fn bbo(contract: &str, bid: &str, ask: &str, exchange_time_ms: u64) -> String {
     )
 }
 
-fn ack(event: &str, status: &str) -> String {
-    format!(
-        r#"{{"time":1786330923,"time_ms":1786330923223,"channel":"futures.book_ticker","event":"{event}","result":{{"status":"{status}"}}}}"#
-    )
+fn ack(event: &str, status: &str, payload: &[&str]) -> String {
+    serde_json::json!({
+        "time": 1_786_330_923,
+        "time_ms": 1_786_330_923_223_u64,
+        "conn_id": "0123456789abcdef",
+        "trace_id": "0123456789abcdef0123456789abcdef",
+        "channel": "futures.book_ticker",
+        "event": event,
+        "payload": payload,
+        "result": {"status": status}
+    })
+    .to_string()
+}
+
+fn rejected_ack(event: &str, payload: &[&str]) -> String {
+    serde_json::json!({
+        "time": 1_786_330_923,
+        "time_ms": 1_786_330_923_223_u64,
+        "conn_id": "0123456789abcdef",
+        "trace_id": "0123456789abcdef0123456789abcdef",
+        "channel": "futures.book_ticker",
+        "event": event,
+        "payload": payload,
+        "error": {"code": 2, "message": "invalid argument"}
+    })
+    .to_string()
 }
 
 #[test]
@@ -46,7 +68,10 @@ fn strict_decoder_assigns_one_local_sequence_before_each_valid_bbo() {
         .unwrap();
     assert_eq!(requests.len(), 1);
     stream
-        .decode_text(&ack("subscribe", "success"), Instant::now())
+        .decode_text(
+            &ack("subscribe", "success", &["BTC_USDT", "ETH_USDT"]),
+            Instant::now(),
+        )
         .unwrap();
 
     let first = stream
@@ -83,7 +108,7 @@ fn decoder_rejects_invalid_or_non_bbo_messages_without_spending_a_sequence() {
         .replace_contracts_at(contracts(&["BTC_USDT"]), 1_786_330_923)
         .unwrap();
     stream
-        .decode_text(&ack("subscribe", "success"), Instant::now())
+        .decode_text(&ack("subscribe", "success", &["BTC_USDT"]), Instant::now())
         .unwrap();
 
     let valid = bbo("BTC_USDT", "68000", "68001", RECEIVED_AT);
@@ -118,7 +143,10 @@ fn decoder_rejects_exchange_timestamp_rollback_per_contract_only() {
         .replace_contracts_at(contracts(&["BTC_USDT", "ETH_USDT"]), 1_786_330_923)
         .unwrap();
     stream
-        .decode_text(&ack("subscribe", "success"), Instant::now())
+        .decode_text(
+            &ack("subscribe", "success", &["BTC_USDT", "ETH_USDT"]),
+            Instant::now(),
+        )
         .unwrap();
     stream
         .decode_text(&bbo("BTC_USDT", "100", "101", 200), Instant::now())
@@ -156,7 +184,10 @@ fn replacement_sends_only_deltas_and_changes_effective_set_after_success_acks() 
     );
 
     stream
-        .decode_text(&ack("subscribe", "success"), Instant::now())
+        .decode_text(
+            &ack("subscribe", "success", &["BTC_USDT", "ETH_USDT"]),
+            Instant::now(),
+        )
         .unwrap();
     assert_eq!(
         stream.subscribed_contracts(),
@@ -177,10 +208,13 @@ fn replacement_sends_only_deltas_and_changes_effective_set_after_success_acks() 
     assert_eq!(messages[1]["payload"], serde_json::json!(["BTC_USDT"]));
 
     stream
-        .decode_text(&ack("unsubscribe", "success"), Instant::now())
+        .decode_text(
+            &ack("unsubscribe", "success", &["BTC_USDT"]),
+            Instant::now(),
+        )
         .unwrap();
     stream
-        .decode_text(&ack("subscribe", "success"), Instant::now())
+        .decode_text(&ack("subscribe", "success", &["SOXL_USDT"]), Instant::now())
         .unwrap();
     assert_eq!(
         stream.subscribed_contracts(),
@@ -200,12 +234,12 @@ fn subscription_acknowledgements_are_required_and_rejections_fail_closed() {
         Err(GateFault::SubscriptionNotAcknowledged)
     );
     assert_eq!(
-        stream.decode_text(&ack("subscribe", "failed"), Instant::now()),
+        stream.decode_text(&ack("subscribe", "failed", &["SOXL_USDT"]), Instant::now()),
         Err(GateFault::SubscriptionRejected)
     );
     assert!(stream.is_faulted());
     assert_eq!(
-        stream.decode_text(&ack("subscribe", "success"), Instant::now()),
+        stream.decode_text(&ack("subscribe", "success", &["SOXL_USDT"]), Instant::now()),
         Err(GateFault::SubscriptionRejected)
     );
     assert_eq!(
@@ -220,13 +254,84 @@ fn gate_error_envelope_rejects_the_pending_subscription_fail_closed() {
     stream
         .replace_contracts_at(contracts(&["SOXL_USDT"]), 100)
         .unwrap();
-    let rejection = r#"{"time":1786330923,"time_ms":1786330923223,"channel":"futures.book_ticker","event":"subscribe","error":{"code":2,"message":"invalid argument"}}"#;
+    let rejection = rejected_ack("subscribe", &["SOXL_USDT"]);
 
     assert_eq!(
-        stream.decode_text(rejection, Instant::now()),
+        stream.decode_text(&rejection, Instant::now()),
         Err(GateFault::SubscriptionRejected)
     );
     assert!(stream.is_faulted());
+}
+
+#[test]
+fn actual_gate_ack_metadata_is_allowed_but_unrelated_fields_remain_rejected() {
+    let mut stream = GatePublicStream::new();
+    stream
+        .replace_contracts_at(contracts(&["BTC_USDT"]), 100)
+        .unwrap();
+    let actual = ack("subscribe", "success", &["BTC_USDT"]);
+
+    let unrelated = actual.replace("\"trace_id\":", "\"unrelated\":true,\"trace_id\":");
+    assert_eq!(
+        stream.decode_text(&unrelated, Instant::now()),
+        Err(GateFault::Protocol)
+    );
+    assert!(stream.subscribed_contracts().is_empty());
+    stream.decode_text(&actual, Instant::now()).unwrap();
+    assert_eq!(stream.subscribed_contracts(), &contracts(&["BTC_USDT"]));
+}
+
+#[test]
+fn mismatched_ack_payload_fails_closed_without_applying_the_pending_delta() {
+    let mut stream = GatePublicStream::new();
+    stream
+        .replace_contracts_at(contracts(&["BTC_USDT", "ETH_USDT"]), 100)
+        .unwrap();
+
+    assert_eq!(
+        stream.decode_text(&ack("subscribe", "success", &["BTC_USDT"]), Instant::now()),
+        Err(GateFault::UnexpectedAcknowledgement)
+    );
+    assert!(stream.is_faulted());
+    assert!(stream.subscribed_contracts().is_empty());
+    assert_eq!(
+        stream.decode_text(
+            &ack("subscribe", "success", &["BTC_USDT", "ETH_USDT"]),
+            Instant::now()
+        ),
+        Err(GateFault::UnexpectedAcknowledgement)
+    );
+}
+
+#[test]
+fn stale_action_and_duplicate_acknowledgements_fail_closed_without_state_mutation() {
+    let mut stale = GatePublicStream::new();
+    stale
+        .replace_contracts_at(contracts(&["BTC_USDT"]), 100)
+        .unwrap();
+    assert_eq!(
+        stale.decode_text(
+            &ack("unsubscribe", "success", &["BTC_USDT"]),
+            Instant::now()
+        ),
+        Err(GateFault::UnexpectedAcknowledgement)
+    );
+    assert!(stale.is_faulted());
+    assert!(stale.subscribed_contracts().is_empty());
+
+    let mut duplicate = GatePublicStream::new();
+    duplicate
+        .replace_contracts_at(contracts(&["BTC_USDT"]), 100)
+        .unwrap();
+    let accepted = ack("subscribe", "success", &["BTC_USDT"]);
+    duplicate.decode_text(&accepted, Instant::now()).unwrap();
+    assert_eq!(duplicate.subscribed_contracts(), &contracts(&["BTC_USDT"]));
+    assert_eq!(
+        duplicate.decode_text(&accepted, Instant::now()),
+        Err(GateFault::UnexpectedAcknowledgement)
+    );
+    assert!(duplicate.is_faulted());
+    assert_eq!(duplicate.subscribed_contracts(), &contracts(&["BTC_USDT"]));
 }
 
 #[test]

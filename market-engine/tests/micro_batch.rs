@@ -142,6 +142,73 @@ async fn loop_stops_before_processing_any_batch_after_overflow() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn producer_fault_while_loop_waits_prevents_the_ready_batch_from_reaching_processor() {
+    let buffer = Arc::new(MicroBatchBuffer::new(1));
+    let (batch_tx, mut batch_rx) = mpsc::unbounded_channel();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task_buffer = Arc::clone(&buffer);
+    let task = tokio::spawn(async move {
+        run_micro_batch_loop(
+            task_buffer,
+            move |batch| {
+                batch_tx.send(batch).unwrap();
+                Ok(())
+            },
+            shutdown_rx,
+        )
+        .await
+    });
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    buffer.push(bbo(1, "SOXL_USDT", "100", "101")).unwrap();
+    assert_eq!(
+        buffer.push(bbo(2, "SOXL_USDT", "101", "102")),
+        Err(MarketFault::BufferOverflow)
+    );
+
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+
+    assert_eq!(task.await.unwrap(), Err(MarketFault::BufferOverflow));
+    assert!(batch_rx.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sequence_regression_while_loop_waits_also_blocks_the_ready_batch() {
+    let buffer = Arc::new(MicroBatchBuffer::new(4));
+    let (batch_tx, mut batch_rx) = mpsc::unbounded_channel();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task_buffer = Arc::clone(&buffer);
+    let task = tokio::spawn(async move {
+        run_micro_batch_loop(
+            task_buffer,
+            move |batch| {
+                batch_tx.send(batch).unwrap();
+                Ok(())
+            },
+            shutdown_rx,
+        )
+        .await
+    });
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    buffer.push(bbo(2, "SOXL_USDT", "100", "101")).unwrap();
+    assert_eq!(
+        buffer.push(bbo(1, "BTC_USDT", "200", "201")),
+        Err(MarketFault::ReceiveSequenceOutOfOrder)
+    );
+
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+
+    assert_eq!(
+        task.await.unwrap(),
+        Err(MarketFault::ReceiveSequenceOutOfOrder)
+    );
+    assert!(batch_rx.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn missed_intervals_are_skipped_instead_of_burst_replayed() {
     let buffer = Arc::new(MicroBatchBuffer::new(4));
     let processor_buffer = Arc::clone(&buffer);

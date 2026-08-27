@@ -118,7 +118,7 @@ pub struct GatePublicStream {
     exchange_times: BTreeMap<Contract, u64>,
     next_receive_sequence: u64,
     last_socket_control_at: Option<Instant>,
-    faulted: bool,
+    fault: Option<GateFault>,
 }
 
 impl Default for GatePublicStream {
@@ -136,7 +136,7 @@ impl GatePublicStream {
             exchange_times: BTreeMap::new(),
             next_receive_sequence: 1,
             last_socket_control_at: None,
-            faulted: false,
+            fault: None,
         }
     }
 
@@ -156,7 +156,7 @@ impl GatePublicStream {
     }
 
     pub fn is_faulted(&self) -> bool {
-        self.faulted
+        self.fault.is_some()
     }
 
     pub fn replace_contracts(
@@ -175,8 +175,8 @@ impl GatePublicStream {
         desired: BTreeSet<Contract>,
         now_seconds: u64,
     ) -> Result<Vec<String>, GateFault> {
-        if self.faulted {
-            return Err(GateFault::SubscriptionRejected);
+        if let Some(fault) = self.fault {
+            return Err(fault);
         }
         if !self.pending.is_empty() {
             return Err(GateFault::SubscriptionsPending);
@@ -222,8 +222,8 @@ impl GatePublicStream {
         raw: &str,
         received_at: Instant,
     ) -> Result<GateInbound, GateFault> {
-        if self.faulted {
-            return Err(GateFault::SubscriptionRejected);
+        if let Some(fault) = self.fault {
+            return Err(fault);
         }
         let _: RejectDuplicateKeys = serde_json::from_str(raw).map_err(|_| GateFault::Protocol)?;
         let envelope: GateEnvelope = serde_json::from_str(raw).map_err(|_| GateFault::Protocol)?;
@@ -235,26 +235,32 @@ impl GatePublicStream {
         {
             return Err(GateFault::Protocol);
         }
-        if let Some(error) = envelope.error {
-            if error.code == 0 || error.message.is_empty() || error.message.len() > 1_024 {
-                return Err(GateFault::Protocol);
-            }
-            self.faulted = true;
-            return Err(GateFault::SubscriptionRejected);
-        }
+        validate_connection_metadata(envelope.conn_id.as_deref(), envelope.trace_id.as_deref())?;
         match (envelope.channel.as_str(), envelope.event.as_str()) {
             (BOOK_TICKER_CHANNEL, "subscribe") => self.apply_ack(
                 SubscriptionAction::Subscribe,
-                envelope.result.ok_or(GateFault::Protocol)?,
+                envelope.payload,
+                envelope.result,
+                envelope.error,
             ),
             (BOOK_TICKER_CHANNEL, "unsubscribe") => self.apply_ack(
                 SubscriptionAction::Unsubscribe,
-                envelope.result.ok_or(GateFault::Protocol)?,
+                envelope.payload,
+                envelope.result,
+                envelope.error,
             ),
-            (BOOK_TICKER_CHANNEL, "update") => {
+            (BOOK_TICKER_CHANNEL, "update")
+                if envelope.payload.is_none() && envelope.error.is_none() =>
+            {
                 self.decode_bbo(envelope.result.ok_or(GateFault::Protocol)?, received_at)
             }
-            ("futures.pong", "") if envelope.result.is_none() => Ok(GateInbound::ApplicationPong),
+            ("futures.pong", "")
+                if envelope.payload.is_none()
+                    && envelope.result.is_none()
+                    && envelope.error.is_none() =>
+            {
+                Ok(GateInbound::ApplicationPong)
+            }
             _ => Err(GateFault::Protocol),
         }
     }
@@ -280,18 +286,45 @@ impl GatePublicStream {
     fn apply_ack(
         &mut self,
         action: SubscriptionAction,
-        result: Value,
+        payload: Option<Vec<String>>,
+        result: Option<Value>,
+        error: Option<GateError>,
     ) -> Result<GateInbound, GateFault> {
-        let acknowledgement: SubscriptionAcknowledgement =
-            serde_json::from_value(result).map_err(|_| GateFault::Protocol)?;
+        let echoed = match parse_echoed_contracts(payload) {
+            Ok(contracts) => contracts,
+            Err(fault) => return self.latch(fault),
+        };
+        let expected = match self.pending.get(&action) {
+            Some(expected) => expected,
+            None => return self.latch(GateFault::UnexpectedAcknowledgement),
+        };
+        if &echoed != expected {
+            return self.latch(GateFault::UnexpectedAcknowledgement);
+        }
+        if let Some(error) = error {
+            if result.is_some()
+                || error.code == 0
+                || error.message.is_empty()
+                || error.message.len() > 1_024
+            {
+                return self.latch(GateFault::Protocol);
+            }
+            return self.latch(GateFault::SubscriptionRejected);
+        }
+        let Some(result) = result else {
+            return self.latch(GateFault::Protocol);
+        };
+        let acknowledgement: SubscriptionAcknowledgement = match serde_json::from_value(result) {
+            Ok(acknowledgement) => acknowledgement,
+            Err(_) => return self.latch(GateFault::Protocol),
+        };
         if acknowledgement.status != "success" {
-            self.faulted = true;
-            return Err(GateFault::SubscriptionRejected);
+            return self.latch(GateFault::SubscriptionRejected);
         }
         let delta = self
             .pending
             .remove(&action)
-            .ok_or(GateFault::UnexpectedAcknowledgement)?;
+            .expect("pending acknowledgement was validated");
         match action {
             SubscriptionAction::Subscribe => self.subscribed_contracts.extend(delta),
             SubscriptionAction::Unsubscribe => {
@@ -302,6 +335,11 @@ impl GatePublicStream {
             }
         }
         Ok(GateInbound::SubscriptionAcknowledged(action))
+    }
+
+    fn latch<T>(&mut self, fault: GateFault) -> Result<T, GateFault> {
+        self.fault = Some(fault);
+        Err(fault)
     }
 
     fn decode_bbo(
@@ -359,6 +397,12 @@ struct GateEnvelope {
     channel: String,
     event: String,
     #[serde(default)]
+    conn_id: Option<String>,
+    #[serde(default)]
+    trace_id: Option<String>,
+    #[serde(default)]
+    payload: Option<Vec<String>>,
+    #[serde(default)]
     result: Option<Value>,
     #[serde(default)]
     error: Option<GateError>,
@@ -369,6 +413,39 @@ struct GateEnvelope {
 struct GateError {
     code: i64,
     message: String,
+}
+
+fn validate_connection_metadata(
+    conn_id: Option<&str>,
+    trace_id: Option<&str>,
+) -> Result<(), GateFault> {
+    let lowercase_hex = |value: &str, length: usize| {
+        value.len() == length
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    };
+    if conn_id.is_some_and(|value| !lowercase_hex(value, 16))
+        || trace_id.is_some_and(|value| !lowercase_hex(value, 32))
+    {
+        return Err(GateFault::Protocol);
+    }
+    Ok(())
+}
+
+fn parse_echoed_contracts(payload: Option<Vec<String>>) -> Result<BTreeSet<Contract>, GateFault> {
+    let payload = payload.ok_or(GateFault::UnexpectedAcknowledgement)?;
+    if !(1..=30).contains(&payload.len()) {
+        return Err(GateFault::Protocol);
+    }
+    let mut contracts = BTreeSet::new();
+    for raw in payload {
+        let contract = Contract::parse(&raw)?;
+        if !contracts.insert(contract) {
+            return Err(GateFault::Protocol);
+        }
+    }
+    Ok(contracts)
 }
 
 #[derive(Deserialize)]
