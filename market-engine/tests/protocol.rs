@@ -22,10 +22,19 @@ fn python_order_candidate_fixture_decodes_exactly() {
 #[test]
 fn strict_candidate_validation_and_tracker_are_atomic() {
     for (name, replacement) in [
-        ("leading identifier punctuation", (br#""cand-7""# as &[u8], br#""-cand""# as &[u8])),
+        (
+            "leading identifier punctuation",
+            (br#""cand-7""# as &[u8], br#""-cand""# as &[u8]),
+        ),
         ("short contract", (br#""BTC_USDT""#, br#""A_USDT""#)),
-        ("long contract", (br#""BTC_USDT""#, br#""BTC_ABCDEFGHIJKLMNOPQRSTU""#)),
-        ("leading batch punctuation", (br#""batch-1""#, br#"".batch""#)),
+        (
+            "long contract",
+            (br#""BTC_USDT""#, br#""BTC_ABCDEFGHIJKLMNOPQRSTU""#),
+        ),
+        (
+            "leading batch punctuation",
+            (br#""batch-1""#, br#"".batch""#),
+        ),
         ("side", (br#""buy""#, br#""hold""#)),
         ("layer", (br#""layer_no":2,""#, br#""layer_no":0,""#)),
     ] {
@@ -36,7 +45,10 @@ fn strict_candidate_validation_and_tracker_are_atomic() {
                 std::str::from_utf8(replacement.1).unwrap(),
                 1,
             );
-        assert!(decode_frame::<EngineFrame>(body.as_bytes()).is_err(), "{name}");
+        assert!(
+            decode_frame::<EngineFrame>(body.as_bytes()).is_err(),
+            "{name}"
+        );
     }
     assert!(decode_frame::<EngineFrame>(&[PYTHON_ORDER_CANDIDATE_BODY, b" "].concat()).is_err());
     assert!(encode_frame(&serde_json::json!({"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1,"type":"unknown","payload":{}})).is_err());
