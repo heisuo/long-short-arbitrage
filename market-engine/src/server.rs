@@ -1587,8 +1587,8 @@ impl SocketLease {
 enum PublicationStage {
     AfterBind,
     AfterTempProof,
-    BeforeFinalProof,
-    AfterFinalProof,
+    AfterPublish,
+    BeforeFinalIdentityRecheck,
 }
 
 impl Drop for SocketLease {
@@ -1676,6 +1676,7 @@ where
             ServerFault::SocketIo
         });
     }
+    publication_hook(PublicationStage::AfterPublish, final_path);
     let published_identity = path_socket_identity(final_path)?;
     if published_identity != temp_identity {
         return Err(ServerFault::SocketIo);
@@ -1685,9 +1686,7 @@ where
         published_identity.device,
         published_identity.inode,
     );
-    publication_hook(PublicationStage::BeforeFinalProof, final_path);
-    prove_listener_path(&listener, final_path, listener_identity)?;
-    publication_hook(PublicationStage::AfterFinalProof, final_path);
+    publication_hook(PublicationStage::BeforeFinalIdentityRecheck, final_path);
     if path_socket_identity(final_path)? != published_identity {
         return Err(ServerFault::SocketIo);
     }
@@ -2010,13 +2009,59 @@ mod socket_publication_tests {
     }
 
     #[tokio::test]
-    async fn final_socket_replacement_before_proof_is_rejected_and_preserved() {
+    async fn legitimate_control_connection_queued_after_publish_is_returned_to_the_server() {
+        use std::{
+            io::{Read as _, Write as _},
+            os::unix::net::UnixStream as StdUnixStream,
+        };
+
+        let path = private_test_path("queued-control");
+        let mut control = None;
+        let result = bind_owned_listener_with_hook(&path, |stage, published_path| {
+            if stage == PublicationStage::AfterPublish {
+                let mut connection = StdUnixStream::connect(published_path).unwrap();
+                connection.write_all(b"python-control").unwrap();
+                control = Some(connection);
+            }
+        });
+        let (listener, lease) = match result {
+            Ok(owned) => owned,
+            Err(error) => panic!("legitimate control connection was consumed: {error}"),
+        };
+
+        let (mut accepted, _) = tokio::time::timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .expect("the queued control connection remained available")
+            .unwrap();
+        let mut marker = [0_u8; 14];
+        accepted.read_exact(&mut marker).await.unwrap();
+        assert_eq!(&marker, b"python-control");
+        accepted.write_all(b"engine-ready").await.unwrap();
+        let mut response = [0_u8; 12];
+        control
+            .as_mut()
+            .unwrap()
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        control.as_mut().unwrap().read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"engine-ready");
+
+        drop(accepted);
+        drop(control);
+        drop(listener);
+        drop(lease);
+        assert!(!path.exists());
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn final_socket_replacement_before_identity_capture_is_rejected_and_preserved() {
         use std::os::unix::net::UnixListener as StdUnixListener;
 
         let path = private_test_path("before-proof");
         let mut replacement_identity = None;
         let result = bind_owned_listener_with_hook(&path, |stage, published_path| {
-            if stage == PublicationStage::BeforeFinalProof {
+            if stage == PublicationStage::AfterPublish {
                 fs::remove_file(published_path).unwrap();
                 let replacement = StdUnixListener::bind(published_path).unwrap();
                 let metadata = fs::symlink_metadata(published_path).unwrap();
@@ -2036,13 +2081,13 @@ mod socket_publication_tests {
     }
 
     #[tokio::test]
-    async fn final_socket_replacement_after_proof_is_rejected_and_preserved() {
+    async fn final_socket_replacement_before_identity_recheck_is_rejected_and_preserved() {
         use std::os::unix::net::UnixListener as StdUnixListener;
 
         let path = private_test_path("after-proof");
         let mut replacement_identity = None;
         let result = bind_owned_listener_with_hook(&path, |stage, published_path| {
-            if stage == PublicationStage::AfterFinalProof {
+            if stage == PublicationStage::BeforeFinalIdentityRecheck {
                 fs::remove_file(published_path).unwrap();
                 let replacement = StdUnixListener::bind(published_path).unwrap();
                 let metadata = fs::symlink_metadata(published_path).unwrap();
