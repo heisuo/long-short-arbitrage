@@ -138,6 +138,17 @@ impl MicroBatchBuffer {
         Ok(())
     }
 
+    /// Discards trigger events rendered obsolete by a control-plan transition
+    /// while preserving the public receive-sequence domain.
+    pub fn clear_active(&self) -> Result<(), MarketFault> {
+        let mut state = self.lock();
+        if let Some(fault) = state.fault {
+            return Err(fault);
+        }
+        state.active.clear();
+        Ok(())
+    }
+
     fn lock(&self) -> MutexGuard<'_, BufferState> {
         self.state
             .lock()

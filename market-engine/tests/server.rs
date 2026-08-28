@@ -3,6 +3,7 @@
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
+    process::Command,
     sync::Arc,
     time::Duration,
 };
@@ -17,7 +18,7 @@ use market_engine::{
     },
     server::{
         GateConnection, GateConnector, GateTransportMessage, ServerConfig, ServerFault,
-        run_with_connector,
+        run_with_connector, run_with_connector_and_shutdown,
     },
     state::{
         ContractMetadataSnapshot, CycleTrackerSnapshot, PositionSnapshot, RunTrackerSnapshot,
@@ -28,8 +29,9 @@ use market_engine::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
-    sync::{Mutex, mpsc},
+    sync::{Barrier, Mutex, mpsc},
 };
+use tokio_util::sync::CancellationToken;
 
 fn fixed(value: &str) -> Fixed18 {
     Fixed18::parse(value).unwrap()
@@ -243,49 +245,54 @@ fn bbo_contract(contract: &str, bid: &str, ask: &str, update_id: u64) -> String 
     .to_string()
 }
 
-fn add_empty_btc(state: &mut StateSnapshot) {
-    state.desired_contracts = vec!["BTC_USDT".to_owned(), "SOXL_USDT".to_owned()];
+fn add_empty_contract(state: &mut StateSnapshot, contract: &str, offset: u64) {
+    state.desired_contracts.push(contract.to_owned());
+    state.desired_contracts.sort();
     let mut symbol = state.symbols[0].clone();
-    symbol.id = 2;
-    symbol.contract = "BTC_USDT".to_owned();
+    symbol.id = 1 + offset;
+    symbol.contract = contract.to_owned();
     state.symbols.push(symbol);
     let mut metadata = state.contracts[0].clone();
-    metadata.id = 2;
-    metadata.contract = "BTC_USDT".to_owned();
+    metadata.id = 1 + offset;
+    metadata.contract = contract.to_owned();
     state.contracts.push(metadata);
     let mut run = state.runs[0].clone();
-    run.id = 102;
-    run.symbol_id = 2;
-    run.contract = "BTC_USDT".to_owned();
+    run.id = 101 + offset;
+    run.symbol_id = 1 + offset;
+    run.contract = contract.to_owned();
     state.runs.push(run);
     let mut cycle = state.cycles[0].clone();
-    cycle.id = 202;
-    cycle.run_id = 102;
+    cycle.id = 201 + offset;
+    cycle.run_id = 101 + offset;
     cycle.status = "opening".to_owned();
     cycle.next_layer = 1;
     cycle.last_fill_price = None;
     state.cycles.push(cycle);
     let mut run_tracker = state.run_trackers[0].clone();
-    run_tracker.id = 252;
-    run_tracker.run_id = 102;
+    run_tracker.id = 251 + offset;
+    run_tracker.run_id = 101 + offset;
     state.run_trackers.push(run_tracker);
     let mut cycle_tracker = state.cycle_trackers[0].clone();
-    cycle_tracker.id = 302;
-    cycle_tracker.cycle_id = 202;
+    cycle_tracker.id = 301 + offset;
+    cycle_tracker.cycle_id = 201 + offset;
     cycle_tracker.rolling_base_batch_id = None;
     cycle_tracker.rolling_base_reference_quantity = None;
     cycle_tracker.rolling_base_reference_average_price = None;
     state.cycle_trackers.push(cycle_tracker);
     let mut position = state.positions[0].clone();
-    position.id = 102;
-    position.run_id = 102;
-    position.contract = "BTC_USDT".to_owned();
+    position.id = 101 + offset;
+    position.run_id = 101 + offset;
+    position.contract = contract.to_owned();
     position.local_long_size = fixed("0");
     position.local_long_average_price = None;
-    position.gate_observation_id = Some(502);
+    position.gate_observation_id = Some(501 + offset);
     position.gate_long_size = Some(fixed("0"));
     position.gate_long_entry_price = None;
     state.positions.push(position);
+}
+
+fn add_empty_btc(state: &mut StateSnapshot) {
+    add_empty_contract(state, "BTC_USDT", 1);
 }
 
 fn filled_snapshot_after_initial() -> StateSnapshot {
@@ -318,6 +325,7 @@ fn filled_snapshot_after_initial() -> StateSnapshot {
 struct FakeConnection {
     inbound: mpsc::Receiver<GateTransportMessage>,
     outbound: mpsc::Sender<GateTransportMessage>,
+    malformed_receive_barrier: Option<Arc<Barrier>>,
 }
 
 #[async_trait]
@@ -330,10 +338,17 @@ impl GateConnection for FakeConnection {
     }
 
     async fn receive(&mut self) -> Result<GateTransportMessage, ServerFault> {
-        self.inbound
+        let message = self
+            .inbound
             .recv()
             .await
-            .ok_or(ServerFault::GateDisconnected)
+            .ok_or(ServerFault::GateDisconnected)?;
+        if matches!(&message, GateTransportMessage::Text(value) if value == "{malformed")
+            && let Some(barrier) = self.malformed_receive_barrier.take()
+        {
+            barrier.wait().await;
+        }
+        Ok(message)
     }
 }
 
@@ -354,6 +369,16 @@ impl GateConnector for FakeConnector {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PanickingConnector;
+
+#[async_trait]
+impl GateConnector for PanickingConnector {
+    async fn connect(&self) -> Result<Box<dyn GateConnection>, ServerFault> {
+        panic!("injected Gate connector panic")
+    }
+}
+
 struct FakeGate {
     connector: FakeConnector,
     inbound: mpsc::Sender<GateTransportMessage>,
@@ -368,6 +393,7 @@ fn fake_gate() -> FakeGate {
             connections: Arc::new(Mutex::new(VecDeque::from([FakeConnection {
                 inbound: inbound_rx,
                 outbound: outbound_tx,
+                malformed_receive_barrier: None,
             }]))),
         },
         inbound: inbound_tx,
@@ -389,6 +415,7 @@ fn fake_gate_connections(count: usize) -> (FakeConnector, Vec<FakeGateHandle>) {
         connections.push_back(FakeConnection {
             inbound: inbound_rx,
             outbound: outbound_tx,
+            malformed_receive_barrier: None,
         });
         handles.push(FakeGateHandle {
             inbound: inbound_tx,
@@ -403,12 +430,35 @@ fn fake_gate_connections(count: usize) -> (FakeConnector, Vec<FakeGateHandle>) {
     )
 }
 
+fn fake_gate_with_malformed_receive_barrier(barrier: Arc<Barrier>) -> FakeGate {
+    let (inbound_tx, inbound_rx) = mpsc::channel(32);
+    let (outbound_tx, outbound_rx) = mpsc::channel(32);
+    FakeGate {
+        connector: FakeConnector {
+            connections: Arc::new(Mutex::new(VecDeque::from([FakeConnection {
+                inbound: inbound_rx,
+                outbound: outbound_tx,
+                malformed_receive_barrier: Some(barrier),
+            }]))),
+        },
+        inbound: inbound_tx,
+        outbound: outbound_rx,
+    }
+}
+
 fn socket_path(label: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "market-engine-{label}-{}-{}.sock",
+    let parent = std::env::temp_dir().join(format!(
+        "market-engine-{label}-{}-{}",
         std::process::id(),
         header(99).sent_at
-    ))
+    ));
+    std::fs::create_dir_all(&parent).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    parent.join("market-engine.sock")
 }
 
 fn config(path: &Path) -> ServerConfig {
@@ -509,6 +559,25 @@ async fn next_message(stream: &mut UnixStream, wanted: &str) -> EngineFrame {
     .expect("wanted engine frame was not emitted")
 }
 
+async fn assert_no_candidate_for(stream: &mut UnixStream, duration: Duration) {
+    let deadline = tokio::time::Instant::now() + duration;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        match tokio::time::timeout(remaining, read_frame(stream)).await {
+            Err(_) => return,
+            Ok(frame) => {
+                assert!(
+                    !matches!(frame.message, EngineMessage::OrderCandidate(_)),
+                    "candidate was published before a post-ready trigger"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn full_handshake_requires_ack_and_fresh_bbo_then_disconnect_stops_server() {
     let path = socket_path("ready");
@@ -543,7 +612,7 @@ async fn full_handshake_requires_ack_and_fresh_bbo_then_disconnect_stops_server(
 }
 
 #[tokio::test]
-async fn first_ready_quote_can_produce_a_candidate_only_after_engine_ready() {
+async fn pre_ready_quote_seeds_the_engine_without_triggering_until_a_later_bbo() {
     let path = socket_path("candidate");
     let mut gate = fake_gate();
     let task = tokio::spawn(run_with_connector(
@@ -556,8 +625,86 @@ async fn first_ready_quote_can_produce_a_candidate_only_after_engine_ready() {
 
     let ready = next_message(&mut control, "engine_ready").await;
     assert!(matches!(ready.message, EngineMessage::EngineReady(_)));
+    assert_no_candidate_for(&mut control, Duration::from_millis(150)).await;
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 2)))
+        .await
+        .unwrap();
     let candidate = next_message(&mut control, "order_candidate").await;
     assert_eq!(candidate.order_candidate().purpose, "initial");
+    assert_eq!(candidate.order_candidate().contract, "SOXL_USDT");
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn three_contracts_seed_quiet_quotes_and_ready_precedes_the_first_candidate() {
+    let path = socket_path("three-seeded");
+    let mut gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut state = snapshot("gen-1", false);
+    add_empty_contract(&mut state, "BTC_USDT", 1);
+    add_empty_contract(&mut state, "ETH_USDT", 2);
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, state).await;
+
+    let request = gate.outbound.recv().await.unwrap();
+    let GateTransportMessage::Text(request) = request else {
+        panic!("expected subscription request");
+    };
+    let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+    assert_eq!(
+        request["payload"],
+        serde_json::json!(["BTC_USDT", "ETH_USDT", "SOXL_USDT"])
+    );
+    gate.inbound
+        .send(GateTransportMessage::Text(ack_contracts(
+            "subscribe",
+            "success",
+            &["BTC_USDT", "ETH_USDT", "SOXL_USDT"],
+        )))
+        .await
+        .unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo_contract(
+            "BTC_USDT", "100", "101", 1,
+        )))
+        .await
+        .unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo_contract(
+            "ETH_USDT", "100", "101", 2,
+        )))
+        .await
+        .unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("100", "101", 3)))
+        .await
+        .unwrap();
+
+    loop {
+        let frame = read_frame(&mut control).await;
+        match frame.message {
+            EngineMessage::EngineReady(payload) => {
+                assert_eq!(payload["ws_generation"], 1);
+                break;
+            }
+            EngineMessage::OrderCandidate(_) => {
+                panic!("candidate overtook EngineReady on the critical output stream")
+            }
+            _ => {}
+        }
+    }
+    assert_no_candidate_for(&mut control, Duration::from_millis(150)).await;
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 4)))
+        .await
+        .unwrap();
+    let candidate = next_message(&mut control, "order_candidate").await;
     assert_eq!(candidate.order_candidate().contract, "SOXL_USDT");
 
     drop(control);
@@ -582,6 +729,30 @@ async fn duplicate_control_message_id_is_a_fatal_protocol_error() {
 }
 
 #[tokio::test]
+async fn bounded_control_reader_fails_closed_when_handler_queue_overflows() {
+    let path = socket_path("control-overflow");
+    let gate = fake_gate();
+    let mut server_config = config(&path);
+    server_config.control_queue_capacity = 1;
+    let task = tokio::spawn(run_with_connector(server_config, Arc::new(gate.connector)));
+    let mut control = connect(&path).await;
+    let mut burst = Vec::new();
+    for index in 1..=64 {
+        burst.extend_from_slice(
+            &encode_frame(&ClientFrame {
+                header: header(index),
+                message: ClientMessage::Hello(serde_json::json!({})),
+            })
+            .unwrap(),
+        );
+    }
+    control.write_all(&burst).await.unwrap();
+
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlQueueOverflow));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
 async fn malformed_frame_fails_closed_and_removes_the_owned_socket() {
     let path = socket_path("malformed");
     let gate = fake_gate();
@@ -591,6 +762,109 @@ async fn malformed_frame_fails_closed_and_removes_the_owned_socket() {
     control.write_all(b"{}").await.unwrap();
 
     assert_eq!(task.await.unwrap(), Err(ServerFault::ControlProtocol));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn injected_shutdown_closes_listener_and_client_and_same_path_restarts() {
+    let path = socket_path("shutdown-restart");
+    for connect_client in [false, true] {
+        let gate = fake_gate();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(run_with_connector_and_shutdown(
+            config(&path),
+            Arc::new(gate.connector),
+            shutdown.clone(),
+        ));
+        for _ in 0..100 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(path.exists());
+        let control = if connect_client {
+            Some(connect(&path).await)
+        } else {
+            None
+        };
+        shutdown.cancel();
+        assert_eq!(task.await.unwrap(), Ok(()));
+        assert!(!path.exists());
+        drop(control);
+    }
+}
+
+#[tokio::test]
+async fn spawned_process_sigterm_removes_owned_socket_and_restarts_same_path() {
+    let path = socket_path("sigterm-process");
+    for _ in 0..2 {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_market-engine"))
+            .env("MARKET_ENGINE_SOCKET_PATH", &path)
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(path.exists());
+        assert!(
+            Command::new("kill")
+                .arg("-TERM")
+                .arg(child.id().to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(child.wait().unwrap().success());
+        assert!(!path.exists());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_gate_frame_racing_a_buffered_trigger_publishes_no_candidate_after_fault() {
+    let path = socket_path("gate-fault-race");
+    let fault_barrier = Arc::new(Barrier::new(2));
+    let mut gate = fake_gate_with_malformed_receive_barrier(Arc::clone(&fault_barrier));
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", false)).await;
+    acknowledge_and_quote(&mut gate, "100", "101").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 2)))
+        .await
+        .unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text("{malformed".to_owned()))
+        .await
+        .unwrap();
+    // The fake receiver only reaches this barrier after returning the trigger
+    // BBO to Gate ingestion. Paused time prevents the 100 ms batch tick from
+    // advancing while the malformed frame and the buffered trigger are raced.
+    fault_barrier.wait().await;
+
+    assert_eq!(task.await.unwrap(), Err(ServerFault::GateProtocol));
+    loop {
+        let length = match tokio::time::timeout(Duration::from_millis(50), control.read_u32()).await
+        {
+            Ok(Ok(length)) => length as usize,
+            Ok(Err(_)) | Err(_) => break,
+        };
+        let mut body = vec![0; length];
+        control.read_exact(&mut body).await.unwrap();
+        let frame: EngineFrame = decode_frame(&body).unwrap();
+        assert!(
+            !matches!(frame.message, EngineMessage::OrderCandidate(_)),
+            "candidate remained publishable after the Gate fault"
+        );
+    }
     assert!(!path.exists());
 }
 
@@ -639,6 +913,10 @@ async fn market_buffer_overflow_is_fatal_and_never_overwrites_an_event() {
         .send(GateTransportMessage::Text(bbo("101", "102", 2)))
         .await
         .unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("102", "103", 3)))
+        .await
+        .unwrap();
 
     assert_eq!(task.await.unwrap(), Err(ServerFault::MarketBufferOverflow));
     assert!(!path.exists());
@@ -657,6 +935,19 @@ async fn cleanup_does_not_remove_a_path_replaced_after_bind() {
     assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
     assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
     std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn supervised_task_panic_trips_the_latch_and_cleans_up_the_socket() {
+    let path = socket_path("task-panic");
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(PanickingConnector),
+    ));
+    let _control = connect(&path).await;
+
+    assert_eq!(task.await.unwrap(), Err(ServerFault::TaskPanicked));
+    assert!(!path.exists());
 }
 
 #[tokio::test]
@@ -756,6 +1047,10 @@ async fn prepared_then_rejected_candidate_releases_the_frozen_trigger() {
     send_handshake(&mut control, snapshot("gen-1", false)).await;
     acknowledge_and_quote(&mut gate, "100", "101").await;
     let _ = next_message(&mut control, "engine_ready").await;
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 2)))
+        .await
+        .unwrap();
     let first = next_message(&mut control, "order_candidate")
         .await
         .order_candidate()
@@ -786,7 +1081,7 @@ async fn prepared_then_rejected_candidate_releases_the_frozen_trigger() {
     )
     .await;
     gate.inbound
-        .send(GateTransportMessage::Text(bbo("101", "102", 2)))
+        .send(GateTransportMessage::Text(bbo("102", "103", 3)))
         .await
         .unwrap();
 
@@ -877,6 +1172,10 @@ async fn health_reports_batch_and_buffer_counters_without_tick_level_socket_writ
     send_handshake(&mut control, snapshot("gen-1", true)).await;
     acknowledge_and_quote(&mut gate, "100", "101").await;
     let _ = next_message(&mut control, "engine_ready").await;
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 2)))
+        .await
+        .unwrap();
 
     loop {
         let frame = next_message(&mut control, "engine_health").await;
@@ -893,6 +1192,91 @@ async fn health_reports_batch_and_buffer_counters_without_tick_level_socket_writ
             break;
         }
     }
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn websocket_ping_updates_public_socket_activity_without_quote_freshness_side_effects() {
+    let path = socket_path("ping-health");
+    let mut gate = fake_gate();
+    let mut server_config = config(&path);
+    server_config.health_interval = Duration::from_millis(10);
+    let task = tokio::spawn(run_with_connector(
+        server_config,
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", true)).await;
+    acknowledge_and_quote(&mut gate, "100", "101").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+    let initial = loop {
+        let frame = next_message(&mut control, "engine_health").await;
+        let EngineMessage::EngineHealth(payload) = frame.message else {
+            unreachable!();
+        };
+        if let Some(value) = payload["last_public_receipt_at"].as_u64() {
+            break value;
+        }
+    };
+
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    gate.inbound
+        .send(GateTransportMessage::Ping(vec![1, 2, 3]))
+        .await
+        .unwrap();
+    assert_eq!(
+        gate.outbound.recv().await.unwrap(),
+        GateTransportMessage::Pong(vec![1, 2, 3])
+    );
+    let updated = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            let frame = next_message(&mut control, "engine_health").await;
+            let EngineMessage::EngineHealth(payload) = frame.message else {
+                unreachable!();
+            };
+            let value = payload["last_public_receipt_at"].as_u64().unwrap();
+            if value > initial {
+                break value;
+            }
+        }
+    })
+    .await
+    .expect("WebSocket Ping did not update socket activity");
+    assert!(updated > initial);
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn slow_health_delivery_coalesces_and_never_consumes_candidate_capacity() {
+    let path = socket_path("slow-health");
+    let mut gate = fake_gate();
+    let mut server_config = config(&path);
+    server_config.candidate_queue_capacity = 1;
+    server_config.health_interval = Duration::from_millis(1);
+    let task = tokio::spawn(run_with_connector(
+        server_config,
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", false)).await;
+    acknowledge_and_quote(&mut gate, "100", "101").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        !task.is_finished(),
+        "health delivery exhausted the critical candidate queue"
+    );
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 2)))
+        .await
+        .unwrap();
+    let candidate = next_message(&mut control, "order_candidate").await;
+    assert_eq!(candidate.order_candidate().purpose, "initial");
 
     drop(control);
     assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
@@ -944,6 +1328,10 @@ async fn replace_config_subscribes_only_the_delta_and_waits_for_its_ack_and_fres
         )))
         .await
         .unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 3)))
+        .await
+        .unwrap();
 
     let ready = next_message(&mut control, "engine_ready").await;
     let EngineMessage::EngineReady(payload) = ready.message else {
@@ -970,6 +1358,10 @@ async fn prepared_submitted_and_committed_fill_advance_the_engine_before_next_co
     send_handshake(&mut control, snapshot("gen-1", false)).await;
     acknowledge_and_quote(&mut gate, "99", "100").await;
     let _ = next_message(&mut control, "engine_ready").await;
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("100", "101", 2)))
+        .await
+        .unwrap();
     let candidate = next_message(&mut control, "order_candidate")
         .await
         .order_candidate()
@@ -1048,6 +1440,22 @@ async fn prepared_submitted_and_committed_fill_advance_the_engine_before_next_co
         },
     )
     .await;
+    loop {
+        let health = next_message(&mut control, "engine_health").await;
+        let EngineMessage::EngineHealth(payload) = health.message else {
+            unreachable!();
+        };
+        if payload["plan_epoch"].as_u64().unwrap() >= 2
+            && payload["gate_plan_epoch"] == payload["plan_epoch"]
+            && payload["ready"] == false
+        {
+            break;
+        }
+    }
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 3)))
+        .await
+        .unwrap();
     let ready = next_message(&mut control, "engine_ready").await;
     let EngineMessage::EngineReady(payload) = ready.message else {
         unreachable!();

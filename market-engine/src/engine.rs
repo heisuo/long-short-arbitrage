@@ -1024,6 +1024,33 @@ impl StrategyEngine {
         }
     }
 
+    /// Installs the latest public quotes needed to make an execution generation
+    /// ready without evaluating strategy triggers for startup market data.
+    pub fn seed_quotes(&mut self, mut events: Vec<BboEvent>) -> Result<(), EngineFault> {
+        events.sort_by_key(|event| event.receive_sequence);
+        let mut working = self.clone();
+        if working.requires_resnapshot {
+            return Err(EngineFault::ResnapshotRequired);
+        }
+        if working.state.is_none() {
+            return Err(EngineFault::NotInstalled);
+        }
+        for event in events {
+            if let Err(error) = working.accept_quote(&event) {
+                if !matches!(
+                    error,
+                    EngineFault::NotInstalled | EngineFault::ResnapshotRequired
+                ) {
+                    self.latch_resnapshot_fault(error)?;
+                }
+                return Err(error);
+            }
+        }
+        working.last_affected.clear();
+        *self = working;
+        Ok(())
+    }
+
     fn process_batch_inner(
         &mut self,
         events: Vec<BboEvent>,

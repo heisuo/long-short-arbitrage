@@ -1,17 +1,22 @@
 //! Supervised Unix-socket daemon for the public Gate market stream.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt::{self, Display, Formatter},
     fs,
-    os::unix::fs::{FileTypeExt, MetadataExt},
+    future::Future,
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
@@ -34,7 +39,7 @@ use uuid::Uuid;
 use crate::{
     engine::{DispatchOutcome, DispatchUpdate, EngineFault, FillUpdate, StrategyEngine},
     gate::{Contract, GateFault, GateInbound, GatePublicStream, SocketControl},
-    market::{MICRO_BATCH_PERIOD, MarketFault, MicroBatchBuffer},
+    market::{BboEvent, MICRO_BATCH_PERIOD, MarketFault, MicroBatchBuffer},
     protocol::{
         ClientFrame, ClientMessage, EngineFrame, EngineMessage, FrameHeader, FrameTracker,
         MAX_CONTROL_FRAME_BYTES, PROTOCOL_VERSION, ProtocolError, ResnapshotRequest, decode_frame,
@@ -49,6 +54,7 @@ use crate::{
 };
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/gate-quant/market-engine.sock";
+const MAX_FAULT_HISTORY: usize = 32;
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -90,6 +96,7 @@ pub enum ServerFault {
     GateSubscription,
     MarketBufferOverflow,
     MarketSequence,
+    ControlQueueOverflow,
     CandidateQueueOverflow,
     BatchOverrun,
     Clock,
@@ -113,6 +120,7 @@ impl Display for ServerFault {
             Self::GateSubscription => "Gate subscription was rejected or mismatched",
             Self::MarketBufferOverflow => "market BBO buffer overflowed",
             Self::MarketSequence => "market BBO receive sequence regressed",
+            Self::ControlQueueOverflow => "control input queue overflowed",
             Self::CandidateQueueOverflow => "candidate/control output queue overflowed",
             Self::BatchOverrun => "three consecutive market batches exceeded 100 ms",
             Self::Clock => "system clock is before the Unix epoch",
@@ -273,6 +281,8 @@ struct Runtime {
     subscribed: BTreeSet<Contract>,
     fresh: BTreeSet<Contract>,
     ready: bool,
+    ready_announced: bool,
+    seed_quotes: BTreeMap<Contract, BboEvent>,
     resnapshot: Option<ResnapshotRequest>,
     emitted_resnapshot_id: Option<String>,
     ws_generation: u64,
@@ -280,8 +290,60 @@ struct Runtime {
     last_public_frame_at: Option<u64>,
     last_public_receipt_at: Option<u64>,
     candidate_count: u64,
-    faults: Vec<String>,
+    faults: VecDeque<String>,
     batches: BatchMetrics,
+}
+
+#[derive(Clone)]
+struct ExecutionLatch {
+    open: Arc<AtomicBool>,
+    cancellation: CancellationToken,
+    root_fault: Arc<StdMutex<Option<ServerFault>>>,
+}
+
+impl ExecutionLatch {
+    fn new() -> Self {
+        Self {
+            open: Arc::new(AtomicBool::new(true)),
+            cancellation: CancellationToken::new(),
+            root_fault: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    fn fault(&self) -> Option<ServerFault> {
+        *self
+            .root_fault
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    async fn trip(&self, runtime: &Arc<Mutex<Runtime>>, fault: ServerFault) {
+        let mut state = runtime.lock().await;
+        self.open.store(false, Ordering::SeqCst);
+        state.ready = false;
+        state.ready_announced = false;
+        state.record_fault(format!("{fault:?}"));
+        let mut root = self
+            .root_fault
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if root.is_none() {
+            *root = Some(fault);
+        }
+        self.cancellation.cancel();
+    }
+
+    async fn shutdown(&self, runtime: &Arc<Mutex<Runtime>>) {
+        let mut state = runtime.lock().await;
+        self.open.store(false, Ordering::SeqCst);
+        state.ready = false;
+        state.ready_announced = false;
+        self.cancellation.cancel();
+    }
 }
 
 impl Runtime {
@@ -302,6 +364,8 @@ impl Runtime {
             subscribed: BTreeSet::new(),
             fresh: BTreeSet::new(),
             ready: false,
+            ready_announced: false,
+            seed_quotes: BTreeMap::new(),
             resnapshot: None,
             emitted_resnapshot_id: None,
             ws_generation: 0,
@@ -309,7 +373,7 @@ impl Runtime {
             last_public_frame_at: None,
             last_public_receipt_at: None,
             candidate_count: 0,
-            faults: Vec::new(),
+            faults: VecDeque::new(),
             batches: BatchMetrics::default(),
         }
     }
@@ -320,7 +384,18 @@ impl Runtime {
     }
 
     fn active(&self) -> bool {
-        self.phase == ControlPhase::Running && self.ready && self.resnapshot.is_none()
+        self.phase == ControlPhase::Running
+            && self.ready
+            && self.ready_announced
+            && self.resnapshot.is_none()
+            && self.gate_plan_epoch == self.plan_epoch
+    }
+
+    fn record_fault(&mut self, fault: String) {
+        if self.faults.len() == MAX_FAULT_HISTORY {
+            self.faults.pop_front();
+        }
+        self.faults.push_back(fault);
     }
 
     fn install_snapshot(
@@ -344,6 +419,8 @@ impl Runtime {
         self.desired = contracts(&snapshot.desired_contracts)?;
         self.fresh.clear();
         self.ready = false;
+        self.ready_announced = false;
+        self.seed_quotes.clear();
         self.resnapshot = None;
         self.emitted_resnapshot_id = None;
         self.phase = ControlPhase::Running;
@@ -378,9 +455,10 @@ impl Runtime {
         self.config_version = Some(snapshot.config_version);
         self.state_version = Some(snapshot.state_version);
         self.desired = contracts(&snapshot.desired_contracts)?;
-        self.fresh
-            .retain(|contract| self.desired.contains(contract));
+        self.fresh.clear();
         self.ready = false;
+        self.ready_announced = false;
+        self.seed_quotes.clear();
         self.plan_epoch = self
             .plan_epoch
             .checked_add(1)
@@ -400,6 +478,7 @@ impl Runtime {
         let changed =
             self.resnapshot.as_ref().map(|old| &old.request_id) != Some(&request.request_id);
         self.ready = false;
+        self.ready_announced = false;
         self.resnapshot = Some(request);
         Ok(changed)
     }
@@ -432,7 +511,9 @@ impl Runtime {
         };
         request.validate().map_err(|_| ServerFault::ControlState)?;
         self.ready = false;
+        self.ready_announced = false;
         self.fresh.clear();
+        self.seed_quotes.clear();
         self.resnapshot = Some(request.clone());
         Ok(Some(request))
     }
@@ -570,31 +651,50 @@ impl FillPayload {
 }
 
 pub async fn run(config: ServerConfig) -> Result<(), ServerFault> {
-    run_with_connector(config, Arc::new(RealGateConnector)).await
+    use tokio::signal::unix::{SignalKind, signal};
+
+    // Register handlers before the socket is published so default SIGTERM can
+    // never bypass the owned-path cleanup path after the daemon becomes visible.
+    let mut terminate = signal(SignalKind::terminate()).map_err(|_| ServerFault::SocketIo)?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| ServerFault::SocketIo)?;
+    let shutdown = CancellationToken::new();
+    let service =
+        run_with_connector_and_shutdown(config, Arc::new(RealGateConnector), shutdown.clone());
+    tokio::pin!(service);
+    tokio::select! {
+        result = &mut service => result,
+        _ = terminate.recv() => {
+            shutdown.cancel();
+            service.await
+        }
+        _ = interrupt.recv() => {
+            shutdown.cancel();
+            service.await
+        }
+    }
 }
 
 pub async fn run_with_connector(
     config: ServerConfig,
     connector: Arc<dyn GateConnector>,
 ) -> Result<(), ServerFault> {
+    run_with_connector_and_shutdown(config, connector, CancellationToken::new()).await
+}
+
+pub async fn run_with_connector_and_shutdown(
+    config: ServerConfig,
+    connector: Arc<dyn GateConnector>,
+    shutdown: CancellationToken,
+) -> Result<(), ServerFault> {
     validate_config(&config)?;
-    if config.socket_path.exists() {
-        return Err(ServerFault::SocketInUse);
-    }
-    if let Some(parent) = config.socket_path.parent() {
-        fs::create_dir_all(parent).map_err(|_| ServerFault::SocketIo)?;
-    }
-    let listener = UnixListener::bind(&config.socket_path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::AddrInUse {
-            ServerFault::SocketInUse
-        } else {
-            ServerFault::SocketIo
-        }
-    })?;
-    let _lease = SocketLease::capture(&config.socket_path)?;
-    let (control, _) = listener.accept().await.map_err(|_| ServerFault::SocketIo)?;
+    let (listener, _lease) = bind_owned_listener_with_hook(&config.socket_path, || {})?;
+    let control = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return Ok(()),
+        accepted = listener.accept() => accepted.map_err(|_| ServerFault::SocketIo)?.0,
+    };
     drop(listener);
-    supervise(control, config, connector).await
+    supervise(control, config, connector, shutdown).await
 }
 
 fn validate_config(config: &ServerConfig) -> Result<(), ServerFault> {
@@ -614,71 +714,170 @@ async fn supervise(
     control: UnixStream,
     config: ServerConfig,
     connector: Arc<dyn GateConnector>,
+    shutdown: CancellationToken,
 ) -> Result<(), ServerFault> {
-    let cancellation = CancellationToken::new();
     let runtime = Arc::new(Mutex::new(Runtime::new()));
+    let latch = ExecutionLatch::new();
+    let cancellation = latch.cancellation.clone();
     let buffer = Arc::new(MicroBatchBuffer::new(config.market_buffer_capacity));
     let (outbound_tx, outbound_rx) = mpsc::channel(config.candidate_queue_capacity);
+    let outbound_guard = outbound_tx.clone();
+    let (control_tx, control_rx) = mpsc::channel(config.control_queue_capacity);
+    let control_guard = control_tx.clone();
+    let (health_tx, health_rx) = watch::channel(None);
+    let health_guard = health_tx.clone();
     let (plan_tx, plan_rx) = watch::channel(SubscriptionPlan {
         epoch: 0,
         desired: BTreeSet::new(),
         reset_market: false,
     });
+    let plan_guard = plan_tx.clone();
     let (reader, writer) = tokio::io::split(control);
     let mut tasks = JoinSet::new();
 
-    tasks.spawn(control_reader(
-        reader,
+    tasks.spawn(supervised_task(
+        control_socket_reader(reader, control_tx, cancellation.clone()),
         Arc::clone(&runtime),
-        Arc::clone(&buffer),
-        outbound_tx.clone(),
-        plan_tx,
-        cancellation.clone(),
+        latch.clone(),
     ));
-    tasks.spawn(control_writer(writer, outbound_rx, cancellation.clone()));
-    tasks.spawn(gate_loop(
-        connector,
-        plan_rx,
+    tasks.spawn(supervised_task(
+        control_handler(
+            control_rx,
+            Arc::clone(&runtime),
+            Arc::clone(&buffer),
+            outbound_tx.clone(),
+            plan_tx,
+            cancellation.clone(),
+        ),
         Arc::clone(&runtime),
-        Arc::clone(&buffer),
-        outbound_tx.clone(),
-        config.ping_interval,
-        config.ping_timeout,
-        cancellation.clone(),
+        latch.clone(),
     ));
-    tasks.spawn(batch_loop(
+    tasks.spawn(supervised_task(
+        control_writer(writer, outbound_rx, health_rx, cancellation.clone()),
         Arc::clone(&runtime),
-        Arc::clone(&buffer),
-        outbound_tx.clone(),
-        cancellation.clone(),
+        latch.clone(),
     ));
-    tasks.spawn(health_loop(
+    tasks.spawn(supervised_task(
+        gate_loop(
+            connector,
+            plan_rx,
+            Arc::clone(&runtime),
+            Arc::clone(&buffer),
+            outbound_tx.clone(),
+            config.ping_interval,
+            config.ping_timeout,
+            cancellation.clone(),
+            latch.clone(),
+        ),
         Arc::clone(&runtime),
-        buffer,
-        outbound_tx,
-        config.health_interval,
-        cancellation.clone(),
+        latch.clone(),
+    ));
+    tasks.spawn(supervised_task(
+        batch_loop(
+            Arc::clone(&runtime),
+            Arc::clone(&buffer),
+            outbound_tx.clone(),
+            cancellation.clone(),
+            latch.clone(),
+        ),
+        Arc::clone(&runtime),
+        latch.clone(),
+    ));
+    tasks.spawn(supervised_task(
+        health_loop(
+            Arc::clone(&runtime),
+            buffer,
+            health_tx,
+            config.health_interval,
+            cancellation.clone(),
+        ),
+        Arc::clone(&runtime),
+        latch.clone(),
     ));
 
-    let fault = match tasks.join_next().await {
+    let joined = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {
+            latch.shutdown(&runtime).await;
+            None
+        }
+        joined = tasks.join_next() => Some(joined),
+    };
+    if joined.is_none() {
+        drop(control_guard);
+        drop(outbound_guard);
+        drop(health_guard);
+        drop(plan_guard);
+        let drain = async { while tasks.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+        return Ok(());
+    }
+    let joined = joined.flatten();
+    drop(control_guard);
+    drop(outbound_guard);
+    drop(health_guard);
+    drop(plan_guard);
+    let fallback = match joined {
         Some(Ok(Err(error))) => error,
         Some(Ok(Ok(()))) => ServerFault::TaskStopped,
         Some(Err(_)) => ServerFault::TaskPanicked,
         None => ServerFault::TaskStopped,
     };
-    {
-        let mut state = runtime.lock().await;
-        state.ready = false;
-        state.faults.push(format!("{fault:?}"));
+    if latch.is_open() {
+        latch.trip(&runtime, fallback).await;
     }
-    cancellation.cancel();
+    let fault = latch.fault().unwrap_or(fallback);
     let drain = async { while tasks.join_next().await.is_some() {} };
     let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
     Err(fault)
 }
 
-async fn control_reader(
+async fn supervised_task<F>(
+    future: F,
+    runtime: Arc<Mutex<Runtime>>,
+    latch: ExecutionLatch,
+) -> Result<(), ServerFault>
+where
+    F: Future<Output = Result<(), ServerFault>> + Send,
+{
+    let outcome = AssertUnwindSafe(future).catch_unwind().await;
+    match outcome {
+        Ok(Ok(())) if !latch.is_open() => Ok(()),
+        Ok(Ok(())) => {
+            latch.trip(&runtime, ServerFault::TaskStopped).await;
+            Err(ServerFault::TaskStopped)
+        }
+        Ok(Err(error)) => {
+            latch.trip(&runtime, error).await;
+            Err(error)
+        }
+        Err(_) => {
+            latch.trip(&runtime, ServerFault::TaskPanicked).await;
+            Err(ServerFault::TaskPanicked)
+        }
+    }
+}
+
+async fn control_socket_reader(
     mut reader: ReadHalf<UnixStream>,
+    inbound: mpsc::Sender<Vec<u8>>,
+    cancellation: CancellationToken,
+) -> Result<(), ServerFault> {
+    loop {
+        let body = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Ok(()),
+            body = read_control_body(&mut reader) => body?,
+        };
+        inbound.try_send(body).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => ServerFault::ControlQueueOverflow,
+            mpsc::error::TrySendError::Closed(_) => ServerFault::TaskStopped,
+        })?;
+    }
+}
+
+async fn control_handler(
+    mut inbound: mpsc::Receiver<Vec<u8>>,
     runtime: Arc<Mutex<Runtime>>,
     buffer: Arc<MicroBatchBuffer>,
     outbound: mpsc::Sender<EngineFrame>,
@@ -687,15 +886,9 @@ async fn control_reader(
 ) -> Result<(), ServerFault> {
     loop {
         let body = tokio::select! {
+            biased;
             _ = cancellation.cancelled() => return Ok(()),
-            body = read_control_body(&mut reader) => body,
-        };
-        let body = match body {
-            Ok(body) => body,
-            Err(error) => {
-                runtime.lock().await.ready = false;
-                return Err(error);
-            }
+            body = inbound.recv() => body.ok_or(ServerFault::TaskStopped)?,
         };
         strict_top_level_client_frame(&body)?;
         let frame: ClientFrame = decode_frame(&body).map_err(protocol_fault)?;
@@ -770,6 +963,9 @@ async fn control_reader(
                             }
                             commit_frame_tracker = false;
                         }
+                    }
+                    if next_plan.is_some() {
+                        buffer.clear_active().map_err(market_fault)?;
                     }
                 }
                 ClientMessage::ApplyFill(payload) => {
@@ -876,12 +1072,21 @@ fn capture_resnapshot_frame(
 async fn control_writer(
     mut writer: WriteHalf<UnixStream>,
     mut outbound: mpsc::Receiver<EngineFrame>,
+    mut health: watch::Receiver<Option<EngineFrame>>,
     cancellation: CancellationToken,
 ) -> Result<(), ServerFault> {
     loop {
         let frame = tokio::select! {
+            biased;
             _ = cancellation.cancelled() => return Ok(()),
             frame = outbound.recv() => frame.ok_or(ServerFault::TaskStopped)?,
+            changed = health.changed() => {
+                changed.map_err(|_| ServerFault::TaskStopped)?;
+                let Some(frame) = health.borrow_and_update().clone() else {
+                    continue;
+                };
+                frame
+            }
         };
         let encoded = encode_frame(&frame).map_err(protocol_fault)?;
         tokio::select! {
@@ -901,6 +1106,7 @@ async fn gate_loop(
     ping_interval: Duration,
     ping_timeout: Duration,
     cancellation: CancellationToken,
+    latch: ExecutionLatch,
 ) -> Result<(), ServerFault> {
     let mut required_plan_epoch = 0_u64;
     loop {
@@ -935,6 +1141,7 @@ async fn gate_loop(
                 .ok_or(ServerFault::ControlState)?;
             state.subscribed.clear();
             state.ready = false;
+            state.ready_announced = false;
         }
         let current_plan = plan_rx.borrow().clone();
         activate_plan(&runtime, &buffer, &current_plan).await?;
@@ -944,7 +1151,7 @@ async fn gate_loop(
             Err(ServerFault::GateDisconnected) => true,
             Err(error) => return Err(error),
             Ok(()) => {
-                update_subscriptions_and_ready(&runtime, &gate, &outbound).await?;
+                update_subscriptions_and_ready(&runtime, &gate, &outbound, &latch).await?;
                 let mut ping = tokio::time::interval(ping_interval);
                 ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 ping.tick().await;
@@ -961,7 +1168,7 @@ async fn gate_loop(
                                 Err(ServerFault::GateDisconnected) => break true,
                                 Err(error) => return Err(error),
                             }
-                            update_subscriptions_and_ready(&runtime, &gate, &outbound).await?;
+                            update_subscriptions_and_ready(&runtime, &gate, &outbound, &latch).await?;
                         }
                         _ = ping.tick() => {
                             if let Some(sent) = awaiting_pong {
@@ -984,6 +1191,11 @@ async fn gate_loop(
                                 Err(error) => return Err(error),
                             };
                             let received_at = epoch_ms()?;
+                            {
+                                let mut state = runtime.lock().await;
+                                state.last_public_frame_at = Some(received_at);
+                                state.last_public_receipt_at = Some(received_at);
+                            }
                             match incoming {
                                 GateTransportMessage::Closed => break true,
                                 GateTransportMessage::Ping(payload) => {
@@ -999,11 +1211,6 @@ async fn gate_loop(
                                     awaiting_pong = None;
                                 }
                                 GateTransportMessage::Text(raw) => {
-                                    {
-                                        let mut state = runtime.lock().await;
-                                        state.last_public_frame_at = Some(received_at);
-                                        state.last_public_receipt_at = Some(received_at);
-                                    }
                                     match gate.decode_text(&raw, received_at).map_err(gate_fault)? {
                                         GateInbound::ApplicationPong => awaiting_pong = None,
                                         GateInbound::SubscriptionAcknowledged(_action) => {
@@ -1019,16 +1226,24 @@ async fn gate_loop(
                                                 Err(GateFault::SubscriptionsPending) => {}
                                                 Err(error) => return Err(gate_fault(error)),
                                             }
-                                            update_subscriptions_and_ready(&runtime, &gate, &outbound).await?;
+                                            update_subscriptions_and_ready(&runtime, &gate, &outbound, &latch).await?;
                                         }
-                                        GateInbound::Bbo(event) => {
-                                            let contract = event.contract.clone();
-                                            {
-                                                let mut state = runtime.lock().await;
+                                GateInbound::Bbo(event) => {
+                                    let contract = event.contract.clone();
+                                    {
+                                        let mut state = runtime.lock().await;
+                                        if state.gate_plan_epoch == state.plan_epoch
+                                            && state.desired.contains(&contract)
+                                        {
+                                            if state.active() {
                                                 buffer.push(event).map_err(market_fault)?;
-                                                state.fresh.insert(contract);
+                                            } else {
+                                                state.seed_quotes.insert(contract.clone(), event);
                                             }
-                                            update_subscriptions_and_ready(&runtime, &gate, &outbound).await?;
+                                            state.fresh.insert(contract);
+                                        }
+                                            }
+                                    update_subscriptions_and_ready(&runtime, &gate, &outbound, &latch).await?;
                                         }
                                     }
                                 }
@@ -1041,7 +1256,7 @@ async fn gate_loop(
         if reconnect {
             let (request, next_epoch) = {
                 let mut state = runtime.lock().await;
-                state.faults.push("PUBLIC_WS_RECONNECT".to_owned());
+                state.record_fault("PUBLIC_WS_RECONNECT".to_owned());
                 let request = state.latch_public_resnapshot()?;
                 (request, state.plan_epoch.saturating_add(1))
             };
@@ -1083,6 +1298,7 @@ async fn activate_plan(
     if plan.reset_market {
         buffer.reset_generation().map_err(market_fault)?;
         state.fresh.clear();
+        state.seed_quotes.clear();
     }
     state.gate_plan_epoch = plan.epoch;
     Ok(())
@@ -1102,24 +1318,40 @@ async fn update_subscriptions_and_ready(
     runtime: &Arc<Mutex<Runtime>>,
     gate: &GatePublicStream,
     outbound: &mpsc::Sender<EngineFrame>,
+    latch: &ExecutionLatch,
 ) -> Result<(), ServerFault> {
-    let frame = {
+    {
         let mut state = runtime.lock().await;
         state.subscribed = gate.subscribed_contracts().clone();
-        let can_ready = state.phase == ControlPhase::Running
+        let can_ready = latch.is_open()
+            && state.phase == ControlPhase::Running
             && state.resnapshot.is_none()
             && state.gate_plan_epoch == state.plan_epoch
             && state.subscribed == state.desired
             && state.desired.is_subset(&state.fresh);
-        if can_ready && !state.ready {
+        if can_ready && !state.ready_announced {
+            let mut quotes = state
+                .desired
+                .iter()
+                .map(|contract| {
+                    state
+                        .seed_quotes
+                        .get(contract)
+                        .cloned()
+                        .ok_or(ServerFault::ControlState)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            quotes.sort_by_key(|event| event.receive_sequence);
+            state
+                .engine
+                .seed_quotes(quotes)
+                .map_err(|_| ServerFault::ControlState)?;
+            let frame = state.ready_frame()?;
+            emit(outbound, frame)?;
             state.ready = true;
-            Some(state.ready_frame()?)
-        } else {
-            None
+            state.ready_announced = true;
+            state.seed_quotes.clear();
         }
-    };
-    if let Some(frame) = frame {
-        emit(outbound, frame)?;
     }
     Ok(())
 }
@@ -1129,6 +1361,7 @@ async fn batch_loop(
     buffer: Arc<MicroBatchBuffer>,
     outbound: mpsc::Sender<EngineFrame>,
     cancellation: CancellationToken,
+    latch: ExecutionLatch,
 ) -> Result<(), ServerFault> {
     let mut interval = tokio::time::interval(MICRO_BATCH_PERIOD);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1140,32 +1373,40 @@ async fn batch_loop(
                 let mut frames = Vec::new();
                 {
                     let mut state = runtime.lock().await;
+                    if !latch.is_open() || !state.active() {
+                        continue;
+                    }
                     let batch = buffer.take_batch().map_err(market_fault)?;
                     if batch.is_empty() {
                         continue;
                     }
                     let event_count = batch.len();
-                    if state.active() {
-                        match state.engine.process_batch(batch) {
-                            Ok(candidates) => {
-                                for candidate in candidates {
-                                    state.candidate_count = state.candidate_count.saturating_add(1);
-                                    frames.push(state.outbound(EngineMessage::OrderCandidate(Box::new(candidate)))?);
+                    match state.engine.process_batch(batch) {
+                        Ok(candidates) => {
+                            for candidate in candidates {
+                                if !latch.is_open()
+                                    || !state.active()
+                                    || state.gate_plan_epoch != state.plan_epoch
+                                {
+                                    break;
                                 }
+                                let frame = state.outbound(EngineMessage::OrderCandidate(Box::new(candidate)))?;
+                                emit(&outbound, frame)?;
+                                state.candidate_count = state.candidate_count.saturating_add(1);
                             }
-                            Err(_) if state.engine.requires_resnapshot() => {
-                                state.capture_engine_resnapshot()?;
-                                capture_resnapshot_frame(&mut state, &mut frames)?;
-                            }
-                            Err(_) => {
-                                state.ready = false;
-                                return Err(ServerFault::ControlState);
-                            }
+                        }
+                        Err(_) if state.engine.requires_resnapshot() => {
+                            state.capture_engine_resnapshot()?;
+                            capture_resnapshot_frame(&mut state, &mut frames)?;
+                        }
+                        Err(_) => {
+                            state.ready = false;
+                            return Err(ServerFault::ControlState);
                         }
                     }
                     if let Err(error) = state.batches.observe(event_count, started.elapsed()) {
                         state.ready = false;
-                        state.faults.push("BATCH_OVERRUN".to_owned());
+                        state.record_fault("BATCH_OVERRUN".to_owned());
                         return Err(error);
                     }
                 }
@@ -1180,7 +1421,7 @@ async fn batch_loop(
 async fn health_loop(
     runtime: Arc<Mutex<Runtime>>,
     buffer: Arc<MicroBatchBuffer>,
-    outbound: mpsc::Sender<EngineFrame>,
+    health: watch::Sender<Option<EngineFrame>>,
     period: Duration,
     cancellation: CancellationToken,
 ) -> Result<(), ServerFault> {
@@ -1198,7 +1439,7 @@ async fn health_loop(
                     }
                     state.health_frame(&buffer)?
                 };
-                emit(&outbound, frame)?;
+                health.send_replace(Some(frame));
             }
         }
     }
@@ -1320,6 +1561,14 @@ impl SocketLease {
             inode: metadata.ino(),
         })
     }
+
+    fn from_identity(path: &Path, device: u64, inode: u64) -> Self {
+        Self {
+            path: path.to_owned(),
+            device,
+            inode,
+        }
+    }
 }
 
 impl Drop for SocketLease {
@@ -1333,5 +1582,177 @@ impl Drop for SocketLease {
         {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+fn bind_owned_listener_with_hook<F>(
+    final_path: &Path,
+    before_publish: F,
+) -> Result<(UnixListener, SocketLease), ServerFault>
+where
+    F: FnOnce(),
+{
+    let parent = final_path.parent().ok_or(ServerFault::InvalidConfig)?;
+    if parent.as_os_str().is_empty() || final_path.file_name().is_none() {
+        return Err(ServerFault::InvalidConfig);
+    }
+    match fs::symlink_metadata(parent) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent).map_err(|_| ServerFault::SocketIo)?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .map_err(|_| ServerFault::SocketIo)?;
+        }
+        Err(_) => return Err(ServerFault::SocketIo),
+    }
+    let parent_metadata = fs::symlink_metadata(parent).map_err(|_| ServerFault::SocketIo)?;
+    if !parent_metadata.file_type().is_dir() || parent_metadata.mode() & 0o002 != 0 {
+        return Err(ServerFault::SocketIo);
+    }
+    match fs::symlink_metadata(final_path) {
+        Ok(_) => return Err(ServerFault::SocketInUse),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(ServerFault::SocketIo),
+    }
+
+    let temp_path = parent.join(format!(".me-{}", Uuid::new_v4().simple()));
+    let listener = UnixListener::bind(&temp_path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AddrInUse {
+            ServerFault::SocketInUse
+        } else {
+            ServerFault::SocketIo
+        }
+    })?;
+    let temp_lease = SocketLease::capture(&temp_path)?;
+    before_publish();
+    if let Err(error) = publish_socket_no_replace(&temp_path, final_path) {
+        return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
+            ServerFault::SocketInUse
+        } else {
+            ServerFault::SocketIo
+        });
+    }
+    let final_lease = SocketLease::from_identity(final_path, temp_lease.device, temp_lease.inode);
+    let published = fs::symlink_metadata(final_path).map_err(|_| ServerFault::SocketIo)?;
+    if !published.file_type().is_socket()
+        || published.dev() != temp_lease.device
+        || published.ino() != temp_lease.inode
+    {
+        return Err(ServerFault::SocketIo);
+    }
+    drop(temp_lease);
+    Ok((listener, final_lease))
+}
+
+#[cfg(target_os = "linux")]
+fn publish_socket_no_replace(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let target = CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: both byte strings are owned, NUL-terminated path names and remain
+    // alive for the syscall. RENAME_NOREPLACE is atomic in the containing dir.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn publish_socket_no_replace(source: &Path, target: &Path) -> std::io::Result<()> {
+    fs::hard_link(source, target)?;
+    fs::remove_file(source)
+}
+
+#[cfg(test)]
+mod socket_publication_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn private_test_path(label: &str) -> PathBuf {
+        let unique = Uuid::new_v4().simple().to_string();
+        let parent = std::env::temp_dir().join(format!(
+            "meu-{label}-{}-{}",
+            std::process::id(),
+            &unique[..8]
+        ));
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        parent.join("market-engine.sock")
+    }
+
+    #[tokio::test]
+    async fn adversarial_final_creation_during_publication_is_never_overwritten() {
+        let path = private_test_path("publish-race");
+        let result = bind_owned_listener_with_hook(&path, || {
+            fs::write(&path, b"attacker-owned").unwrap();
+        });
+
+        match result {
+            Err(error) => assert_eq!(error, ServerFault::SocketInUse),
+            Ok(_) => panic!("publication overwrote an adversarial final path"),
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"attacker-owned");
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn preexisting_symlink_is_never_followed_or_overwritten() {
+        use std::os::unix::fs::symlink;
+
+        let path = private_test_path("symlink");
+        let target = path.parent().unwrap().join("target");
+        fs::write(&target, b"target-owned").unwrap();
+        symlink(&target, &path).unwrap();
+
+        assert!(matches!(
+            bind_owned_listener_with_hook(&path, || {}),
+            Err(ServerFault::SocketInUse)
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"target-owned");
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(target).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn world_writable_parent_is_rejected_before_binding() {
+        let path = private_test_path("world-writable");
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o707)).unwrap();
+
+        assert!(matches!(
+            bind_owned_listener_with_hook(&path, || {}),
+            Err(ServerFault::SocketIo)
+        ));
+        assert!(!path.exists());
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn fault_history_is_bounded_to_the_latest_entries() {
+        let mut runtime = Runtime::new();
+        for index in 0..(MAX_FAULT_HISTORY + 5) {
+            runtime.record_fault(format!("fault-{index}"));
+        }
+
+        assert_eq!(runtime.faults.len(), MAX_FAULT_HISTORY);
+        assert_eq!(runtime.faults.front().unwrap(), "fault-5");
     }
 }
