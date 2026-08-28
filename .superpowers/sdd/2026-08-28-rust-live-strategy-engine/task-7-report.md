@@ -399,3 +399,55 @@ The focused backend migration/model/repository/coordinator/snapshot/protocol run
 - `market-engine/tests/engine_sequence.rs`
 - `market-engine/tests/engine_versions.rs`
 - `.superpowers/sdd/2026-08-28-rust-live-strategy-engine/task-7-report.md`
+
+## Review fix round 5 (2026-08-29)
+
+### Outcome
+
+- The first observed aggregate fill now captures one immutable recovery baseline for both roles. It binds the candidate/trigger set, role/cycle/side, planned and already-applied quantities, allocation IDs and authoritative batch order, cross leg ID/version, quantity-lock ID/version/quantity/consumption, position version/size/average, and the complete pre-fill snapshot ledger.
+- Aggregate fill transition proofs are now exact typed Rust/Python structures. They carry pre/post cycle and position versions, pre/post position size and average, exact allocation and batch deltas, and, for cross-symbol fills, exact leg and quantity-lock deltas. The protocol rejects missing, duplicate, unbalanced, noncanonical, stale, or cross-role proof material.
+- Active asymmetric recovery proves only the candidate-bound role changed by the committed quantity; the peer leg and ledger must remain unchanged. The full snapshot may then retain the unfilled peer's durable lock and candidate eligibility exactly as represented by that new snapshot.
+- Terminal recovery is no longer tied only to the initially observed active outcome. A later authoritative terminal snapshot may clear the latch after the peer fills while the engine is fail-closed, but only when the exact composite root, children, dependency, locks, and owned orders are absent and both roles' entire remaining authorized ledgers were consumed.
+- Terminal proof reconstructs every affected position quantity and half-even weighted average from the baseline virtual batches and exact authorized reductions. The same total position obtained by consuming a different batch is rejected. A tombstone with an incomplete peer is rejected even when the root is absent.
+- Aggregate fill validation remains atomic: any forged role, allocation, lock, batch, cycle, position, or terminal proof leaves the installed snapshot and pending fence unchanged and latches resnapshot recovery.
+
+### RED
+
+The final regressions were written before the proof implementation. The focused `engine_sequence` run first produced two behavioral failures and then the intentionally wished protocol types failed compilation:
+
+- an active source fill followed by a valid terminal snapshot for the peer returned `InvalidSnapshot` instead of recovering;
+- a same-symbol fill with the correct total position delta but consumption from an unrelated batch returned `Ok(())`;
+- Rust initially lacked `AggregateLegFillProof`, `AggregateAllocationFillProof`, `AggregateQuantityLockFillProof`, and `AggregateBatchFillProof`;
+- terminal tombstone and strict cross-symbol proof regressions had no way to express the required peer/ledger evidence.
+
+Coverage A-F now explicitly includes active-fill-to-terminal recovery, stale root-only rejection, wrong-batch rejection, incomplete-peer tombstone rejection, missing cross leg/lock/allocation proof rejection, and correct active partial recovery with the remaining role governed only by the installed authoritative snapshot.
+
+### GREEN and verification
+
+Final verification used the isolated `/tmp/rust-task7-round5`, `/tmp/backend`, and `/tmp/rust-task7-backend` copies. No live service, database, order, configuration, or deployment path was changed.
+
+```text
+cargo fmt
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets --all-features
+PYTHONPATH=. pytest -q tests/test_market_engine_protocol.py
+git diff --check
+```
+
+All final commands exited `0`. Rust passed all 84 tests: 9 cross-symbol golden, 2 domain golden, 24 engine sequence/aggregate, 16 engine version/lifecycle, 6 Fixed18, 12 Gate, 9 micro-batch, and 6 protocol tests. The focused Python protocol suite passed 12/12 tests. Strict Clippy completed with warnings denied, and `git diff --check` reported no whitespace errors.
+
+### Assumptions and handoff notes
+
+- A full terminal snapshot is the authoritative tombstone because active snapshot collections contain only nonterminal aggregates. Its absence proof is accepted only together with exact two-role baseline-to-ledger consumption; root disappearance alone is insufficient.
+- For a cross-symbol allocation not yet persisted at candidate creation, the candidate baseline binds its authoritative role, batch, planned quantity, and order. The committed transition supplies the new positive allocation ID for the observed role; a later terminal snapshot must still prove the peer's exact batch-ledger consumption even though terminal child rows are absent.
+- Weighted-average verification uses checked `I256` arithmetic and the same half-even rule as `StateSnapshot` ledger validation. No float, saturation, modulo selection, or panic path was introduced.
+- Python trading mode was not changed. The Python production edit is limited to the strict protocol dataclasses and validator needed for Task 10 to serialize committed aggregate transition rows without strategy recomputation.
+
+### Files changed in review fix round 5
+
+- `backend/app/services/market_engine_protocol.py`
+- `backend/tests/test_market_engine_protocol.py`
+- `market-engine/src/engine.rs`
+- `market-engine/src/protocol.rs`
+- `market-engine/tests/engine_sequence.rs`
+- `.superpowers/sdd/2026-08-28-rust-live-strategy-engine/task-7-report.md`

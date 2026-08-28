@@ -108,6 +108,50 @@ pub struct AggregateRootExpectation {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AggregateLegFillProof {
+    pub leg_id: u64,
+    pub version_before: u64,
+    pub version_after: u64,
+    pub planned_quantity: Fixed18,
+    pub filled_quantity_before: Fixed18,
+    pub filled_quantity_after: Fixed18,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateAllocationFillProof {
+    pub allocation_id: u64,
+    pub leg_id: Option<u64>,
+    pub batch_id: u64,
+    pub applied_quantity_before: Fixed18,
+    pub applied_quantity_after: Fixed18,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateQuantityLockFillProof {
+    pub lock_id: u64,
+    pub version_before: u64,
+    pub version_after: u64,
+    pub quantity: Fixed18,
+    pub consumed_quantity_before: Fixed18,
+    pub consumed_quantity_after: Fixed18,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateBatchFillProof {
+    pub batch_id: u64,
+    pub cycle_id: u64,
+    pub sequence_no: u64,
+    pub remaining_quantity_before: Fixed18,
+    pub remaining_quantity_after: Fixed18,
+    pub average_price_before: Fixed18,
+    pub average_price_after: Option<Fixed18>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AggregateFillTransitionProof {
     pub kind: String,
     pub aggregate_group_id: u64,
@@ -115,21 +159,53 @@ pub struct AggregateFillTransitionProof {
     pub outcome: String,
     pub leg: String,
     pub cycle_id: u64,
+    pub cycle_version_before: u64,
     pub cycle_version: u64,
     pub position_id: u64,
+    pub position_version_before: u64,
     pub position_version: u64,
+    pub position_size_before: Fixed18,
+    pub position_size_after: Fixed18,
+    pub position_average_price_before: Option<Fixed18>,
+    pub position_average_price_after: Option<Fixed18>,
     pub actual_fill_quantity: Fixed18,
+    pub leg_fill: Option<AggregateLegFillProof>,
+    pub allocation_fills: Vec<AggregateAllocationFillProof>,
+    pub quantity_lock_fill: Option<AggregateQuantityLockFillProof>,
+    pub batch_fills: Vec<AggregateBatchFillProof>,
 }
 
 impl AggregateFillTransitionProof {
     pub fn validate(&self) -> Result<(), ProtocolError> {
+        let zero = Fixed18::from_scaled(0);
         if self.aggregate_group_id == 0
             || self.expected_root_version == 0
             || self.cycle_id == 0
+            || self.cycle_version_before == 0
             || self.cycle_version == 0
             || self.position_id == 0
+            || self.position_version_before == 0
             || self.position_version == 0
-            || self.actual_fill_quantity <= Fixed18::from_scaled(0)
+            || self.actual_fill_quantity <= zero
+            || self.position_size_before <= self.position_size_after
+            || self
+                .position_size_before
+                .checked_sub(self.position_size_after)
+                .ok()
+                != Some(self.actual_fill_quantity)
+            || self.position_size_before < zero
+            || self.position_size_after < zero
+            || (self.position_size_before == zero) != self.position_average_price_before.is_none()
+            || (self.position_size_after == zero) != self.position_average_price_after.is_none()
+            || self
+                .position_average_price_before
+                .is_some_and(|value| value <= zero)
+            || self
+                .position_average_price_after
+                .is_some_and(|value| value <= zero)
+            || !contiguous_version(self.position_version_before, self.position_version)
+            || !(self.cycle_version == self.cycle_version_before
+                || contiguous_version(self.cycle_version_before, self.cycle_version))
             || !matches!(self.outcome.as_str(), "active" | "terminal")
             || !matches!(
                 (self.kind.as_str(), self.leg.as_str()),
@@ -138,8 +214,118 @@ impl AggregateFillTransitionProof {
         {
             return Err(ProtocolError::InvalidHeader);
         }
+        let mut allocation_ids = std::collections::BTreeSet::new();
+        let mut allocation_batches = std::collections::BTreeMap::new();
+        let mut allocated = zero;
+        for allocation in &self.allocation_fills {
+            let delta = allocation
+                .applied_quantity_after
+                .checked_sub(allocation.applied_quantity_before)
+                .map_err(|_| ProtocolError::InvalidHeader)?;
+            if allocation.allocation_id == 0
+                || allocation.batch_id == 0
+                || allocation.applied_quantity_before < zero
+                || delta <= zero
+                || !allocation_ids.insert(allocation.allocation_id)
+                || allocation_batches
+                    .insert(allocation.batch_id, delta)
+                    .is_some()
+            {
+                return Err(ProtocolError::InvalidHeader);
+            }
+            allocated = allocated
+                .checked_add(delta)
+                .map_err(|_| ProtocolError::InvalidHeader)?;
+        }
+        let mut batch_ids = std::collections::BTreeSet::new();
+        let mut batch_deltas = std::collections::BTreeMap::new();
+        let mut batched = zero;
+        for batch in &self.batch_fills {
+            let delta = batch
+                .remaining_quantity_before
+                .checked_sub(batch.remaining_quantity_after)
+                .map_err(|_| ProtocolError::InvalidHeader)?;
+            if batch.batch_id == 0
+                || batch.cycle_id != self.cycle_id
+                || batch.sequence_no == 0
+                || batch.remaining_quantity_after < zero
+                || batch.average_price_before <= zero
+                || batch
+                    .average_price_after
+                    .is_some_and(|value| value != batch.average_price_before)
+                || delta <= zero
+                || !batch_ids.insert(batch.batch_id)
+            {
+                return Err(ProtocolError::InvalidHeader);
+            }
+            batch_deltas.insert(batch.batch_id, delta);
+            batched = batched
+                .checked_add(delta)
+                .map_err(|_| ProtocolError::InvalidHeader)?;
+        }
+        if allocated != self.actual_fill_quantity
+            || batched != self.actual_fill_quantity
+            || allocation_batches != batch_deltas
+        {
+            return Err(ProtocolError::InvalidHeader);
+        }
+        match self.kind.as_str() {
+            "same_symbol" => {
+                if self.leg_fill.is_some()
+                    || self.quantity_lock_fill.is_some()
+                    || self
+                        .allocation_fills
+                        .iter()
+                        .any(|allocation| allocation.leg_id.is_some())
+                {
+                    return Err(ProtocolError::InvalidHeader);
+                }
+            }
+            "cross_symbol" => {
+                let Some(leg) = &self.leg_fill else {
+                    return Err(ProtocolError::InvalidHeader);
+                };
+                let Some(lock) = &self.quantity_lock_fill else {
+                    return Err(ProtocolError::InvalidHeader);
+                };
+                let leg_delta = leg
+                    .filled_quantity_after
+                    .checked_sub(leg.filled_quantity_before)
+                    .map_err(|_| ProtocolError::InvalidHeader)?;
+                let lock_delta = lock
+                    .consumed_quantity_after
+                    .checked_sub(lock.consumed_quantity_before)
+                    .map_err(|_| ProtocolError::InvalidHeader)?;
+                if leg.leg_id == 0
+                    || leg.version_before == 0
+                    || !contiguous_version(leg.version_before, leg.version_after)
+                    || leg.planned_quantity <= zero
+                    || leg.filled_quantity_before < zero
+                    || leg.filled_quantity_after > leg.planned_quantity
+                    || leg_delta != self.actual_fill_quantity
+                    || lock.lock_id == 0
+                    || !(lock.version_before == 0 && lock.version_after == 1
+                        || contiguous_version(lock.version_before, lock.version_after))
+                    || lock.quantity != leg.planned_quantity
+                    || lock.consumed_quantity_before < zero
+                    || lock.consumed_quantity_after > lock.quantity
+                    || lock_delta != self.actual_fill_quantity
+                    || self
+                        .allocation_fills
+                        .iter()
+                        .any(|allocation| allocation.leg_id != Some(leg.leg_id))
+                {
+                    return Err(ProtocolError::InvalidHeader);
+                }
+            }
+            _ => return Err(ProtocolError::InvalidHeader),
+        }
         Ok(())
     }
+}
+
+fn contiguous_version(before: u64, after: u64) -> bool {
+    before.checked_add(1) == Some(after)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

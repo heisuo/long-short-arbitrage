@@ -4,7 +4,10 @@ use market_engine::{
     engine::{DispatchOutcome, DispatchUpdate, EngineFault, FillUpdate, StrategyEngine},
     gate::Contract,
     market::BboEvent,
-    protocol::AggregateFillTransitionProof,
+    protocol::{
+        AggregateAllocationFillProof, AggregateBatchFillProof, AggregateFillTransitionProof,
+        AggregateLegFillProof, AggregateQuantityLockFillProof,
+    },
     state::{
         AggregateDependencySnapshot, AggregateOrderOwnerSnapshot, ContractMetadataSnapshot,
         CrossSymbolAggregateSnapshot, CrossSymbolAllocationSnapshot, CrossSymbolLegSnapshot,
@@ -1239,6 +1242,7 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
     partial_recovery.state_version = 2;
     partial_recovery.group_status = "paused".to_owned();
     partial_recovery.cross_symbol_aggregate_groups[0].version = 2;
+    partial_recovery.cross_symbol_aggregate_groups[0].status = "draining".to_owned();
     partial_recovery.aggregate_dependencies[0].version = 2;
     partial_recovery.cross_symbol_legs[0].filled_quantity = fixed("1");
     partial_recovery.cross_symbol_legs[0].average_fill_price = Some(fixed("116"));
@@ -1253,6 +1257,32 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
             batch_id: 401,
             applied_quantity: fixed("1"),
         });
+    partial_recovery.quantity_locks.extend([
+        QuantityLockSnapshot {
+            id: 901,
+            aggregate_group_id: 7,
+            cycle_id: 201,
+            role: "source".to_owned(),
+            contract: "SOXL_USDT".to_owned(),
+            side: "long".to_owned(),
+            quantity: fixed("1"),
+            consumed_quantity: fixed("1"),
+            status: "active".to_owned(),
+            version: 1,
+        },
+        QuantityLockSnapshot {
+            id: 902,
+            aggregate_group_id: 7,
+            cycle_id: 202,
+            role: "target".to_owned(),
+            contract: "BTC_USDT".to_owned(),
+            side: "long".to_owned(),
+            quantity: fixed("25"),
+            consumed_quantity: fixed("0"),
+            status: "active".to_owned(),
+            version: 1,
+        },
+    ]);
     partial_recovery.virtual_batches[0].remaining_quantity = fixed("0");
     partial_recovery.positions[0].position_version = 2;
     partial_recovery.positions[0].local_long_size = fixed("0");
@@ -1280,10 +1310,48 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
                 outcome: "active".to_owned(),
                 leg: "source".to_owned(),
                 cycle_id: 201,
+                cycle_version_before: 1,
                 cycle_version: partial_recovery.cycles[0].version,
                 position_id: 101,
+                position_version_before: 1,
                 position_version: 2,
+                position_size_before: fixed("1"),
+                position_size_after: fixed("0"),
+                position_average_price_before: Some(fixed("100")),
+                position_average_price_after: None,
                 actual_fill_quantity: fixed("1"),
+                leg_fill: Some(AggregateLegFillProof {
+                    leg_id: 801,
+                    version_before: 1,
+                    version_after: 2,
+                    planned_quantity: fixed("1"),
+                    filled_quantity_before: fixed("0"),
+                    filled_quantity_after: fixed("1"),
+                }),
+                allocation_fills: vec![AggregateAllocationFillProof {
+                    allocation_id: 1_001,
+                    leg_id: Some(801),
+                    batch_id: 401,
+                    applied_quantity_before: fixed("0"),
+                    applied_quantity_after: fixed("1"),
+                }],
+                quantity_lock_fill: Some(AggregateQuantityLockFillProof {
+                    lock_id: 901,
+                    version_before: 0,
+                    version_after: 1,
+                    quantity: fixed("1"),
+                    consumed_quantity_before: fixed("0"),
+                    consumed_quantity_after: fixed("1"),
+                }),
+                batch_fills: vec![AggregateBatchFillProof {
+                    batch_id: 401,
+                    cycle_id: 201,
+                    sequence_no: 1,
+                    remaining_quantity_before: fixed("1"),
+                    remaining_quantity_after: fixed("0"),
+                    average_price_before: fixed("100"),
+                    average_price_after: Some(fixed("100")),
+                }],
             }),
             position: Some(partial_recovery.positions[0].clone()),
             cycles: vec![partial_recovery.cycles[0].clone()],
@@ -1318,6 +1386,32 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
         Err(EngineFault::InvalidSnapshot),
         "a root-only snapshot cannot prove an observed aggregate fill"
     );
+    let mut terminal_after_peer_fill = partial_recovery.clone();
+    terminal_after_peer_fill.state_version = 3;
+    terminal_after_peer_fill.positions[1].position_version = 2;
+    terminal_after_peer_fill.positions[1].local_long_size = fixed("75");
+    terminal_after_peer_fill.positions[1].local_long_average_price =
+        Some(fixed("93.333333333333333333"));
+    terminal_after_peer_fill.positions[1].gate_long_size = Some(fixed("75"));
+    terminal_after_peer_fill.positions[1].gate_long_entry_price =
+        Some(fixed("93.333333333333333333"));
+    terminal_after_peer_fill.runs[1].position_version = 2;
+    terminal_after_peer_fill.virtual_batches[1].remaining_quantity = fixed("25");
+    terminal_after_peer_fill.cycles[1].version = 2;
+    terminal_after_peer_fill.cycle_trackers[1].version = 2;
+    terminal_after_peer_fill
+        .cross_symbol_aggregate_groups
+        .clear();
+    terminal_after_peer_fill.cross_symbol_legs.clear();
+    terminal_after_peer_fill.cross_symbol_allocations.clear();
+    terminal_after_peer_fill.quantity_locks.clear();
+    terminal_after_peer_fill.aggregate_dependencies.clear();
+    assert_eq!(terminal_after_peer_fill.validate(), Ok(()));
+    let mut terminal_path = partial.clone();
+    terminal_path
+        .install_snapshot(terminal_after_peer_fill)
+        .unwrap();
+    assert!(!terminal_path.requires_resnapshot());
     partial.install_snapshot(partial_recovery).unwrap();
     assert!(!partial.requires_resnapshot());
     assert!(partial.resnapshot_request().is_none());
@@ -1535,6 +1629,283 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
         .unwrap();
     retarget.install_snapshot(transitioned).unwrap();
     assert!(retarget.resnapshot_request().is_none());
+}
+
+#[test]
+fn same_symbol_fill_rejects_the_right_total_from_the_wrong_batch() {
+    let mut initial = same_symbol_aggregate_snapshot("gen-a");
+    initial.virtual_batches.push(VirtualBatchSnapshot {
+        id: 403,
+        cycle_id: 201,
+        sequence_no: 2,
+        layer_no: 1,
+        source_order_id: 603,
+        original_quantity: fixed("1"),
+        remaining_quantity: fixed("1"),
+        average_price: fixed("100"),
+    });
+    initial.positions[0].local_long_size = fixed("3");
+    initial.positions[0].gate_long_size = Some(fixed("3"));
+    assert_eq!(initial.validate(), Ok(()));
+
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(initial.clone()).unwrap();
+    let candidate = engine
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "105", "105"),
+            bbo(2, "SOXL_USDT", "102", "102"),
+        ])
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.side == "sell")
+        .unwrap();
+    engine
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id.clone(),
+            intent_id: Some("intent-wrong-batch".to_owned()),
+            outcome: DispatchOutcome::Prepared,
+        })
+        .unwrap();
+
+    let mut wrong = initial;
+    wrong.state_version = 2;
+    wrong.positions[0].position_version = 2;
+    wrong.positions[0].local_long_size = fixed("2");
+    wrong.positions[0].gate_long_size = Some(fixed("2"));
+    wrong.runs[0].position_version = 2;
+    wrong.virtual_batches[2].remaining_quantity = fixed("0");
+    wrong.cycles[0].version = 2;
+    wrong.cycle_trackers[0].version = 2;
+    wrong.same_symbol_aggregate_groups[0].version = 2;
+    wrong.same_symbol_allocations[0].applied_quantity = fixed("2");
+    wrong.aggregate_dependencies[0].version = 2;
+    assert_eq!(wrong.validate(), Ok(()));
+
+    assert_eq!(
+        engine.apply_fill(FillUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id,
+            intent_id: "intent-wrong-batch".to_owned(),
+            position_id: 101,
+            position_version: 2,
+            state_version: 2,
+            terminal: true,
+            aggregate_transition: Some(AggregateFillTransitionProof {
+                kind: "same_symbol".to_owned(),
+                aggregate_group_id: 7,
+                expected_root_version: 1,
+                outcome: "active".to_owned(),
+                leg: "initiator".to_owned(),
+                cycle_id: 201,
+                cycle_version_before: 1,
+                cycle_version: 2,
+                position_id: 101,
+                position_version_before: 1,
+                position_version: 2,
+                position_size_before: fixed("3"),
+                position_size_after: fixed("2"),
+                position_average_price_before: Some(fixed("100")),
+                position_average_price_after: Some(fixed("100")),
+                actual_fill_quantity: fixed("1"),
+                leg_fill: None,
+                allocation_fills: vec![AggregateAllocationFillProof {
+                    allocation_id: 901,
+                    leg_id: None,
+                    batch_id: 401,
+                    applied_quantity_before: fixed("1"),
+                    applied_quantity_after: fixed("2"),
+                }],
+                quantity_lock_fill: None,
+                batch_fills: vec![AggregateBatchFillProof {
+                    batch_id: 403,
+                    cycle_id: 201,
+                    sequence_no: 2,
+                    remaining_quantity_before: fixed("1"),
+                    remaining_quantity_after: fixed("0"),
+                    average_price_before: fixed("100"),
+                    average_price_after: Some(fixed("100")),
+                }],
+            }),
+            position: Some(wrong.positions[0].clone()),
+            cycles: wrong.cycles.clone(),
+            cycle_trackers: wrong.cycle_trackers.clone(),
+            virtual_batches: wrong.virtual_batches.clone(),
+            same_symbol_aggregate_groups: wrong.same_symbol_aggregate_groups.clone(),
+            same_symbol_allocations: wrong.same_symbol_allocations.clone(),
+            cross_symbol_aggregate_groups: vec![],
+            cross_symbol_legs: vec![],
+            cross_symbol_allocations: vec![],
+            quantity_locks: vec![],
+            aggregate_dependencies: wrong.aggregate_dependencies.clone(),
+        }),
+        Err(EngineFault::CandidateConflict)
+    );
+    assert!(engine.requires_resnapshot());
+}
+
+#[test]
+fn terminal_tombstone_rejects_an_incomplete_peer_leg() {
+    let initial = same_symbol_aggregate_snapshot("gen-a");
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(initial.clone()).unwrap();
+    let candidate = engine
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "105", "105"),
+            bbo(2, "SOXL_USDT", "102", "102"),
+        ])
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.side == "sell")
+        .unwrap();
+    engine
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id.clone(),
+            intent_id: Some("intent-incomplete-peer".to_owned()),
+            outcome: DispatchOutcome::Prepared,
+        })
+        .unwrap();
+
+    let mut forged_terminal = initial;
+    forged_terminal.state_version = 2;
+    forged_terminal.positions[0].position_version = 2;
+    forged_terminal.positions[0].local_long_size = fixed("1");
+    forged_terminal.positions[0].gate_long_size = Some(fixed("1"));
+    forged_terminal.runs[0].position_version = 2;
+    forged_terminal.virtual_batches[0].remaining_quantity = fixed("1");
+    forged_terminal.cycles[0].version = 2;
+    forged_terminal.cycle_trackers[0].version = 2;
+    forged_terminal.same_symbol_aggregate_groups.clear();
+    forged_terminal.same_symbol_allocations.clear();
+    forged_terminal.aggregate_dependencies.clear();
+    assert_eq!(forged_terminal.validate(), Ok(()));
+
+    assert_eq!(
+        engine.apply_fill(FillUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id,
+            intent_id: "intent-incomplete-peer".to_owned(),
+            position_id: 101,
+            position_version: 2,
+            state_version: 2,
+            terminal: true,
+            aggregate_transition: Some(AggregateFillTransitionProof {
+                kind: "same_symbol".to_owned(),
+                aggregate_group_id: 7,
+                expected_root_version: 1,
+                outcome: "terminal".to_owned(),
+                leg: "initiator".to_owned(),
+                cycle_id: 201,
+                cycle_version_before: 1,
+                cycle_version: 2,
+                position_id: 101,
+                position_version_before: 1,
+                position_version: 2,
+                position_size_before: fixed("2"),
+                position_size_after: fixed("1"),
+                position_average_price_before: Some(fixed("100")),
+                position_average_price_after: Some(fixed("100")),
+                actual_fill_quantity: fixed("1"),
+                leg_fill: None,
+                allocation_fills: vec![AggregateAllocationFillProof {
+                    allocation_id: 901,
+                    leg_id: None,
+                    batch_id: 401,
+                    applied_quantity_before: fixed("1"),
+                    applied_quantity_after: fixed("2"),
+                }],
+                quantity_lock_fill: None,
+                batch_fills: vec![AggregateBatchFillProof {
+                    batch_id: 401,
+                    cycle_id: 201,
+                    sequence_no: 1,
+                    remaining_quantity_before: fixed("2"),
+                    remaining_quantity_after: fixed("1"),
+                    average_price_before: fixed("100"),
+                    average_price_after: Some(fixed("100")),
+                }],
+            }),
+            position: Some(forged_terminal.positions[0].clone()),
+            cycles: forged_terminal.cycles.clone(),
+            cycle_trackers: forged_terminal.cycle_trackers.clone(),
+            virtual_batches: forged_terminal.virtual_batches.clone(),
+            same_symbol_aggregate_groups: vec![],
+            same_symbol_allocations: vec![],
+            cross_symbol_aggregate_groups: vec![],
+            cross_symbol_legs: vec![],
+            cross_symbol_allocations: vec![],
+            quantity_locks: vec![],
+            aggregate_dependencies: vec![],
+        }),
+        Err(EngineFault::CandidateConflict)
+    );
+    assert!(engine.requires_resnapshot());
+}
+
+#[test]
+fn cross_terminal_transition_rejects_missing_leg_lock_or_allocation_proof() {
+    let valid = AggregateFillTransitionProof {
+        kind: "cross_symbol".to_owned(),
+        aggregate_group_id: 7,
+        expected_root_version: 1,
+        outcome: "terminal".to_owned(),
+        leg: "source".to_owned(),
+        cycle_id: 201,
+        cycle_version_before: 1,
+        cycle_version: 2,
+        position_id: 101,
+        position_version_before: 1,
+        position_version: 2,
+        position_size_before: fixed("1"),
+        position_size_after: fixed("0"),
+        position_average_price_before: Some(fixed("100")),
+        position_average_price_after: None,
+        actual_fill_quantity: fixed("1"),
+        leg_fill: Some(AggregateLegFillProof {
+            leg_id: 801,
+            version_before: 1,
+            version_after: 2,
+            planned_quantity: fixed("1"),
+            filled_quantity_before: fixed("0"),
+            filled_quantity_after: fixed("1"),
+        }),
+        allocation_fills: vec![AggregateAllocationFillProof {
+            allocation_id: 1_001,
+            leg_id: Some(801),
+            batch_id: 401,
+            applied_quantity_before: fixed("0"),
+            applied_quantity_after: fixed("1"),
+        }],
+        quantity_lock_fill: Some(AggregateQuantityLockFillProof {
+            lock_id: 901,
+            version_before: 0,
+            version_after: 1,
+            quantity: fixed("1"),
+            consumed_quantity_before: fixed("0"),
+            consumed_quantity_after: fixed("1"),
+        }),
+        batch_fills: vec![AggregateBatchFillProof {
+            batch_id: 401,
+            cycle_id: 201,
+            sequence_no: 1,
+            remaining_quantity_before: fixed("1"),
+            remaining_quantity_after: fixed("0"),
+            average_price_before: fixed("100"),
+            average_price_after: Some(fixed("100")),
+        }],
+    };
+    assert_eq!(valid.validate(), Ok(()));
+
+    let mut missing_leg = valid.clone();
+    missing_leg.leg_fill = None;
+    assert!(missing_leg.validate().is_err());
+    let mut missing_lock = valid.clone();
+    missing_lock.quantity_lock_fill = None;
+    assert!(missing_lock.validate().is_err());
+    let mut missing_allocation = valid;
+    missing_allocation.allocation_fills.clear();
+    assert!(missing_allocation.validate().is_err());
 }
 
 #[test]
@@ -1965,10 +2336,34 @@ fn aggregate_terminal_fill_tombstone_requires_exact_position_and_root_removal() 
                 outcome: "terminal".to_owned(),
                 leg: "initiator".to_owned(),
                 cycle_id: 201,
+                cycle_version_before: 1,
                 cycle_version: 2,
                 position_id: 101,
+                position_version_before: 1,
                 position_version: 2,
+                position_size_before: fixed("2"),
+                position_size_after: fixed("1"),
+                position_average_price_before: Some(fixed("100")),
+                position_average_price_after: Some(fixed("100")),
                 actual_fill_quantity: fixed("1"),
+                leg_fill: None,
+                allocation_fills: vec![AggregateAllocationFillProof {
+                    allocation_id: 901,
+                    leg_id: None,
+                    batch_id: 401,
+                    applied_quantity_before: fixed("1"),
+                    applied_quantity_after: fixed("2"),
+                }],
+                quantity_lock_fill: None,
+                batch_fills: vec![AggregateBatchFillProof {
+                    batch_id: 401,
+                    cycle_id: 201,
+                    sequence_no: 1,
+                    remaining_quantity_before: fixed("2"),
+                    remaining_quantity_after: fixed("1"),
+                    average_price_before: fixed("100"),
+                    average_price_after: Some(fixed("100")),
+                }],
             }),
             position: Some(post.positions[0].clone()),
             cycles: post.cycles.clone(),
@@ -2053,10 +2448,34 @@ fn same_symbol_fill_rejects_an_opposite_leg_delta_for_the_bound_candidate() {
                 outcome: "active".to_owned(),
                 leg: "initiator".to_owned(),
                 cycle_id: 201,
+                cycle_version_before: 1,
                 cycle_version: 2,
                 position_id: 101,
+                position_version_before: 1,
                 position_version: 2,
+                position_size_before: fixed("2"),
+                position_size_after: fixed("1"),
+                position_average_price_before: Some(fixed("100")),
+                position_average_price_after: Some(fixed("100")),
                 actual_fill_quantity: fixed("1"),
+                leg_fill: None,
+                allocation_fills: vec![AggregateAllocationFillProof {
+                    allocation_id: 901,
+                    leg_id: None,
+                    batch_id: 401,
+                    applied_quantity_before: fixed("1"),
+                    applied_quantity_after: fixed("2"),
+                }],
+                quantity_lock_fill: None,
+                batch_fills: vec![AggregateBatchFillProof {
+                    batch_id: 401,
+                    cycle_id: 201,
+                    sequence_no: 1,
+                    remaining_quantity_before: fixed("2"),
+                    remaining_quantity_after: fixed("1"),
+                    average_price_before: fixed("100"),
+                    average_price_after: Some(fixed("100")),
+                }],
             }),
             position: Some(wrong.positions[0].clone()),
             cycles: wrong.cycles.clone(),

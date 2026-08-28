@@ -111,6 +111,46 @@ class AggregateRootExpectation:
 
 
 @dataclass(frozen=True, slots=True)
+class AggregateLegFillProof:
+    leg_id: int
+    version_before: int
+    version_after: int
+    planned_quantity: str
+    filled_quantity_before: str
+    filled_quantity_after: str
+
+
+@dataclass(frozen=True, slots=True)
+class AggregateAllocationFillProof:
+    allocation_id: int
+    leg_id: int | None
+    batch_id: int
+    applied_quantity_before: str
+    applied_quantity_after: str
+
+
+@dataclass(frozen=True, slots=True)
+class AggregateQuantityLockFillProof:
+    lock_id: int
+    version_before: int
+    version_after: int
+    quantity: str
+    consumed_quantity_before: str
+    consumed_quantity_after: str
+
+
+@dataclass(frozen=True, slots=True)
+class AggregateBatchFillProof:
+    batch_id: int
+    cycle_id: int
+    sequence_no: int
+    remaining_quantity_before: str
+    remaining_quantity_after: str
+    average_price_before: str
+    average_price_after: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class AggregateFillTransitionProof:
     kind: Literal["same_symbol", "cross_symbol"]
     aggregate_group_id: int
@@ -118,10 +158,149 @@ class AggregateFillTransitionProof:
     outcome: Literal["active", "terminal"]
     leg: Literal["initiator", "opposite", "source", "target"]
     cycle_id: int
+    cycle_version_before: int
     cycle_version: int
     position_id: int
+    position_version_before: int
     position_version: int
+    position_size_before: str
+    position_size_after: str
+    position_average_price_before: str | None
+    position_average_price_after: str | None
     actual_fill_quantity: str
+    leg_fill: AggregateLegFillProof | None
+    allocation_fills: tuple[AggregateAllocationFillProof, ...]
+    quantity_lock_fill: AggregateQuantityLockFillProof | None
+    batch_fills: tuple[AggregateBatchFillProof, ...]
+
+
+def validate_aggregate_fill_transition_proof(
+    proof: AggregateFillTransitionProof,
+) -> None:
+    """Validate the exact Rust-facing aggregate fill/tombstone proof shape."""
+
+    payload = _snapshot_to_wire(proof)
+    _validate_snapshot_dataclass_payload(
+        payload, AggregateFillTransitionProof, "aggregate_fill_transition"
+    )
+    zero = Decimal(0)
+    actual = Decimal(proof.actual_fill_quantity)
+    before_size = Decimal(proof.position_size_before)
+    after_size = Decimal(proof.position_size_after)
+    if (
+        proof.aggregate_group_id <= 0
+        or proof.expected_root_version <= 0
+        or proof.cycle_id <= 0
+        or proof.cycle_version_before <= 0
+        or proof.cycle_version <= 0
+        or proof.position_id <= 0
+        or proof.position_version_before <= 0
+        or proof.position_version <= 0
+        or actual <= zero
+        or before_size < zero
+        or after_size < zero
+        or before_size - after_size != actual
+        or proof.position_version != proof.position_version_before + 1
+        or proof.cycle_version
+        not in {proof.cycle_version_before, proof.cycle_version_before + 1}
+        or (before_size == zero) != (proof.position_average_price_before is None)
+        or (after_size == zero) != (proof.position_average_price_after is None)
+        or (
+            proof.position_average_price_before is not None
+            and Decimal(proof.position_average_price_before) <= zero
+        )
+        or (
+            proof.position_average_price_after is not None
+            and Decimal(proof.position_average_price_after) <= zero
+        )
+    ):
+        raise ValueError("aggregate fill transition identity/version is invalid")
+
+    allocations: dict[int, Decimal] = {}
+    allocated = zero
+    allocation_ids: set[int] = set()
+    for item in proof.allocation_fills:
+        delta = Decimal(item.applied_quantity_after) - Decimal(
+            item.applied_quantity_before
+        )
+        if (
+            item.allocation_id <= 0
+            or item.batch_id <= 0
+            or Decimal(item.applied_quantity_before) < zero
+            or delta <= zero
+            or item.allocation_id in allocation_ids
+            or item.batch_id in allocations
+        ):
+            raise ValueError("aggregate allocation fill proof is invalid")
+        allocation_ids.add(item.allocation_id)
+        allocations[item.batch_id] = delta
+        allocated += delta
+
+    batches: dict[int, Decimal] = {}
+    batched = zero
+    for item in proof.batch_fills:
+        delta = Decimal(item.remaining_quantity_before) - Decimal(
+            item.remaining_quantity_after
+        )
+        if (
+            item.batch_id <= 0
+            or item.cycle_id != proof.cycle_id
+            or item.sequence_no <= 0
+            or Decimal(item.remaining_quantity_after) < zero
+            or Decimal(item.average_price_before) <= zero
+            or delta <= zero
+            or item.batch_id in batches
+            or (
+                item.average_price_after is not None
+                and item.average_price_after != item.average_price_before
+            )
+        ):
+            raise ValueError("aggregate batch fill proof is invalid")
+        batches[item.batch_id] = delta
+        batched += delta
+    if allocated != actual or batched != actual or allocations != batches:
+        raise ValueError("aggregate fill proof quantities do not balance")
+
+    if proof.kind == "same_symbol":
+        if (
+            proof.leg not in {"initiator", "opposite"}
+            or proof.leg_fill is not None
+            or proof.quantity_lock_fill is not None
+            or any(item.leg_id is not None for item in proof.allocation_fills)
+        ):
+            raise ValueError("same-symbol aggregate fill proof is invalid")
+        return
+
+    leg = proof.leg_fill
+    lock = proof.quantity_lock_fill
+    if proof.leg not in {"source", "target"} or leg is None or lock is None:
+        raise ValueError("cross-symbol aggregate fill proof is incomplete")
+    leg_delta = Decimal(leg.filled_quantity_after) - Decimal(
+        leg.filled_quantity_before
+    )
+    lock_delta = Decimal(lock.consumed_quantity_after) - Decimal(
+        lock.consumed_quantity_before
+    )
+    if (
+        leg.leg_id <= 0
+        or leg.version_before <= 0
+        or leg.version_after != leg.version_before + 1
+        or Decimal(leg.planned_quantity) <= zero
+        or Decimal(leg.filled_quantity_before) < zero
+        or leg_delta != actual
+        or Decimal(leg.filled_quantity_after) > Decimal(leg.planned_quantity)
+        or lock.lock_id <= 0
+        or not (
+            (lock.version_before == 0 and lock.version_after == 1)
+            or lock.version_after == lock.version_before + 1
+        )
+        or lock.quantity != leg.planned_quantity
+        or Decimal(lock.consumed_quantity_before) < zero
+        or lock_delta != actual
+        or Decimal(lock.consumed_quantity_after) > Decimal(lock.quantity)
+        or any(item.leg_id != leg.leg_id for item in proof.allocation_fills)
+    ):
+        raise ValueError("cross-symbol aggregate fill proof is invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1208,16 +1387,24 @@ _SNAPSHOT_DECIMAL_FIELDS = frozenset(
         "activation_profit_rate",
         "aggregate_quantity",
         "applied_quantity",
+        "applied_quantity_after",
+        "applied_quantity_before",
         "average_fill_price",
         "average_price",
+        "average_price_after",
+        "average_price_before",
         "base_exit_entitlement_carry",
         "base_margin_usdt",
         "callback_rate",
         "combined_projected_pnl_usdt",
         "consumed_quantity",
+        "consumed_quantity_after",
+        "consumed_quantity_before",
         "current_profit_rate",
         "extremum_price",
         "filled_quantity",
+        "filled_quantity_after",
+        "filled_quantity_before",
         "first_order_share",
         "gate_long_entry_price",
         "gate_long_size",
@@ -1249,6 +1436,8 @@ _SNAPSHOT_DECIMAL_FIELDS = frozenset(
         "quantity_step",
         "raw_target_quantity",
         "remaining_quantity",
+        "remaining_quantity_after",
+        "remaining_quantity_before",
         "replenishment_target_price",
         "requested_quantity",
         "rolling_base_reference_average_price",
@@ -1268,6 +1457,9 @@ _SNAPSHOT_DECIMAL_FIELDS = frozenset(
         "trigger_price",
         "trigger_profit_rate",
         "virtual_price",
+        "position_size_after",
+        "position_size_before",
+        "actual_fill_quantity",
     }
 )
 _SNAPSHOT_FORBIDDEN_KEY_PARTS = (

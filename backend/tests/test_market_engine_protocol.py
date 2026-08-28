@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import pytest
 import json
 
 from app.services.market_engine_protocol import (
+    AggregateAllocationFillProof,
+    AggregateBatchFillProof,
+    AggregateFillTransitionProof,
+    AggregateLegFillProof,
+    AggregateQuantityLockFillProof,
     AggregateRootExpectation,
     CalculationEvidence,
     CrossSymbolTransitionRequest,
@@ -17,6 +23,7 @@ from app.services.market_engine_protocol import (
     encode_frame,
     order_candidate,
     resnapshot_required,
+    validate_aggregate_fill_transition_proof,
     FrameTracker,
 )
 
@@ -362,3 +369,68 @@ def test_cross_symbol_transition_request_round_trips_without_recomputation() -> 
     encoded = encode_frame(resnapshot_required(header, request))
 
     assert decode_engine_frame(encoded[4:]).resnapshot_request == request
+
+
+def test_aggregate_fill_transition_proof_is_strict_and_rust_symmetric() -> None:
+    proof = AggregateFillTransitionProof(
+        kind="cross_symbol",
+        aggregate_group_id=7,
+        expected_root_version=1,
+        outcome="terminal",
+        leg="source",
+        cycle_id=201,
+        cycle_version_before=1,
+        cycle_version=2,
+        position_id=101,
+        position_version_before=1,
+        position_version=2,
+        position_size_before="1.000000000000000000",
+        position_size_after="0.000000000000000000",
+        position_average_price_before="100.000000000000000000",
+        position_average_price_after=None,
+        actual_fill_quantity="1.000000000000000000",
+        leg_fill=AggregateLegFillProof(
+            leg_id=801,
+            version_before=1,
+            version_after=2,
+            planned_quantity="1.000000000000000000",
+            filled_quantity_before="0.000000000000000000",
+            filled_quantity_after="1.000000000000000000",
+        ),
+        allocation_fills=(
+            AggregateAllocationFillProof(
+                allocation_id=1001,
+                leg_id=801,
+                batch_id=401,
+                applied_quantity_before="0.000000000000000000",
+                applied_quantity_after="1.000000000000000000",
+            ),
+        ),
+        quantity_lock_fill=AggregateQuantityLockFillProof(
+            lock_id=901,
+            version_before=0,
+            version_after=1,
+            quantity="1.000000000000000000",
+            consumed_quantity_before="0.000000000000000000",
+            consumed_quantity_after="1.000000000000000000",
+        ),
+        batch_fills=(
+            AggregateBatchFillProof(
+                batch_id=401,
+                cycle_id=201,
+                sequence_no=1,
+                remaining_quantity_before="1.000000000000000000",
+                remaining_quantity_after="0.000000000000000000",
+                average_price_before="100.000000000000000000",
+                average_price_after="100.000000000000000000",
+            ),
+        ),
+    )
+    validate_aggregate_fill_transition_proof(proof)
+
+    with pytest.raises(ValueError, match="incomplete"):
+        validate_aggregate_fill_transition_proof(replace(proof, quantity_lock_fill=None))
+    with pytest.raises(ValueError):
+        validate_aggregate_fill_transition_proof(
+            replace(proof, actual_fill_quantity="1")
+        )
