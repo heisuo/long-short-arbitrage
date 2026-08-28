@@ -5,7 +5,10 @@ use std::{
     fmt::{self, Display, Formatter},
     fs,
     future::Future,
-    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    },
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
@@ -42,8 +45,8 @@ use crate::{
     market::{BboEvent, MICRO_BATCH_PERIOD, MarketFault, MicroBatchBuffer},
     protocol::{
         ClientFrame, ClientMessage, EngineFrame, EngineMessage, FrameHeader, FrameTracker,
-        MAX_CONTROL_FRAME_BYTES, PROTOCOL_VERSION, ProtocolError, ResnapshotRequest, decode_frame,
-        encode_frame,
+        MAX_CONTROL_FRAME_BYTES, OrderCandidate, PROTOCOL_VERSION, ProtocolError,
+        ResnapshotRequest, decode_frame, encode_frame,
     },
     state::{
         AggregateDependencySnapshot, CrossSymbolAggregateSnapshot, CrossSymbolAllocationSnapshot,
@@ -392,7 +395,8 @@ impl Runtime {
     }
 
     fn record_fault(&mut self, fault: String) {
-        if self.faults.len() == MAX_FAULT_HISTORY {
+        self.faults.retain(|known| known != &fault);
+        if self.faults.len() >= MAX_FAULT_HISTORY {
             self.faults.pop_front();
         }
         self.faults.push_back(fault);
@@ -455,10 +459,12 @@ impl Runtime {
         self.config_version = Some(snapshot.config_version);
         self.state_version = Some(snapshot.state_version);
         self.desired = contracts(&snapshot.desired_contracts)?;
-        self.fresh.clear();
+        self.fresh
+            .retain(|contract| self.desired.contains(contract));
         self.ready = false;
         self.ready_announced = false;
-        self.seed_quotes.clear();
+        self.seed_quotes
+            .retain(|contract, _| self.desired.contains(contract));
         self.plan_epoch = self
             .plan_epoch
             .checked_add(1)
@@ -687,7 +693,7 @@ pub async fn run_with_connector_and_shutdown(
     shutdown: CancellationToken,
 ) -> Result<(), ServerFault> {
     validate_config(&config)?;
-    let (listener, _lease) = bind_owned_listener_with_hook(&config.socket_path, || {})?;
+    let (listener, _lease) = bind_owned_listener_with_hook(&config.socket_path, |_, _| {})?;
     let control = tokio::select! {
         biased;
         _ = shutdown.cancelled() => return Ok(()),
@@ -1331,16 +1337,11 @@ async fn update_subscriptions_and_ready(
             && state.desired.is_subset(&state.fresh);
         if can_ready && !state.ready_announced {
             let mut quotes = state
-                .desired
+                .seed_quotes
                 .iter()
-                .map(|contract| {
-                    state
-                        .seed_quotes
-                        .get(contract)
-                        .cloned()
-                        .ok_or(ServerFault::ControlState)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                .filter(|(contract, _)| state.desired.contains(*contract))
+                .map(|(_, event)| event.clone())
+                .collect::<Vec<_>>();
             quotes.sort_by_key(|event| event.receive_sequence);
             state
                 .engine
@@ -1381,34 +1382,26 @@ async fn batch_loop(
                         continue;
                     }
                     let event_count = batch.len();
-                    match state.engine.process_batch(batch) {
-                        Ok(candidates) => {
-                            for candidate in candidates {
-                                if !latch.is_open()
-                                    || !state.active()
-                                    || state.gate_plan_epoch != state.plan_epoch
-                                {
-                                    break;
-                                }
-                                let frame = state.outbound(EngineMessage::OrderCandidate(Box::new(candidate)))?;
-                                emit(&outbound, frame)?;
-                                state.candidate_count = state.candidate_count.saturating_add(1);
-                            }
-                        }
+                    let candidates = match state.engine.process_batch(batch) {
+                        Ok(produced) => produced,
                         Err(_) if state.engine.requires_resnapshot() => {
                             state.capture_engine_resnapshot()?;
                             capture_resnapshot_frame(&mut state, &mut frames)?;
+                            Vec::new()
                         }
                         Err(_) => {
                             state.ready = false;
                             return Err(ServerFault::ControlState);
                         }
-                    }
-                    if let Err(error) = state.batches.observe(event_count, started.elapsed()) {
-                        state.ready = false;
-                        state.record_fault("BATCH_OVERRUN".to_owned());
-                        return Err(error);
-                    }
+                    };
+                    finish_batch(
+                        &mut state,
+                        &latch,
+                        &outbound,
+                        candidates,
+                        event_count,
+                        started.elapsed(),
+                    )?;
                 }
                 for frame in frames {
                     emit(&outbound, frame)?;
@@ -1416,6 +1409,31 @@ async fn batch_loop(
             }
         }
     }
+}
+
+fn finish_batch(
+    state: &mut Runtime,
+    latch: &ExecutionLatch,
+    outbound: &mpsc::Sender<EngineFrame>,
+    candidates: Vec<OrderCandidate>,
+    event_count: usize,
+    elapsed: Duration,
+) -> Result<(), ServerFault> {
+    if let Err(error) = state.batches.observe(event_count, elapsed) {
+        state.ready = false;
+        state.ready_announced = false;
+        state.record_fault("BATCH_OVERRUN".to_owned());
+        return Err(error);
+    }
+    for candidate in candidates {
+        if !latch.is_open() || !state.active() || state.gate_plan_epoch != state.plan_epoch {
+            break;
+        }
+        let frame = state.outbound(EngineMessage::OrderCandidate(Box::new(candidate)))?;
+        emit(outbound, frame)?;
+        state.candidate_count = state.candidate_count.saturating_add(1);
+    }
+    Ok(())
 }
 
 async fn health_loop(
@@ -1543,6 +1561,12 @@ fn market_fault(error: MarketFault) -> ServerFault {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SocketIdentity {
+    device: u64,
+    inode: u64,
+}
+
 struct SocketLease {
     path: PathBuf,
     device: u64,
@@ -1550,18 +1574,6 @@ struct SocketLease {
 }
 
 impl SocketLease {
-    fn capture(path: &Path) -> Result<Self, ServerFault> {
-        let metadata = fs::symlink_metadata(path).map_err(|_| ServerFault::SocketIo)?;
-        if !metadata.file_type().is_socket() {
-            return Err(ServerFault::SocketIo);
-        }
-        Ok(Self {
-            path: path.to_owned(),
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
-    }
-
     fn from_identity(path: &Path, device: u64, inode: u64) -> Self {
         Self {
             path: path.to_owned(),
@@ -1569,6 +1581,14 @@ impl SocketLease {
             inode,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PublicationStage {
+    AfterBind,
+    AfterTempProof,
+    BeforeFinalProof,
+    AfterFinalProof,
 }
 
 impl Drop for SocketLease {
@@ -1587,10 +1607,23 @@ impl Drop for SocketLease {
 
 fn bind_owned_listener_with_hook<F>(
     final_path: &Path,
-    before_publish: F,
+    publication_hook: F,
 ) -> Result<(UnixListener, SocketLease), ServerFault>
 where
-    F: FnOnce(),
+    F: FnMut(PublicationStage, &Path),
+{
+    // SAFETY: geteuid has no preconditions and does not mutate process state.
+    let effective_uid = unsafe { libc::geteuid() };
+    bind_owned_listener_for_uid_with_hook(final_path, effective_uid, publication_hook)
+}
+
+fn bind_owned_listener_for_uid_with_hook<F>(
+    final_path: &Path,
+    effective_uid: u32,
+    mut publication_hook: F,
+) -> Result<(UnixListener, SocketLease), ServerFault>
+where
+    F: FnMut(PublicationStage, &Path),
 {
     let parent = final_path.parent().ok_or(ServerFault::InvalidConfig)?;
     if parent.as_os_str().is_empty() || final_path.file_name().is_none() {
@@ -1606,7 +1639,10 @@ where
         Err(_) => return Err(ServerFault::SocketIo),
     }
     let parent_metadata = fs::symlink_metadata(parent).map_err(|_| ServerFault::SocketIo)?;
-    if !parent_metadata.file_type().is_dir() || parent_metadata.mode() & 0o002 != 0 {
+    if !parent_metadata.file_type().is_dir()
+        || parent_metadata.uid() != effective_uid
+        || parent_metadata.mode() & 0o022 != 0
+    {
         return Err(ServerFault::SocketIo);
     }
     match fs::symlink_metadata(final_path) {
@@ -1623,8 +1659,16 @@ where
             ServerFault::SocketIo
         }
     })?;
-    let temp_lease = SocketLease::capture(&temp_path)?;
-    before_publish();
+    publication_hook(PublicationStage::AfterBind, &temp_path);
+    let listener_identity = listener_identity(&listener, &temp_path)?;
+    let temp_identity = path_socket_identity(&temp_path)?;
+    prove_listener_path(&listener, &temp_path, listener_identity)?;
+    publication_hook(PublicationStage::AfterTempProof, &temp_path);
+    if path_socket_identity(&temp_path)? != temp_identity {
+        return Err(ServerFault::SocketIo);
+    }
+    let temp_lease =
+        SocketLease::from_identity(&temp_path, temp_identity.device, temp_identity.inode);
     if let Err(error) = publish_socket_no_replace(&temp_path, final_path) {
         return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
             ServerFault::SocketInUse
@@ -1632,16 +1676,104 @@ where
             ServerFault::SocketIo
         });
     }
-    let final_lease = SocketLease::from_identity(final_path, temp_lease.device, temp_lease.inode);
-    let published = fs::symlink_metadata(final_path).map_err(|_| ServerFault::SocketIo)?;
-    if !published.file_type().is_socket()
-        || published.dev() != temp_lease.device
-        || published.ino() != temp_lease.inode
-    {
+    let published_identity = path_socket_identity(final_path)?;
+    if published_identity != temp_identity {
+        return Err(ServerFault::SocketIo);
+    }
+    let final_lease = SocketLease::from_identity(
+        final_path,
+        published_identity.device,
+        published_identity.inode,
+    );
+    publication_hook(PublicationStage::BeforeFinalProof, final_path);
+    prove_listener_path(&listener, final_path, listener_identity)?;
+    publication_hook(PublicationStage::AfterFinalProof, final_path);
+    if path_socket_identity(final_path)? != published_identity {
         return Err(ServerFault::SocketIo);
     }
     drop(temp_lease);
     Ok((listener, final_lease))
+}
+
+fn listener_identity(
+    listener: &UnixListener,
+    expected_path: &Path,
+) -> Result<SocketIdentity, ServerFault> {
+    let mut identity = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the listener owns a live file descriptor and `identity` points
+    // to writable storage large enough for one libc::stat value.
+    if unsafe { libc::fstat(listener.as_raw_fd(), identity.as_mut_ptr()) } != 0 {
+        return Err(ServerFault::SocketIo);
+    }
+    // SAFETY: successful fstat initialized the complete libc::stat value.
+    let identity = unsafe { identity.assume_init() };
+    if identity.st_mode & libc::S_IFMT != libc::S_IFSOCK
+        || listener
+            .local_addr()
+            .map_err(|_| ServerFault::SocketIo)?
+            .as_pathname()
+            != Some(expected_path)
+    {
+        return Err(ServerFault::SocketIo);
+    }
+    Ok(SocketIdentity {
+        device: identity.st_dev,
+        inode: identity.st_ino,
+    })
+}
+
+fn path_socket_identity(path: &Path) -> Result<SocketIdentity, ServerFault> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| ServerFault::SocketIo)?;
+    if !metadata.file_type().is_socket() {
+        return Err(ServerFault::SocketIo);
+    }
+    Ok(SocketIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+fn prove_listener_path(
+    listener: &UnixListener,
+    path: &Path,
+    listener_identity: SocketIdentity,
+) -> Result<(), ServerFault> {
+    use std::{
+        io::{Read, Write},
+        os::{fd::FromRawFd, unix::net::UnixStream as StdUnixStream},
+    };
+
+    let mut nonce = Uuid::new_v4().as_bytes().to_vec();
+    nonce.extend_from_slice(&listener_identity.device.to_be_bytes());
+    nonce.extend_from_slice(&listener_identity.inode.to_be_bytes());
+    let mut probe = StdUnixStream::connect(path).map_err(|_| ServerFault::SocketIo)?;
+    probe.write_all(&nonce).map_err(|_| ServerFault::SocketIo)?;
+    // SAFETY: accept4 receives a live listening socket descriptor and null
+    // address pointers because the peer address is irrelevant to the proof.
+    let accepted_fd = unsafe {
+        libc::accept4(
+            listener.as_raw_fd(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            libc::SOCK_CLOEXEC,
+        )
+    };
+    if accepted_fd < 0 {
+        return Err(ServerFault::SocketIo);
+    }
+    // SAFETY: successful accept4 returned a new descriptor owned by this call.
+    let mut accepted = unsafe { StdUnixStream::from_raw_fd(accepted_fd) };
+    accepted
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .map_err(|_| ServerFault::SocketIo)?;
+    let mut received = vec![0_u8; nonce.len()];
+    accepted
+        .read_exact(&mut received)
+        .map_err(|_| ServerFault::SocketIo)?;
+    if received != nonce {
+        return Err(ServerFault::SocketIo);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1677,7 +1809,43 @@ fn publish_socket_no_replace(source: &Path, target: &Path) -> std::io::Result<()
 #[cfg(test)]
 mod socket_publication_tests {
     use super::*;
+    use crate::{
+        Fixed18,
+        protocol::{CalculationEvidence, OrderCandidate},
+    };
     use std::os::unix::fs::PermissionsExt;
+
+    fn candidate() -> OrderCandidate {
+        OrderCandidate {
+            candidate_id: "candidate-overrun".to_owned(),
+            trigger_identity: "trigger-overrun".to_owned(),
+            purpose: "initial".to_owned(),
+            contract: "SOXL_USDT".to_owned(),
+            side: "buy".to_owned(),
+            quantity: Fixed18::parse("1").unwrap(),
+            reduce_only: false,
+            layer_no: 1,
+            quote_sequence: 1,
+            quote_received_at: 1,
+            config_version: 1,
+            position_version: 1,
+            aggregate_group_version: 0,
+            calculation_evidence: CalculationEvidence {
+                trigger_price: Fixed18::parse("101").unwrap(),
+                bid: Fixed18::parse("100").unwrap(),
+                ask: Fixed18::parse("101").unwrap(),
+                interval_peak: None,
+                callback_price: None,
+                actual_layer: None,
+                share: None,
+                source_value: None,
+                target_reference_price: None,
+                quantity_before_rounding: None,
+                quantity_after_rounding: None,
+                batch_ids: vec![],
+            },
+        }
+    }
 
     fn private_test_path(label: &str) -> PathBuf {
         let unique = Uuid::new_v4().simple().to_string();
@@ -1694,8 +1862,10 @@ mod socket_publication_tests {
     #[tokio::test]
     async fn adversarial_final_creation_during_publication_is_never_overwritten() {
         let path = private_test_path("publish-race");
-        let result = bind_owned_listener_with_hook(&path, || {
-            fs::write(&path, b"attacker-owned").unwrap();
+        let result = bind_owned_listener_with_hook(&path, |stage, _| {
+            if stage == PublicationStage::AfterBind {
+                fs::write(&path, b"attacker-owned").unwrap();
+            }
         });
 
         match result {
@@ -1717,7 +1887,7 @@ mod socket_publication_tests {
         symlink(&target, &path).unwrap();
 
         assert!(matches!(
-            bind_owned_listener_with_hook(&path, || {}),
+            bind_owned_listener_with_hook(&path, |_, _| {}),
             Err(ServerFault::SocketInUse)
         ));
         assert_eq!(fs::read(&target).unwrap(), b"target-owned");
@@ -1738,10 +1908,156 @@ mod socket_publication_tests {
         fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o707)).unwrap();
 
         assert!(matches!(
-            bind_owned_listener_with_hook(&path, || {}),
+            bind_owned_listener_with_hook(&path, |_, _| {}),
             Err(ServerFault::SocketIo)
         ));
         assert!(!path.exists());
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn group_writable_parent_is_rejected_before_binding() {
+        let path = private_test_path("group-writable");
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o770)).unwrap();
+
+        let result = bind_owned_listener_with_hook(&path, |_, _| {});
+        let rejected = matches!(result, Err(ServerFault::SocketIo));
+        drop(result);
+        assert!(rejected, "a group-writable parent was accepted");
+        assert!(!path.exists());
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parent_owned_by_a_different_effective_user_is_rejected() {
+        let path = private_test_path("foreign-parent");
+        let owner = fs::symlink_metadata(path.parent().unwrap()).unwrap().uid();
+        let foreign_uid = if owner == u32::MAX {
+            owner - 1
+        } else {
+            owner + 1
+        };
+
+        assert!(matches!(
+            bind_owned_listener_for_uid_with_hook(&path, foreign_uid, |_, _| {}),
+            Err(ServerFault::SocketIo)
+        ));
+        assert!(!path.exists());
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn temp_socket_replacement_between_bind_and_identity_capture_is_rejected() {
+        use std::os::unix::net::UnixListener as StdUnixListener;
+
+        let path = private_test_path("temp-replacement");
+        let mut replacement_identity = None;
+        let mut replacement_path = None;
+        let result = bind_owned_listener_with_hook(&path, |stage, temp_path| {
+            if stage == PublicationStage::AfterBind {
+                fs::remove_file(temp_path).unwrap();
+                let replacement = StdUnixListener::bind(temp_path).unwrap();
+                let metadata = fs::symlink_metadata(temp_path).unwrap();
+                replacement_identity = Some((metadata.dev(), metadata.ino()));
+                replacement_path = Some(temp_path.to_owned());
+                drop(replacement);
+            }
+        });
+
+        match result {
+            Err(error) => assert_eq!(error, ServerFault::SocketIo),
+            Ok(_) => panic!("a replacement temp socket inherited listener ownership"),
+        }
+        let replacement_path = replacement_path.unwrap();
+        let published = fs::symlink_metadata(&replacement_path).unwrap();
+        assert_eq!(
+            (published.dev(), published.ino()),
+            replacement_identity.unwrap()
+        );
+        assert!(!path.exists());
+        fs::remove_file(replacement_path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn temp_socket_replacement_after_proof_before_publish_is_rejected_and_preserved() {
+        use std::os::unix::net::UnixListener as StdUnixListener;
+
+        let path = private_test_path("after-temp-proof");
+        let mut replacement_identity = None;
+        let mut replacement_path = None;
+        let result = bind_owned_listener_with_hook(&path, |stage, temp_path| {
+            if stage == PublicationStage::AfterTempProof {
+                fs::remove_file(temp_path).unwrap();
+                let replacement = StdUnixListener::bind(temp_path).unwrap();
+                let metadata = fs::symlink_metadata(temp_path).unwrap();
+                replacement_identity = Some((metadata.dev(), metadata.ino()));
+                replacement_path = Some(temp_path.to_owned());
+                drop(replacement);
+            }
+        });
+
+        assert!(matches!(result, Err(ServerFault::SocketIo)));
+        let replacement_path = replacement_path.unwrap();
+        let preserved = fs::symlink_metadata(&replacement_path).unwrap();
+        assert_eq!(
+            (preserved.dev(), preserved.ino()),
+            replacement_identity.unwrap()
+        );
+        assert!(!path.exists());
+        fs::remove_file(replacement_path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn final_socket_replacement_before_proof_is_rejected_and_preserved() {
+        use std::os::unix::net::UnixListener as StdUnixListener;
+
+        let path = private_test_path("before-proof");
+        let mut replacement_identity = None;
+        let result = bind_owned_listener_with_hook(&path, |stage, published_path| {
+            if stage == PublicationStage::BeforeFinalProof {
+                fs::remove_file(published_path).unwrap();
+                let replacement = StdUnixListener::bind(published_path).unwrap();
+                let metadata = fs::symlink_metadata(published_path).unwrap();
+                replacement_identity = Some((metadata.dev(), metadata.ino()));
+                drop(replacement);
+            }
+        });
+
+        assert!(matches!(result, Err(ServerFault::SocketIo)));
+        let published = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            (published.dev(), published.ino()),
+            replacement_identity.unwrap()
+        );
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn final_socket_replacement_after_proof_is_rejected_and_preserved() {
+        use std::os::unix::net::UnixListener as StdUnixListener;
+
+        let path = private_test_path("after-proof");
+        let mut replacement_identity = None;
+        let result = bind_owned_listener_with_hook(&path, |stage, published_path| {
+            if stage == PublicationStage::AfterFinalProof {
+                fs::remove_file(published_path).unwrap();
+                let replacement = StdUnixListener::bind(published_path).unwrap();
+                let metadata = fs::symlink_metadata(published_path).unwrap();
+                replacement_identity = Some((metadata.dev(), metadata.ino()));
+                drop(replacement);
+            }
+        });
+
+        assert!(matches!(result, Err(ServerFault::SocketIo)));
+        let published = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            (published.dev(), published.ino()),
+            replacement_identity.unwrap()
+        );
+        fs::remove_file(&path).unwrap();
         fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
@@ -1754,5 +2070,55 @@ mod socket_publication_tests {
 
         assert_eq!(runtime.faults.len(), MAX_FAULT_HISTORY);
         assert_eq!(runtime.faults.front().unwrap(), "fault-5");
+    }
+
+    #[test]
+    fn repeated_fault_moves_to_latest_without_duplicating_history() {
+        let mut runtime = Runtime::new();
+        for fault in ["A", "B", "A", "C", "B"] {
+            runtime.record_fault(fault.to_owned());
+        }
+
+        assert_eq!(
+            runtime.faults,
+            VecDeque::from(["A".to_owned(), "C".to_owned(), "B".to_owned()])
+        );
+    }
+
+    #[test]
+    fn third_batch_overrun_rejects_candidates_before_any_enqueue() {
+        let mut runtime = Runtime::new();
+        runtime.phase = ControlPhase::Running;
+        runtime.engine_generation = Some("gen-1".to_owned());
+        runtime.strategy_group_id = Some(1);
+        runtime.plan_epoch = 1;
+        runtime.gate_plan_epoch = 1;
+        runtime.ready = true;
+        runtime.ready_announced = true;
+        let latch = ExecutionLatch::new();
+        let (outbound, mut received) = mpsc::channel(1);
+        let overrun = MICRO_BATCH_PERIOD + Duration::from_millis(1);
+
+        for _ in 0..2 {
+            finish_batch(&mut runtime, &latch, &outbound, vec![], 1, overrun).unwrap();
+        }
+        assert_eq!(
+            finish_batch(
+                &mut runtime,
+                &latch,
+                &outbound,
+                vec![candidate()],
+                1,
+                overrun,
+            ),
+            Err(ServerFault::BatchOverrun)
+        );
+
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(runtime.candidate_count, 0);
+        assert!(!runtime.ready);
     }
 }

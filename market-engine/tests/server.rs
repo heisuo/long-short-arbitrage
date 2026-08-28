@@ -1347,6 +1347,114 @@ async fn replace_config_subscribes_only_the_delta_and_waits_for_its_ack_and_fres
 }
 
 #[tokio::test]
+async fn replace_config_retains_quiet_same_ws_quotes_and_only_waits_for_the_new_contract() {
+    let path = socket_path("replace-retains-quotes");
+    let mut gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut initial = snapshot("gen-1", false);
+    add_empty_contract(&mut initial, "BTC_USDT", 1);
+    add_empty_contract(&mut initial, "ETH_USDT", 2);
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, initial).await;
+
+    let _ = gate.outbound.recv().await.unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text(ack_contracts(
+            "subscribe",
+            "success",
+            &["BTC_USDT", "ETH_USDT", "SOXL_USDT"],
+        )))
+        .await
+        .unwrap();
+    for (contract, bid, ask, sequence) in [
+        ("BTC_USDT", "68000", "68001", 1),
+        ("ETH_USDT", "3000", "3001", 2),
+        ("SOXL_USDT", "100", "101", 3),
+    ] {
+        gate.inbound
+            .send(GateTransportMessage::Text(bbo_contract(
+                contract, bid, ask, sequence,
+            )))
+            .await
+            .unwrap();
+    }
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    let mut replacement = snapshot("gen-1", false);
+    replacement.config_version = 2;
+    replacement.state_version = 2;
+    add_empty_contract(&mut replacement, "BTC_USDT", 1);
+    add_empty_contract(&mut replacement, "ETH_USDT", 2);
+    add_empty_contract(&mut replacement, "SOL_USDT", 3);
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(3),
+            message: ClientMessage::ReplaceConfig(serde_json::to_value(replacement).unwrap()),
+        },
+    )
+    .await;
+
+    let request = gate.outbound.recv().await.unwrap();
+    let GateTransportMessage::Text(request) = request else {
+        panic!("expected SOL subscription request");
+    };
+    let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+    assert_eq!(request["payload"], serde_json::json!(["SOL_USDT"]));
+    gate.inbound
+        .send(GateTransportMessage::Text(ack_contracts(
+            "subscribe",
+            "success",
+            &["SOL_USDT"],
+        )))
+        .await
+        .unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo_contract(
+            "SOL_USDT", "200", "201", 4,
+        )))
+        .await
+        .unwrap();
+
+    let ready = next_message(&mut control, "engine_ready").await;
+    let EngineMessage::EngineReady(payload) = ready.message else {
+        unreachable!();
+    };
+    assert_eq!(
+        payload["desired_contracts"],
+        serde_json::json!(["BTC_USDT", "ETH_USDT", "SOL_USDT", "SOXL_USDT"])
+    );
+
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo_contract(
+            "SOXL_USDT",
+            "100",
+            "101",
+            5,
+        )))
+        .await
+        .unwrap();
+    assert_no_candidate_for(&mut control, Duration::from_millis(150)).await;
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo_contract(
+            "SOXL_USDT",
+            "101",
+            "102",
+            6,
+        )))
+        .await
+        .unwrap();
+    let candidate = next_message(&mut control, "order_candidate").await;
+    assert_eq!(candidate.order_candidate().contract, "SOXL_USDT");
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
 async fn prepared_submitted_and_committed_fill_advance_the_engine_before_next_config() {
     let path = socket_path("apply-fill");
     let mut gate = fake_gate();
@@ -1440,22 +1548,6 @@ async fn prepared_submitted_and_committed_fill_advance_the_engine_before_next_co
         },
     )
     .await;
-    loop {
-        let health = next_message(&mut control, "engine_health").await;
-        let EngineMessage::EngineHealth(payload) = health.message else {
-            unreachable!();
-        };
-        if payload["plan_epoch"].as_u64().unwrap() >= 2
-            && payload["gate_plan_epoch"] == payload["plan_epoch"]
-            && payload["ready"] == false
-        {
-            break;
-        }
-    }
-    gate.inbound
-        .send(GateTransportMessage::Text(bbo("101", "102", 3)))
-        .await
-        .unwrap();
     let ready = next_message(&mut control, "engine_ready").await;
     let EngineMessage::EngineReady(payload) = ready.message else {
         unreachable!();
