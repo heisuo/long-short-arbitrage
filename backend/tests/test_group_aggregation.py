@@ -1,8 +1,11 @@
+import hashlib
 from decimal import Decimal
 
 import pytest
 
 from app.domain.execution.group_aggregation import (
+    AggregationMode,
+    aggregation_mode,
     combined_profit_rate,
     floating_loss_layer_count,
     minimum_target_contract_is_safe,
@@ -55,14 +58,15 @@ def test_target_selection_uses_floating_loss_layers_not_total_layers():
             candidate("SOL_USDT", Side.SHORT, loss_layers=7, active_layers=7),
         ),
         prior=None,
-        choose=lambda rows: rows[0],
+        choose_index=lambda length: 0,
     )
 
     assert selected == TargetSelection(
         symbol="SOL_USDT",
         side=Side.SHORT,
         loss_layers=7,
-        candidate_digest="SOL_USDT:short",
+        candidate_digest=hashlib.sha256(b"SOL_USDT:short").hexdigest(),
+        selection_seed=0,
     )
 
 
@@ -71,14 +75,18 @@ def test_unchanged_tie_keeps_persisted_target_without_randomizing_again():
         symbol="BTC_USDT",
         side=Side.LONG,
         loss_layers=6,
-        candidate_digest="BTC_USDT:long|SOL_USDT:short",
+        candidate_digest=hashlib.sha256(
+            b"BTC_USDT:long|SOL_USDT:short"
+        ).hexdigest(),
+        selection_seed=1,
     )
     choose_calls = 0
 
-    def choose(rows: tuple[TargetCandidate, ...]) -> TargetCandidate:
+    def choose_index(length: int) -> int:
         nonlocal choose_calls
         choose_calls += 1
-        return rows[-1]
+        assert length == 2
+        return 1
 
     selected = select_group_target(
         (
@@ -86,7 +94,7 @@ def test_unchanged_tie_keeps_persisted_target_without_randomizing_again():
             candidate("BTC_USDT", Side.LONG, loss_layers=6, active_layers=11),
         ),
         prior=prior,
-        choose=choose,
+        choose_index=choose_index,
     )
 
     assert selected == prior
@@ -98,7 +106,8 @@ def test_new_unique_maximum_switches_target_immediately():
         symbol="BTC_USDT",
         side=Side.LONG,
         loss_layers=4,
-        candidate_digest="BTC_USDT:long",
+        candidate_digest=hashlib.sha256(b"BTC_USDT:long").hexdigest(),
+        selection_seed=0,
     )
 
     selected = select_group_target(
@@ -107,7 +116,7 @@ def test_new_unique_maximum_switches_target_immediately():
             candidate("SOL_USDT", Side.SHORT, loss_layers=5, active_layers=7),
         ),
         prior=prior,
-        choose=lambda rows: rows[0],
+        choose_index=lambda length: 0,
     )
 
     assert (selected.symbol, selected.side, selected.loss_layers) == (
@@ -115,6 +124,66 @@ def test_new_unique_maximum_switches_target_immediately():
         Side.SHORT,
         5,
     )
+    assert selected.selection_seed == 0
+    assert selected.candidate_digest == hashlib.sha256(
+        b"SOL_USDT:short"
+    ).hexdigest()
+
+
+def test_new_tie_persists_injected_sorted_index_across_restart_and_deeper_layers():
+    material = b"BTC_USDT:long|SOL_USDT:short"
+    initial = select_group_target(
+        (
+            candidate("SOL_USDT", Side.SHORT, loss_layers=5, active_layers=8),
+            candidate("BTC_USDT", Side.LONG, loss_layers=5, active_layers=10),
+        ),
+        prior=None,
+        choose_index=lambda length: 1,
+    )
+
+    restarted = select_group_target(
+        (
+            candidate("BTC_USDT", Side.LONG, loss_layers=7, active_layers=10),
+            candidate("SOL_USDT", Side.SHORT, loss_layers=7, active_layers=8),
+        ),
+        prior=initial,
+        choose_index=lambda _length: (_ for _ in ()).throw(
+            AssertionError("unchanged tie must not randomize again")
+        ),
+    )
+
+    assert initial == TargetSelection(
+        symbol="SOL_USDT",
+        side=Side.SHORT,
+        loss_layers=5,
+        candidate_digest=hashlib.sha256(material).hexdigest(),
+        selection_seed=1,
+    )
+    assert restarted.symbol == initial.symbol
+    assert restarted.side == initial.side
+    assert restarted.loss_layers == 7
+    assert restarted.candidate_digest == initial.candidate_digest
+    assert restarted.selection_seed == 1
+
+
+def test_selection_index_factory_must_return_a_bounded_integer():
+    tied = (
+        candidate("BTC_USDT", Side.LONG, loss_layers=2, active_layers=2),
+        candidate("SOL_USDT", Side.SHORT, loss_layers=2, active_layers=2),
+    )
+
+    for invalid in (-1, 2, True):
+        with pytest.raises((TypeError, ValueError), match="index"):
+            select_group_target(
+                tied,
+                prior=None,
+                choose_index=lambda _length, invalid=invalid: invalid,
+            )
+
+
+def test_same_contract_is_classified_as_fallback_without_second_best_target():
+    assert aggregation_mode("SOXL_USDT", "SOXL_USDT") is AggregationMode.SAME_SYMBOL_FALLBACK
+    assert aggregation_mode("ETH_USDT", "BTC_USDT") is AggregationMode.CROSS_SYMBOL
 
 
 def test_target_quantity_uses_source_tail_entry_notional_and_target_contract_value():
@@ -124,7 +193,7 @@ def test_target_quantity_uses_source_tail_entry_notional_and_target_contract_val
         source_entry_price=D("10000"),
         target_contract_multiplier=D("0.01"),
         target_reference_price=D("50"),
-        target_active_layers=10,
+        target_loss_layers=10,
         size_step=D("1"),
     )
 
@@ -140,7 +209,7 @@ def test_target_quantity_half_up_rounds_after_cross_contract_value_conversion():
         source_entry_price=D("10000"),
         target_contract_multiplier=D("0.01"),
         target_reference_price=D("100"),
-        target_active_layers=10,
+        target_loss_layers=10,
         size_step=D("1"),
     )
 
@@ -156,7 +225,7 @@ def test_target_quantity_enforces_one_contract_with_decimal_size_step():
         source_entry_price=D("40"),
         target_contract_multiplier=D("0.01"),
         target_reference_price=D("100"),
-        target_active_layers=5,
+        target_loss_layers=5,
         size_step=D("0.1"),
     )
 
@@ -171,7 +240,7 @@ def test_target_quantity_half_up_rounds_on_decimal_size_step():
         source_entry_price=D("50"),
         target_contract_multiplier=D("0.01"),
         target_reference_price=D("100"),
-        target_active_layers=5,
+        target_loss_layers=5,
         size_step=D("0.1"),
     )
 
@@ -217,8 +286,8 @@ def test_minimum_target_contract_notional_must_be_below_source_notional():
     )
 
 
-@pytest.mark.parametrize("target_active_layers", [0, 32, True])
-def test_target_active_layers_are_bounded_integers(target_active_layers):
+@pytest.mark.parametrize("target_loss_layers", [0, 32, True])
+def test_target_loss_layers_are_bounded_integers(target_loss_layers):
     with pytest.raises((TypeError, ValueError)):
         plan_cross_symbol_quantity(
             source_quantity=D("3"),
@@ -226,7 +295,7 @@ def test_target_active_layers_are_bounded_integers(target_active_layers):
             source_entry_price=D("10000"),
             target_contract_multiplier=D("0.01"),
             target_reference_price=D("100"),
-            target_active_layers=target_active_layers,
+            target_loss_layers=target_loss_layers,
             size_step=D("1"),
         )
 
@@ -239,6 +308,27 @@ def test_target_candidate_rejects_loss_layers_above_active_layers():
             loss_layers=11,
             active_layers=10,
         )
+
+
+def test_layer_thirty_one_is_valid_for_selection_and_sizing():
+    selected = select_group_target(
+        (candidate("BTC_USDT", Side.LONG, loss_layers=31, active_layers=31),),
+        prior=None,
+        choose_index=lambda _length: 0,
+    )
+    plan = plan_cross_symbol_quantity(
+        source_quantity=D("31"),
+        source_contract_multiplier=D("1"),
+        source_entry_price=D("2"),
+        target_contract_multiplier=D("1"),
+        target_reference_price=D("1"),
+        target_loss_layers=31,
+        size_step=D("1"),
+    )
+
+    assert selected.loss_layers == 31
+    assert plan.real_target_layer == 31
+    assert plan.selection_share == D("0.016129032258064516")
 
 
 def test_batch_quote_rejects_negative_remaining_quantity():

@@ -6,7 +6,16 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct AggregateId(pub u64);
+pub enum AggregateKind {
+    SameSymbol,
+    CrossSymbol,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct AggregateId {
+    pub kind: AggregateKind,
+    pub id: u64,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AggregateDependency {
@@ -61,7 +70,7 @@ impl DependencyIndex {
         let mut by_contract: BTreeMap<String, Vec<AggregateId>> = BTreeMap::new();
         let mut ids = BTreeSet::new();
         for group in groups {
-            if group.id.0 == 0 {
+            if group.id.id == 0 {
                 return Err(DependencyError::InvalidAggregateId);
             }
             if !ids.insert(group.id) {

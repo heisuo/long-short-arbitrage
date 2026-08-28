@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
+from enum import Enum
 from fractions import Fraction
+import hashlib
+import re
 
 from .pricing import validated_execution_decimal
 from .types import (
@@ -20,6 +23,12 @@ from .types import (
 
 ONE = Decimal("1")
 EXECUTION_QUANTUM = Decimal("0.000000000000000001")
+_CONTRACT_RE = re.compile(r"[A-Z0-9]{2,20}_[A-Z0-9]{2,20}\Z")
+
+
+class AggregationMode(str, Enum):
+    SAME_SYMBOL_FALLBACK = "same_symbol_fallback"
+    CROSS_SYMBOL = "cross_symbol"
 
 
 def floating_loss_layer_count(
@@ -51,11 +60,28 @@ def _candidate_key(candidate: TargetCandidate) -> tuple[str, str]:
     return candidate.symbol, candidate.side.value
 
 
+def target_candidate_digest(candidates: Sequence[TargetCandidate]) -> str:
+    """Hash a sorted target identity set using the persisted protocol material."""
+    if not candidates:
+        raise ValueError("target candidate digest requires at least one candidate")
+    ordered = sorted(candidates, key=_candidate_key)
+    identities = [
+        (candidate.symbol, candidate.side)
+        for candidate in ordered
+    ]
+    if len(set(identities)) != len(identities):
+        raise ValueError("target candidate identities must be unique")
+    digest_material = "|".join(
+        f"{candidate.symbol}:{candidate.side.value}" for candidate in ordered
+    )
+    return hashlib.sha256(digest_material.encode("ascii")).hexdigest()
+
+
 def select_group_target(
     candidates: Sequence[TargetCandidate],
     *,
     prior: TargetSelection | None,
-    choose: Callable[[tuple[TargetCandidate, ...]], TargetCandidate],
+    choose_index: Callable[[int], int],
 ) -> TargetSelection | None:
     """Select the maximum-loss-layer target and keep unchanged ties stable."""
     eligible = tuple(candidate for candidate in candidates if candidate.loss_layers > 0)
@@ -69,30 +95,58 @@ def select_group_target(
             key=_candidate_key,
         )
     )
-    digest = "|".join(
-        f"{candidate.symbol}:{candidate.side.value}" for candidate in tied
-    )
+    digest = target_candidate_digest(tied)
 
     picked: TargetCandidate
-    if prior is not None and prior.candidate_digest == digest:
+    retained = (
+        prior
+        if prior is not None
+        and prior.candidate_digest == digest
+        and any(
+            (candidate.symbol, candidate.side) == (prior.symbol, prior.side)
+            for candidate in tied
+        )
+        else None
+    )
+    if retained is not None:
         picked = next(
             candidate
             for candidate in tied
-            if (candidate.symbol, candidate.side) == (prior.symbol, prior.side)
+            if (candidate.symbol, candidate.side) == (retained.symbol, retained.side)
         )
+        selection_seed = retained.selection_seed
     elif len(tied) == 1:
         picked = tied[0]
+        selection_seed = 0
     else:
-        picked = choose(tied)
-        if picked not in tied:
-            raise ValueError("choose must return one of the tied candidates")
+        selection_seed = choose_index(len(tied))
+        if type(selection_seed) is not int:
+            raise TypeError("choose_index must return an integer index")
+        if not 0 <= selection_seed < len(tied):
+            raise ValueError("choose_index returned an out-of-range index")
+        picked = tied[selection_seed]
 
     return TargetSelection(
         symbol=picked.symbol,
         side=picked.side,
         loss_layers=maximum,
         candidate_digest=digest,
+        selection_seed=selection_seed,
     )
+
+
+def aggregation_mode(source_contract: str, target_contract: str) -> AggregationMode:
+    """Classify a selected target without searching for a second-best target."""
+    if (
+        not isinstance(source_contract, str)
+        or _CONTRACT_RE.fullmatch(source_contract) is None
+        or not isinstance(target_contract, str)
+        or _CONTRACT_RE.fullmatch(target_contract) is None
+    ):
+        raise ValueError("aggregate contract is invalid")
+    if source_contract == target_contract:
+        return AggregationMode.SAME_SYMBOL_FALLBACK
+    return AggregationMode.CROSS_SYMBOL
 
 
 def _fraction_decimal(value: Fraction) -> Decimal:
@@ -120,14 +174,14 @@ def plan_cross_symbol_quantity(
     source_entry_price: Decimal,
     target_contract_multiplier: Decimal,
     target_reference_price: Decimal,
-    target_active_layers: int,
+    target_loss_layers: int,
     size_step: Decimal,
 ) -> CrossSymbolQuantityPlan:
     """Convert a source-tail value share into target contracts at its base price."""
-    if type(target_active_layers) is not int:
-        raise TypeError("target_active_layers must be an integer")
-    if not 1 <= target_active_layers <= 31:
-        raise ValueError("target_active_layers must be from 1 to 31")
+    if type(target_loss_layers) is not int:
+        raise TypeError("target_loss_layers must be an integer")
+    if not 1 <= target_loss_layers <= 31:
+        raise ValueError("target_loss_layers must be from 1 to 31")
     source_contracts = validated_execution_decimal(
         "source_quantity", source_quantity
     )
@@ -145,7 +199,7 @@ def plan_cross_symbol_quantity(
     )
     step = validated_execution_decimal("size_step", size_step)
 
-    share = Fraction(1, 2 * target_active_layers)
+    share = Fraction(1, 2 * target_loss_layers)
     source_notional = (
         Fraction(source_contracts)
         * Fraction(source_multiplier)
@@ -158,7 +212,7 @@ def plan_cross_symbol_quantity(
     target = Fraction(step) * max(rounded_steps, minimum_steps)
 
     return CrossSymbolQuantityPlan(
-        target_active_layers=target_active_layers,
+        real_target_layer=target_loss_layers,
         selection_share=_fraction_decimal(share),
         raw_target_quantity=_fraction_decimal(raw),
         target_quantity=validated_execution_decimal(

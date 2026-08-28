@@ -290,6 +290,7 @@ class TargetSelectionSnapshot:
     max_loss_layers: int
     target_active_layers: int
     candidate_digest: str
+    selection_seed: int
     target_reference_version: int
     version: int
 
@@ -1059,6 +1060,7 @@ _SNAPSHOT_INT_RANGES: dict[tuple[type[object], str], tuple[int, int]] = {
     (SameSymbolAggregateSnapshot, "active_tier"): (1, 4),
     (TargetSelectionSnapshot, "max_loss_layers"): (1, 31),
     (TargetSelectionSnapshot, "target_active_layers"): (1, 31),
+    (TargetSelectionSnapshot, "selection_seed"): (0, 2_147_483_647),
     (CrossSymbolAggregateSnapshot, "target_loss_layers"): (1, 31),
     (CrossSymbolAggregateSnapshot, "target_active_layers"): (1, 31),
     (CrossSymbolAggregateSnapshot, "active_tier"): (1, 4),

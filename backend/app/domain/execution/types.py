@@ -196,11 +196,29 @@ class TargetSelection:
     side: Side
     loss_layers: int
     candidate_digest: str
+    selection_seed: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.side, Side):
+            raise TypeError("side must be a Side")
+        if type(self.loss_layers) is not int or not 1 <= self.loss_layers <= 31:
+            raise ValueError("loss_layers must be from 1 to 31")
+        if (
+            not isinstance(self.candidate_digest, str)
+            or len(self.candidate_digest) != 64
+            or any(character not in "0123456789abcdef" for character in self.candidate_digest)
+        ):
+            raise ValueError("candidate_digest must be lowercase sha256")
+        if (
+            type(self.selection_seed) is not int
+            or not 0 <= self.selection_seed <= 2_147_483_647
+        ):
+            raise ValueError("selection_seed must be a database-safe integer")
 
 
 @dataclass(frozen=True)
 class CrossSymbolQuantityPlan:
-    target_active_layers: int
+    real_target_layer: int
     selection_share: Decimal
     raw_target_quantity: Decimal
     target_quantity: Decimal

@@ -1356,6 +1356,10 @@ class GroupTargetSelection(Base, ExecutionTimestampMixin):
             name="ck_group_target_digest",
         ),
         CheckConstraint(
+            "selection_seed BETWEEN 0 AND 2147483647",
+            name="ck_group_target_selection_seed",
+        ),
+        CheckConstraint(
             "target_reference_version >= 1", name="ck_group_target_reference_version"
         ),
         CheckConstraint("version >= 1", name="ck_group_target_version"),
@@ -1376,6 +1380,9 @@ class GroupTargetSelection(Base, ExecutionTimestampMixin):
     max_loss_layers: Mapped[int] = mapped_column(Integer)
     target_active_layers: Mapped[int] = mapped_column(Integer)
     candidate_digest: Mapped[str] = mapped_column(String(64))
+    selection_seed: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0")
+    )
     target_reference_version: Mapped[int] = mapped_column(Integer)
     version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
 

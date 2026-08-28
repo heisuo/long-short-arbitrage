@@ -2522,14 +2522,13 @@ def strategy_group_schema_mismatch(connection: Connection) -> str | None:
     )
 
 
-def cross_symbol_aggregate_schema_mismatch(connection: Connection) -> str | None:
+def _cross_symbol_aggregate_metadata(*, include_selection_seed: bool) -> MetaData:
     metadata = MetaData()
     for table in STRATEGY_GROUP_METADATA.tables.values():
         table.to_metadata(metadata)
     from app.models import Base
 
     for table_name in (
-        "group_target_selections",
         "cross_symbol_aggregate_groups",
         "cross_symbol_aggregate_legs",
         "execution_quantity_locks",
@@ -2537,6 +2536,82 @@ def cross_symbol_aggregate_schema_mismatch(connection: Connection) -> str | None
         "cross_symbol_leg_fills",
     ):
         Base.metadata.tables[table_name].to_metadata(metadata)
+    if include_selection_seed:
+        Base.metadata.tables["group_target_selections"].to_metadata(metadata)
+    else:
+        target_selections = Table(
+            "group_target_selections",
+            metadata,
+            Column("id", Integer(), primary_key=True),
+            Column(
+                "strategy_group_id",
+                Integer(),
+                ForeignKey("strategy_groups.id", ondelete="CASCADE"),
+                nullable=False,
+            ),
+            Column(
+                "selected_symbol_id",
+                Integer(),
+                ForeignKey("strategy_group_symbols.id", ondelete="RESTRICT"),
+                nullable=False,
+            ),
+            Column("selected_contract", String(48), nullable=False),
+            Column("selected_side", String(8), nullable=False),
+            Column("max_loss_layers", Integer(), nullable=False),
+            Column("target_active_layers", Integer(), nullable=False),
+            Column("candidate_digest", String(64), nullable=False),
+            Column("target_reference_version", Integer(), nullable=False),
+            Column("version", Integer(), nullable=False, server_default=text("1")),
+            Column(
+                "created_at",
+                DateTime(timezone=True),
+                nullable=False,
+                server_default=text(UTC_SERVER_DEFAULT_SQL),
+            ),
+            Column(
+                "updated_at",
+                DateTime(timezone=True),
+                nullable=False,
+                server_default=text(UTC_SERVER_DEFAULT_SQL),
+            ),
+            UniqueConstraint(
+                "strategy_group_id", name="uq_group_target_selection_group"
+            ),
+            CheckConstraint(
+                "selected_side IN ('long', 'short')", name="ck_group_target_side"
+            ),
+            CheckConstraint(
+                "max_loss_layers BETWEEN 1 AND 31",
+                name="ck_group_target_loss_layers",
+            ),
+            CheckConstraint(
+                "target_active_layers BETWEEN max_loss_layers AND 31",
+                name="ck_group_target_active_layers",
+            ),
+            CheckConstraint(
+                "length(candidate_digest) = 64 AND "
+                "candidate_digest NOT GLOB '*[^0-9a-f]*'",
+                name="ck_group_target_digest",
+            ),
+            CheckConstraint(
+                "target_reference_version >= 1",
+                name="ck_group_target_reference_version",
+            ),
+            CheckConstraint("version >= 1", name="ck_group_target_version"),
+            CheckConstraint(
+                _contract_sql("selected_contract"), name="ck_group_target_contract"
+            ),
+            CheckConstraint(
+                _utc_timestamp_sql("created_at"), name="ck_group_target_created_utc"
+            ),
+            CheckConstraint(
+                _utc_timestamp_sql("updated_at"), name="ck_group_target_updated_utc"
+            ),
+        )
+        Index(
+            "ix_group_target_selections_strategy_group_id",
+            target_selections.c.strategy_group_id,
+        )
     from app.core.sql_types import CanonicalDecimal
 
     for table_name in (
@@ -2549,15 +2624,28 @@ def cross_symbol_aggregate_schema_mismatch(connection: Connection) -> str | None
         for column in metadata.tables[table_name].columns:
             if isinstance(column.type, CanonicalDecimal):
                 column.type = String(38)
+    return metadata
+
+
+def cross_symbol_aggregate_schema_mismatch(connection: Connection) -> str | None:
     return _frozen_schema_mismatch(
         connection,
-        metadata,
+        _cross_symbol_aggregate_metadata(include_selection_seed=False),
         versioned=True,
         sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
     )
 
 
-trading_connection_schema_mismatch = cross_symbol_aggregate_schema_mismatch
+def target_selection_seed_schema_mismatch(connection: Connection) -> str | None:
+    return _frozen_schema_mismatch(
+        connection,
+        _cross_symbol_aggregate_metadata(include_selection_seed=True),
+        versioned=True,
+        sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
+    )
+
+
+trading_connection_schema_mismatch = target_selection_seed_schema_mismatch
 
 
 SchemaValidator = Callable[[Connection], str | None]
@@ -2583,4 +2671,5 @@ REVISION_SCHEMA_VALIDATORS: dict[str, SchemaValidator] = {
     "20260825_17": reference_identity_schema_mismatch,
     "20260825_18": strategy_group_schema_mismatch,
     "20260825_19": cross_symbol_aggregate_schema_mismatch,
+    "20260828_20": target_selection_seed_schema_mismatch,
 }

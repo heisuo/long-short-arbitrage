@@ -236,7 +236,7 @@ def test_execution_head_migrates_empty_database_with_frozen_schema_and_metadata_
         BASELINE_TABLE_NAMES | EXECUTION_TABLE_NAMES | {"alembic_version"}
     )
     with database.engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "20260825_19"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "20260828_20"
         assert connection.exec_driver_sql(
             "SELECT count(*) FROM strategy_configs "
             "WHERE cross_first_order_aggregate_enabled <> 0"
@@ -281,6 +281,37 @@ def test_rounded_aggregate_revision_clears_carry_and_adds_unbound_runtime_pair(t
             "WHERE side_cycle_id = 1"
         ).one()
         assert row == (_canonical_integral(0), None, None)
+
+
+def test_target_selection_seed_revision_backfills_zero_and_enforces_bounds(tmp_path):
+    database = Database(f"sqlite:///{tmp_path / 'target-selection-seed.db'}")
+    config = _alembic_config(str(database.engine.url))
+    with database.engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "20260825_17")
+        insert_execution_order_fixture(connection, status="prepared")
+        command.upgrade(config, "20260825_19")
+        group_id, symbol_id, contract = connection.exec_driver_sql(
+            "SELECT g.id, s.id, s.contract FROM strategy_groups g "
+            "JOIN strategy_group_symbols s ON s.group_id = g.id LIMIT 1"
+        ).one()
+        connection.exec_driver_sql(
+            "INSERT INTO group_target_selections "
+            "(strategy_group_id, selected_symbol_id, selected_contract, selected_side, "
+            "max_loss_layers, target_active_layers, candidate_digest, "
+            "target_reference_version, version) VALUES (?, ?, ?, 'long', 1, 1, ?, 1, 1)",
+            (group_id, symbol_id, contract, "a" * 64),
+        )
+
+        command.upgrade(config, "20260828_20")
+
+        assert connection.exec_driver_sql(
+            "SELECT selection_seed FROM group_target_selections"
+        ).scalar_one() == 0
+        with pytest.raises(IntegrityError):
+            connection.exec_driver_sql(
+                "UPDATE group_target_selections SET selection_seed = -1"
+            )
 
 
 def test_cross_aggregate_revision_defaults_existing_strategy_and_runtime_off(tmp_path):
@@ -572,7 +603,7 @@ def test_terminal_fill_guard_upgrade_accepts_revision_03_without_terminal_histor
         command.upgrade(config, "head")
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-            ).scalar_one() == "20260825_19"
+            ).scalar_one() == "20260828_20"
         assert "terminal_fill_guard" in {
             row[1]
             for row in connection.exec_driver_sql("PRAGMA table_info(managed_orders)")
@@ -2116,6 +2147,7 @@ def test_sqlite_migration_failure_rolls_back_all_ddl_and_retries(tmp_path):
         "20260825_17_cross_aggregate_reference_identity.py",
         "20260825_18_strategy_groups.py",
         "20260825_19_cross_symbol_aggregates.py",
+        "20260828_20_target_selection_seed.py",
     ],
 )
 def test_execution_revision_is_self_contained_and_does_not_import_application_schema(revision_name):
@@ -2197,7 +2229,7 @@ def test_documented_settings_migration_command_upgrades_unversioned_legacy_datab
     with database.engine.connect() as connection:
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-        ).scalar_one() == "20260825_19"
+        ).scalar_one() == "20260828_20"
 
 
 def test_sqlite_online_backup_captures_committed_uncheckpointed_wal(tmp_path):
@@ -2335,7 +2367,7 @@ def test_migrate_is_idempotent(tmp_path):
 
     with database.engine.connect() as connection:
         revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-    assert revision == "20260825_19"
+    assert revision == "20260828_20"
 
 
 def test_migrate_rejects_versioned_database_with_a_missing_baseline_table(tmp_path):
@@ -2545,7 +2577,7 @@ def test_alembic_cli_uses_database_url_from_an_arbitrary_working_directory(tmp_p
     )
 
     assert upgrade.returncode == 0
-    assert "20260825_19" in current.stdout
+    assert "20260828_20" in current.stdout
     assert "No new upgrade operations detected." in check.stdout
 
 

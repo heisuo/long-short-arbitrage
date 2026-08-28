@@ -219,6 +219,7 @@ def cross_symbol_context(
                 max_loss_layers=2,
                 target_active_layers=10,
                 candidate_digest="a" * 64,
+                selection_seed=0,
                 target_reference_version=1,
                 version=1,
                 created_at=NOW,

@@ -1639,7 +1639,7 @@
     {
       "expected": {
         "ok": {
-          "candidate_digest": "SOL_USDT:short",
+          "candidate_digest": "868d6f128d72e1738870700fa924283e9e7020add1c52b4885227ac1237f2b62",
           "loss_layers": 7,
           "selection_seed": 0,
           "side": "short",
@@ -1670,7 +1670,7 @@
     {
       "expected": {
         "ok": {
-          "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+          "candidate_digest": "97083efd39da216a274f603f7e0b1ce20e920e4b9d7f5f4c31db0a192161e5e2",
           "loss_layers": 6,
           "selection_seed": 1,
           "side": "short",
@@ -1701,7 +1701,7 @@
     {
       "expected": {
         "ok": {
-          "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+          "candidate_digest": "97083efd39da216a274f603f7e0b1ce20e920e4b9d7f5f4c31db0a192161e5e2",
           "loss_layers": 6,
           "selection_seed": 1,
           "side": "short",
@@ -1724,7 +1724,7 @@
           }
         ],
         "prior": {
-          "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+          "candidate_digest": "97083efd39da216a274f603f7e0b1ce20e920e4b9d7f5f4c31db0a192161e5e2",
           "loss_layers": 6,
           "selection_seed": 1,
           "side": "short",
@@ -1739,7 +1739,7 @@
     {
       "expected": {
         "ok": {
-          "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+          "candidate_digest": "97083efd39da216a274f603f7e0b1ce20e920e4b9d7f5f4c31db0a192161e5e2",
           "loss_layers": 7,
           "selection_seed": 1,
           "side": "short",
@@ -1762,7 +1762,7 @@
           }
         ],
         "prior": {
-          "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+          "candidate_digest": "97083efd39da216a274f603f7e0b1ce20e920e4b9d7f5f4c31db0a192161e5e2",
           "loss_layers": 6,
           "selection_seed": 1,
           "side": "short",
@@ -1777,7 +1777,7 @@
     {
       "expected": {
         "ok": {
-          "candidate_digest": "SOL_USDT:short",
+          "candidate_digest": "868d6f128d72e1738870700fa924283e9e7020add1c52b4885227ac1237f2b62",
           "loss_layers": 5,
           "selection_seed": 0,
           "side": "short",
@@ -1800,8 +1800,9 @@
           }
         ],
         "prior": {
-          "candidate_digest": "BTC_USDT:long",
+          "candidate_digest": "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9",
           "loss_layers": 4,
+          "selection_seed": 0,
           "side": "long",
           "symbol": "BTC_USDT"
         },
@@ -1814,11 +1815,12 @@
     {
       "expected": {
         "ok": {
+          "candidate_digest": "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9",
           "combined_pnl_usdt": "0.300000000000000000",
           "rate": "1.000000000000000000",
           "raw_target_quantity": "6.000000000000000000",
           "real_target_layer": 5,
-          "selection_seed": 41,
+          "selection_seed": 0,
           "selection_share": "0.100000000000000000",
           "source_notional_usdt": "30.000000000000000000",
           "source_pnl_usdt": "0.300000000000000000",
@@ -1827,7 +1829,14 @@
         }
       },
       "input": {
-        "selection_seed": 41,
+        "candidate_digest": "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9",
+        "selection_candidates": [
+          {
+            "side": "long",
+            "symbol": "BTC_USDT"
+          }
+        ],
+        "selection_seed": 0,
         "source_ask": "9900",
         "source_bid": "9899",
         "source_contract_multiplier": "0.001",
@@ -1881,6 +1890,7 @@
         ],
         "target_bid": "50",
         "target_configured_base_quantity": "100",
+        "target_contract": "BTC_USDT",
         "target_contract_multiplier": "0.01",
         "target_reference_price": "50",
         "target_side": "long",
@@ -1893,11 +1903,12 @@
     {
       "expected": {
         "ok": {
+          "candidate_digest": "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9",
           "combined_pnl_usdt": "1.500000000000000000",
           "rate": "5.000000000000000000",
           "raw_target_quantity": "6.000000000000000000",
           "real_target_layer": 5,
-          "selection_seed": 41,
+          "selection_seed": 0,
           "selection_share": "0.100000000000000000",
           "source_notional_usdt": "30.000000000000000000",
           "source_pnl_usdt": "1.500000000000000000",
@@ -1906,7 +1917,14 @@
         }
       },
       "input": {
-        "selection_seed": 41,
+        "candidate_digest": "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9",
+        "selection_candidates": [
+          {
+            "side": "long",
+            "symbol": "BTC_USDT"
+          }
+        ],
+        "selection_seed": 0,
         "source_ask": "9500",
         "source_bid": "9499",
         "source_contract_multiplier": "0.001",
@@ -1960,6 +1978,7 @@
         ],
         "target_bid": "50",
         "target_configured_base_quantity": "100",
+        "target_contract": "BTC_USDT",
         "target_contract_multiplier": "0.01",
         "target_reference_price": "50",
         "target_side": "long",
@@ -1972,11 +1991,12 @@
     {
       "expected": {
         "ok": {
+          "candidate_digest": "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9",
           "combined_pnl_usdt": "0.300000000000000000",
           "rate": "1.000000000000000000",
           "raw_target_quantity": "4.285714285714285714",
           "real_target_layer": 7,
-          "selection_seed": 41,
+          "selection_seed": 0,
           "selection_share": "0.071428571428571429",
           "source_notional_usdt": "30.000000000000000000",
           "source_pnl_usdt": "0.300000000000000000",
@@ -1985,7 +2005,14 @@
         }
       },
       "input": {
-        "selection_seed": 41,
+        "candidate_digest": "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9",
+        "selection_candidates": [
+          {
+            "side": "long",
+            "symbol": "BTC_USDT"
+          }
+        ],
+        "selection_seed": 0,
         "source_ask": "9900",
         "source_bid": "9899",
         "source_contract_multiplier": "0.001",
@@ -2046,6 +2073,7 @@
         ],
         "target_bid": "50",
         "target_configured_base_quantity": "100",
+        "target_contract": "BTC_USDT",
         "target_contract_multiplier": "0.01",
         "target_reference_price": "50",
         "target_side": "long",
@@ -2058,11 +2086,12 @@
     {
       "expected": {
         "ok": {
+          "candidate_digest": "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9",
           "combined_pnl_usdt": "0.110000000000000002",
           "rate": "5.238095238095238185",
           "raw_target_quantity": "1.050000000000000000",
           "real_target_layer": 1,
-          "selection_seed": 41,
+          "selection_seed": 0,
           "selection_share": "0.500000000000000000",
           "source_notional_usdt": "2.100000000000000000",
           "source_pnl_usdt": "0.210000000000000002",
@@ -2071,7 +2100,14 @@
         }
       },
       "input": {
-        "selection_seed": 41,
+        "candidate_digest": "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9",
+        "selection_candidates": [
+          {
+            "side": "long",
+            "symbol": "BTC_USDT"
+          }
+        ],
+        "selection_seed": 0,
         "source_ask": "0.9",
         "source_bid": "0.8",
         "source_contract_multiplier": "0.999999999999999999",
@@ -2090,6 +2126,7 @@
         ],
         "target_bid": "0.9",
         "target_configured_base_quantity": "100",
+        "target_contract": "BTC_USDT",
         "target_contract_multiplier": "1",
         "target_reference_price": "1",
         "target_side": "long",
@@ -2102,11 +2139,12 @@
     {
       "expected": {
         "ok": {
+          "candidate_digest": "fa8376644e594502c2f7e7947c297c9e7d8ae36ffab160eb28dfd3c3d62a6d58",
           "combined_pnl_usdt": "-0.060000000000000000",
           "rate": "-15.000000000000000000",
           "raw_target_quantity": "0.040000000000000000",
           "real_target_layer": 5,
-          "selection_seed": 7,
+          "selection_seed": 0,
           "selection_share": "0.100000000000000000",
           "source_notional_usdt": "0.400000000000000000",
           "source_pnl_usdt": "0.040000000000000000",
@@ -2115,7 +2153,14 @@
         }
       },
       "input": {
-        "selection_seed": 7,
+        "candidate_digest": "fa8376644e594502c2f7e7947c297c9e7d8ae36ffab160eb28dfd3c3d62a6d58",
+        "selection_candidates": [
+          {
+            "side": "short",
+            "symbol": "BTC_USDT"
+          }
+        ],
+        "selection_seed": 0,
         "source_ask": "45",
         "source_bid": "44",
         "source_contract_multiplier": "0.01",
@@ -2162,6 +2207,7 @@
         ],
         "target_bid": "109",
         "target_configured_base_quantity": "100",
+        "target_contract": "BTC_USDT",
         "target_contract_multiplier": "0.01",
         "target_reference_price": "100",
         "target_side": "short",
@@ -2232,7 +2278,7 @@
         "ok": {
           "mode": "same_symbol_fallback",
           "selection": {
-            "candidate_digest": "SOXL_USDT:long",
+            "candidate_digest": "1c7760efc5c2d7c327829e22d35409f91686645c0b4eb1fd147063048b341d55",
             "loss_layers": 6,
             "selection_seed": 0,
             "side": "long",

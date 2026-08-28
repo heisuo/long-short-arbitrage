@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use ethnum::I256;
+use sha2::{Digest, Sha256};
 
 use crate::Fixed18;
 
@@ -12,6 +13,7 @@ use super::{
 };
 
 const MAX_LAYERS: u8 = 31;
+const MAX_SELECTION_SEED: u64 = 2_147_483_647;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BatchQuote {
@@ -26,6 +28,12 @@ pub struct TargetCandidate {
     pub side: Side,
     pub loss_layers: u8,
     pub active_layers: u8,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetIdentity {
+    pub contract: String,
+    pub side: Side,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,6 +69,27 @@ pub struct PnlLegSnapshot {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrossSymbolPlanSnapshot {
+    pub source_side: Side,
+    pub source_quantity: Fixed18,
+    pub source_contract_multiplier: Fixed18,
+    pub source_tail_fill_price: Fixed18,
+    pub target_contract: String,
+    pub target_side: Side,
+    pub target_contract_multiplier: Fixed18,
+    pub target_reference_price: Fixed18,
+    pub real_target_layer: u8,
+    pub size_step: Fixed18,
+    pub source_notional_usdt: Fixed18,
+    pub selection_share: Fixed18,
+    pub raw_target_quantity: Fixed18,
+    pub target_quantity: Fixed18,
+    pub selection_seed: u64,
+    pub candidate_digest: String,
+    pub selection_candidates: Vec<TargetIdentity>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct AffineLeg {
     coefficient_numerator: I256,
     constant_numerator: I256,
@@ -71,6 +100,17 @@ pub struct CombinedPnlFormula {
     source: AffineLeg,
     target: AffineLeg,
     source_notional_numerator: I256,
+    installed: InstalledPlanEvidence,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InstalledPlanEvidence {
+    real_target_layer: u8,
+    selection_share: Fixed18,
+    raw_target_quantity: Fixed18,
+    target_quantity: Fixed18,
+    selection_seed: u64,
+    candidate_digest: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,7 +122,7 @@ pub struct CombinedPnl {
     pub rate: Fixed18,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CrossSymbolCalculationEvidence {
     pub source_pnl_usdt: Fixed18,
     pub target_pnl_usdt: Fixed18,
@@ -94,6 +134,7 @@ pub struct CrossSymbolCalculationEvidence {
     pub raw_target_quantity: Fixed18,
     pub target_quantity: Fixed18,
     pub selection_seed: u64,
+    pub candidate_digest: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,7 +159,69 @@ pub struct TargetAllocationPlan {
 }
 
 impl CombinedPnlFormula {
-    pub fn install(source: PnlLegSnapshot, target: PnlLegSnapshot) -> DomainResult<Self> {
+    pub fn install(snapshot: CrossSymbolPlanSnapshot) -> DomainResult<Self> {
+        let identities = sorted_target_identities(&snapshot.selection_candidates)?;
+        let digest = target_identity_digest(&identities);
+        if snapshot.candidate_digest != digest || snapshot.selection_seed > MAX_SELECTION_SEED {
+            return Err(DomainError::InvalidInput(
+                "target selection fingerprint is invalid",
+            ));
+        }
+        let selected_index = if identities.len() == 1 {
+            if snapshot.selection_seed != 0 {
+                return Err(DomainError::InvalidInput(
+                    "unique target selection seed must be zero",
+                ));
+            }
+            0
+        } else {
+            usize::try_from(snapshot.selection_seed).map_err(|_| DomainError::Overflow)?
+        };
+        let selected = identities
+            .get(selected_index)
+            .ok_or(DomainError::InvalidInput(
+                "target selection seed is outside the candidate set",
+            ))?;
+        if selected.contract != snapshot.target_contract || selected.side != snapshot.target_side {
+            return Err(DomainError::InvalidInput(
+                "selected target does not match its persisted seed",
+            ));
+        }
+        let source_notional = source_notional_value(
+            snapshot.source_quantity,
+            snapshot.source_contract_multiplier,
+            snapshot.source_tail_fill_price,
+        )?;
+        let sizing = target_contracts(
+            snapshot.source_quantity,
+            snapshot.source_contract_multiplier,
+            snapshot.source_tail_fill_price,
+            snapshot.target_contract_multiplier,
+            snapshot.target_reference_price,
+            snapshot.real_target_layer,
+            snapshot.size_step,
+        )?;
+        if snapshot.source_notional_usdt != source_notional
+            || snapshot.selection_share != sizing.selection_share
+            || snapshot.raw_target_quantity != sizing.raw_target_quantity
+            || snapshot.target_quantity != sizing.target_quantity
+        {
+            return Err(DomainError::InvalidInput(
+                "cross-symbol sizing evidence does not match installed inputs",
+            ));
+        }
+        let source = PnlLegSnapshot {
+            side: snapshot.source_side,
+            quantity: snapshot.source_quantity,
+            contract_multiplier: snapshot.source_contract_multiplier,
+            entry_price: snapshot.source_tail_fill_price,
+        };
+        let target = PnlLegSnapshot {
+            side: snapshot.target_side,
+            quantity: sizing.target_quantity,
+            contract_multiplier: snapshot.target_contract_multiplier,
+            entry_price: snapshot.target_reference_price,
+        };
         let (source_leg, source_notional_numerator) = install_leg(source)?;
         let (target_leg, _) = install_leg(target)?;
         let decimal_denominator =
@@ -132,6 +235,14 @@ impl CombinedPnlFormula {
             source: source_leg,
             target: target_leg,
             source_notional_numerator,
+            installed: InstalledPlanEvidence {
+                real_target_layer: sizing.real_target_layer,
+                selection_share: sizing.selection_share,
+                raw_target_quantity: sizing.raw_target_quantity,
+                target_quantity: sizing.target_quantity,
+                selection_seed: snapshot.selection_seed,
+                candidate_digest: digest,
+            },
         })
     }
 }
@@ -208,6 +319,17 @@ pub fn select_target(
             return Err(DomainError::InvalidInput("target candidate is invalid"));
         }
     }
+    if let Some(previous) = prior
+        && (!valid_contract(&previous.contract)
+            || previous.loss_layers == 0
+            || previous.loss_layers > MAX_LAYERS
+            || previous.selection_seed > MAX_SELECTION_SEED
+            || !valid_candidate_digest(&previous.candidate_digest))
+    {
+        return Err(DomainError::InvalidInput(
+            "persisted target selection is invalid",
+        ));
+    }
     let Some(maximum) = candidates
         .iter()
         .map(|candidate| candidate.loss_layers)
@@ -224,20 +346,14 @@ pub fn select_target(
         (left.contract.as_str(), side_rank(left.side))
             .cmp(&(right.contract.as_str(), side_rank(right.side)))
     });
-    let candidate_digest = tied
+    let identities = tied
         .iter()
-        .map(|candidate| {
-            format!(
-                "{}:{}",
-                candidate.contract,
-                match candidate.side {
-                    Side::Long => "long",
-                    Side::Short => "short",
-                }
-            )
+        .map(|candidate| TargetIdentity {
+            contract: candidate.contract.clone(),
+            side: candidate.side,
         })
-        .collect::<Vec<_>>()
-        .join("|");
+        .collect::<Vec<_>>();
+    let candidate_digest = target_identity_digest(&identities);
 
     let retained = prior.filter(|value| {
         value.candidate_digest == candidate_digest
@@ -245,26 +361,35 @@ pub fn select_target(
                 candidate.contract == value.contract && candidate.side == value.side
             })
     });
-    let selected = if let Some(previous) = retained {
-        tied.iter()
+    let (selected, persisted_seed) = if let Some(previous) = retained {
+        let selected = tied
+            .iter()
             .copied()
             .find(|candidate| {
                 candidate.contract == previous.contract && candidate.side == previous.side
             })
-            .ok_or(DomainError::InvalidInput("persisted target is invalid"))?
+            .ok_or(DomainError::InvalidInput("persisted target is invalid"))?;
+        (selected, previous.selection_seed)
+    } else if tied.len() == 1 {
+        (tied[0], 0)
     } else {
-        let length = u64::try_from(tied.len()).map_err(|_| DomainError::Overflow)?;
-        let index = usize::try_from(selection_seed % length).map_err(|_| DomainError::Overflow)?;
-        tied.get(index)
-            .copied()
-            .ok_or(DomainError::InvalidInput("target tie is empty"))?
+        if selection_seed > MAX_SELECTION_SEED {
+            return Err(DomainError::InvalidInput(
+                "target selection seed exceeds the protocol bound",
+            ));
+        }
+        let index = usize::try_from(selection_seed).map_err(|_| DomainError::Overflow)?;
+        let selected = tied.get(index).copied().ok_or(DomainError::InvalidInput(
+            "target selection seed is outside the tie set",
+        ))?;
+        (selected, selection_seed)
     };
     Ok(Some(TargetSelection {
         contract: selected.contract.clone(),
         side: selected.side,
         loss_layers: selected.loss_layers,
         candidate_digest,
-        selection_seed: retained.map_or(selection_seed, |previous| previous.selection_seed),
+        selection_seed: persisted_seed,
     }))
 }
 
@@ -406,14 +531,7 @@ pub fn calculation_evidence(
     formula: &CombinedPnlFormula,
     source_close_price: Fixed18,
     target_close_price: Fixed18,
-    plan: TargetQuantityPlan,
-    selection_seed: u64,
 ) -> DomainResult<CrossSymbolCalculationEvidence> {
-    if plan.selection_share != aggregate_share(plan.real_target_layer)? {
-        return Err(DomainError::InvalidInput(
-            "target plan share does not match its real layer",
-        ));
-    }
     let pnl = combined_pnl(formula, source_close_price, target_close_price)?;
     Ok(CrossSymbolCalculationEvidence {
         source_pnl_usdt: pnl.source_pnl_usdt,
@@ -421,11 +539,12 @@ pub fn calculation_evidence(
         combined_pnl_usdt: pnl.combined_pnl_usdt,
         source_notional_usdt: pnl.source_notional_usdt,
         rate: pnl.rate,
-        real_target_layer: plan.real_target_layer,
-        selection_share: plan.selection_share,
-        raw_target_quantity: plan.raw_target_quantity,
-        target_quantity: plan.target_quantity,
-        selection_seed,
+        real_target_layer: formula.installed.real_target_layer,
+        selection_share: formula.installed.selection_share,
+        raw_target_quantity: formula.installed.raw_target_quantity,
+        target_quantity: formula.installed.target_quantity,
+        selection_seed: formula.installed.selection_seed,
+        candidate_digest: formula.installed.candidate_digest.clone(),
     })
 }
 
@@ -568,6 +687,55 @@ fn side_rank(side: Side) -> u8 {
         Side::Long => 0,
         Side::Short => 1,
     }
+}
+
+fn sorted_target_identities(values: &[TargetIdentity]) -> DomainResult<Vec<TargetIdentity>> {
+    if values.is_empty() {
+        return Err(DomainError::InvalidInput(
+            "target selection candidate set is empty",
+        ));
+    }
+    let mut keys = HashSet::new();
+    let mut ordered = values.to_vec();
+    for value in &ordered {
+        if !valid_contract(&value.contract)
+            || !keys.insert(format!("{}:{}", value.contract, side_rank(value.side)))
+        {
+            return Err(DomainError::InvalidInput(
+                "target selection candidate identity is invalid",
+            ));
+        }
+    }
+    ordered.sort_by(|left, right| {
+        (left.contract.as_str(), side_rank(left.side))
+            .cmp(&(right.contract.as_str(), side_rank(right.side)))
+    });
+    Ok(ordered)
+}
+
+fn target_identity_digest(values: &[TargetIdentity]) -> String {
+    let material = values
+        .iter()
+        .map(|value| {
+            format!(
+                "{}:{}",
+                value.contract,
+                match value.side {
+                    Side::Long => "long",
+                    Side::Short => "short",
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+    format!("{:x}", Sha256::digest(material.as_bytes()))
+}
+
+fn valid_candidate_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn valid_contract(value: &str) -> bool {

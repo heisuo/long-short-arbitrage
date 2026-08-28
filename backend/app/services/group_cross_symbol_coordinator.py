@@ -2,26 +2,32 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
-import hashlib
 import secrets
 
 from sqlalchemy import select
 
 from app.core.database import Database
 from app.domain.execution.group_aggregation import (
+    AggregationMode,
+    aggregation_mode,
     floating_loss_layer_count,
     minimum_target_contract_is_safe,
     plan_cross_symbol_quantity,
+    select_group_target,
 )
-from app.domain.execution.types import BatchQuote, Side, TargetCandidate
+from app.domain.execution.types import (
+    BatchQuote,
+    Side,
+    TargetCandidate,
+    TargetSelection,
+)
 from app.models import (
     ContractCache,
     CrossSymbolAggregateGroup,
     ExecutionCycleRuntime,
-    GroupTargetSelection,
     SideCycle,
     StrategyGroup,
     StrategyGroupSymbol,
@@ -79,6 +85,7 @@ class GroupCrossSymbolCoordinator:
         repository: GroupAggregationRepository,
         market_hub: LiveMarketHub,
         strategy_group_id: int,
+        selection_index_factory: Callable[[int], int] | None = None,
     ) -> None:
         if not isinstance(database, Database) or not isinstance(
             repository, GroupAggregationRepository
@@ -92,6 +99,9 @@ class GroupCrossSymbolCoordinator:
         self._repository = repository
         self._hub = market_hub
         self._group_id = strategy_group_id
+        self._selection_index_factory = selection_index_factory or secrets.randbelow
+        if not callable(self._selection_index_factory):
+            raise ValueError("selection index factory is invalid")
         self._price_boundaries: dict[
             str, tuple[tuple[str, Decimal], ...]
         ] = {}
@@ -245,48 +255,42 @@ class GroupCrossSymbolCoordinator:
                     ),
                 )
             )
-        eligible = [item for item in candidates if item[1].loss_layers > 0]
-        if not eligible:
+        prior_row = self._repository.target_selection(self._group_id)
+        prior = (
+            None
+            if prior_row is None
+            else TargetSelection(
+                symbol=prior_row.selected_contract,
+                side=Side(prior_row.selected_side),
+                loss_layers=prior_row.max_loss_layers,
+                candidate_digest=prior_row.candidate_digest,
+                selection_seed=prior_row.selection_seed,
+            )
+        )
+        selected = select_group_target(
+            tuple(candidate for _context, candidate in candidates),
+            prior=prior,
+            choose_index=self._selection_index_factory,
+        )
+        if selected is None:
             return None
-        maximum = max(item[1].loss_layers for item in eligible)
-        tied = sorted(
-            (item for item in eligible if item[1].loss_layers == maximum),
-            key=lambda item: (item[0].contract, item[0].side),
+        context, candidate = next(
+            item
+            for item in candidates
+            if (item[1].symbol, item[1].side) == (selected.symbol, selected.side)
         )
-        digest_material = "|".join(
-            f"{item[0].contract}:{item[0].side}" for item in tied
+        unchanged = (
+            prior_row is not None
+            and prior_row.selected_symbol_id == context.symbol_id
+            and prior_row.selected_side == context.side
+            and prior_row.max_loss_layers == candidate.loss_layers
+            and prior_row.target_active_layers == candidate.active_layers
+            and prior_row.candidate_digest == selected.candidate_digest
+            and prior_row.selection_seed == selected.selection_seed
+            and prior_row.target_reference_version == context.reference_version
         )
-        digest = hashlib.sha256(digest_material.encode("ascii")).hexdigest()
-        with self._database.session() as session:
-            prior = session.scalar(
-                select(GroupTargetSelection).where(
-                    GroupTargetSelection.strategy_group_id == self._group_id
-                )
-            )
-            retained = next(
-                (
-                    item
-                    for item in tied
-                    if prior is not None
-                    and prior.candidate_digest == digest
-                    and item[0].symbol_id == prior.selected_symbol_id
-                    and item[0].side == prior.selected_side
-                ),
-                None,
-            )
-            selected = retained or secrets.choice(tied)
-            context, candidate = selected
-            unchanged = (
-                prior is not None
-                and prior.selected_symbol_id == context.symbol_id
-                and prior.selected_side == context.side
-                and prior.max_loss_layers == candidate.loss_layers
-                and prior.target_active_layers == candidate.active_layers
-                and prior.candidate_digest == digest
-                and prior.target_reference_version == context.reference_version
-            )
-            prior_version = None if prior is None else prior.version
-            selection_version = None if prior is None else prior.version
+        prior_version = None if prior_row is None else prior_row.version
+        selection_version = None if prior_row is None else prior_row.version
         if not unchanged:
             persisted = self._repository.publish_candidate_snapshot(
                 strategy_group_id=self._group_id,
@@ -295,13 +299,19 @@ class GroupCrossSymbolCoordinator:
                 selected_side=context.side,
                 max_loss_layers=candidate.loss_layers,
                 target_active_layers=candidate.active_layers,
-                candidate_digest=digest,
+                candidate_digest=selected.candidate_digest,
+                selection_seed=selected.selection_seed,
                 target_reference_version=context.reference_version,
                 expected_version=prior_version,
             )
             selection_version = persisted.version
         assert selection_version is not None
-        return context, candidate.loss_layers, digest, selection_version
+        return (
+            context,
+            candidate.loss_layers,
+            selected.candidate_digest,
+            selection_version,
+        )
 
     @staticmethod
     def _same_plan(group: CrossSymbolAggregateGroup, plan: CrossSymbolTrackingPlan) -> bool:
@@ -400,6 +410,11 @@ class GroupCrossSymbolCoordinator:
                     or source.tail_batch_id == target.reference_batch_id
                 ):
                     continue
+                if (
+                    aggregation_mode(source.contract, target.contract)
+                    is AggregationMode.SAME_SYMBOL_FALLBACK
+                ):
+                    continue
                 quote = quotes[source.contract]
                 if not minimum_target_contract_is_safe(
                     source_notional_usdt=(
@@ -428,7 +443,7 @@ class GroupCrossSymbolCoordinator:
                     source_entry_price=source.tail_price,
                     target_contract_multiplier=target.multiplier,
                     target_reference_price=target.reference_price,
-                    target_active_layers=target.active_layers,
+                    target_loss_layers=target_losses,
                     size_step=target.size_step,
                 )
                 desired_batches.add(source.tail_batch_id)

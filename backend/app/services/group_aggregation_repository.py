@@ -133,14 +133,18 @@ class CrossSymbolTrackingPlan:
             self.target_contract
         ):
             raise GroupAggregationValidationError("aggregate contract is invalid")
+        if self.source_contract == self.target_contract:
+            raise GroupAggregationValidationError(
+                "same-symbol fallback must not create cross-symbol tracking"
+            )
         if not 1 <= self.target_loss_layers <= self.target_active_layers <= 31:
             raise GroupAggregationValidationError("target layers are invalid")
-        expected_share = (Decimal(1) / (2 * self.target_active_layers)).quantize(
+        expected_share = (Decimal(1) / (2 * self.target_loss_layers)).quantize(
             _PRICE_QUANTUM, rounding=ROUND_HALF_EVEN
         )
         if self.selection_share != expected_share:
             raise GroupAggregationValidationError(
-                "selection share must be derived from target active layers"
+                "selection share must be derived from target real loss layers"
             )
 
 
@@ -162,6 +166,7 @@ class GroupAggregationRepository:
         max_loss_layers: int,
         target_active_layers: int,
         candidate_digest: str,
+        selection_seed: int,
         target_reference_version: int,
         expected_version: int | None = None,
     ) -> GroupTargetSelection:
@@ -178,6 +183,8 @@ class GroupAggregationRepository:
             or not 1 <= max_loss_layers <= target_active_layers <= 31
             or not isinstance(candidate_digest, str)
             or re.fullmatch(r"[0-9a-f]{64}", candidate_digest) is None
+            or type(selection_seed) is not int
+            or not 0 <= selection_seed <= 2_147_483_647
             or type(target_reference_version) is not int
             or target_reference_version < 1
         ):
@@ -208,6 +215,7 @@ class GroupAggregationRepository:
                         max_loss_layers=max_loss_layers,
                         target_active_layers=target_active_layers,
                         candidate_digest=candidate_digest,
+                        selection_seed=selection_seed,
                         target_reference_version=target_reference_version,
                     )
                     session.add(selection)
@@ -220,12 +228,23 @@ class GroupAggregationRepository:
                     selection.max_loss_layers = max_loss_layers
                     selection.target_active_layers = target_active_layers
                     selection.candidate_digest = candidate_digest
+                    selection.selection_seed = selection_seed
                     selection.target_reference_version = target_reference_version
                     selection.version += 1
                 session.flush()
                 return selection
         except IntegrityError as error:
             raise GroupAggregationConflict("target selection state conflicts") from error
+
+    def target_selection(self, strategy_group_id: int) -> GroupTargetSelection | None:
+        if type(strategy_group_id) is not int or strategy_group_id < 1:
+            raise GroupAggregationValidationError("strategy group id is invalid")
+        with self._database.session() as session:
+            return session.scalar(
+                select(GroupTargetSelection).where(
+                    GroupTargetSelection.strategy_group_id == strategy_group_id
+                )
+            )
 
     @staticmethod
     def _signed_decimal(name: str, value: Decimal) -> Decimal:

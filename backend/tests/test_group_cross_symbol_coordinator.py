@@ -5,8 +5,17 @@ from decimal import Decimal
 
 import pytest
 
-from app.models import ContractCache, ExecutionCycleRuntime
-from app.models import GroupTargetSelection
+from app.models import (
+    ContractCache,
+    CrossSymbolAggregateGroup,
+    ExecutionCycleRuntime,
+    GroupTargetSelection,
+    ManagedOrder,
+    SideCycle,
+    StrategyGroupSymbol,
+    StrategyRun,
+    VirtualBatch,
+)
 from sqlalchemy import select
 from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.group_aggregation_repository import GroupAggregationRepository
@@ -81,7 +90,14 @@ async def test_coordinator_uses_group_max_loss_target_and_target_layer_share(tmp
     )
     for contract in ("ETH_USDT", "BTC_USDT"):
         await hub.publish(market("trade", contract, price="90"))
-        await hub.publish(market("book_ticker", contract))
+        await hub.publish(
+            market(
+                "book_ticker",
+                contract,
+                bid="101.5" if contract == "BTC_USDT" else "89",
+                ask="102" if contract == "BTC_USDT" else "90",
+            )
+        )
     repository = GroupAggregationRepository(database)
     coordinator = GroupCrossSymbolCoordinator(
         database=database,
@@ -98,13 +114,13 @@ async def test_coordinator_uses_group_max_loss_target_and_target_layer_share(tmp
     assert planned.source_side == "short"
     assert planned.target_contract == "BTC_USDT"
     assert planned.target_side == "long"
-    assert planned.target_loss_layers == 2
+    assert planned.target_loss_layers == 1
     assert planned.target_active_layers == 2
-    assert planned.selection_share == Decimal("0.25")
+    assert planned.selection_share == Decimal("0.5")
     # ETH tail entry notional is 2 * 0.01 * 102 = 2.04 USDT.  The BTC target
-    # has two active layers, so 25% is converted at the fixed BTC rolling-base
+    # has one real loss layer despite two active layers, so 50% is converted at the fixed BTC rolling-base
     # entry value of 101 * 0.001 USDT per contract and half-up rounded.
-    assert planned.target_quantity == Decimal("5")
+    assert planned.target_quantity == Decimal("10")
     assert coordinator.active_source_batch_ids() == {ids["ETH_USDT:batch:2"]}
 
     await hub.publish(market("trade", "ETH_USDT", price="80"))
@@ -115,7 +131,123 @@ async def test_coordinator_uses_group_max_loss_target_and_target_layer_share(tmp
 
     assert len(refreshed) == 1
     assert refreshed[0].id == planned.id
-    assert refreshed[0].target_quantity == Decimal("5")
+    assert refreshed[0].target_quantity == Decimal("10")
+
+
+@pytest.mark.asyncio
+async def test_same_contract_max_target_cancels_stale_tracking_without_a_successor(tmp_path):
+    database, ids = cross_symbol_context(tmp_path)
+    with database.session() as session:
+        for contract, multiplier in (("ETH_USDT", "0.01"), ("BTC_USDT", "0.001")):
+            session.add(
+                ContractCache(
+                    environment="live",
+                    settle="usdt",
+                    symbol=contract,
+                    status="trading",
+                    quanto_multiplier=Decimal(multiplier),
+                    order_size_min=Decimal("1"),
+                    order_size_step=Decimal("1"),
+                    leverage_max=Decimal("100"),
+                    synced_at=NOW,
+                )
+            )
+        eth_run = session.get(StrategyRun, ids["ETH_USDT:run"])
+        long_cycle = SideCycle(
+            run_id=eth_run.id,
+            side="long",
+            cycle_no=2,
+            status="running",
+            next_layer=3,
+            last_fill_price=Decimal("100"),
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(long_cycle)
+        session.flush()
+        runtime = ExecutionCycleRuntime(
+            side_cycle_id=long_cycle.id,
+            rolling_base_reference_version=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(runtime)
+        for index in (1, 2):
+            order = ManagedOrder(
+                run_id=eth_run.id,
+                side_cycle_id=long_cycle.id,
+                side="long",
+                source_namespace=eth_run.source_namespace,
+                purpose="initial" if index == 1 else "replenishment",
+                kind="ordinary",
+                client_tag=f"t-sf-{index}-fixture",
+                gate_order_id=str(eth_run.id * 1000 + index),
+                status="filled",
+                requested_quantity=Decimal("1"),
+                filled_quantity=Decimal("1"),
+                terminal_fill_quantity=Decimal("1"),
+                average_fill_price=Decimal("100") + index,
+                reduce_only=False,
+                layer_no=index - 1,
+                attempt_no=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            session.add(order)
+            session.flush()
+            batch = VirtualBatch(
+                side_cycle_id=long_cycle.id,
+                sequence_no=index,
+                layer_no=index - 1,
+                source_order_id=order.id,
+                original_quantity=Decimal("1"),
+                remaining_quantity=Decimal("1"),
+                average_price=Decimal("100") + index,
+                opened_at=NOW,
+            )
+            session.add(batch)
+            session.flush()
+            if index == 1:
+                runtime.rolling_base_batch_id = batch.id
+                runtime.rolling_base_reference_quantity = Decimal("1")
+                runtime.rolling_base_reference_average_price = batch.average_price
+        session.commit()
+
+    from tests.test_group_aggregation_repository import plan
+
+    repository = GroupAggregationRepository(database)
+    stale = repository.upsert_tracking_group(plan(ids))
+    with database.session() as session:
+        session.get(
+            StrategyGroupSymbol, ids["BTC_USDT:symbol"]
+        ).target_enabled = False
+        session.commit()
+    hub = LiveMarketHub(
+        {"ETH_USDT", "BTC_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    for contract in ("ETH_USDT", "BTC_USDT"):
+        await hub.publish(market("trade", contract, price="90"))
+        await hub.publish(market("book_ticker", contract, bid="89", ask="90"))
+    coordinator = GroupCrossSymbolCoordinator(
+        database=database,
+        repository=repository,
+        market_hub=hub,
+        strategy_group_id=ids["group"],
+        selection_index_factory=lambda _length: 0,
+    )
+
+    assert coordinator.refresh() == ()
+    with database.session() as session:
+        selection = session.scalar(
+            select(GroupTargetSelection).where(
+                GroupTargetSelection.strategy_group_id == ids["group"]
+            )
+        )
+        assert selection.selected_contract == "ETH_USDT"
+        groups = list(session.scalars(select(CrossSymbolAggregateGroup)))
+        assert [(item.id, item.status) for item in groups] == [(stale.id, "canceled")]
 
 
 def test_tracking_plan_accepts_minimum_one_above_point_nine_five_raw(tmp_path):

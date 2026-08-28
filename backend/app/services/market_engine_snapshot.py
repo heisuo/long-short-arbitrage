@@ -534,6 +534,7 @@ class MarketEngineSnapshotBuilder:
                         GroupTargetSelection.max_loss_layers,
                         GroupTargetSelection.target_active_layers,
                         GroupTargetSelection.candidate_digest,
+                        GroupTargetSelection.selection_seed,
                         GroupTargetSelection.target_reference_version,
                         GroupTargetSelection.version,
                     )
@@ -848,6 +849,7 @@ class MarketEngineSnapshotBuilder:
                     max_loss_layers=item.max_loss_layers,
                     target_active_layers=item.target_active_layers,
                     candidate_digest=item.candidate_digest,
+                    selection_seed=item.selection_seed,
                     target_reference_version=item.target_reference_version,
                     version=item.version,
                 )

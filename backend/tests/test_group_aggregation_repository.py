@@ -17,6 +17,7 @@ from app.services.group_aggregation_repository import (
     CrossSymbolTrackingPlan,
     GroupAggregationConflict,
     GroupAggregationRepository,
+    GroupAggregationValidationError,
 )
 from app.services.cross_symbol_price_index import AggregateMetric
 from tests.cross_symbol_fixtures import cross_symbol_context
@@ -49,7 +50,7 @@ def plan(ids: dict[str, int], *, source_batch: int | None = None, target_quantit
         target_reference_quantity=Decimal("20"),
         target_reference_price=Decimal("101"),
         target_contract_multiplier=Decimal("0.001"),
-        selection_share=Decimal("0.05"),
+        selection_share=Decimal("0.25"),
         raw_target_quantity=Decimal(target_quantity),
         target_quantity=Decimal(target_quantity),
         config_version=1,
@@ -65,6 +66,7 @@ def publish_selection(
     side: str,
     expected_version: int = 1,
     reference_version: int = 1,
+    selection_seed: int = 0,
 ):
     return repo.publish_candidate_snapshot(
         strategy_group_id=ids["group"],
@@ -74,6 +76,7 @@ def publish_selection(
         max_loss_layers=2,
         target_active_layers=10,
         candidate_digest=("b" if contract == "BTC_USDT" else "e") * 64,
+        selection_seed=selection_seed,
         target_reference_version=reference_version,
         expected_version=expected_version,
     )
@@ -220,6 +223,7 @@ def test_target_selection_snapshot_is_versioned_and_stable(tmp_path) -> None:
         max_loss_layers=2,
         target_active_layers=10,
         candidate_digest=digest,
+        selection_seed=1,
         target_reference_version=1,
         expected_version=1,
     )
@@ -231,12 +235,39 @@ def test_target_selection_snapshot_is_versioned_and_stable(tmp_path) -> None:
         max_loss_layers=3,
         target_active_layers=10,
         candidate_digest=digest,
+        selection_seed=1,
         target_reference_version=1,
         expected_version=first.version,
     )
 
     assert second.version == first.version + 1
     assert second.max_loss_layers == 3
+    assert second.selection_seed == 1
+    restored = repo.target_selection(ids["group"])
+    assert restored is not None
+    assert restored.selected_contract == "BTC_USDT"
+    assert restored.selection_seed == 1
+    assert restored.candidate_digest == digest
+
+
+@pytest.mark.parametrize("selection_seed", (-1, 2_147_483_648, True))
+def test_target_selection_seed_is_db_safe_and_bounded(tmp_path, selection_seed) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+
+    with pytest.raises(GroupAggregationValidationError, match="selection"):
+        repo.publish_candidate_snapshot(
+            strategy_group_id=ids["group"],
+            selected_symbol_id=ids["BTC_USDT:symbol"],
+            selected_contract="BTC_USDT",
+            selected_side="long",
+            max_loss_layers=2,
+            target_active_layers=10,
+            candidate_digest="a" * 64,
+            selection_seed=selection_seed,
+            target_reference_version=1,
+            expected_version=1,
+        )
 
 
 def test_tracking_metrics_persist_peak_tier_and_drawdown_trigger(tmp_path) -> None:
@@ -413,31 +444,54 @@ def test_target_fill_allocates_oldest_first_and_replay_is_idempotent(tmp_path) -
     assert repo.leg(group.id, "target").filled_quantity == Decimal("2")
 
 
-def test_same_symbol_same_side_uses_distinct_source_and_target_batches(tmp_path) -> None:
+def test_target_fill_can_deplete_the_newest_final_layer_exactly(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids, target_quantity="3"))
+    group = repo.freeze_and_lock(group.id, expected_version=group.version)
+    target_leg = repo.leg(group.id, "target")
+
+    repo.apply_leg_fill(
+        target_leg.id,
+        fill_id="target-fill-final-layer",
+        quantity=Decimal("3"),
+        price=Decimal("68000"),
+    )
+
+    with database.session() as session:
+        assert session.get(VirtualBatch, ids["BTC_USDT:batch:1"]).remaining_quantity == Decimal("0")
+        assert session.get(VirtualBatch, ids["BTC_USDT:batch:2"]).remaining_quantity == Decimal("0")
+
+
+def test_freeze_rejects_target_quantity_above_total_active_inventory(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids, target_quantity="4"))
+
+    with pytest.raises(GroupAggregationConflict, match="target quantity"):
+        repo.freeze_and_lock(group.id, expected_version=group.version)
+
+
+def test_cross_symbol_repository_rejects_same_contract_tracking_plan(tmp_path) -> None:
     database, ids = cross_symbol_context(tmp_path)
     repo = GroupAggregationRepository(database)
     selection = publish_selection(
         repo, ids, contract="ETH_USDT", side="short"
     )
-    same_symbol = replace(
-        plan(ids),
-        target_symbol_id=ids["ETH_USDT:symbol"],
-        target_cycle_id=ids["ETH_USDT:cycle"],
-        target_contract="ETH_USDT",
-        target_side="short",
-        target_reference_quantity=Decimal("2"),
-        target_reference_price=Decimal("101"),
-        target_contract_multiplier=Decimal("0.01"),
-        raw_target_quantity=Decimal("2"),
-        target_quantity=Decimal("2"),
-        selection_version=selection.version,
-    )
-
-    group = repo.upsert_tracking_group(same_symbol)
-    frozen = repo.freeze_and_lock(group.id, expected_version=group.version)
-
-    assert frozen.source_symbol_id == frozen.target_symbol_id
-    assert frozen.source_contract == frozen.target_contract == "ETH_USDT"
+    with pytest.raises(GroupAggregationValidationError, match="same-symbol fallback"):
+        replace(
+            plan(ids),
+            target_symbol_id=ids["ETH_USDT:symbol"],
+            target_cycle_id=ids["ETH_USDT:cycle"],
+            target_contract="ETH_USDT",
+            target_side="short",
+            target_reference_quantity=Decimal("2"),
+            target_reference_price=Decimal("101"),
+            target_contract_multiplier=Decimal("0.01"),
+            raw_target_quantity=Decimal("2"),
+            target_quantity=Decimal("2"),
+            selection_version=selection.version,
+        )
 
 
 def test_reference_version_change_blocks_prepare_and_prepared_group_cannot_retarget(

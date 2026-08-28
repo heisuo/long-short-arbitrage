@@ -18,10 +18,12 @@ from app.domain.execution.ledger import (
     select_aggregate_slice,
 )
 from app.domain.execution.group_aggregation import (
+    aggregation_mode,
     combined_profit_rate,
     floating_loss_layer_count,
     plan_cross_symbol_quantity,
     select_group_target,
+    target_candidate_digest,
 )
 from app.domain.execution.pricing import (
     contracts_for_margin,
@@ -349,10 +351,11 @@ def _target_selection(value: dict[str, Any] | None) -> TargetSelection | None:
         side=_side(value["side"]),
         loss_layers=value["loss_layers"],
         candidate_digest=value["candidate_digest"],
+        selection_seed=value["selection_seed"],
     )
 
 
-def _selection_result(value: TargetSelection | None, seed: int) -> dict[str, Any] | None:
+def _selection_result(value: TargetSelection | None) -> dict[str, Any] | None:
     if value is None:
         return None
     return {
@@ -360,7 +363,7 @@ def _selection_result(value: TargetSelection | None, seed: int) -> dict[str, Any
         "side": value.side.value,
         "loss_layers": value.loss_layers,
         "candidate_digest": value.candidate_digest,
-        "selection_seed": seed,
+        "selection_seed": value.selection_seed,
     }
 
 
@@ -368,24 +371,12 @@ def _run_cross_symbol_select(value: dict[str, Any]) -> dict[str, Any] | None:
     seed = value["selection_seed"]
     candidates = tuple(_target_candidate(item) for item in value["candidates"])
 
-    def choose(rows: tuple[TargetCandidate, ...]) -> TargetCandidate:
-        return rows[seed % len(rows)]
-
     selected = select_group_target(
         candidates,
         prior=_target_selection(value.get("prior")),
-        choose=choose,
+        choose_index=lambda _length: seed,
     )
-    prior = value.get("prior")
-    retained = (
-        selected is not None
-        and prior is not None
-        and selected.symbol == prior["symbol"]
-        and selected.side.value == prior["side"]
-        and selected.candidate_digest == prior["candidate_digest"]
-    )
-    effective_seed = prior.get("selection_seed", seed) if retained else seed
-    return _selection_result(selected, effective_seed)
+    return _selection_result(selected)
 
 
 def _run_cross_symbol_floating_layers(value: dict[str, Any]) -> int:
@@ -432,7 +423,7 @@ def _run_cross_symbol_plan(value: dict[str, Any]) -> dict[str, Any]:
         source_entry_price=Decimal(value["source_tail_fill_price"]),
         target_contract_multiplier=Decimal(value["target_contract_multiplier"]),
         target_reference_price=Decimal(value["target_reference_price"]),
-        target_active_layers=real_target_layer,
+        target_loss_layers=real_target_layer,
         size_step=Decimal(value["target_size_step"]),
     )
     metrics = combined_profit_rate(
@@ -462,6 +453,7 @@ def _run_cross_symbol_plan(value: dict[str, Any]) -> dict[str, Any]:
         "raw_target_quantity": _decimal(plan.raw_target_quantity),
         "target_quantity": _decimal(plan.target_quantity),
         "selection_seed": value["selection_seed"],
+        "candidate_digest": value["candidate_digest"],
     }
 
 
@@ -472,7 +464,7 @@ def _run_cross_symbol_allocation(value: dict[str, Any]) -> dict[str, Any]:
         source_entry_price=Decimal(value["source_tail_fill_price"]),
         target_contract_multiplier=Decimal(value["target_contract_multiplier"]),
         target_reference_price=Decimal(value["target_reference_price"]),
-        target_active_layers=value["real_target_layer"],
+        target_loss_layers=value["real_target_layer"],
         size_step=Decimal(value["target_size_step"]),
     )
     allocation = plan_rounded_aggregate_exit(
@@ -500,11 +492,9 @@ def _run_cross_symbol_mode(value: dict[str, Any]) -> dict[str, Any]:
     if selected is None:
         return {"mode": "ordinary", "selection": None}
     return {
-        "mode": (
-            "same_symbol_fallback"
-            if selected["symbol"] == value["source_contract"]
-            else "cross_symbol"
-        ),
+        "mode": aggregation_mode(
+            value["source_contract"], selected["symbol"]
+        ).value,
         "selection": selected,
     }
 
@@ -611,6 +601,10 @@ def _cross_symbol_plan_input(**overrides: Any) -> dict[str, Any]:
         "source_bid": "9899",
         "source_ask": "9900",
         "target_side": "long",
+        "target_contract": "BTC_USDT",
+        "selection_candidates": [
+            {"symbol": "BTC_USDT", "side": "long"},
+        ],
         "target_contract_multiplier": "0.01",
         "target_reference_price": "50",
         "target_configured_base_quantity": "100",
@@ -628,6 +622,24 @@ def _cross_symbol_plan_input(**overrides: Any) -> dict[str, Any]:
         "selection_seed": 41,
     }
     value.update(overrides)
+    selection_candidates = tuple(
+        TargetCandidate(
+            symbol=item["symbol"],
+            side=_side(item["side"]),
+            loss_layers=1,
+            active_layers=1,
+        )
+        for item in value["selection_candidates"]
+    )
+    selected = select_group_target(
+        selection_candidates,
+        prior=None,
+        choose_index=lambda _length: value["selection_seed"],
+    )
+    if selected is None:
+        raise ValueError("cross-symbol plan fixture requires a target selection")
+    value["candidate_digest"] = target_candidate_digest(selection_candidates)
+    value["selection_seed"] = selected.selection_seed
     return value
 
 
@@ -697,7 +709,7 @@ def _cross_symbol_case_definitions() -> list[tuple[str, str, str, dict[str, Any]
                     "symbol": "SOL_USDT",
                     "side": "short",
                     "loss_layers": 6,
-                    "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+                    "candidate_digest": "97083efd39da216a274f603f7e0b1ce20e920e4b9d7f5f4c31db0a192161e5e2",
                     "selection_seed": 1,
                 },
                 "candidates": [
@@ -716,7 +728,7 @@ def _cross_symbol_case_definitions() -> list[tuple[str, str, str, dict[str, Any]
                     "symbol": "SOL_USDT",
                     "side": "short",
                     "loss_layers": 6,
-                    "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+                    "candidate_digest": "97083efd39da216a274f603f7e0b1ce20e920e4b9d7f5f4c31db0a192161e5e2",
                     "selection_seed": 1,
                 },
                 "candidates": [
@@ -735,7 +747,8 @@ def _cross_symbol_case_definitions() -> list[tuple[str, str, str, dict[str, Any]
                     "symbol": "BTC_USDT",
                     "side": "long",
                     "loss_layers": 4,
-                    "candidate_digest": "BTC_USDT:long",
+                    "candidate_digest": "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9",
+                    "selection_seed": 0,
                 },
                 "candidates": [
                     {"symbol": "BTC_USDT", "side": "long", "loss_layers": 4, "active_layers": 10},
@@ -796,6 +809,7 @@ def _cross_symbol_case_definitions() -> list[tuple[str, str, str, dict[str, Any]
                 source_bid="44",
                 source_ask="45",
                 target_side="short",
+                selection_candidates=[{"symbol": "BTC_USDT", "side": "short"}],
                 target_contract_multiplier="0.01",
                 target_reference_price="100",
                 target_bid="109",

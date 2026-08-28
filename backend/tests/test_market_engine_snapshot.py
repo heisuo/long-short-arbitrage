@@ -578,6 +578,7 @@ def snapshot_context(tmp_path):
                 max_loss_layers=2,
                 target_active_layers=4,
                 candidate_digest="c" * 64,
+                selection_seed=1,
                 target_reference_version=42,
                 version=7,
                 created_at=NOW,
@@ -623,6 +624,7 @@ def test_snapshot_contains_every_symbol_required_for_execution(snapshot_context)
     )
     assert snapshot.positions[1].gate_short_size == "2.000000000000000000"
     assert snapshot.cross_symbol_aggregate_groups[0].target_contract == "SOXL_USDT"
+    assert snapshot.target_selections[0].selection_seed == 1
     assert snapshot.aggregate_dependencies[0].contracts == (
         "BTC_USDT",
         "SOXL_USDT",
@@ -655,6 +657,7 @@ def test_snapshot_frame_excludes_credentials_and_opaque_payloads(snapshot_contex
         "ETH_USDT",
         "SOXL_USDT",
     ]
+    assert decoded.payload["target_selections"][0]["selection_seed"] == 1
     for forbidden_name in (
         "api_key",
         "api_secret",
@@ -669,6 +672,21 @@ def test_snapshot_frame_excludes_credentials_and_opaque_payloads(snapshot_contex
         assert forbidden_name not in wire_text
     for secret in secrets.values():
         assert secret.lower() not in wire_text
+
+
+@pytest.mark.parametrize("selection_seed", (-1, 2_147_483_648, True))
+def test_snapshot_protocol_rejects_unbounded_selection_seed(
+    snapshot_context, selection_seed
+):
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-1")
+
+    _assert_snapshot_record_rejected_at_both_boundaries(
+        snapshot,
+        collection="target_selections",
+        index=0,
+        changes={"selection_seed": selection_seed},
+    )
 
 
 def test_snapshot_versions_follow_config_and_state_mutations(snapshot_context):

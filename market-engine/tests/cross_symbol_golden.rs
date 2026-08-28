@@ -2,15 +2,15 @@ use std::fs;
 
 use market_engine::{
     Fixed18,
-    dependency::{AggregateDependency, AggregateId, DependencyIndex},
+    dependency::{AggregateDependency, AggregateId, AggregateKind, DependencyIndex},
     domain::{
         Side,
         cross_symbol::{
-            AggregationMode, BatchQuote, CombinedPnlFormula, PnlLegSnapshot, TargetAllocationBatch,
-            TargetCandidate, TargetSelection, aggregate_share, aggregation_mode,
-            allocate_target_contracts, calculation_evidence, combined_pnl, executable_close,
-            floating_loss_layers, minimum_target_contract_is_safe, select_target,
-            source_notional_value, target_contracts,
+            AggregationMode, BatchQuote, CombinedPnlFormula, CrossSymbolPlanSnapshot,
+            TargetAllocationBatch, TargetCandidate, TargetIdentity, TargetSelection,
+            aggregate_share, aggregation_mode, allocate_target_contracts, calculation_evidence,
+            combined_pnl, executable_close, floating_loss_layers, minimum_target_contract_is_safe,
+            select_target, source_notional_value, target_contracts,
         },
     },
 };
@@ -117,7 +117,7 @@ fn evaluate(case: &GoldenCase) -> Value {
             select_target(&candidates(input), prior(input, seed).as_ref(), seed)
                 .map(|value| value.as_ref().map(selection_json).unwrap_or(Value::Null))
         }
-        "cross_symbol_plan" => evaluate_plan(input),
+        "cross_symbol_plan" => evaluate_plan(input, &case.expected["ok"]),
         "cross_symbol_allocation" => evaluate_allocation(input),
         "cross_symbol_mode" => {
             let seed = input["selection_seed"].as_u64().expect("seed is valid");
@@ -150,7 +150,7 @@ fn evaluate(case: &GoldenCase) -> Value {
     }
 }
 
-fn evaluate_plan(input: &Value) -> market_engine::domain::DomainResult<Value> {
+fn evaluate_plan(input: &Value, expected: &Value) -> market_engine::domain::DomainResult<Value> {
     let source_side = side(input, "source_side");
     let target_side = side(input, "target_side");
     let source_close = executable_close(
@@ -181,28 +181,42 @@ fn evaluate_plan(input: &Value) -> market_engine::domain::DomainResult<Value> {
         fixed(input, "target_size_step"),
     )?;
     assert_eq!(plan.selection_share, share);
-    let formula = CombinedPnlFormula::install(
-        PnlLegSnapshot {
-            side: source_side,
-            quantity: fixed(input, "source_quantity"),
-            contract_multiplier: fixed(input, "source_contract_multiplier"),
-            entry_price: fixed(input, "source_tail_fill_price"),
-        },
-        PnlLegSnapshot {
-            side: target_side,
-            quantity: plan.target_quantity,
-            contract_multiplier: fixed(input, "target_contract_multiplier"),
-            entry_price: fixed(input, "target_reference_price"),
-        },
-    )?;
+    let selection_candidates = input["selection_candidates"]
+        .as_array()
+        .expect("selection candidates are valid")
+        .iter()
+        .map(|item| TargetIdentity {
+            contract: item["symbol"].as_str().expect("symbol is valid").into(),
+            side: side(item, "side"),
+        })
+        .collect();
+    let formula = CombinedPnlFormula::install(CrossSymbolPlanSnapshot {
+        source_side,
+        source_quantity: fixed(input, "source_quantity"),
+        source_contract_multiplier: fixed(input, "source_contract_multiplier"),
+        source_tail_fill_price: fixed(input, "source_tail_fill_price"),
+        target_contract: input["target_contract"]
+            .as_str()
+            .expect("target contract is valid")
+            .into(),
+        target_side,
+        target_contract_multiplier: fixed(input, "target_contract_multiplier"),
+        target_reference_price: fixed(input, "target_reference_price"),
+        real_target_layer,
+        size_step: fixed(input, "target_size_step"),
+        source_notional_usdt: fixed(expected, "source_notional_usdt"),
+        selection_share: fixed(expected, "selection_share"),
+        raw_target_quantity: fixed(expected, "raw_target_quantity"),
+        target_quantity: fixed(expected, "target_quantity"),
+        selection_seed: input["selection_seed"].as_u64().expect("seed is valid"),
+        candidate_digest: input["candidate_digest"]
+            .as_str()
+            .expect("digest is valid")
+            .into(),
+        selection_candidates,
+    })?;
     let pnl = combined_pnl(&formula, source_close, target_close)?;
-    let evidence = calculation_evidence(
-        &formula,
-        source_close,
-        target_close,
-        plan,
-        input["selection_seed"].as_u64().expect("seed is valid"),
-    )?;
+    let evidence = calculation_evidence(&formula, source_close, target_close)?;
     assert_eq!(evidence.source_pnl_usdt, pnl.source_pnl_usdt);
     assert_eq!(evidence.source_notional_usdt, source_notional);
     Ok(json!({
@@ -216,6 +230,7 @@ fn evaluate_plan(input: &Value) -> market_engine::domain::DomainResult<Value> {
         "raw_target_quantity": evidence.raw_target_quantity,
         "target_quantity": evidence.target_quantity,
         "selection_seed": evidence.selection_seed,
+        "candidate_digest": evidence.candidate_digest,
     }))
 }
 
@@ -286,18 +301,166 @@ fn rust_cross_symbol_domain_matches_python_golden_vectors() {
 
 #[test]
 fn only_groups_depending_on_changed_contract_are_recalculated() {
+    let same_one = AggregateId {
+        kind: AggregateKind::SameSymbol,
+        id: 1,
+    };
+    let cross_one = AggregateId {
+        kind: AggregateKind::CrossSymbol,
+        id: 1,
+    };
+    let cross_two = AggregateId {
+        kind: AggregateKind::CrossSymbol,
+        id: 2,
+    };
     let index = DependencyIndex::from_groups([
-        AggregateDependency::new(AggregateId(1), ["SOXL_USDT", "BNB_USDT"]),
-        AggregateDependency::new(AggregateId(2), ["SOXL_USDT", "ETH_USDT"]),
-        AggregateDependency::new(AggregateId(3), ["BTC_USDT", "ETH_USDT"]),
+        AggregateDependency::new(same_one, ["SOXL_USDT", "BNB_USDT"]),
+        AggregateDependency::new(cross_one, ["SOXL_USDT", "ETH_USDT"]),
+        AggregateDependency::new(cross_two, ["BTC_USDT", "ETH_USDT"]),
     ])
     .expect("dependencies are valid");
 
-    assert_eq!(
-        index.affected("SOXL_USDT"),
-        &[AggregateId(1), AggregateId(2)]
-    );
+    assert_eq!(index.affected("SOXL_USDT"), &[same_one, cross_one]);
     assert!(index.affected("UNRELATED_USDT").is_empty());
+}
+
+fn installed_snapshot() -> CrossSymbolPlanSnapshot {
+    CrossSymbolPlanSnapshot {
+        source_side: Side::Short,
+        source_quantity: Fixed18::parse("3").expect("valid"),
+        source_contract_multiplier: Fixed18::parse("0.001").expect("valid"),
+        source_tail_fill_price: Fixed18::parse("10000").expect("valid"),
+        target_contract: "BTC_USDT".into(),
+        target_side: Side::Long,
+        target_contract_multiplier: Fixed18::parse("0.01").expect("valid"),
+        target_reference_price: Fixed18::parse("50").expect("valid"),
+        real_target_layer: 5,
+        size_step: Fixed18::parse("1").expect("valid"),
+        source_notional_usdt: Fixed18::parse("30").expect("valid"),
+        selection_share: Fixed18::parse("0.1").expect("valid"),
+        raw_target_quantity: Fixed18::parse("6").expect("valid"),
+        target_quantity: Fixed18::parse("6").expect("valid"),
+        selection_seed: 0,
+        candidate_digest: "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9".into(),
+        selection_candidates: vec![TargetIdentity {
+            contract: "BTC_USDT".into(),
+            side: Side::Long,
+        }],
+    }
+}
+
+#[test]
+fn installed_plan_rejects_forged_evidence_and_selection_fingerprint() {
+    assert!(CombinedPnlFormula::install(installed_snapshot()).is_ok());
+
+    let mut forged = installed_snapshot();
+    forged.source_notional_usdt = Fixed18::parse("31").expect("valid");
+    assert!(CombinedPnlFormula::install(forged).is_err());
+    let mut forged = installed_snapshot();
+    forged.source_quantity = Fixed18::parse("4").expect("valid");
+    assert!(CombinedPnlFormula::install(forged).is_err());
+    let mut forged = installed_snapshot();
+    forged.raw_target_quantity = Fixed18::parse("7").expect("valid");
+    assert!(CombinedPnlFormula::install(forged).is_err());
+    let mut forged = installed_snapshot();
+    forged.target_quantity = Fixed18::parse("7").expect("valid");
+    assert!(CombinedPnlFormula::install(forged).is_err());
+    let mut forged = installed_snapshot();
+    forged.real_target_layer = 6;
+    assert!(CombinedPnlFormula::install(forged).is_err());
+    let mut forged = installed_snapshot();
+    forged.selection_seed = 2_147_483_648;
+    assert!(CombinedPnlFormula::install(forged).is_err());
+    let mut forged = installed_snapshot();
+    forged.candidate_digest = "b".repeat(64);
+    assert!(CombinedPnlFormula::install(forged).is_err());
+    let mut forged = installed_snapshot();
+    forged.target_contract = "ETH_USDT".into();
+    assert!(CombinedPnlFormula::install(forged).is_err());
+}
+
+#[test]
+fn allocation_reaches_newest_layer_and_rejects_insufficient_inventory() {
+    let batches = [
+        TargetAllocationBatch {
+            id: 1,
+            sequence_no: 1,
+            remaining_quantity: Fixed18::parse("0.4").expect("valid"),
+        },
+        TargetAllocationBatch {
+            id: 2,
+            sequence_no: 2,
+            remaining_quantity: Fixed18::parse("0.6").expect("valid"),
+        },
+    ];
+    let exact = allocate_target_contracts(&batches, 1, Fixed18::parse("1").expect("valid"))
+        .expect("final layer is available");
+    assert_eq!(
+        exact
+            .allocations
+            .last()
+            .expect("newest allocation")
+            .batch_id,
+        2
+    );
+    assert!(
+        allocate_target_contracts(
+            &batches,
+            1,
+            Fixed18::parse("1.000000000000000001").expect("valid"),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn layer_thirty_one_is_valid_and_thirty_two_fails_closed_everywhere() {
+    let valid_candidates = [TargetCandidate {
+        contract: "BTC_USDT".into(),
+        side: Side::Long,
+        loss_layers: 31,
+        active_layers: 31,
+    }];
+    assert!(select_target(&valid_candidates, None, 0).is_ok());
+    assert!(
+        target_contracts(
+            Fixed18::parse("1").expect("valid"),
+            Fixed18::parse("1").expect("valid"),
+            Fixed18::parse("1").expect("valid"),
+            Fixed18::parse("1").expect("valid"),
+            Fixed18::parse("1").expect("valid"),
+            31,
+            Fixed18::parse("1").expect("valid"),
+        )
+        .is_ok()
+    );
+    let invalid_candidates = [TargetCandidate {
+        contract: "BTC_USDT".into(),
+        side: Side::Long,
+        loss_layers: 32,
+        active_layers: 32,
+    }];
+    assert!(select_target(&invalid_candidates, None, 0).is_err());
+    assert!(
+        target_contracts(
+            Fixed18::parse("1").expect("valid"),
+            Fixed18::parse("1").expect("valid"),
+            Fixed18::parse("1").expect("valid"),
+            Fixed18::parse("1").expect("valid"),
+            Fixed18::parse("1").expect("valid"),
+            32,
+            Fixed18::parse("1").expect("valid"),
+        )
+        .is_err()
+    );
+    let too_many = (1_u64..=32)
+        .map(|id| TargetAllocationBatch {
+            id,
+            sequence_no: u32::try_from(id).expect("fits"),
+            remaining_quantity: Fixed18::parse("1").expect("valid"),
+        })
+        .collect::<Vec<_>>();
+    assert!(allocate_target_contracts(&too_many, 1, Fixed18::parse("1").expect("valid"),).is_err());
 }
 
 #[test]
