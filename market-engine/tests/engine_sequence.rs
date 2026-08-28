@@ -7,6 +7,7 @@ use market_engine::{
     protocol::{
         AggregateAllocationFillProof, AggregateBatchFillProof, AggregateBatchPostStateProof,
         AggregateFillTransitionProof, AggregateLegFillProof, AggregateQuantityLockFillProof,
+        CandidatePrepared, OrderCandidate, PreparedAggregateAllocationBinding,
     },
     state::{
         AggregateDependencySnapshot, AggregateOrderOwnerSnapshot, ContractMetadataSnapshot,
@@ -32,6 +33,46 @@ fn bbo(sequence: u64, contract: &str, bid: &str, ask: &str) -> BboEvent {
         exchange_time_ms: 1_000 + sequence,
         received_at: 1_786_330_923_000 + sequence,
     }
+}
+
+fn prepare_test_aggregate_candidate(
+    engine: &mut StrategyEngine,
+    candidate: &OrderCandidate,
+    intent_id: &str,
+    kind: AggregateKind,
+) {
+    let (role, allocation_id, batch_id) =
+        match (kind, candidate.contract.as_str(), candidate.side.as_str()) {
+            (AggregateKind::SameSymbol, _, "sell") => ("initiator", 901, 401),
+            (AggregateKind::SameSymbol, _, "buy") => ("opposite", 902, 402),
+            (AggregateKind::CrossSymbol, "SOXL_USDT", _) => ("source", 1_001, 401),
+            (AggregateKind::CrossSymbol, "BTC_USDT", _) => ("target", 1_002, 402),
+            other => panic!("unsupported aggregate test candidate: {other:?}"),
+        };
+    let kind_name = match kind {
+        AggregateKind::SameSymbol => "same_symbol",
+        AggregateKind::CrossSymbol => "cross_symbol",
+    };
+    engine
+        .apply_candidate_prepared(
+            "gen-a",
+            CandidatePrepared {
+                candidate_id: candidate.candidate_id.clone(),
+                trigger_identity: candidate.trigger_identity.clone(),
+                intent_id: intent_id.to_owned(),
+                aggregate_allocations: vec![PreparedAggregateAllocationBinding {
+                    allocation_id,
+                    kind: kind_name.to_owned(),
+                    aggregate_group_id: 7,
+                    candidate_id: candidate.candidate_id.clone(),
+                    trigger_identity: candidate.trigger_identity.clone(),
+                    role: role.to_owned(),
+                    batch_id,
+                    intent_id: intent_id.to_owned(),
+                }],
+            },
+        )
+        .unwrap();
 }
 
 fn tiers() -> Vec<TakeProfitTierSnapshot> {
@@ -593,12 +634,24 @@ fn terminal_cross_fill_case() -> (StrategyEngine, FillUpdate) {
         .find(|candidate| candidate.contract == "SOXL_USDT")
         .expect("source terminal candidate");
     engine
-        .apply_dispatch_result(DispatchUpdate {
-            engine_generation: "gen-a".to_owned(),
-            candidate_id: candidate.candidate_id.clone(),
-            intent_id: Some("terminal-source-intent".to_owned()),
-            outcome: DispatchOutcome::Prepared,
-        })
+        .apply_candidate_prepared(
+            "gen-a",
+            CandidatePrepared {
+                candidate_id: candidate.candidate_id.clone(),
+                trigger_identity: candidate.trigger_identity.clone(),
+                intent_id: "terminal-source-intent".to_owned(),
+                aggregate_allocations: vec![PreparedAggregateAllocationBinding {
+                    allocation_id: 1_001,
+                    kind: "cross_symbol".to_owned(),
+                    aggregate_group_id: 7,
+                    candidate_id: candidate.candidate_id.clone(),
+                    trigger_identity: candidate.trigger_identity.clone(),
+                    role: "source".to_owned(),
+                    batch_id: 401,
+                    intent_id: "terminal-source-intent".to_owned(),
+                }],
+            },
+        )
         .unwrap();
 
     let mut post = initial;
@@ -1509,14 +1562,12 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
         .iter()
         .zip(["source-intent", "target-intent"])
     {
-        partial
-            .apply_dispatch_result(DispatchUpdate {
-                engine_generation: "gen-a".to_owned(),
-                candidate_id: candidate.candidate_id.clone(),
-                intent_id: Some(intent.to_owned()),
-                outcome: DispatchOutcome::Prepared,
-            })
-            .unwrap();
+        prepare_test_aggregate_candidate(
+            &mut partial,
+            candidate,
+            intent,
+            AggregateKind::CrossSymbol,
+        );
     }
     let mut partial_recovery = stale_snapshot.clone();
     partial_recovery.state_version = 2;
@@ -1941,14 +1992,12 @@ fn same_symbol_fill_rejects_the_right_total_from_the_wrong_batch() {
         .into_iter()
         .find(|candidate| candidate.side == "sell")
         .unwrap();
-    engine
-        .apply_dispatch_result(DispatchUpdate {
-            engine_generation: "gen-a".to_owned(),
-            candidate_id: candidate.candidate_id.clone(),
-            intent_id: Some("intent-wrong-batch".to_owned()),
-            outcome: DispatchOutcome::Prepared,
-        })
-        .unwrap();
+    prepare_test_aggregate_candidate(
+        &mut engine,
+        &candidate,
+        "intent-wrong-batch",
+        AggregateKind::SameSymbol,
+    );
 
     let mut wrong = initial;
     wrong.state_version = 2;
@@ -2042,14 +2091,12 @@ fn terminal_tombstone_rejects_an_incomplete_peer_leg() {
         .into_iter()
         .find(|candidate| candidate.side == "sell")
         .unwrap();
-    engine
-        .apply_dispatch_result(DispatchUpdate {
-            engine_generation: "gen-a".to_owned(),
-            candidate_id: candidate.candidate_id.clone(),
-            intent_id: Some("intent-incomplete-peer".to_owned()),
-            outcome: DispatchOutcome::Prepared,
-        })
-        .unwrap();
+    prepare_test_aggregate_candidate(
+        &mut engine,
+        &candidate,
+        "intent-incomplete-peer",
+        AggregateKind::SameSymbol,
+    );
 
     let mut forged_terminal = initial;
     forged_terminal.state_version = 2;
@@ -2252,6 +2299,19 @@ fn terminal_cross_fill_rejects_forged_authoritative_leg_and_lock_rows() {
         "a forged lock id and quantity cannot stand in for the installed lock"
     );
 
+    let (mut forged_allocation_engine, mut forged_allocation) = terminal_cross_fill_case();
+    forged_allocation
+        .aggregate_transition
+        .as_mut()
+        .unwrap()
+        .allocation_fills[0]
+        .allocation_id = 999;
+    assert_eq!(
+        forged_allocation_engine.apply_fill(forged_allocation),
+        Err(EngineFault::CandidateConflict),
+        "a terminal proof must use the allocation id bound before dispatch"
+    );
+
     let (mut exact_engine, exact) = terminal_cross_fill_case();
     exact_engine.apply_fill(exact).unwrap();
     assert!(exact_engine.requires_resnapshot());
@@ -2278,6 +2338,167 @@ fn terminal_cross_fill_rejects_forged_authoritative_leg_and_lock_rows() {
         };
     consumed_engine.apply_fill(consumed).unwrap();
     assert!(consumed_engine.requires_resnapshot());
+}
+
+fn terminal_cross_candidate() -> (StrategyEngine, OrderCandidate) {
+    let mut engine = StrategyEngine::new();
+    engine
+        .install_snapshot(terminal_cross_symbol_snapshot())
+        .unwrap();
+    let mut candidates = Vec::new();
+    for event in [
+        bbo(1, "SOXL_USDT", "100", "100"),
+        bbo(2, "BTC_USDT", "100", "100"),
+        bbo(3, "SOXL_USDT", "120", "120"),
+        bbo(4, "BTC_USDT", "85", "85"),
+        bbo(5, "SOXL_USDT", "116", "116"),
+    ] {
+        candidates.extend(engine.process_batch(vec![event]).unwrap());
+    }
+    let candidate = candidates
+        .into_iter()
+        .find(|candidate| candidate.contract == "SOXL_USDT")
+        .expect("source terminal candidate");
+    (engine, candidate)
+}
+
+fn terminal_source_prepared(
+    candidate: &OrderCandidate,
+    kind: &str,
+    aggregate_group_id: u64,
+    role: &str,
+    batch_id: u64,
+) -> CandidatePrepared {
+    CandidatePrepared {
+        candidate_id: candidate.candidate_id.clone(),
+        trigger_identity: candidate.trigger_identity.clone(),
+        intent_id: "prepared-intent".to_owned(),
+        aggregate_allocations: vec![PreparedAggregateAllocationBinding {
+            allocation_id: 1_001,
+            kind: kind.to_owned(),
+            aggregate_group_id,
+            candidate_id: candidate.candidate_id.clone(),
+            trigger_identity: candidate.trigger_identity.clone(),
+            role: role.to_owned(),
+            batch_id,
+            intent_id: "prepared-intent".to_owned(),
+        }],
+    }
+}
+
+#[test]
+fn aggregate_candidate_prepared_requires_exact_persisted_allocation_identity() {
+    let (mut missing, candidate) = terminal_cross_candidate();
+    assert_eq!(
+        missing.apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id.clone(),
+            intent_id: Some("prepared-intent".to_owned()),
+            outcome: DispatchOutcome::Prepared,
+        }),
+        Err(EngineFault::CandidateConflict)
+    );
+    assert_eq!(
+        missing.pending_candidate_ids(),
+        vec![candidate.candidate_id.clone()]
+    );
+    assert_eq!(
+        missing.apply_candidate_prepared(
+            "gen-a",
+            CandidatePrepared {
+                candidate_id: candidate.candidate_id.clone(),
+                trigger_identity: candidate.trigger_identity.clone(),
+                intent_id: "prepared-intent".to_owned(),
+                aggregate_allocations: vec![],
+            },
+        ),
+        Err(EngineFault::CandidateConflict),
+        "an aggregate candidate cannot prepare without its persisted allocation identity"
+    );
+    assert_eq!(
+        missing.pending_candidate_ids(),
+        vec![candidate.candidate_id.clone()]
+    );
+    assert_eq!(
+        missing.apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id.clone(),
+            intent_id: Some("prepared-intent".to_owned()),
+            outcome: DispatchOutcome::Submitted,
+        }),
+        Err(EngineFault::IntentIdentity),
+        "an aggregate candidate cannot become submitted without typed preparation"
+    );
+
+    for (label, kind, group, role, batch) in [
+        ("kind", "same_symbol", 7, "source", 401),
+        ("group", "cross_symbol", 8, "source", 401),
+        ("role", "cross_symbol", 7, "target", 401),
+        ("batch", "cross_symbol", 7, "source", 402),
+    ] {
+        let (mut engine, candidate) = terminal_cross_candidate();
+        assert_eq!(
+            engine.apply_candidate_prepared(
+                "gen-a",
+                terminal_source_prepared(&candidate, kind, group, role, batch),
+            ),
+            Err(EngineFault::CandidateConflict),
+            "accepted mismatched {label}"
+        );
+        assert_eq!(engine.pending_candidate_ids(), vec![candidate.candidate_id]);
+    }
+
+    let (mut exact, candidate) = terminal_cross_candidate();
+    exact
+        .apply_candidate_prepared(
+            "gen-a",
+            terminal_source_prepared(&candidate, "cross_symbol", 7, "source", 401),
+        )
+        .unwrap();
+    exact
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id,
+            intent_id: Some("prepared-intent".to_owned()),
+            outcome: DispatchOutcome::Submitted,
+        })
+        .unwrap();
+}
+
+#[test]
+fn direct_candidate_prepared_requires_no_aggregate_allocation_binding() {
+    let mut engine = StrategyEngine::new();
+    engine
+        .install_snapshot(one_symbol_snapshot("gen-a", "running", true))
+        .unwrap();
+    let candidate = engine
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "105", "105"),
+            bbo(2, "SOXL_USDT", "102", "102"),
+        ])
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    engine
+        .apply_candidate_prepared(
+            "gen-a",
+            CandidatePrepared {
+                candidate_id: candidate.candidate_id.clone(),
+                trigger_identity: candidate.trigger_identity,
+                intent_id: "direct-intent".to_owned(),
+                aggregate_allocations: vec![],
+            },
+        )
+        .unwrap();
+    engine
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id,
+            intent_id: Some("direct-intent".to_owned()),
+            outcome: DispatchOutcome::Submitted,
+        })
+        .unwrap();
 }
 
 #[test]
@@ -2531,14 +2752,7 @@ fn aggregate_no_fill_failure_recovers_from_an_advanced_root_only() {
         ])
         .unwrap();
     for (candidate, intent) in candidates.iter().zip(["intent-a", "intent-b"]) {
-        engine
-            .apply_dispatch_result(DispatchUpdate {
-                engine_generation: "gen-a".to_owned(),
-                candidate_id: candidate.candidate_id.clone(),
-                intent_id: Some(intent.to_owned()),
-                outcome: DispatchOutcome::Prepared,
-            })
-            .unwrap();
+        prepare_test_aggregate_candidate(&mut engine, candidate, intent, AggregateKind::SameSymbol);
     }
     engine
         .apply_dispatch_result(DispatchUpdate {
@@ -2588,14 +2802,12 @@ fn submitted_aggregate_reconciled_no_fill_requires_intent_and_root_replan() {
     let mut missing = StrategyEngine::new();
     missing.install_snapshot(initial.clone()).unwrap();
     let candidates = candidates_for(&mut missing);
-    missing
-        .apply_dispatch_result(DispatchUpdate {
-            engine_generation: "gen-a".to_owned(),
-            candidate_id: candidates[0].candidate_id.clone(),
-            intent_id: Some("intent-a".to_owned()),
-            outcome: DispatchOutcome::Prepared,
-        })
-        .unwrap();
+    prepare_test_aggregate_candidate(
+        &mut missing,
+        &candidates[0],
+        "intent-a",
+        AggregateKind::SameSymbol,
+    );
     missing
         .apply_dispatch_result(DispatchUpdate {
             engine_generation: "gen-a".to_owned(),
@@ -2619,14 +2831,12 @@ fn submitted_aggregate_reconciled_no_fill_requires_intent_and_root_replan() {
     let mut reconciled = StrategyEngine::new();
     reconciled.install_snapshot(initial.clone()).unwrap();
     let candidates = candidates_for(&mut reconciled);
-    reconciled
-        .apply_dispatch_result(DispatchUpdate {
-            engine_generation: "gen-a".to_owned(),
-            candidate_id: candidates[0].candidate_id.clone(),
-            intent_id: Some("intent-a".to_owned()),
-            outcome: DispatchOutcome::Prepared,
-        })
-        .unwrap();
+    prepare_test_aggregate_candidate(
+        &mut reconciled,
+        &candidates[0],
+        "intent-a",
+        AggregateKind::SameSymbol,
+    );
     reconciled
         .apply_dispatch_result(DispatchUpdate {
             engine_generation: "gen-a".to_owned(),
@@ -2670,14 +2880,12 @@ fn aggregate_terminal_fill_tombstone_requires_exact_position_and_root_removal() 
         ])
         .unwrap();
     assert_eq!(candidates.len(), 1);
-    engine
-        .apply_dispatch_result(DispatchUpdate {
-            engine_generation: "gen-a".to_owned(),
-            candidate_id: candidates[0].candidate_id.clone(),
-            intent_id: Some("intent-a".to_owned()),
-            outcome: DispatchOutcome::Prepared,
-        })
-        .unwrap();
+    prepare_test_aggregate_candidate(
+        &mut engine,
+        &candidates[0],
+        "intent-a",
+        AggregateKind::SameSymbol,
+    );
 
     let mut post = initial.clone();
     post.state_version = 2;
@@ -2784,14 +2992,12 @@ fn same_symbol_fill_rejects_an_opposite_leg_delta_for_the_bound_candidate() {
         .iter()
         .find(|candidate| candidate.side == "sell")
         .unwrap();
-    engine
-        .apply_dispatch_result(DispatchUpdate {
-            engine_generation: "gen-a".to_owned(),
-            candidate_id: candidate.candidate_id.clone(),
-            intent_id: Some("intent-a".to_owned()),
-            outcome: DispatchOutcome::Prepared,
-        })
-        .unwrap();
+    prepare_test_aggregate_candidate(
+        &mut engine,
+        candidate,
+        "intent-a",
+        AggregateKind::SameSymbol,
+    );
 
     let mut wrong = initial;
     wrong.state_version = 2;

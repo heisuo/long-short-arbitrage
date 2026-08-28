@@ -28,7 +28,7 @@ use crate::{
     market::BboEvent,
     protocol::{
         AggregateBatchPostStateProof, AggregateFillTransitionProof, AggregateRootExpectation,
-        CalculationEvidence, CrossSymbolTransitionRequest, OrderCandidate,
+        CalculationEvidence, CandidatePrepared, CrossSymbolTransitionRequest, OrderCandidate,
         PositionVersionExpectation, ResnapshotRequest, TransitionSourceIdentity,
         TransitionTargetIdentity,
     },
@@ -230,6 +230,7 @@ struct AggregateCandidateBinding {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AggregateAllocationBinding {
     allocation_id: Option<u64>,
+    installed_at_candidate: bool,
     batch_id: u64,
     planned_quantity: Fixed18,
     applied_quantity: Fixed18,
@@ -1084,6 +1085,9 @@ impl StrategyEngine {
             .ok_or(EngineFault::UnknownCandidate)?;
         match update.outcome {
             DispatchOutcome::Prepared => {
+                if pending.aggregate_binding.is_some() {
+                    return Err(EngineFault::CandidateConflict);
+                }
                 let intent = checked_identity(update.intent_id.as_deref())?;
                 if pending
                     .intent_id
@@ -1110,6 +1114,14 @@ impl StrategyEngine {
                     pending.phase,
                     PendingPhase::Prepared | PendingPhase::Submitted
                 ) {
+                    return Err(EngineFault::CandidateConflict);
+                }
+                if pending.aggregate_binding.as_ref().is_some_and(|binding| {
+                    binding
+                        .allocations
+                        .iter()
+                        .any(|allocation| allocation.allocation_id.is_none())
+                }) {
                     return Err(EngineFault::CandidateConflict);
                 }
                 pending.phase = PendingPhase::Submitted;
@@ -1210,6 +1222,99 @@ impl StrategyEngine {
                 self.release_candidate(&update.candidate_id)?;
             }
         }
+        Ok(())
+    }
+
+    pub fn apply_candidate_prepared(
+        &mut self,
+        engine_generation: &str,
+        prepared: CandidatePrepared,
+    ) -> Result<(), EngineFault> {
+        self.validate_generation(engine_generation)?;
+        if self.requires_resnapshot {
+            return Err(EngineFault::ResnapshotRequired);
+        }
+        prepared
+            .validate()
+            .map_err(|_| EngineFault::CandidateConflict)?;
+        let pending = self
+            .pending
+            .get(&prepared.candidate_id)
+            .ok_or(EngineFault::UnknownCandidate)?
+            .clone();
+        if pending.candidate.trigger_identity != prepared.trigger_identity
+            || !matches!(
+                pending.phase,
+                PendingPhase::Candidate | PendingPhase::Prepared
+            )
+        {
+            return Err(EngineFault::CandidateConflict);
+        }
+        let intent = checked_identity(Some(&prepared.intent_id))?;
+        if pending
+            .intent_id
+            .as_deref()
+            .is_some_and(|known| known != intent)
+        {
+            return Err(EngineFault::IntentIdentity);
+        }
+
+        let mut aggregate_binding = pending.aggregate_binding.clone();
+        match &mut aggregate_binding {
+            None if !prepared.aggregate_allocations.is_empty() => {
+                return Err(EngineFault::CandidateConflict);
+            }
+            None => {}
+            Some(binding) => {
+                if prepared.aggregate_allocations.len() != binding.allocations.len() {
+                    return Err(EngineFault::CandidateConflict);
+                }
+                let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+                for allocation in &mut binding.allocations {
+                    let proof = prepared
+                        .aggregate_allocations
+                        .iter()
+                        .find(|proof| proof.batch_id == allocation.batch_id)
+                        .ok_or(EngineFault::CandidateConflict)?;
+                    let id_is_available = match binding.aggregate.kind {
+                        AggregateKind::SameSymbol => {
+                            state.snapshot.same_symbol_allocations.iter().all(|row| {
+                                row.id != proof.allocation_id
+                                    || allocation.allocation_id == Some(row.id)
+                            })
+                        }
+                        AggregateKind::CrossSymbol => {
+                            state.snapshot.cross_symbol_allocations.iter().all(|row| {
+                                row.id != proof.allocation_id
+                                    || allocation.allocation_id == Some(row.id)
+                            })
+                        }
+                    };
+                    if proof.kind != aggregate_kind_name(binding.aggregate.kind)
+                        || proof.aggregate_group_id != binding.aggregate.id
+                        || proof.candidate_id != pending.candidate.candidate_id
+                        || proof.trigger_identity != pending.candidate.trigger_identity
+                        || proof.role != binding.role
+                        || proof.intent_id != intent
+                        || allocation
+                            .allocation_id
+                            .is_some_and(|id| proof.allocation_id != id)
+                        || !id_is_available
+                    {
+                        return Err(EngineFault::CandidateConflict);
+                    }
+                    allocation.allocation_id = Some(proof.allocation_id);
+                }
+            }
+        }
+
+        let pending = self
+            .pending
+            .get_mut(&prepared.candidate_id)
+            .ok_or(EngineFault::UnknownCandidate)?;
+        pending.intent_id = Some(intent.to_owned());
+        pending.phase = PendingPhase::Prepared;
+        pending.aggregate_binding = aggregate_binding;
         Ok(())
     }
 
@@ -1663,31 +1768,38 @@ impl StrategyEngine {
                     let Some(expected_id) = expected.allocation_id else {
                         return Err(EngineFault::CandidateConflict);
                     };
-                    state.snapshot.same_symbol_allocations.iter().any(|old| {
-                        old.id == expected_id
-                            && old.aggregate_group_id == id.id
-                            && old.leg == binding.role
-                            && old.batch_id == expected.batch_id
-                            && old.planned_quantity == expected.planned_quantity
-                            && old.applied_quantity == expected.applied_quantity
-                    })
-                }
-                AggregateKind::CrossSymbol => match expected.allocation_id {
-                    Some(expected_id) => {
-                        state.snapshot.cross_symbol_allocations.iter().any(|old| {
+                    expected.installed_at_candidate
+                        && state.snapshot.same_symbol_allocations.iter().any(|old| {
                             old.id == expected_id
                                 && old.aggregate_group_id == id.id
-                                && Some(old.leg_id) == binding.leg_id
+                                && old.leg == binding.role
                                 && old.batch_id == expected.batch_id
+                                && old.planned_quantity == expected.planned_quantity
                                 && old.applied_quantity == expected.applied_quantity
                         })
+                }
+                AggregateKind::CrossSymbol => {
+                    match (expected.allocation_id, expected.installed_at_candidate) {
+                        (Some(expected_id), true) => {
+                            state.snapshot.cross_symbol_allocations.iter().any(|old| {
+                                old.id == expected_id
+                                    && old.aggregate_group_id == id.id
+                                    && Some(old.leg_id) == binding.leg_id
+                                    && old.batch_id == expected.batch_id
+                                    && old.applied_quantity == expected.applied_quantity
+                            })
+                        }
+                        (Some(expected_id), false) => {
+                            expected.applied_quantity == Fixed18::from_scaled(0)
+                                && state
+                                    .snapshot
+                                    .cross_symbol_allocations
+                                    .iter()
+                                    .all(|old| old.id != expected_id)
+                        }
+                        _ => false,
                     }
-                    None => state
-                        .snapshot
-                        .cross_symbol_allocations
-                        .iter()
-                        .all(|old| old.id != allocation.allocation_id),
-                },
+                }
             };
             let batch_after_matches = match &batch.after {
                 AggregateBatchPostStateProof::Active {
@@ -1697,9 +1809,7 @@ impl StrategyEngine {
                     average_price_after: (),
                 } => transition.outcome == "terminal" && expected_remaining == fixed("0")?,
             };
-            if expected
-                .allocation_id
-                .is_some_and(|id| allocation.allocation_id != id)
+            if expected.allocation_id != Some(allocation.allocation_id)
                 || !allocation_baseline_matches
                 || allocation.leg_id != binding.leg_id
                 || allocation.batch_id != expected.batch_id
@@ -1808,6 +1918,7 @@ impl StrategyEngine {
                         })
                         .map(|allocation| AggregateAllocationBinding {
                             allocation_id: Some(allocation.id),
+                            installed_at_candidate: true,
                             batch_id: allocation.batch_id,
                             planned_quantity: allocation.planned_quantity,
                             applied_quantity: allocation.applied_quantity,
@@ -1845,6 +1956,7 @@ impl StrategyEngine {
                             .filter(|allocation| allocation.leg_id == leg.id)
                             .map(|allocation| AggregateAllocationBinding {
                                 allocation_id: Some(allocation.id),
+                                installed_at_candidate: true,
                                 batch_id: allocation.batch_id,
                                 planned_quantity: allocation.applied_quantity,
                                 applied_quantity: allocation.applied_quantity,
@@ -2940,6 +3052,7 @@ impl StrategyEngine {
                             })
                             .map(|allocation| AggregateAllocationBinding {
                                 allocation_id: Some(allocation.id),
+                                installed_at_candidate: true,
                                 batch_id: allocation.batch_id,
                                 planned_quantity: allocation.planned_quantity,
                                 applied_quantity: allocation.applied_quantity,
@@ -2980,6 +3093,7 @@ impl StrategyEngine {
                             })
                             .map(|allocation| AggregateAllocationBinding {
                                 allocation_id: Some(allocation.id),
+                                installed_at_candidate: true,
                                 batch_id: allocation.batch_id,
                                 planned_quantity: allocation.planned_quantity,
                                 applied_quantity: allocation.applied_quantity,
@@ -3648,6 +3762,7 @@ impl StrategyEngine {
             .filter(|allocation| allocation.leg_id == leg_id)
             .map(|allocation| AggregateAllocationBinding {
                 allocation_id: Some(allocation.id),
+                installed_at_candidate: true,
                 batch_id: allocation.batch_id,
                 planned_quantity: allocation.applied_quantity,
                 applied_quantity: allocation.applied_quantity,
@@ -3673,6 +3788,7 @@ impl StrategyEngine {
             } else {
                 bindings.push(AggregateAllocationBinding {
                     allocation_id: None,
+                    installed_at_candidate: false,
                     batch_id: allocation.batch_id,
                     planned_quantity: allocation.quantity,
                     applied_quantity: Fixed18::from_scaled(0),

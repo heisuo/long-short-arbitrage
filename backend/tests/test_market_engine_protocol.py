@@ -13,15 +13,19 @@ from app.services.market_engine_protocol import (
     AggregateLegFillProof,
     AggregateQuantityLockFillProof,
     AggregateRootExpectation,
+    CandidatePrepared,
     CalculationEvidence,
     CrossSymbolTransitionRequest,
     FrameHeader,
     OrderCandidate,
     PositionVersionExpectation,
+    PreparedAggregateAllocationBinding,
     ResnapshotRequest,
     TransitionSourceIdentity,
     TransitionTargetIdentity,
     decode_engine_frame,
+    candidate_prepared,
+    decode_client_frame,
     encode_frame,
     order_candidate,
     resnapshot_required,
@@ -84,6 +88,64 @@ def test_order_candidate_golden_frame_is_length_prefixed_and_decimal_safe() -> N
     assert b'"quantity":"1.250000000000000000"' in encoded
     assert encoded[4:] == PYTHON_ORDER_CANDIDATE_BODY
     assert decode_engine_frame(encoded[4:]).candidate_id == "cand-7"
+
+
+def test_candidate_prepared_binds_persisted_allocation_and_matches_rust() -> None:
+    header = FrameHeader(
+        protocol_version=1,
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        message_id="123e4567-e89b-12d3-a456-426614174000",
+        sent_at=1_786_330_923_123,
+    )
+    prepared = CandidatePrepared(
+        candidate_id="cand-7",
+        trigger_identity="trigger-7",
+        intent_id="intent-7",
+        aggregate_allocations=(
+            PreparedAggregateAllocationBinding(
+                allocation_id=1001,
+                kind="cross_symbol",
+                aggregate_group_id=31,
+                candidate_id="cand-7",
+                trigger_identity="trigger-7",
+                role="source",
+                batch_id=401,
+                intent_id="intent-7",
+            ),
+        ),
+    )
+    encoded = encode_frame(candidate_prepared(header, prepared))
+    expected = (
+        b'{"protocol_version":1,"engine_generation":"gen-1",'
+        b'"strategy_group_id":7,'
+        b'"message_id":"123e4567-e89b-12d3-a456-426614174000",'
+        b'"sent_at":1786330923123,"type":"candidate_prepared","payload":'
+        b'{"candidate_id":"cand-7","trigger_identity":"trigger-7",'
+        b'"intent_id":"intent-7","aggregate_allocations":'
+        b'[{"allocation_id":1001,"kind":"cross_symbol",'
+        b'"aggregate_group_id":31,"candidate_id":"cand-7",'
+        b'"trigger_identity":"trigger-7","role":"source",'
+        b'"batch_id":401,"intent_id":"intent-7"}]}}'
+    )
+    assert encoded[4:] == expected
+    assert decode_client_frame(encoded[4:]).payload == json.loads(expected)["payload"]
+
+    direct = replace(prepared, aggregate_allocations=())
+    assert decode_client_frame(encode_frame(candidate_prepared(header, direct))[4:])
+    with pytest.raises(ValueError):
+        candidate_prepared(
+            header,
+            replace(
+                prepared,
+                aggregate_allocations=(
+                    replace(
+                        prepared.aggregate_allocations[0],
+                        candidate_id="cand-other",
+                    ),
+                ),
+            ),
+        )
 
 
 def test_protocol_rejects_duplicate_keys_floats_bad_ids_and_unknown_types() -> None:

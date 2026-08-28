@@ -92,6 +92,60 @@ pub struct OrderCandidate {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PreparedAggregateAllocationBinding {
+    pub allocation_id: u64,
+    pub kind: String,
+    pub aggregate_group_id: u64,
+    pub candidate_id: String,
+    pub trigger_identity: String,
+    pub role: String,
+    pub batch_id: u64,
+    pub intent_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidatePrepared {
+    pub candidate_id: String,
+    pub trigger_identity: String,
+    pub intent_id: String,
+    pub aggregate_allocations: Vec<PreparedAggregateAllocationBinding>,
+}
+
+impl CandidatePrepared {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if !valid_identifier(&self.candidate_id)
+            || !valid_identifier(&self.trigger_identity)
+            || !valid_identifier(&self.intent_id)
+        {
+            return Err(ProtocolError::InvalidHeader);
+        }
+        let mut allocation_ids = BTreeSet::new();
+        let mut batches = BTreeSet::new();
+        for binding in &self.aggregate_allocations {
+            if binding.allocation_id == 0
+                || binding.aggregate_group_id == 0
+                || binding.batch_id == 0
+                || binding.candidate_id != self.candidate_id
+                || binding.trigger_identity != self.trigger_identity
+                || binding.intent_id != self.intent_id
+                || !matches!(
+                    (binding.kind.as_str(), binding.role.as_str()),
+                    ("same_symbol", "initiator" | "opposite")
+                        | ("cross_symbol", "source" | "target")
+                )
+                || !allocation_ids.insert(binding.allocation_id)
+                || !batches.insert(binding.batch_id)
+            {
+                return Err(ProtocolError::InvalidHeader);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PositionVersionExpectation {
     pub position_id: u64,
     pub position_version: u64,
@@ -462,7 +516,7 @@ pub enum ClientMessage {
     StateSnapshot(Box<StateSnapshot>),
     ReplaceConfig(Value),
     ApplyFill(Value),
-    CandidatePrepared(Value),
+    CandidatePrepared(CandidatePrepared),
     CandidateRejected(Value),
     OrderDispatchResult(Value),
 }
@@ -585,6 +639,15 @@ fn validate_type_and_candidate(value: &Value) -> Result<(), ProtocolError> {
     }
     if typ == "order_candidate" {
         validate_candidate(object.get("payload").ok_or(ProtocolError::InvalidHeader)?)?;
+    } else if typ == "candidate_prepared" {
+        let prepared: CandidatePrepared = serde_json::from_value(
+            object
+                .get("payload")
+                .ok_or(ProtocolError::InvalidHeader)?
+                .clone(),
+        )
+        .map_err(json_error)?;
+        prepared.validate()?;
     } else if typ == "resnapshot_required" {
         let request: ResnapshotRequest = serde_json::from_value(
             object

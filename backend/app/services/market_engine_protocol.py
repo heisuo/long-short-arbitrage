@@ -97,6 +97,26 @@ class OrderCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedAggregateAllocationBinding:
+    allocation_id: int
+    kind: Literal["same_symbol", "cross_symbol"]
+    aggregate_group_id: int
+    candidate_id: str
+    trigger_identity: str
+    role: Literal["initiator", "opposite", "source", "target"]
+    batch_id: int
+    intent_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class CandidatePrepared:
+    candidate_id: str
+    trigger_identity: str
+    intent_id: str
+    aggregate_allocations: tuple[PreparedAggregateAllocationBinding, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class PositionVersionExpectation:
     position_id: int
     position_version: int
@@ -791,6 +811,18 @@ def order_candidate(header: FrameHeader, candidate: OrderCandidate) -> EngineFra
     )
 
 
+def candidate_prepared(
+    header: FrameHeader, prepared: CandidatePrepared
+) -> ClientFrame:
+    payload = _mapping(_snapshot_to_wire(prepared))
+    _validate_candidate_prepared_payload(payload)
+    return ClientFrame(
+        header=header,
+        message_type="candidate_prepared",
+        payload=payload,
+    )
+
+
 def resnapshot_required(
     header: FrameHeader, request: ResnapshotRequest
 ) -> EngineFrame:
@@ -955,6 +987,42 @@ def _candidate_to_wire(candidate: OrderCandidate) -> dict[str, object]:
     }
 
 
+def _validate_candidate_prepared_payload(payload: Mapping[str, object]) -> None:
+    if set(payload) != {item.name for item in fields(CandidatePrepared)}:
+        raise ValueError("candidate prepared schema is invalid")
+    candidate_id = _identifier(payload.get("candidate_id"))
+    trigger_identity = _identifier(payload.get("trigger_identity"))
+    intent_id = _identifier(payload.get("intent_id"))
+    expected_binding = {
+        item.name for item in fields(PreparedAggregateAllocationBinding)
+    }
+    allocation_ids: set[int] = set()
+    batches: set[int] = set()
+    for raw in _list(payload.get("aggregate_allocations")):
+        binding = _mapping(raw)
+        if set(binding) != expected_binding:
+            raise ValueError("prepared aggregate allocation schema is invalid")
+        allocation_id = _positive_int(binding.get("allocation_id"))
+        _positive_int(binding.get("aggregate_group_id"))
+        batch_id = _positive_int(binding.get("batch_id"))
+        kind = binding.get("kind")
+        role = binding.get("role")
+        valid_role = (
+            kind == "same_symbol" and role in {"initiator", "opposite"}
+        ) or (kind == "cross_symbol" and role in {"source", "target"})
+        if (
+            _identifier(binding.get("candidate_id")) != candidate_id
+            or _identifier(binding.get("trigger_identity")) != trigger_identity
+            or _identifier(binding.get("intent_id")) != intent_id
+            or not valid_role
+            or allocation_id in allocation_ids
+            or batch_id in batches
+        ):
+            raise ValueError("prepared aggregate allocation identity is invalid")
+        allocation_ids.add(allocation_id)
+        batches.add(batch_id)
+
+
 def _evidence_to_wire(evidence: CalculationEvidence) -> dict[str, object]:
     values: dict[str, object] = {
         "trigger_price": evidence.trigger_price,
@@ -1018,6 +1086,8 @@ def _validate_wire(wire: Mapping[str, object], allowed_types: frozenset[str]) ->
             != wire.get("strategy_group_id")
         ):
             raise ValueError("state snapshot frame identity conflicts")
+    elif message_type == "candidate_prepared":
+        _validate_candidate_prepared_payload(_mapping(wire.get("payload")))
     _validate_versions(wire)
 
 

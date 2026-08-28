@@ -588,11 +588,11 @@ Cover >200 ms quotes, old configuration, old position, old aggregate group, dupl
 
 - [ ] **Step 2: Write success and unknown-result tests**
 
-Assert Python persists the intent before transport. A successful response sends `CandidatePrepared` and later `ApplyFill`; an unknown result sends `OrderDispatchResult(status="unknown")`, freezes the identity, and never retries automatically.
+Assert Python prepares the `ExecutionIntent` and, for aggregate candidates, persists or resolves every positive allocation row ID in the same database transaction before any Gate POST. After that transaction commits, Python sends typed `CandidatePrepared` with the exact frozen candidate/group/trigger/role/batch/intent binding and waits for Rust to accept it before transport. A successful response later sends `ApplyFill`; an unknown result sends `OrderDispatchResult(status="unknown")`, freezes the identity, and never retries automatically. Missing, mismatched, or reused aggregate allocation identities must leave the dispatch fence closed and produce no Gate POST. Direct candidates send `CandidatePrepared` with no aggregate allocation bindings.
 
 - [ ] **Step 3: Implement validation without strategy recomputation**
 
-Read only the versioned local state needed for hard safety checks. Use the Rust-provided purpose, side, quantity, layer, allocation IDs, and evidence. Do not call Python take-profit, replenishment, aggregation, or target-selection functions in Rust mode.
+Read only the versioned local state needed for hard safety checks. Use the Rust-provided purpose, side, quantity, layer, frozen aggregate role/batch plan, and evidence. During intent preparation, reserve or resolve the authoritative aggregate allocation rows and bind their persisted IDs back to Rust through `CandidatePrepared`; Rust must not invent database row IDs. Do not call Python take-profit, replenishment, aggregation, or target-selection functions in Rust mode.
 
 - [ ] **Step 4: Send state to Rust only after database commit**
 

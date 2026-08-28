@@ -1,13 +1,15 @@
 use market_engine::{
     Fixed18,
     protocol::{
-        AggregateBatchFillProof, AggregateBatchPostStateProof, CalculationEvidence, EngineFrame,
-        EngineMessage, FrameHeader, FrameTracker, OrderCandidate, ResnapshotRequest, decode_frame,
-        encode_frame,
+        AggregateBatchFillProof, AggregateBatchPostStateProof, CalculationEvidence,
+        CandidatePrepared, ClientFrame, ClientMessage, EngineFrame, EngineMessage, FrameHeader,
+        FrameTracker, OrderCandidate, PreparedAggregateAllocationBinding, ResnapshotRequest,
+        decode_frame, encode_frame,
     },
 };
 
 const PYTHON_ORDER_CANDIDATE_BODY: &[u8] = br#"{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1786330923123,"type":"order_candidate","payload":{"candidate_id":"cand-7","trigger_identity":"trigger-7","purpose":"entry","contract":"BTC_USDT","side":"buy","quantity":"1.250000000000000000","reduce_only":false,"layer_no":2,"quote_sequence":17,"quote_received_at":1786330923123,"config_version":4,"position_version":8,"aggregate_group_version":3,"calculation_evidence":{"trigger_price":"101.000000000000000000","bid":"100.000000000000000000","ask":"101.000000000000000000","batch_ids":["batch-1"]}}}"#;
+const PYTHON_CANDIDATE_PREPARED_BODY: &[u8] = br#"{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1786330923123,"type":"candidate_prepared","payload":{"candidate_id":"cand-7","trigger_identity":"trigger-7","intent_id":"intent-7","aggregate_allocations":[{"allocation_id":1001,"kind":"cross_symbol","aggregate_group_id":31,"candidate_id":"cand-7","trigger_identity":"trigger-7","role":"source","batch_id":401,"intent_id":"intent-7"}]}}"#;
 
 #[test]
 fn python_order_candidate_fixture_decodes_exactly() {
@@ -216,4 +218,53 @@ fn aggregate_batch_post_state_requires_an_exact_active_average_or_consumed_tombs
         serde_json::to_vec(&proof).unwrap(),
         br#"{"batch_id":401,"cycle_id":201,"sequence_no":1,"remaining_quantity_before":"1.000000000000000000","remaining_quantity_after":"0.000000000000000000","average_price_before":"100.000000000000000000","after":{"outcome":"consumed","average_price_after":null}}"#
     );
+}
+
+#[test]
+fn candidate_prepared_requires_exact_persisted_allocation_identity_and_matches_python() {
+    let prepared = CandidatePrepared {
+        candidate_id: "cand-7".to_owned(),
+        trigger_identity: "trigger-7".to_owned(),
+        intent_id: "intent-7".to_owned(),
+        aggregate_allocations: vec![PreparedAggregateAllocationBinding {
+            allocation_id: 1_001,
+            kind: "cross_symbol".to_owned(),
+            aggregate_group_id: 31,
+            candidate_id: "cand-7".to_owned(),
+            trigger_identity: "trigger-7".to_owned(),
+            role: "source".to_owned(),
+            batch_id: 401,
+            intent_id: "intent-7".to_owned(),
+        }],
+    };
+    prepared.validate().unwrap();
+    let frame = ClientFrame {
+        header: FrameHeader {
+            protocol_version: 1,
+            engine_generation: "gen-1".to_owned(),
+            strategy_group_id: 7,
+            message_id: "123e4567-e89b-12d3-a456-426614174000".to_owned(),
+            sent_at: 1_786_330_923_123,
+        },
+        message: ClientMessage::CandidatePrepared(prepared.clone()),
+    };
+    let encoded = encode_frame(&frame).unwrap();
+    assert_eq!(&encoded[4..], PYTHON_CANDIDATE_PREPARED_BODY);
+    assert_eq!(decode_frame::<ClientFrame>(&encoded[4..]).unwrap(), frame);
+
+    let mut missing = prepared.clone();
+    missing.aggregate_allocations.clear();
+    assert_eq!(
+        missing.validate(),
+        Ok(()),
+        "direct candidates carry no binding"
+    );
+    let mut mismatched = prepared.clone();
+    mismatched.aggregate_allocations[0].candidate_id = "cand-other".to_owned();
+    assert!(mismatched.validate().is_err());
+    let mut duplicate = prepared;
+    duplicate
+        .aggregate_allocations
+        .push(duplicate.aggregate_allocations[0].clone());
+    assert!(duplicate.validate().is_err());
 }
