@@ -261,8 +261,11 @@ async def test_same_contract_max_target_cancels_stale_tracking_without_a_success
         assert [(item.id, item.status) for item in groups] == [(stale.id, "canceled")]
 
 
+@pytest.mark.parametrize("no_current_loss", (False, True))
 @pytest.mark.asyncio
-async def test_revision19_seed_backfill_repairs_selected_sol_before_snapshot(tmp_path):
+async def test_revision19_seed_backfill_repairs_selected_sol_before_snapshot(
+    tmp_path, no_current_loss
+):
     database, ids = cross_symbol_context(
         tmp_path,
         allowed_contracts_json='["BTC_USDT","SOL_USDT"]',
@@ -365,13 +368,15 @@ async def test_revision19_seed_backfill_repairs_selected_sol_before_snapshot(tmp
         stale_after=timedelta(seconds=3),
         clock=lambda: NOW,
     )
-    await hub.publish(market("trade", "BTC_USDT", price="89"))
+    btc_price = "200" if no_current_loss else "89"
+    sol_price = "50" if no_current_loss else "103"
+    await hub.publish(market("trade", "BTC_USDT", price=btc_price))
     await hub.publish(
-        market("book_ticker", "BTC_USDT", bid="89", ask="90")
+        market("book_ticker", "BTC_USDT", bid=btc_price, ask=btc_price)
     )
-    await hub.publish(market("trade", "SOL_USDT", price="103"))
+    await hub.publish(market("trade", "SOL_USDT", price=sol_price))
     await hub.publish(
-        market("book_ticker", "SOL_USDT", bid="102", ask="103")
+        market("book_ticker", "SOL_USDT", bid=sol_price, ask=sol_price)
     )
     coordinator = GroupCrossSymbolCoordinator(
         database=database,
@@ -388,17 +393,24 @@ async def test_revision19_seed_backfill_repairs_selected_sol_before_snapshot(tmp
     repaired = repository.target_selection(ids["group"])
     assert repaired is not None
     assert repaired.selected_contract == "SOL_USDT"
-    assert repaired.selection_seed == 1
-    assert repaired.candidate_material == "BTC_USDT:long|SOL_USDT:short"
+    expected_material = (
+        "SOL_USDT:short"
+        if no_current_loss
+        else "BTC_USDT:long|SOL_USDT:short"
+    )
+    assert repaired.selection_seed == (0 if no_current_loss else 1)
+    assert repaired.candidate_material == expected_material
+    assert repaired.candidate_digest == hashlib.sha256(
+        expected_material.encode("ascii")
+    ).hexdigest()
     assert repaired.version == 8
     snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-legacy")
     assert len(snapshot.target_selections) == 1
     assert snapshot.target_selections[0].contract == "SOL_USDT"
-    assert snapshot.target_selections[0].selection_seed == 1
-    assert (
-        snapshot.target_selections[0].candidate_material
-        == "BTC_USDT:long|SOL_USDT:short"
+    assert snapshot.target_selections[0].selection_seed == (
+        0 if no_current_loss else 1
     )
+    assert snapshot.target_selections[0].candidate_material == expected_material
     header = FrameHeader(
         protocol_version=1,
         engine_generation="gen-legacy",
@@ -409,7 +421,9 @@ async def test_revision19_seed_backfill_repairs_selected_sol_before_snapshot(tmp
     encoded = encode_frame(state_snapshot_frame(header, snapshot))
     decoded = decode_client_frame(encoded[4:])
     assert decoded.payload["target_selections"][0]["contract"] == "SOL_USDT"
-    assert decoded.payload["target_selections"][0]["selection_seed"] == 1
+    assert decoded.payload["target_selections"][0]["selection_seed"] == (
+        0 if no_current_loss else 1
+    )
 
 
 def test_tracking_plan_accepts_minimum_one_above_point_nine_five_raw(tmp_path):

@@ -111,6 +111,20 @@ class AggregateRootExpectation:
 
 
 @dataclass(frozen=True, slots=True)
+class AggregateFillTransitionProof:
+    kind: Literal["same_symbol", "cross_symbol"]
+    aggregate_group_id: int
+    expected_root_version: int
+    outcome: Literal["active", "terminal"]
+    leg: Literal["initiator", "opposite", "source", "target"]
+    cycle_id: int
+    cycle_version: int
+    position_id: int
+    position_version: int
+    actual_fill_quantity: str
+
+
+@dataclass(frozen=True, slots=True)
 class TransitionSourceIdentity:
     symbol_id: int
     run_id: int
@@ -317,6 +331,13 @@ class PendingIntentSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class AggregateOrderOwnerSnapshot:
+    kind: Literal["same_symbol", "cross_symbol"]
+    aggregate_group_id: int
+    leg: Literal["initiator", "opposite", "source", "target"]
+
+
+@dataclass(frozen=True, slots=True)
 class PendingOrderLockSnapshot:
     id: int
     run_id: int
@@ -332,6 +353,7 @@ class PendingOrderLockSnapshot:
     reduce_only: bool
     layer_no: int | None
     version: int
+    aggregate_owner: AggregateOrderOwnerSnapshot | None = None
     intents: tuple[PendingIntentSnapshot, ...] = ()
 
 
@@ -1309,6 +1331,19 @@ _SNAPSHOT_ENUM_FIELDS: dict[tuple[type[object], str], frozenset[str]] = {
     ),
     (PendingIntentSnapshot, "status"): frozenset(
         {"prepared", "dispatching", "submitted", "unknown"}
+    ),
+    (AggregateOrderOwnerSnapshot, "kind"): frozenset(
+        {"same_symbol", "cross_symbol"}
+    ),
+    (AggregateOrderOwnerSnapshot, "leg"): frozenset(
+        {"initiator", "opposite", "source", "target"}
+    ),
+    (AggregateFillTransitionProof, "kind"): frozenset(
+        {"same_symbol", "cross_symbol"}
+    ),
+    (AggregateFillTransitionProof, "outcome"): frozenset({"active", "terminal"}),
+    (AggregateFillTransitionProof, "leg"): frozenset(
+        {"initiator", "opposite", "source", "target"}
     ),
     (PendingOrderLockSnapshot, "side"): frozenset({"long", "short"}),
     (PendingOrderLockSnapshot, "purpose"): frozenset(

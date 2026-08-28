@@ -36,6 +36,7 @@ from app.models import (
 )
 from app.services.market_engine_protocol import (
     AggregateDependencySnapshot,
+    AggregateOrderOwnerSnapshot,
     ContractMetadataSnapshot,
     CrossSymbolAggregateSnapshot,
     CrossSymbolAllocationSnapshot,
@@ -266,6 +267,8 @@ class MarketEngineSnapshotBuilder:
                         ManagedOrder.filled_quantity,
                         ManagedOrder.reduce_only,
                         ManagedOrder.layer_no,
+                        ManagedOrder.cross_aggregate_group_id,
+                        ManagedOrder.cross_aggregate_leg,
                         ManagedOrder.version,
                     ),
                     selectinload(StrategyRun.intents).load_only(
@@ -562,6 +565,16 @@ class MarketEngineSnapshotBuilder:
                 ):
                     pending_orders.append(order)
         pending_orders.sort(key=lambda item: item.id)
+        cross_symbol_legs = tuple(
+            leg for aggregate in cross_symbol_groups for leg in aggregate.legs
+        )
+        pending_order_owners = {
+            item.id: self._pending_order_owner(
+                item,
+                cross_symbol_legs=cross_symbol_legs,
+            )
+            for item in pending_orders
+        }
 
         local_positions: dict[int, dict[str, tuple[Decimal, Decimal | None]]] = {}
         nonzero_batch_run_ids: set[int] = set()
@@ -814,7 +827,10 @@ class MarketEngineSnapshotBuilder:
             ),
             pending_order_locks=tuple(
                 self._pending_order_snapshot(
-                    item, run_by_id[item.run_id].contract, intents_by_order[item.id]
+                    item,
+                    run_by_id[item.run_id].contract,
+                    intents_by_order[item.id],
+                    pending_order_owners[item.id],
                 )
                 for item in pending_orders
                 if item.run_id in relevant_run_id_set
@@ -1211,8 +1227,56 @@ class MarketEngineSnapshotBuilder:
             ),
         )
 
+    @staticmethod
+    def _pending_order_owner(
+        item: ManagedOrder,
+        *,
+        cross_symbol_legs: tuple[CrossSymbolAggregateLeg, ...],
+    ) -> AggregateOrderOwnerSnapshot | None:
+        if item.cross_aggregate_group_id is not None:
+            if item.cross_aggregate_leg not in {"initiator", "opposite"}:
+                raise MarketEngineSnapshotError(
+                    "pending same-symbol order aggregate leg is invalid"
+                )
+            return AggregateOrderOwnerSnapshot(
+                kind="same_symbol",
+                aggregate_group_id=item.cross_aggregate_group_id,
+                leg=item.cross_aggregate_leg,
+            )
+        if item.cross_aggregate_leg is not None:
+            raise MarketEngineSnapshotError(
+                "pending same-symbol order aggregate owner is incomplete"
+            )
+        matches = []
+        for leg in cross_symbol_legs:
+            prefix = f"{leg.client_tag}-a"
+            suffix = item.client_tag.removeprefix(prefix)
+            if (
+                item.client_tag.startswith(prefix)
+                and suffix.isascii()
+                and suffix.isdigit()
+                and not suffix.startswith("0")
+            ):
+                matches.append(leg)
+        if len(matches) > 1:
+            raise MarketEngineSnapshotError(
+                "pending order aggregate owner is ambiguous"
+            )
+        if not matches:
+            return None
+        leg = matches[0]
+        return AggregateOrderOwnerSnapshot(
+            kind="cross_symbol",
+            aggregate_group_id=leg.aggregate_group_id,
+            leg=leg.role,
+        )
+
     def _pending_order_snapshot(
-        self, item, contract: str, intents: list[ExecutionIntent]
+        self,
+        item,
+        contract: str,
+        intents: list[ExecutionIntent],
+        aggregate_owner: AggregateOrderOwnerSnapshot | None,
     ) -> PendingOrderLockSnapshot:
         pending_intents = sorted(
             (
@@ -1241,6 +1305,7 @@ class MarketEngineSnapshotBuilder:
             reduce_only=item.reduce_only,
             layer_no=item.layer_no,
             version=item.version,
+            aggregate_owner=aggregate_owner,
             intents=tuple(
                 PendingIntentSnapshot(
                     id=intent.id,

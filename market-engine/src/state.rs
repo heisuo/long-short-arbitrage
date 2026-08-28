@@ -166,6 +166,12 @@ snapshot_record!(PendingIntentSnapshot {
     version: u64,
 });
 
+snapshot_record!(AggregateOrderOwnerSnapshot {
+    kind: String,
+    aggregate_group_id: u64,
+    leg: String,
+});
+
 snapshot_record!(PendingOrderLockSnapshot {
     id: u64,
     run_id: u64,
@@ -181,6 +187,7 @@ snapshot_record!(PendingOrderLockSnapshot {
     reduce_only: bool,
     layer_no: Option<u8>,
     version: u64,
+    aggregate_owner: Option<AggregateOrderOwnerSnapshot>,
     intents: Vec<PendingIntentSnapshot>,
 });
 
@@ -902,6 +909,14 @@ impl StateSnapshot {
                     .intents
                     .windows(2)
                     .any(|pair| pair[0].id >= pair[1].id)
+                || order.aggregate_owner.as_ref().is_some_and(|owner| {
+                    owner.aggregate_group_id == 0
+                        || !matches!(
+                            (owner.kind.as_str(), owner.leg.as_str()),
+                            ("same_symbol", "initiator" | "opposite")
+                                | ("cross_symbol", "source" | "target")
+                        )
+                })
             {
                 return Err(StateError::InvalidRelation);
             }
@@ -1350,6 +1365,105 @@ impl StateSnapshot {
             }
         }
 
+        let mut owned_order_totals: BTreeMap<(String, u64, String), Fixed18> = BTreeMap::new();
+        for order in &self.pending_order_locks {
+            let Some(owner) = &order.aggregate_owner else {
+                continue;
+            };
+            let remaining = order
+                .requested_quantity
+                .checked_sub(order.filled_quantity)
+                .map_err(|_| StateError::InvalidDecimal)?;
+            match owner.kind.as_str() {
+                "same_symbol" => {
+                    let group = same
+                        .get(&owner.aggregate_group_id)
+                        .ok_or(StateError::InvalidRelation)?;
+                    let run = runs.get(&group.run_id).ok_or(StateError::InvalidRelation)?;
+                    let (cycle_id, expected_side) = match owner.leg.as_str() {
+                        "initiator" => (group.initiator_cycle_id, group.initiator_side.as_str()),
+                        "opposite" => (
+                            group.opposite_cycle_id,
+                            match side(&group.initiator_side)? {
+                                Side::Long => "short",
+                                Side::Short => "long",
+                            },
+                        ),
+                        _ => return Err(StateError::InvalidRelation),
+                    };
+                    if !order.reduce_only
+                        || order.purpose != "cross_take_profit"
+                        || order.run_id != group.run_id
+                        || order.cycle_id != cycle_id
+                        || order.contract != run.contract
+                        || order.side != expected_side
+                    {
+                        return Err(StateError::InvalidRelation);
+                    }
+                }
+                "cross_symbol" => {
+                    let leg = self
+                        .cross_symbol_legs
+                        .iter()
+                        .find(|leg| {
+                            leg.aggregate_group_id == owner.aggregate_group_id
+                                && leg.role == owner.leg
+                        })
+                        .ok_or(StateError::InvalidRelation)?;
+                    if !order.reduce_only
+                        || !matches!(order.purpose.as_str(), "take_profit" | "cross_take_profit")
+                        || order.cycle_id != leg.cycle_id
+                        || order.contract != leg.contract
+                        || order.side != leg.side
+                        || !cross_order_tag_matches(&leg.client_tag, &order.client_tag)
+                    {
+                        return Err(StateError::InvalidRelation);
+                    }
+                }
+                _ => return Err(StateError::InvalidRelation),
+            }
+            let key = (
+                owner.kind.clone(),
+                owner.aggregate_group_id,
+                owner.leg.clone(),
+            );
+            let total = owned_order_totals
+                .entry(key)
+                .or_insert(Fixed18::from_scaled(0));
+            *total = total
+                .checked_add(remaining)
+                .map_err(|_| StateError::InvalidDecimal)?;
+        }
+        for ((kind, group_id, role), reserved) in owned_order_totals {
+            let available = if kind == "same_symbol" {
+                self.same_symbol_allocations
+                    .iter()
+                    .filter(|allocation| {
+                        allocation.aggregate_group_id == group_id && allocation.leg == role
+                    })
+                    .try_fold(Fixed18::from_scaled(0), |total, allocation| {
+                        total.checked_add(
+                            allocation
+                                .planned_quantity
+                                .checked_sub(allocation.applied_quantity)?,
+                        )
+                    })
+                    .map_err(|_| StateError::InvalidDecimal)?
+            } else {
+                let leg = self
+                    .cross_symbol_legs
+                    .iter()
+                    .find(|leg| leg.aggregate_group_id == group_id && leg.role == role)
+                    .ok_or(StateError::InvalidRelation)?;
+                leg.planned_quantity
+                    .checked_sub(leg.filled_quantity)
+                    .map_err(|_| StateError::InvalidDecimal)?
+            };
+            if reserved > available {
+                return Err(StateError::InvalidRelation);
+            }
+        }
+
         let mut exact_by_batch = same_pending_by_batch;
         let mut broad_by_cycle: BTreeMap<u64, Fixed18> = BTreeMap::new();
         for lock in &self.quantity_locks {
@@ -1379,7 +1493,7 @@ impl StateSnapshot {
         for order in self
             .pending_order_locks
             .iter()
-            .filter(|order| order.reduce_only)
+            .filter(|order| order.reduce_only && order.aggregate_owner.is_none())
         {
             let remaining = order
                 .requested_quantity
@@ -1437,6 +1551,18 @@ impl StateSnapshot {
 
 fn desired_contract_name(value: &str) -> bool {
     Contract::parse(value).is_ok()
+}
+
+fn cross_order_tag_matches(base: &str, order_tag: &str) -> bool {
+    let Some(suffix) = order_tag
+        .strip_prefix(base)
+        .and_then(|value| value.strip_prefix("-a"))
+    else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.bytes().all(|value| value.is_ascii_digit())
+        && !suffix.starts_with('0')
 }
 
 fn percentage(value: Fixed18) -> bool {

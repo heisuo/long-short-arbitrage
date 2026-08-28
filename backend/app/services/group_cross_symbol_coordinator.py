@@ -17,6 +17,8 @@ from app.domain.execution.group_aggregation import (
     minimum_target_contract_is_safe,
     plan_cross_symbol_quantity,
     select_group_target,
+    target_candidate_digest,
+    target_candidate_material,
 )
 from app.domain.execution.types import (
     BatchQuote,
@@ -256,6 +258,65 @@ class GroupCrossSymbolCoordinator:
                 )
             )
         prior_row = self._repository.target_selection(self._group_id)
+        if prior_row is not None and prior_row.candidate_material is None:
+            eligible = tuple(
+                candidate
+                for _context, candidate in candidates
+                if candidate.loss_layers > 0
+            )
+            maximum = max(
+                (candidate.loss_layers for candidate in eligible), default=0
+            )
+            tied = tuple(
+                candidate
+                for candidate in eligible
+                if candidate.loss_layers == maximum
+            )
+            selected_identity = (
+                prior_row.selected_contract,
+                Side(prior_row.selected_side),
+            )
+            repair_candidates = (
+                tied
+                if tied
+                and target_candidate_digest(tied) == prior_row.candidate_digest
+                and any(
+                    (candidate.symbol, candidate.side) == selected_identity
+                    for candidate in tied
+                )
+                else (
+                    TargetCandidate(
+                        symbol=prior_row.selected_contract,
+                        side=Side(prior_row.selected_side),
+                        loss_layers=1,
+                        active_layers=1,
+                    ),
+                )
+            )
+            material = target_candidate_material(repair_candidates)
+            seed = next(
+                index
+                for index, candidate in enumerate(
+                    sorted(
+                        repair_candidates,
+                        key=lambda item: (item.symbol, item.side.value),
+                    )
+                )
+                if (candidate.symbol, candidate.side) == selected_identity
+            )
+            prior_row = self._repository.publish_candidate_snapshot(
+                strategy_group_id=self._group_id,
+                selected_symbol_id=prior_row.selected_symbol_id,
+                selected_contract=prior_row.selected_contract,
+                selected_side=prior_row.selected_side,
+                max_loss_layers=prior_row.max_loss_layers,
+                target_active_layers=prior_row.target_active_layers,
+                candidate_digest=target_candidate_digest(repair_candidates),
+                selection_seed=seed,
+                candidate_material=material,
+                target_reference_version=prior_row.target_reference_version,
+                expected_version=prior_row.version,
+            )
         prior = (
             None
             if prior_row is None

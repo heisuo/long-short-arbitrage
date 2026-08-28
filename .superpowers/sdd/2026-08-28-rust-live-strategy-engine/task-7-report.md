@@ -332,3 +332,70 @@ Coverage added in this round includes stale-root versus true asymmetric partial-
 - `market-engine/tests/gate.rs`
 - `market-engine/tests/micro_batch.rs`
 - `.superpowers/sdd/2026-08-28-rust-live-strategy-engine/task-7-report.md`
+
+## Review fix round 4 (2026-08-29)
+
+### Outcome
+
+- Pending order snapshots now carry an optional strict aggregate owner: composite kind/id plus exact same-symbol role or cross-symbol leg role. Same-symbol ownership comes from the durable managed-order relation; cross-symbol ownership is resolved only by one exact attempt-tag match against a persisted leg. Rust validates the owner against run, cycle, contract, side, purpose, role, tag, and active aggregate state.
+- Aggregate-owned pending orders fence their aggregate and inventory cycle but do not reserve quantity a second time. The aggregate allocation or quantity lock remains the sole capacity reservation; unrelated direct pending orders remain independent reservations.
+- Every generated aggregate candidate retains an exact immutable binding to its composite aggregate, role, cycle, inventory side, allocation IDs, and cross-symbol leg ID. A fill that advances the opposite same-symbol role or a different cross-symbol leg is rejected and latches resnapshot recovery.
+- Aggregate `FillUpdate` now requires a typed transition proof with the old root version, active/terminal outcome, exact role, cycle/position versions, and actual fill quantity. An aggregate fill always becomes an observed-fill recovery, even when terminal aggregate collections are empty.
+- A terminal aggregate tombstone removes only the exact composite root and its children, dependency, locks, and owned pending orders in the staged fill state. Recovery still requires a full authoritative snapshot proving that exact root absent, all owned children/orders absent, and the affected cycle/position ledger at the committed version and quantity. A root-only snapshot cannot clear the fence.
+- A submitted or unknown aggregate candidate can receive only the explicit `ReconciledNoFill` outcome with its exact intent. This outcome never releases directly; it latches a candidate-bound recovery that requires an advanced/replanned or removed exact root and terminal/absent owned order state in a full snapshot. Missing identity or a generic delayed rejection leaves the existing fence intact.
+- Legacy target selections whose canonical candidate material is still `NULL` are repaired before the no-eligible-target return. When current loss cannot safely reconstruct the former tie, the coordinator persists a safe singleton selected identity, SHA-256 digest, and seed zero with a version bump; later eligible selection remains free to reselect normally.
+
+### RED
+
+The round-4 tests were written first and failed on the absent protocol and lifecycle types:
+
+```text
+cargo test --test engine_sequence --no-run
+```
+
+The compiler reported missing `AggregateFillTransitionProof`, `AggregateOrderOwnerSnapshot`, `PendingOrderLockSnapshot.aggregate_owner`, `FillUpdate.aggregate_transition`, and `DispatchOutcome::ReconciledNoFill`. Focused Python tests then showed two behavioral failures: a revision-19/20 legacy row with no current loss retained `candidate_material = NULL`, and a cross-symbol pending order had no aggregate owner.
+
+### GREEN and coverage
+
+Coverage added in this round includes:
+
+- same- and cross-symbol aggregate-owned pending orders installed at exact inventory capacity, proving fencing without double reservation;
+- one aggregate leg filled while its peer remains unresolved, plus terminal final-fill/root-disappearance recovery with empty aggregate replacement collections;
+- exact same-symbol initiator/opposite binding and rejection of an opposite-role-only allocation delta;
+- submitted aggregate reconciliation with a missing intent, an unchanged snapshot, and a valid root replan;
+- legacy selection repair both with a reconstructable loss tie and with no current loss;
+- strict cross-symbol pending-order ownership from the durable leg attempt tag.
+
+Final Rust verification used the isolated server copy at `/tmp/rust-task7-round4`, the committed golden fixture mounted separately, and official Rust 1.89:
+
+```text
+rustup component add rustfmt clippy
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+```
+
+All commands exited `0`. The full Rust run passed 81 tests: 9 cross-symbol golden, 2 domain golden, 21 engine sequence, 16 engine version/lifecycle, 6 Fixed18, 12 Gate, 9 micro-batch, and 6 protocol tests.
+
+The focused backend migration/model/repository/coordinator/snapshot/protocol run passed 242 tests before one environment-only README lookup failed because the isolated backend directory had been mounted as the filesystem root. Re-running that documentation assertion with the repository README mounted passed 1/1, accounting for all 243 selected tests. The three new legacy/owner regressions passed 3/3 independently. `git diff --check` reported no whitespace errors.
+
+### Assumptions and handoff notes
+
+- Cross-symbol managed-order attempt tags are generated as the persisted leg tag followed by `-a<positive version>`; the snapshot matcher and Rust validator both require that exact positive, non-zero-padded numeric suffix and reject ambiguous matches.
+- Aggregate quantity is reserved by allocations/quantity locks. An aggregate-owned pending order is execution ownership evidence and a durable fence, not a second inventory reservation.
+- A terminal transition proof is authoritative for removing the exact aggregate's staged children, but it cannot clear execution by itself. Only a subsequent internally valid full snapshot matching the observed position/ledger proof clears the fail-closed latch.
+- Python execution behavior and live services were not switched or deployed. This round changed only coordinator repair, snapshot/protocol construction, Rust state/strategy logic, and tests in the isolated worktree.
+
+### Files changed in review fix round 4
+
+- `backend/app/services/group_cross_symbol_coordinator.py`
+- `backend/app/services/market_engine_protocol.py`
+- `backend/app/services/market_engine_snapshot.py`
+- `backend/tests/test_group_cross_symbol_coordinator.py`
+- `backend/tests/test_market_engine_snapshot.py`
+- `market-engine/src/engine.rs`
+- `market-engine/src/protocol.rs`
+- `market-engine/src/state.rs`
+- `market-engine/tests/engine_sequence.rs`
+- `market-engine/tests/engine_versions.rs`
+- `.superpowers/sdd/2026-08-28-rust-live-strategy-engine/task-7-report.md`

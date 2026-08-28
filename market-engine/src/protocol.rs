@@ -108,6 +108,42 @@ pub struct AggregateRootExpectation {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AggregateFillTransitionProof {
+    pub kind: String,
+    pub aggregate_group_id: u64,
+    pub expected_root_version: u64,
+    pub outcome: String,
+    pub leg: String,
+    pub cycle_id: u64,
+    pub cycle_version: u64,
+    pub position_id: u64,
+    pub position_version: u64,
+    pub actual_fill_quantity: Fixed18,
+}
+
+impl AggregateFillTransitionProof {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.aggregate_group_id == 0
+            || self.expected_root_version == 0
+            || self.cycle_id == 0
+            || self.cycle_version == 0
+            || self.position_id == 0
+            || self.position_version == 0
+            || self.actual_fill_quantity <= Fixed18::from_scaled(0)
+            || !matches!(self.outcome.as_str(), "active" | "terminal")
+            || !matches!(
+                (self.kind.as_str(), self.leg.as_str()),
+                ("same_symbol", "initiator" | "opposite") | ("cross_symbol", "source" | "target")
+            )
+        {
+            return Err(ProtocolError::InvalidHeader);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransitionSourceIdentity {
     pub symbol_id: u64,
     pub run_id: u64,

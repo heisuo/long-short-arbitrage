@@ -14,6 +14,7 @@ from app.models import (
     ApiConnection,
     ContractCache,
     CrossSymbolAggregateGroup,
+    CrossSymbolAggregateLeg,
     ExecutionCycleRuntime,
     ExecutionIntent,
     ExecutionQuantityLock,
@@ -635,6 +636,82 @@ def test_snapshot_contains_every_symbol_required_for_execution(snapshot_context)
     assert snapshot.quantity_locks[0].contract == "SOXL_USDT"
     assert all(value == str(Decimal(value)) for value in snapshot.decimal_values())
     assert all("e" not in value.lower() for value in snapshot.decimal_values())
+
+
+def test_snapshot_resolves_cross_symbol_pending_order_owner_by_exact_leg_tag(
+    snapshot_context,
+):
+    database, ids, _secrets = snapshot_context
+    with database.session() as session:
+        aggregate = session.scalar(select(CrossSymbolAggregateGroup))
+        aggregate_id = aggregate.id
+        source_namespace = session.get(
+            StrategyRun, ids["BTC_USDT:run"]
+        ).source_namespace
+        source_tag = "t-snapshot-cross-source"
+        session.add_all(
+            (
+                CrossSymbolAggregateLeg(
+                    aggregate_group_id=aggregate_id,
+                    role="source",
+                    contract="BTC_USDT",
+                    side="long",
+                    cycle_id=ids["BTC_USDT:cycle"],
+                    planned_quantity=Decimal("1"),
+                    filled_quantity=ZERO,
+                    client_tag=source_tag,
+                    status="submitted",
+                    version=2,
+                    created_at=NOW,
+                    updated_at=NOW,
+                ),
+                CrossSymbolAggregateLeg(
+                    aggregate_group_id=aggregate_id,
+                    role="target",
+                    contract="SOXL_USDT",
+                    side="long",
+                    cycle_id=ids["SOXL_USDT:cycle"],
+                    planned_quantity=Decimal("1"),
+                    filled_quantity=ZERO,
+                    client_tag="t-snapshot-cross-target",
+                    status="prepared",
+                    version=1,
+                    created_at=NOW,
+                    updated_at=NOW,
+                ),
+                ManagedOrder(
+                    run_id=ids["BTC_USDT:run"],
+                    side_cycle_id=ids["BTC_USDT:cycle"],
+                    side="long",
+                    source_namespace=source_namespace,
+                    purpose="take_profit",
+                    kind="ordinary",
+                    client_tag=f"{source_tag}-a1",
+                    status="submitted",
+                    requested_quantity=Decimal("1"),
+                    filled_quantity=ZERO,
+                    reduce_only=True,
+                    layer_no=0,
+                    attempt_no=1,
+                    version=2,
+                    created_at=NOW,
+                    updated_at=NOW,
+                ),
+            )
+        )
+        session.commit()
+
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-owner")
+    owned = next(
+        item
+        for item in snapshot.pending_order_locks
+        if item.client_tag == f"{source_tag}-a1"
+    )
+
+    assert owned.aggregate_owner is not None
+    assert owned.aggregate_owner.kind == "cross_symbol"
+    assert owned.aggregate_owner.aggregate_group_id == aggregate_id
+    assert owned.aggregate_owner.leg == "source"
 
 
 def test_snapshot_frame_excludes_credentials_and_opaque_payloads(snapshot_context):

@@ -4,13 +4,15 @@ use market_engine::{
     engine::{DispatchOutcome, DispatchUpdate, EngineFault, FillUpdate, StrategyEngine},
     gate::Contract,
     market::BboEvent,
+    protocol::AggregateFillTransitionProof,
     state::{
-        AggregateDependencySnapshot, ContractMetadataSnapshot, CrossSymbolAggregateSnapshot,
-        CrossSymbolAllocationSnapshot, CrossSymbolLegSnapshot, CycleTrackerSnapshot,
-        PendingOrderLockSnapshot, PositionSnapshot, QuantityLockSnapshot, RunTrackerSnapshot,
-        SameSymbolAggregateSnapshot, SameSymbolAllocationSnapshot, SideCycleSnapshot,
-        StateSnapshot, StrategyRuleSnapshot, StrategyRunSnapshot, StrategySymbolSnapshot,
-        TakeProfitTierSnapshot, TargetSelectionSnapshot, VirtualBatchSnapshot,
+        AggregateDependencySnapshot, AggregateOrderOwnerSnapshot, ContractMetadataSnapshot,
+        CrossSymbolAggregateSnapshot, CrossSymbolAllocationSnapshot, CrossSymbolLegSnapshot,
+        CycleTrackerSnapshot, PendingOrderLockSnapshot, PositionSnapshot, QuantityLockSnapshot,
+        RunTrackerSnapshot, SameSymbolAggregateSnapshot, SameSymbolAllocationSnapshot,
+        SideCycleSnapshot, StateSnapshot, StrategyRuleSnapshot, StrategyRunSnapshot,
+        StrategySymbolSnapshot, TakeProfitTierSnapshot, TargetSelectionSnapshot,
+        VirtualBatchSnapshot,
     },
 };
 
@@ -951,6 +953,72 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
         Err(EngineFault::InvalidSnapshot),
         "one aggregate lock cannot stand in for the exact role pair"
     );
+    let mut prepared_with_owned_order = stale_snapshot.clone();
+    prepared_with_owned_order.cross_symbol_aggregate_groups[0].status = "prepared".to_owned();
+    prepared_with_owned_order.quantity_locks.extend([
+        QuantityLockSnapshot {
+            id: 901,
+            aggregate_group_id: 7,
+            cycle_id: 201,
+            role: "source".to_owned(),
+            contract: "SOXL_USDT".to_owned(),
+            side: "long".to_owned(),
+            quantity: fixed("1"),
+            consumed_quantity: fixed("0"),
+            status: "active".to_owned(),
+            version: 1,
+        },
+        QuantityLockSnapshot {
+            id: 902,
+            aggregate_group_id: 7,
+            cycle_id: 202,
+            role: "target".to_owned(),
+            contract: "BTC_USDT".to_owned(),
+            side: "long".to_owned(),
+            quantity: fixed("25"),
+            consumed_quantity: fixed("0"),
+            status: "active".to_owned(),
+            version: 1,
+        },
+    ]);
+    prepared_with_owned_order
+        .pending_order_locks
+        .push(PendingOrderLockSnapshot {
+            id: 951,
+            run_id: 101,
+            cycle_id: 201,
+            contract: "SOXL_USDT".to_owned(),
+            side: "long".to_owned(),
+            purpose: "take_profit".to_owned(),
+            kind: "ordinary".to_owned(),
+            client_tag: "cross-source-a1".to_owned(),
+            status: "submitted".to_owned(),
+            requested_quantity: fixed("1"),
+            filled_quantity: fixed("0"),
+            reduce_only: true,
+            layer_no: Some(1),
+            version: 1,
+            aggregate_owner: Some(AggregateOrderOwnerSnapshot {
+                kind: "cross_symbol".to_owned(),
+                aggregate_group_id: 7,
+                leg: "source".to_owned(),
+            }),
+            intents: vec![],
+        });
+    let mut prepared = StrategyEngine::new();
+    prepared
+        .install_snapshot(prepared_with_owned_order)
+        .unwrap();
+    assert!(
+        prepared
+            .process_batch(vec![
+                bbo(1, "SOXL_USDT", "120", "120"),
+                bbo(2, "BTC_USDT", "85", "85"),
+            ])
+            .unwrap()
+            .is_empty(),
+        "an aggregate-owned cross-symbol order must fence without double reservation"
+    );
     let mut shared_backing = stale_snapshot.clone();
     let mut second_group = shared_backing.cross_symbol_aggregate_groups[0].clone();
     second_group.id = 8;
@@ -1205,6 +1273,18 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
             position_version: 2,
             state_version: 2,
             terminal: true,
+            aggregate_transition: Some(AggregateFillTransitionProof {
+                kind: "cross_symbol".to_owned(),
+                aggregate_group_id: 7,
+                expected_root_version: 1,
+                outcome: "active".to_owned(),
+                leg: "source".to_owned(),
+                cycle_id: 201,
+                cycle_version: partial_recovery.cycles[0].version,
+                position_id: 101,
+                position_version: 2,
+                actual_fill_quantity: fixed("1"),
+            }),
             position: Some(partial_recovery.positions[0].clone()),
             cycles: vec![partial_recovery.cycles[0].clone()],
             cycle_trackers: vec![partial_recovery.cycle_trackers[0].clone()],
@@ -1571,6 +1651,51 @@ fn same_symbol_partial_allocations_emit_only_unapplied_inventory_and_fence_direc
 }
 
 #[test]
+fn aggregate_owned_same_symbol_order_does_not_double_reserve_and_still_fences() {
+    let mut snapshot = same_symbol_aggregate_snapshot("gen-a");
+    snapshot.virtual_batches[0].remaining_quantity = fixed("1");
+    snapshot.positions[0].local_long_size = fixed("1");
+    snapshot.positions[0].local_long_average_price = Some(fixed("100"));
+    snapshot.positions[0].gate_long_size = Some(fixed("1"));
+    snapshot.positions[0].gate_long_entry_price = Some(fixed("100"));
+    snapshot.pending_order_locks.push(PendingOrderLockSnapshot {
+        id: 951,
+        run_id: 101,
+        cycle_id: 201,
+        contract: "SOXL_USDT".to_owned(),
+        side: "long".to_owned(),
+        purpose: "cross_take_profit".to_owned(),
+        kind: "ordinary".to_owned(),
+        client_tag: "t-same-owned-initiator".to_owned(),
+        status: "submitted".to_owned(),
+        requested_quantity: fixed("1"),
+        filled_quantity: fixed("0"),
+        reduce_only: true,
+        layer_no: Some(1),
+        version: 1,
+        aggregate_owner: Some(AggregateOrderOwnerSnapshot {
+            kind: "same_symbol".to_owned(),
+            aggregate_group_id: 7,
+            leg: "initiator".to_owned(),
+        }),
+        intents: vec![],
+    });
+
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+    assert!(
+        engine
+            .process_batch(vec![
+                bbo(1, "SOXL_USDT", "105", "105"),
+                bbo(2, "SOXL_USDT", "102", "102"),
+            ])
+            .unwrap()
+            .is_empty(),
+        "an aggregate-owned pending order must fence its aggregate and direct cycle"
+    );
+}
+
+#[test]
 fn unresolved_add_and_reduce_locks_fence_each_other_on_the_same_cycle_only() {
     let lock = |id, reduce_only, purpose: &str| PendingOrderLockSnapshot {
         id,
@@ -1587,6 +1712,7 @@ fn unresolved_add_and_reduce_locks_fence_each_other_on_the_same_cycle_only() {
         reduce_only,
         layer_no: Some(1),
         version: 1,
+        aggregate_owner: None,
         intents: vec![],
     };
 
@@ -1702,6 +1828,251 @@ fn aggregate_no_fill_failure_recovers_from_an_advanced_root_only() {
     engine.install_snapshot(recovered).unwrap();
     assert!(!engine.requires_resnapshot());
     assert!(engine.pending_candidate_ids().is_empty());
+}
+
+#[test]
+fn submitted_aggregate_reconciled_no_fill_requires_intent_and_root_replan() {
+    let initial = same_symbol_aggregate_snapshot("gen-a");
+    let candidates_for = |engine: &mut StrategyEngine| {
+        engine
+            .process_batch(vec![
+                bbo(1, "SOXL_USDT", "105", "105"),
+                bbo(2, "SOXL_USDT", "102", "102"),
+            ])
+            .unwrap()
+    };
+
+    let mut missing = StrategyEngine::new();
+    missing.install_snapshot(initial.clone()).unwrap();
+    let candidates = candidates_for(&mut missing);
+    missing
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidates[0].candidate_id.clone(),
+            intent_id: Some("intent-a".to_owned()),
+            outcome: DispatchOutcome::Prepared,
+        })
+        .unwrap();
+    missing
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidates[0].candidate_id.clone(),
+            intent_id: Some("intent-a".to_owned()),
+            outcome: DispatchOutcome::Submitted,
+        })
+        .unwrap();
+    assert_eq!(
+        missing.apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidates[0].candidate_id.clone(),
+            intent_id: None,
+            outcome: DispatchOutcome::ReconciledNoFill,
+        }),
+        Err(EngineFault::IntentIdentity)
+    );
+    assert!(!missing.requires_resnapshot());
+    assert_eq!(missing.pending_candidate_ids().len(), 2);
+
+    let mut reconciled = StrategyEngine::new();
+    reconciled.install_snapshot(initial.clone()).unwrap();
+    let candidates = candidates_for(&mut reconciled);
+    reconciled
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidates[0].candidate_id.clone(),
+            intent_id: Some("intent-a".to_owned()),
+            outcome: DispatchOutcome::Prepared,
+        })
+        .unwrap();
+    reconciled
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidates[0].candidate_id.clone(),
+            intent_id: Some("intent-a".to_owned()),
+            outcome: DispatchOutcome::Submitted,
+        })
+        .unwrap();
+    reconciled
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidates[0].candidate_id.clone(),
+            intent_id: Some("intent-a".to_owned()),
+            outcome: DispatchOutcome::ReconciledNoFill,
+        })
+        .unwrap();
+    assert!(reconciled.requires_resnapshot());
+    assert_eq!(
+        reconciled.install_snapshot(initial.clone()),
+        Err(EngineFault::InvalidSnapshot)
+    );
+    let mut replanned = initial;
+    replanned.state_version = 2;
+    replanned.same_symbol_aggregate_groups[0].version = 2;
+    replanned.same_symbol_aggregate_groups[0].replan_requested = true;
+    replanned.aggregate_dependencies[0].version = 2;
+    reconciled.install_snapshot(replanned).unwrap();
+    assert!(!reconciled.requires_resnapshot());
+}
+
+#[test]
+fn aggregate_terminal_fill_tombstone_requires_exact_position_and_root_removal() {
+    let mut initial = same_symbol_aggregate_snapshot("gen-a");
+    initial.same_symbol_allocations[1].applied_quantity = fixed("1");
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(initial.clone()).unwrap();
+    let candidates = engine
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "105", "105"),
+            bbo(2, "SOXL_USDT", "102", "102"),
+        ])
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    engine
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidates[0].candidate_id.clone(),
+            intent_id: Some("intent-a".to_owned()),
+            outcome: DispatchOutcome::Prepared,
+        })
+        .unwrap();
+
+    let mut post = initial.clone();
+    post.state_version = 2;
+    post.positions[0].position_version = 2;
+    post.positions[0].local_long_size = fixed("1");
+    post.positions[0].gate_long_size = Some(fixed("1"));
+    post.runs[0].position_version = 2;
+    post.virtual_batches[0].remaining_quantity = fixed("1");
+    post.cycles[0].version = 2;
+    post.cycle_trackers[0].version = 2;
+    post.same_symbol_aggregate_groups.clear();
+    post.same_symbol_allocations.clear();
+    post.aggregate_dependencies.clear();
+    assert_eq!(post.validate(), Ok(()));
+    engine
+        .apply_fill(FillUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidates[0].candidate_id.clone(),
+            intent_id: "intent-a".to_owned(),
+            position_id: 101,
+            position_version: 2,
+            state_version: 2,
+            terminal: true,
+            aggregate_transition: Some(AggregateFillTransitionProof {
+                kind: "same_symbol".to_owned(),
+                aggregate_group_id: 7,
+                expected_root_version: 1,
+                outcome: "terminal".to_owned(),
+                leg: "initiator".to_owned(),
+                cycle_id: 201,
+                cycle_version: 2,
+                position_id: 101,
+                position_version: 2,
+                actual_fill_quantity: fixed("1"),
+            }),
+            position: Some(post.positions[0].clone()),
+            cycles: post.cycles.clone(),
+            cycle_trackers: post.cycle_trackers.clone(),
+            virtual_batches: post.virtual_batches.clone(),
+            same_symbol_aggregate_groups: vec![],
+            same_symbol_allocations: vec![],
+            cross_symbol_aggregate_groups: vec![],
+            cross_symbol_legs: vec![],
+            cross_symbol_allocations: vec![],
+            quantity_locks: vec![],
+            aggregate_dependencies: vec![],
+        })
+        .unwrap();
+    assert!(engine.requires_resnapshot());
+
+    let mut stale_root_only = initial;
+    stale_root_only.state_version = 2;
+    stale_root_only.same_symbol_aggregate_groups[0].version = 2;
+    stale_root_only.aggregate_dependencies[0].version = 2;
+    stale_root_only.positions[0].position_version = 2;
+    stale_root_only.runs[0].position_version = 2;
+    assert_eq!(
+        engine.install_snapshot(stale_root_only),
+        Err(EngineFault::InvalidSnapshot)
+    );
+    engine.install_snapshot(post).unwrap();
+    assert!(!engine.requires_resnapshot());
+    assert!(engine.pending_candidate_ids().is_empty());
+}
+
+#[test]
+fn same_symbol_fill_rejects_an_opposite_leg_delta_for_the_bound_candidate() {
+    let initial = same_symbol_aggregate_snapshot("gen-a");
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(initial.clone()).unwrap();
+    let candidates = engine
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "105", "105"),
+            bbo(2, "SOXL_USDT", "102", "102"),
+        ])
+        .unwrap();
+    let candidate = candidates
+        .iter()
+        .find(|candidate| candidate.side == "sell")
+        .unwrap();
+    engine
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id.clone(),
+            intent_id: Some("intent-a".to_owned()),
+            outcome: DispatchOutcome::Prepared,
+        })
+        .unwrap();
+
+    let mut wrong = initial;
+    wrong.state_version = 2;
+    wrong.positions[0].position_version = 2;
+    wrong.positions[0].local_long_size = fixed("1");
+    wrong.positions[0].gate_long_size = Some(fixed("1"));
+    wrong.runs[0].position_version = 2;
+    wrong.virtual_batches[0].remaining_quantity = fixed("1");
+    wrong.cycles[0].version = 2;
+    wrong.cycle_trackers[0].version = 2;
+    wrong.same_symbol_aggregate_groups[0].version = 2;
+    wrong.aggregate_dependencies[0].version = 2;
+    wrong.same_symbol_allocations[1].applied_quantity = fixed("1");
+    assert_eq!(wrong.validate(), Ok(()));
+    assert_eq!(
+        engine.apply_fill(FillUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id.clone(),
+            intent_id: "intent-a".to_owned(),
+            position_id: 101,
+            position_version: 2,
+            state_version: 2,
+            terminal: true,
+            aggregate_transition: Some(AggregateFillTransitionProof {
+                kind: "same_symbol".to_owned(),
+                aggregate_group_id: 7,
+                expected_root_version: 1,
+                outcome: "active".to_owned(),
+                leg: "initiator".to_owned(),
+                cycle_id: 201,
+                cycle_version: 2,
+                position_id: 101,
+                position_version: 2,
+                actual_fill_quantity: fixed("1"),
+            }),
+            position: Some(wrong.positions[0].clone()),
+            cycles: wrong.cycles.clone(),
+            cycle_trackers: wrong.cycle_trackers.clone(),
+            virtual_batches: wrong.virtual_batches.clone(),
+            same_symbol_aggregate_groups: wrong.same_symbol_aggregate_groups.clone(),
+            same_symbol_allocations: wrong.same_symbol_allocations.clone(),
+            cross_symbol_aggregate_groups: vec![],
+            cross_symbol_legs: vec![],
+            cross_symbol_allocations: vec![],
+            quantity_locks: vec![],
+            aggregate_dependencies: wrong.aggregate_dependencies.clone(),
+        }),
+        Err(EngineFault::CandidateConflict)
+    );
+    assert!(engine.requires_resnapshot());
 }
 
 #[test]
