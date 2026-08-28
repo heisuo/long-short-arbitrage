@@ -12,6 +12,9 @@ use super::{
 };
 
 const MAX_ACTIVE_BATCHES: usize = 31;
+const MIN_AVERAGE_PRECISION: u32 = 28;
+const MAX_AVERAGE_PRECISION: u32 = 36;
+const FIXED18_FRACTIONAL_DIGITS: u32 = 18;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VirtualBatch {
@@ -106,10 +109,28 @@ fn weighted_average(
         checked_mul(base_quantity, I256::from(units(base_price)))?,
         checked_mul(tail_quantity, I256::from(units(tail_price)))?,
     )?;
-    // Python first calculates this rational at its 28..36 significant-digit
-    // source boundary. Crossing into Fixed18 is deliberately stricter: an
-    // average with any remainder beyond 18 places is not silently rounded.
-    let average = from_units(divide(numerator, denominator, DivisionRounding::Exact)?)?;
+    let precision = MIN_AVERAGE_PRECISION.max(
+        execution_integer_digits(base_price)?
+            .max(execution_integer_digits(tail_price)?)
+            .checked_add(FIXED18_FRACTIONAL_DIGITS)
+            .ok_or(DomainError::Overflow)?,
+    );
+    if precision > MAX_AVERAGE_PRECISION {
+        return Err(DomainError::InvalidInput(
+            "aggregate average exceeds weighted-average precision",
+        ));
+    }
+    let unit_integer_digits = decimal_integer_digits(numerator / denominator)?;
+    let source_scale_digits = precision
+        .checked_sub(unit_integer_digits)
+        .ok_or(DomainError::Overflow)?;
+    let source_scale = checked_power_of_ten(source_scale_digits)?;
+    let source_coefficient =
+        round_positive_half_even(checked_mul(numerator, source_scale)?, denominator)?;
+    if source_coefficient % source_scale != I256::ZERO {
+        return Err(DomainError::NonRepresentable);
+    }
+    let average = from_units(source_coefficient / source_scale)?;
     validate_execution(average, false)?;
     if average < base_price.min(tail_price) || average > base_price.max(tail_price) {
         return Err(DomainError::InvalidInput(
@@ -117,6 +138,53 @@ fn weighted_average(
         ));
     }
     Ok(average)
+}
+
+fn execution_integer_digits(value: Fixed18) -> DomainResult<u32> {
+    let whole = I256::from(units(value)) / I256::from(Fixed18::SCALE);
+    if whole == I256::ZERO {
+        Ok(0)
+    } else {
+        decimal_integer_digits(whole)
+    }
+}
+
+fn decimal_integer_digits(mut value: I256) -> DomainResult<u32> {
+    if value <= I256::ZERO {
+        return Err(DomainError::InvalidInput(
+            "weighted-average price must be positive",
+        ));
+    }
+    let mut digits = 1_u32;
+    while value >= I256::from(10) {
+        value /= I256::from(10);
+        digits = digits.checked_add(1).ok_or(DomainError::Overflow)?;
+    }
+    Ok(digits)
+}
+
+fn checked_power_of_ten(exponent: u32) -> DomainResult<I256> {
+    let mut result = I256::ONE;
+    for _ in 0..exponent {
+        result = checked_mul(result, I256::from(10))?;
+    }
+    Ok(result)
+}
+
+fn round_positive_half_even(numerator: I256, denominator: I256) -> DomainResult<I256> {
+    if numerator <= I256::ZERO || denominator <= I256::ZERO {
+        return Err(DomainError::InvalidInput(
+            "weighted-average operands must be positive",
+        ));
+    }
+    let quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    let doubled = checked_mul(remainder, I256::from(2))?;
+    if doubled > denominator || (doubled == denominator && quotient % I256::from(2) != I256::ZERO) {
+        quotient.checked_add(I256::ONE).ok_or(DomainError::Overflow)
+    } else {
+        Ok(quotient)
+    }
 }
 
 pub fn effective_aggregate_tail_layer(batches: &[VirtualBatch]) -> DomainResult<u8> {

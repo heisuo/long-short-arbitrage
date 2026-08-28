@@ -457,7 +457,7 @@ fn rust_domain_matches_python_golden_vectors() {
     .expect("the committed golden fixture is valid JSON");
     assert_eq!(fixture.schema_version, 1);
     assert_eq!(fixture.decimal_scale, 18);
-    assert_eq!(fixture.cases.len(), 44);
+    assert_eq!(fixture.cases.len(), 47);
     for case in fixture.cases {
         assert!(
             !case.source.is_empty(),

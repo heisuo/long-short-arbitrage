@@ -1146,6 +1146,111 @@
     },
     {
       "expected": {
+        "ok": {
+          "average_price": "999999999999999998.666666666666666667",
+          "base_batch_id": 1,
+          "base_quantity": "1.000000000000000000",
+          "quantity": "3.000000000000000000",
+          "selection_share": "1.000000000000000000",
+          "tail_batch_id": 2,
+          "tail_quantity": "2.000000000000000000"
+        }
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "999999999999999998",
+            "id": 1,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "999999999999999999",
+            "id": 2,
+            "original_quantity": "2",
+            "remaining_quantity": "2",
+            "sequence_no": 2
+          }
+        ],
+        "share": "1"
+      },
+      "name": "ledger.select.python_significant_rounding_fixed18",
+      "operation": "ledger_select",
+      "source": "select_aggregate_slice"
+    },
+    {
+      "expected": {
+        "ok": {
+          "average_price": "999999999999999998.000000000000000000",
+          "base_batch_id": 1,
+          "base_quantity": "1.000000000000000000",
+          "quantity": "2.000000000000000000",
+          "selection_share": "1.000000000000000000",
+          "tail_batch_id": 2,
+          "tail_quantity": "1.000000000000000000"
+        }
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "999999999999999998",
+            "id": 1,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "999999999999999998.000000000000000001",
+            "id": 2,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 2
+          }
+        ],
+        "share": "1"
+      },
+      "name": "ledger.select.half_even_tie_to_even",
+      "operation": "ledger_select",
+      "source": "select_aggregate_slice"
+    },
+    {
+      "expected": {
+        "ok": {
+          "average_price": "999999999999999999.000000000000000000",
+          "base_batch_id": 1,
+          "base_quantity": "1.000000000000000000",
+          "quantity": "2.000000000000000000",
+          "selection_share": "1.000000000000000000",
+          "tail_batch_id": 2,
+          "tail_quantity": "1.000000000000000000"
+        }
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "999999999999999998.999999999999999999",
+            "id": 1,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "999999999999999999",
+            "id": 2,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 2
+          }
+        ],
+        "share": "1"
+      },
+      "name": "ledger.select.half_even_carry",
+      "operation": "ledger_select",
+      "source": "select_aggregate_slice"
+    },
+    {
+      "expected": {
         "error": "non_representable",
         "python_source": {
           "average_price": "1.833333333333333333333333333",
