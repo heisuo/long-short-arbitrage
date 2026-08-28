@@ -983,6 +983,8 @@ impl StateSnapshot {
                 return Err(StateError::InvalidRelation);
             }
         }
+        let mut same_allocation_keys = BTreeSet::new();
+        let mut same_pending_by_batch = BTreeMap::new();
         for allocation in &self.same_symbol_allocations {
             let Some(group) = same.get(&allocation.aggregate_group_id) else {
                 return Err(StateError::InvalidRelation);
@@ -996,6 +998,11 @@ impl StateSnapshot {
                 _ => return Err(StateError::InvalidRelation),
             };
             if batch.cycle_id != expected_cycle
+                || !same_allocation_keys.insert((
+                    allocation.aggregate_group_id,
+                    allocation.leg.as_str(),
+                    allocation.batch_id,
+                ))
                 || !matches!(allocation.leg.as_str(), "initiator" | "opposite")
                 || !positive(allocation.planned_quantity)
                 || !nonnegative(allocation.applied_quantity)
@@ -1003,6 +1010,23 @@ impl StateSnapshot {
             {
                 return Err(StateError::InvalidRelation);
             }
+            let pending = allocation
+                .planned_quantity
+                .checked_sub(allocation.applied_quantity)
+                .map_err(|_| StateError::InvalidDecimal)?;
+            let total = same_pending_by_batch
+                .entry(allocation.batch_id)
+                .or_insert(Fixed18::from_scaled(0));
+            *total = total
+                .checked_add(pending)
+                .map_err(|_| StateError::InvalidDecimal)?;
+        }
+        if same_pending_by_batch.iter().any(|(batch_id, pending)| {
+            batches
+                .get(batch_id)
+                .is_none_or(|batch| *pending > batch.remaining_quantity)
+        }) {
+            return Err(StateError::InvalidRelation);
         }
         for group in &self.same_symbol_aggregate_groups {
             let planned = |leg: &str| {
@@ -1186,20 +1210,78 @@ impl StateSnapshot {
                 return Err(StateError::InvalidRelation);
             }
         }
+        let mut cross_allocation_keys = BTreeSet::new();
+        let mut cross_applied_by_leg = BTreeMap::new();
         for allocation in &self.cross_symbol_allocations {
-            if !cross.contains_key(&allocation.aggregate_group_id)
-                || legs.get(&allocation.leg_id).is_none_or(|leg| {
-                    leg.aggregate_group_id != allocation.aggregate_group_id
-                        || allocation.applied_quantity > leg.planned_quantity
+            let Some(group) = cross.get(&allocation.aggregate_group_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let Some(leg) = legs.get(&allocation.leg_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let Some(batch) = batches.get(&allocation.batch_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let owned_batch = match leg.role.as_str() {
+                "source" => allocation.batch_id == group.source_batch_id,
+                "target" => batch.cycle_id == group.target_cycle_id,
+                _ => false,
+            };
+            if leg.aggregate_group_id != allocation.aggregate_group_id
+                || batch.cycle_id != leg.cycle_id
+                || !owned_batch
+                || !cross_allocation_keys.insert((allocation.leg_id, allocation.batch_id))
+                || !positive(allocation.applied_quantity)
+                || allocation.applied_quantity > leg.planned_quantity
+            {
+                return Err(StateError::InvalidRelation);
+            }
+            let total = cross_applied_by_leg
+                .entry(allocation.leg_id)
+                .or_insert(Fixed18::from_scaled(0));
+            *total = total
+                .checked_add(allocation.applied_quantity)
+                .map_err(|_| StateError::InvalidDecimal)?;
+        }
+        for leg in &self.cross_symbol_legs {
+            let group = cross
+                .get(&leg.aggregate_group_id)
+                .ok_or(StateError::InvalidRelation)?;
+            let applied = cross_applied_by_leg
+                .get(&leg.id)
+                .copied()
+                .unwrap_or(Fixed18::from_scaled(0));
+            let remaining = leg
+                .planned_quantity
+                .checked_sub(applied)
+                .map_err(|_| StateError::InvalidDecimal)?;
+            let backing = batches
+                .values()
+                .filter(|batch| match leg.role.as_str() {
+                    "source" => batch.id == group.source_batch_id,
+                    "target" => batch.cycle_id == leg.cycle_id,
+                    _ => false,
                 })
-                || !batches.contains_key(&allocation.batch_id)
-                || !nonnegative(allocation.applied_quantity)
+                .try_fold(Fixed18::from_scaled(0), |total, batch| {
+                    total.checked_add(batch.remaining_quantity)
+                })
+                .map_err(|_| StateError::InvalidDecimal)?;
+            if applied != leg.filled_quantity
+                || remaining > backing
+                || (leg.filled_quantity == Fixed18::from_scaled(0))
+                    != leg.average_fill_price.is_none()
             {
                 return Err(StateError::InvalidRelation);
             }
         }
+        let mut quantity_lock_keys = BTreeSet::new();
         for lock in &self.quantity_locks {
             let Some(group) = cross.get(&lock.aggregate_group_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let Some(leg) = self.cross_symbol_legs.iter().find(|leg| {
+                leg.aggregate_group_id == lock.aggregate_group_id && leg.role == lock.role
+            }) else {
                 return Err(StateError::InvalidRelation);
             };
             let expected = match lock.role.as_str() {
@@ -1220,11 +1302,14 @@ impl StateSnapshot {
                 || lock.cycle_id != expected.2
                 || !cycles.contains_key(&lock.cycle_id)
                 || !matches!(lock.role.as_str(), "source" | "target")
+                || !quantity_lock_keys.insert((lock.aggregate_group_id, lock.role.as_str()))
                 || side(&lock.side).is_err()
                 || !desired_contract_name(&lock.contract)
                 || !positive(lock.quantity)
                 || !nonnegative(lock.consumed_quantity)
                 || lock.consumed_quantity > lock.quantity
+                || lock.quantity != leg.planned_quantity
+                || lock.consumed_quantity != leg.filled_quantity
                 || !matches!(lock.status.as_str(), "active" | "error")
                 || lock.version == 0
             {

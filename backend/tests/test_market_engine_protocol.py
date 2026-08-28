@@ -4,12 +4,19 @@ import pytest
 import json
 
 from app.services.market_engine_protocol import (
+    AggregateRootExpectation,
     CalculationEvidence,
+    CrossSymbolTransitionRequest,
     FrameHeader,
     OrderCandidate,
+    PositionVersionExpectation,
+    ResnapshotRequest,
+    TransitionSourceIdentity,
+    TransitionTargetIdentity,
     decode_engine_frame,
     encode_frame,
     order_candidate,
+    resnapshot_required,
     FrameTracker,
 )
 
@@ -219,3 +226,138 @@ def test_snapshot_tracker_keys_dependencies_by_kind_and_id() -> None:
                 ),
             )
         )
+
+
+def test_resnapshot_required_payload_is_typed_strict_and_header_bound() -> None:
+    body = (
+        b'{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,'
+        b'"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1786330923123,'
+        b'"type":"resnapshot_required","payload":{"request_id":"rs:abc",'
+        b'"reason":"version_gap","engine_generation":"gen-1","strategy_group_id":7,'
+        b'"expected_config_version":4,"expected_state_version":9,'
+        b'"aggregate":null,"transition":null}}'
+    )
+    frame = decode_engine_frame(body)
+    assert isinstance(frame.resnapshot_request, ResnapshotRequest)
+    assert frame.resnapshot_request.reason == "version_gap"
+    assert frame.resnapshot_request.expected_state_version == 9
+
+    with pytest.raises(ValueError):
+        decode_engine_frame(
+            body.replace(b'"transition":null', b'"transition":null,"extra":1')
+        )
+    with pytest.raises(ValueError):
+        decode_engine_frame(
+            body.replace(
+                b'"engine_generation":"gen-1"',
+                b'"engine_generation":"gen-2"',
+                1,
+            )
+        )
+
+
+def test_resnapshot_required_factory_round_trips_the_typed_request() -> None:
+    header = FrameHeader(
+        protocol_version=1,
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        message_id="123e4567-e89b-12d3-a456-426614174000",
+        sent_at=1_786_330_923_123,
+    )
+    request = ResnapshotRequest(
+        request_id="rs:abc",
+        reason="version_gap",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=None,
+        transition=None,
+    )
+
+    encoded = encode_frame(resnapshot_required(header, request))
+    decoded = decode_engine_frame(encoded[4:])
+
+    assert decoded.resnapshot_request == request
+    with pytest.raises(ValueError, match="identity conflicts"):
+        resnapshot_required(
+            FrameHeader(
+                protocol_version=1,
+                engine_generation="other-generation",
+                strategy_group_id=7,
+                message_id="123e4567-e89b-12d3-a456-426614174000",
+                sent_at=1_786_330_923_123,
+            ),
+            request,
+        )
+
+
+def test_cross_symbol_transition_request_round_trips_without_recomputation() -> None:
+    transition = CrossSymbolTransitionRequest(
+        expected_selection_version=3,
+        expected_target_reference_version=5,
+        expected_position_versions=(
+            PositionVersionExpectation(position_id=101, position_version=7),
+            PositionVersionExpectation(position_id=103, position_version=11),
+        ),
+        source=TransitionSourceIdentity(
+            symbol_id=1,
+            run_id=101,
+            cycle_id=201,
+            batch_id=401,
+            contract="SOXL_USDT",
+            side="long",
+        ),
+        old_target=TransitionTargetIdentity(
+            symbol_id=2,
+            cycle_id=202,
+            contract="BTC_USDT",
+            side="long",
+        ),
+        proposed_target=TransitionTargetIdentity(
+            symbol_id=3,
+            cycle_id=203,
+            contract="SOL_USDT",
+            side="long",
+        ),
+        proposed_target_reference_version=8,
+        candidate_digest="a" * 64,
+        selection_seed=1,
+        real_loss_layers=3,
+        selection_share="0.166666666666666667",
+        source_quantity="1.000000000000000000",
+        source_contract_multiplier="1.000000000000000000",
+        source_entry_price="100.000000000000000000",
+        source_notional_usdt="100.000000000000000000",
+        target_reference_quantity="50.000000000000000000",
+        target_reference_price="90.000000000000000000",
+        target_contract_multiplier="0.010000000000000000",
+        raw_target_quantity="18.518518518518518519",
+        target_quantity="19.000000000000000000",
+        quote_sequence=77,
+        quote_received_at=1234,
+        fallback_mode="cross_symbol",
+    )
+    request = ResnapshotRequest(
+        request_id="rs:transition",
+        reason="cross_symbol_transition",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=AggregateRootExpectation(
+            kind="cross_symbol", id=31, version=6, status="tracking"
+        ),
+        transition=transition,
+    )
+    header = FrameHeader(
+        protocol_version=1,
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        message_id="123e4567-e89b-12d3-a456-426614174000",
+        sent_at=1_786_330_923_123,
+    )
+
+    encoded = encode_frame(resnapshot_required(header, request))
+
+    assert decode_engine_frame(encoded[4:]).resnapshot_request == request

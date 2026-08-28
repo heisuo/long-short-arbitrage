@@ -83,6 +83,130 @@ pub struct OrderCandidate {
     pub calculation_evidence: CalculationEvidence,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PositionVersionExpectation {
+    pub position_id: u64,
+    pub position_version: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateRootExpectation {
+    pub kind: String,
+    pub id: u64,
+    pub version: u64,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransitionSourceIdentity {
+    pub symbol_id: u64,
+    pub run_id: u64,
+    pub cycle_id: u64,
+    pub batch_id: u64,
+    pub contract: String,
+    pub side: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransitionTargetIdentity {
+    pub symbol_id: u64,
+    pub cycle_id: u64,
+    pub contract: String,
+    pub side: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrossSymbolTransitionRequest {
+    pub expected_selection_version: u64,
+    pub expected_target_reference_version: u64,
+    pub expected_position_versions: Vec<PositionVersionExpectation>,
+    pub source: TransitionSourceIdentity,
+    pub old_target: TransitionTargetIdentity,
+    pub proposed_target: TransitionTargetIdentity,
+    pub proposed_target_reference_version: u64,
+    pub candidate_digest: String,
+    pub selection_seed: u64,
+    pub real_loss_layers: u32,
+    pub selection_share: Fixed18,
+    pub source_quantity: Fixed18,
+    pub source_contract_multiplier: Fixed18,
+    pub source_entry_price: Fixed18,
+    pub source_notional_usdt: Fixed18,
+    pub target_reference_quantity: Fixed18,
+    pub target_reference_price: Fixed18,
+    pub target_contract_multiplier: Fixed18,
+    pub raw_target_quantity: Fixed18,
+    pub target_quantity: Fixed18,
+    pub quote_sequence: u64,
+    pub quote_received_at: u64,
+    pub fallback_mode: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResnapshotRequest {
+    pub request_id: String,
+    pub reason: String,
+    pub engine_generation: String,
+    pub strategy_group_id: u64,
+    pub expected_config_version: u64,
+    pub expected_state_version: u64,
+    pub aggregate: Option<AggregateRootExpectation>,
+    pub transition: Option<CrossSymbolTransitionRequest>,
+}
+
+impl ResnapshotRequest {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if !valid_identifier(&self.request_id)
+            || !valid_identifier(&self.engine_generation)
+            || self.strategy_group_id == 0
+            || self.expected_config_version == 0
+            || self.expected_state_version == 0
+            || !matches!(
+                self.reason.as_str(),
+                "receive_sequence_out_of_order"
+                    | "unknown_contract"
+                    | "invalid_bbo"
+                    | "domain_fault"
+                    | "invalid_snapshot"
+                    | "version_gap"
+                    | "candidate_conflict"
+                    | "aggregate_recovery"
+                    | "cross_symbol_transition"
+            )
+        {
+            return Err(ProtocolError::InvalidHeader);
+        }
+        if let Some(root) = &self.aggregate
+            && (root.id == 0
+                || root.version == 0
+                || !matches!(root.kind.as_str(), "same_symbol" | "cross_symbol")
+                || !valid_identifier(&root.status))
+        {
+            return Err(ProtocolError::InvalidHeader);
+        }
+        match (&self.reason[..], &self.aggregate, &self.transition) {
+            ("cross_symbol_transition", Some(root), Some(transition))
+                if root.kind == "cross_symbol" =>
+            {
+                validate_transition(transition)?;
+            }
+            ("aggregate_recovery", Some(_), None) => {}
+            ("cross_symbol_transition" | "aggregate_recovery", _, _) => {
+                return Err(ProtocolError::InvalidHeader);
+            }
+            (_, None, None) => {}
+            _ => return Err(ProtocolError::InvalidHeader),
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ClientMessage {
@@ -101,7 +225,7 @@ pub enum EngineMessage {
     EngineReady(Value),
     OrderCandidate(Box<OrderCandidate>),
     EngineHealth(Value),
-    ResnapshotRequired(Value),
+    ResnapshotRequired(Box<ResnapshotRequest>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -213,6 +337,22 @@ fn validate_type_and_candidate(value: &Value) -> Result<(), ProtocolError> {
     }
     if typ == "order_candidate" {
         validate_candidate(object.get("payload").ok_or(ProtocolError::InvalidHeader)?)?;
+    } else if typ == "resnapshot_required" {
+        let request: ResnapshotRequest = serde_json::from_value(
+            object
+                .get("payload")
+                .ok_or(ProtocolError::InvalidHeader)?
+                .clone(),
+        )
+        .map_err(json_error)?;
+        request.validate()?;
+        if object.get("engine_generation").and_then(Value::as_str)
+            != Some(request.engine_generation.as_str())
+            || object.get("strategy_group_id").and_then(Value::as_u64)
+                != Some(request.strategy_group_id)
+        {
+            return Err(ProtocolError::InvalidHeader);
+        }
     } else if typ == "state_snapshot" {
         let snapshot: StateSnapshot = serde_json::from_value(
             object
@@ -233,6 +373,68 @@ fn validate_type_and_candidate(value: &Value) -> Result<(), ProtocolError> {
         }
     }
     Ok(())
+}
+
+fn validate_transition(value: &CrossSymbolTransitionRequest) -> Result<(), ProtocolError> {
+    if value.expected_selection_version == 0
+        || value.expected_target_reference_version == 0
+        || value.proposed_target_reference_version == 0
+        || value.real_loss_layers == 0
+        || value.real_loss_layers > 31
+        || value.quote_sequence == 0
+        || value.quote_received_at == 0
+        || !matches!(value.fallback_mode.as_str(), "cross_symbol" | "same_symbol")
+        || value.candidate_digest.len() != 64
+        || !value
+            .candidate_digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        || !valid_transition_source(&value.source)
+        || !valid_transition_target(&value.old_target)
+        || !valid_transition_target(&value.proposed_target)
+        || value.selection_share <= Fixed18::from_scaled(0)
+        || value.source_quantity <= Fixed18::from_scaled(0)
+        || value.source_contract_multiplier <= Fixed18::from_scaled(0)
+        || value.source_entry_price <= Fixed18::from_scaled(0)
+        || value.source_notional_usdt <= Fixed18::from_scaled(0)
+        || value.target_reference_quantity <= Fixed18::from_scaled(0)
+        || value.target_reference_price <= Fixed18::from_scaled(0)
+        || value.target_contract_multiplier <= Fixed18::from_scaled(0)
+        || value.raw_target_quantity <= Fixed18::from_scaled(0)
+        || value.target_quantity <= Fixed18::from_scaled(0)
+    {
+        return Err(ProtocolError::InvalidHeader);
+    }
+    if value.expected_position_versions.is_empty() {
+        return Err(ProtocolError::InvalidHeader);
+    }
+    let mut prior = None;
+    for position in &value.expected_position_versions {
+        if position.position_id == 0
+            || position.position_version == 0
+            || prior.is_some_and(|id| id >= position.position_id)
+        {
+            return Err(ProtocolError::InvalidHeader);
+        }
+        prior = Some(position.position_id);
+    }
+    Ok(())
+}
+
+fn valid_transition_source(value: &TransitionSourceIdentity) -> bool {
+    value.symbol_id > 0
+        && value.run_id > 0
+        && value.cycle_id > 0
+        && value.batch_id > 0
+        && valid_contract(&value.contract)
+        && matches!(value.side.as_str(), "long" | "short")
+}
+
+fn valid_transition_target(value: &TransitionTargetIdentity) -> bool {
+    value.symbol_id > 0
+        && value.cycle_id > 0
+        && valid_contract(&value.contract)
+        && matches!(value.side.as_str(), "long" | "short")
 }
 
 fn validate_candidate(value: &Value) -> Result<(), ProtocolError> {

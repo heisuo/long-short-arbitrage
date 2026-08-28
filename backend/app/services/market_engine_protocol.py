@@ -80,6 +80,77 @@ class OrderCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class PositionVersionExpectation:
+    position_id: int
+    position_version: int
+
+
+@dataclass(frozen=True, slots=True)
+class AggregateRootExpectation:
+    kind: Literal["same_symbol", "cross_symbol"]
+    id: int
+    version: int
+    status: str
+
+
+@dataclass(frozen=True, slots=True)
+class TransitionSourceIdentity:
+    symbol_id: int
+    run_id: int
+    cycle_id: int
+    batch_id: int
+    contract: str
+    side: Literal["long", "short"]
+
+
+@dataclass(frozen=True, slots=True)
+class TransitionTargetIdentity:
+    symbol_id: int
+    cycle_id: int
+    contract: str
+    side: Literal["long", "short"]
+
+
+@dataclass(frozen=True, slots=True)
+class CrossSymbolTransitionRequest:
+    expected_selection_version: int
+    expected_target_reference_version: int
+    expected_position_versions: tuple[PositionVersionExpectation, ...]
+    source: TransitionSourceIdentity
+    old_target: TransitionTargetIdentity
+    proposed_target: TransitionTargetIdentity
+    proposed_target_reference_version: int
+    candidate_digest: str
+    selection_seed: int
+    real_loss_layers: int
+    selection_share: str
+    source_quantity: str
+    source_contract_multiplier: str
+    source_entry_price: str
+    source_notional_usdt: str
+    target_reference_quantity: str
+    target_reference_price: str
+    target_contract_multiplier: str
+    raw_target_quantity: str
+    target_quantity: str
+    quote_sequence: int
+    quote_received_at: int
+    fallback_mode: Literal["cross_symbol", "same_symbol"]
+
+
+@dataclass(frozen=True, slots=True)
+class ResnapshotRequest:
+    request_id: str
+    reason: str
+    engine_generation: str
+    strategy_group_id: int
+    expected_config_version: int
+    expected_state_version: int
+    aggregate: AggregateRootExpectation | None
+    transition: CrossSymbolTransitionRequest | None
+
+
+@dataclass(frozen=True, slots=True)
 class StrategyRuleSnapshot:
     id: int
     layer_no: int
@@ -436,6 +507,7 @@ class EngineFrame:
     message_type: str
     payload: Mapping[str, object] = field(default_factory=dict)
     order_candidate: OrderCandidate | None = None
+    resnapshot_request: ResnapshotRequest | None = None
 
     @property
     def candidate_id(self) -> str:
@@ -472,6 +544,24 @@ def order_candidate(header: FrameHeader, candidate: OrderCandidate) -> EngineFra
         header=header,
         message_type="order_candidate",
         order_candidate=candidate,
+    )
+
+
+def resnapshot_required(
+    header: FrameHeader, request: ResnapshotRequest
+) -> EngineFrame:
+    payload = _mapping(_snapshot_to_wire(request))
+    validated = _decode_resnapshot_request(payload)
+    if (
+        header.engine_generation != validated.engine_generation
+        or header.strategy_group_id != validated.strategy_group_id
+    ):
+        raise ValueError("resnapshot request frame identity conflicts")
+    return EngineFrame(
+        header=header,
+        message_type="resnapshot_required",
+        payload=payload,
+        resnapshot_request=validated,
     )
 
 
@@ -540,6 +630,19 @@ def decode_engine_frame(payload: bytes) -> EngineFrame:
     if message_type == "order_candidate":
         candidate = _decode_order_candidate(raw_payload)
         return EngineFrame(header, message_type, order_candidate=candidate)
+    if message_type == "resnapshot_required":
+        request = _decode_resnapshot_request(raw_payload)
+        if (
+            request.engine_generation != header.engine_generation
+            or request.strategy_group_id != header.strategy_group_id
+        ):
+            raise ValueError("resnapshot request frame identity conflicts")
+        return EngineFrame(
+            header,
+            message_type,
+            payload=raw_payload,
+            resnapshot_request=request,
+        )
     return EngineFrame(header, message_type, payload=raw_payload)
 
 
@@ -564,6 +667,17 @@ def _frame_to_wire(message: ClientFrame | EngineFrame) -> dict[str, object]:
         wire["payload"] = _candidate_to_wire(
             _decode_order_candidate(_candidate_to_wire(message.order_candidate))
         )
+    elif isinstance(message, EngineFrame) and message.message_type == "resnapshot_required":
+        if message.resnapshot_request is None:
+            raise ValueError("resnapshot_required frame requires a typed request")
+        payload = _mapping(_snapshot_to_wire(message.resnapshot_request))
+        request = _decode_resnapshot_request(payload)
+        if (
+            request.engine_generation != header.engine_generation
+            or request.strategy_group_id != header.strategy_group_id
+        ):
+            raise ValueError("resnapshot request frame identity conflicts")
+        wire["payload"] = payload
     else:
         wire["payload"] = dict(message.payload)
     if message.message_type == "state_snapshot":
@@ -717,6 +831,174 @@ def _decode_order_candidate(payload: Mapping[str, object]) -> OrderCandidate:
     )
 
 
+def _decode_resnapshot_request(payload: Mapping[str, object]) -> ResnapshotRequest:
+    expected = {item.name for item in fields(ResnapshotRequest)}
+    if set(payload) != expected:
+        raise ValueError("resnapshot request schema is invalid")
+    reason = _text(payload.get("reason"))
+    if reason not in {
+        "receive_sequence_out_of_order",
+        "unknown_contract",
+        "invalid_bbo",
+        "domain_fault",
+        "invalid_snapshot",
+        "version_gap",
+        "candidate_conflict",
+        "aggregate_recovery",
+        "cross_symbol_transition",
+    }:
+        raise ValueError("resnapshot request reason is invalid")
+    aggregate_payload = payload.get("aggregate")
+    aggregate = None
+    if aggregate_payload is not None:
+        value = _mapping(aggregate_payload)
+        if set(value) != {item.name for item in fields(AggregateRootExpectation)}:
+            raise ValueError("aggregate root expectation schema is invalid")
+        kind = value.get("kind")
+        if kind not in {"same_symbol", "cross_symbol"}:
+            raise ValueError("aggregate root kind is invalid")
+        aggregate = AggregateRootExpectation(
+            kind=kind,
+            id=_positive_int(value.get("id")),
+            version=_positive_int(value.get("version")),
+            status=_identifier(value.get("status")),
+        )
+    transition_payload = payload.get("transition")
+    transition = (
+        None
+        if transition_payload is None
+        else _decode_cross_symbol_transition(_mapping(transition_payload))
+    )
+    if reason == "cross_symbol_transition":
+        if aggregate is None or aggregate.kind != "cross_symbol" or transition is None:
+            raise ValueError("cross-symbol transition request is incomplete")
+    elif reason == "aggregate_recovery":
+        if aggregate is None or transition is not None:
+            raise ValueError("aggregate recovery request is invalid")
+    elif aggregate is not None or transition is not None:
+        raise ValueError("fault resnapshot request has unexpected transition state")
+    return ResnapshotRequest(
+        request_id=_identifier(payload.get("request_id")),
+        reason=reason,
+        engine_generation=_identifier(payload.get("engine_generation")),
+        strategy_group_id=_positive_int(payload.get("strategy_group_id")),
+        expected_config_version=_positive_int(payload.get("expected_config_version")),
+        expected_state_version=_positive_int(payload.get("expected_state_version")),
+        aggregate=aggregate,
+        transition=transition,
+    )
+
+
+def _decode_cross_symbol_transition(
+    payload: Mapping[str, object],
+) -> CrossSymbolTransitionRequest:
+    expected = {item.name for item in fields(CrossSymbolTransitionRequest)}
+    if set(payload) != expected:
+        raise ValueError("cross-symbol transition schema is invalid")
+    positions = tuple(
+        PositionVersionExpectation(
+            position_id=_positive_int(_mapping(item).get("position_id")),
+            position_version=_positive_int(_mapping(item).get("position_version")),
+        )
+        for item in _list(payload.get("expected_position_versions"))
+    )
+    if not positions or [item.position_id for item in positions] != sorted(
+        {item.position_id for item in positions}
+    ):
+        raise ValueError("expected position versions are not ordered and unique")
+    source_payload = _mapping(payload.get("source"))
+    if set(source_payload) != {item.name for item in fields(TransitionSourceIdentity)}:
+        raise ValueError("transition source schema is invalid")
+    source_side = source_payload.get("side")
+    if source_side not in {"long", "short"}:
+        raise ValueError("transition source side is invalid")
+    source_contract = _text(source_payload.get("contract"))
+    if _CONTRACT_RE.fullmatch(source_contract) is None:
+        raise ValueError("transition source contract is invalid")
+    source = TransitionSourceIdentity(
+        symbol_id=_positive_int(source_payload.get("symbol_id")),
+        run_id=_positive_int(source_payload.get("run_id")),
+        cycle_id=_positive_int(source_payload.get("cycle_id")),
+        batch_id=_positive_int(source_payload.get("batch_id")),
+        contract=source_contract,
+        side=source_side,
+    )
+    old_target = _decode_transition_target(_mapping(payload.get("old_target")))
+    proposed_target = _decode_transition_target(
+        _mapping(payload.get("proposed_target"))
+    )
+    digest = _text(payload.get("candidate_digest"))
+    if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise ValueError("transition digest is invalid")
+    selection_seed = payload.get("selection_seed")
+    if type(selection_seed) is not int or not 0 <= selection_seed <= 2_147_483_647:
+        raise ValueError("transition selection seed is invalid")
+    real_loss_layers = _positive_int(payload.get("real_loss_layers"))
+    if real_loss_layers > 31:
+        raise ValueError("transition loss layer is invalid")
+    fallback_mode = payload.get("fallback_mode")
+    if fallback_mode not in {"cross_symbol", "same_symbol"}:
+        raise ValueError("transition fallback mode is invalid")
+    return CrossSymbolTransitionRequest(
+        expected_selection_version=_positive_int(
+            payload.get("expected_selection_version")
+        ),
+        expected_target_reference_version=_positive_int(
+            payload.get("expected_target_reference_version")
+        ),
+        expected_position_versions=positions,
+        source=source,
+        old_target=old_target,
+        proposed_target=proposed_target,
+        proposed_target_reference_version=_positive_int(
+            payload.get("proposed_target_reference_version")
+        ),
+        candidate_digest=digest,
+        selection_seed=selection_seed,
+        real_loss_layers=real_loss_layers,
+        selection_share=_positive_fixed18(payload.get("selection_share")),
+        source_quantity=_positive_fixed18(payload.get("source_quantity")),
+        source_contract_multiplier=_positive_fixed18(
+            payload.get("source_contract_multiplier")
+        ),
+        source_entry_price=_positive_fixed18(payload.get("source_entry_price")),
+        source_notional_usdt=_positive_fixed18(payload.get("source_notional_usdt")),
+        target_reference_quantity=_positive_fixed18(
+            payload.get("target_reference_quantity")
+        ),
+        target_reference_price=_positive_fixed18(
+            payload.get("target_reference_price")
+        ),
+        target_contract_multiplier=_positive_fixed18(
+            payload.get("target_contract_multiplier")
+        ),
+        raw_target_quantity=_positive_fixed18(payload.get("raw_target_quantity")),
+        target_quantity=_positive_fixed18(payload.get("target_quantity")),
+        quote_sequence=_positive_int(payload.get("quote_sequence")),
+        quote_received_at=_positive_int(payload.get("quote_received_at")),
+        fallback_mode=fallback_mode,
+    )
+
+
+def _decode_transition_target(
+    payload: Mapping[str, object],
+) -> TransitionTargetIdentity:
+    if set(payload) != {item.name for item in fields(TransitionTargetIdentity)}:
+        raise ValueError("transition target schema is invalid")
+    side = payload.get("side")
+    if side not in {"long", "short"}:
+        raise ValueError("transition target side is invalid")
+    contract = _text(payload.get("contract"))
+    if _CONTRACT_RE.fullmatch(contract) is None:
+        raise ValueError("transition target contract is invalid")
+    return TransitionTargetIdentity(
+        symbol_id=_positive_int(payload.get("symbol_id")),
+        cycle_id=_positive_int(payload.get("cycle_id")),
+        contract=contract,
+        side=side,
+    )
+
+
 def _canonical_json(value: Mapping[str, object]) -> bytes:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
 
@@ -840,6 +1122,13 @@ def _optional_decimal(value: object) -> str | None:
     if value is None:
         return None
     return _decimal(value)
+
+
+def _positive_fixed18(value: object) -> str:
+    canonical = _decimal(value)
+    if Decimal(canonical) <= 0:
+        raise ValueError("expected positive Fixed18 value")
+    return canonical
 
 
 _SNAPSHOT_RECORD_TYPES = {

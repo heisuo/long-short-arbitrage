@@ -2,7 +2,7 @@ use market_engine::{
     Fixed18,
     protocol::{
         CalculationEvidence, EngineFrame, EngineMessage, FrameHeader, FrameTracker, OrderCandidate,
-        decode_frame, encode_frame,
+        ResnapshotRequest, decode_frame, encode_frame,
     },
 };
 
@@ -130,4 +130,29 @@ fn fixed18_wire_format_requires_exactly_eighteen_canonical_fractional_digits() {
         serde_json::from_str::<Fixed18>(r#""1.000000000000000000""#).unwrap(),
         Fixed18::parse("1").unwrap()
     );
+}
+
+#[test]
+fn resnapshot_required_payload_is_typed_strict_and_header_bound() {
+    let body = br#"{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1786330923123,"type":"resnapshot_required","payload":{"request_id":"rs:abc","reason":"version_gap","engine_generation":"gen-1","strategy_group_id":7,"expected_config_version":4,"expected_state_version":9,"aggregate":null,"transition":null}}"#;
+    let frame: EngineFrame = decode_frame(body).unwrap();
+    let request: &ResnapshotRequest = match &frame.message {
+        EngineMessage::ResnapshotRequired(request) => request,
+        _ => panic!("wrong frame type"),
+    };
+    assert_eq!(request.reason, "version_gap");
+    assert_eq!(request.expected_state_version, 9);
+
+    let unknown = String::from_utf8(body.to_vec()).unwrap().replacen(
+        "\"transition\":null",
+        "\"transition\":null,\"extra\":1",
+        1,
+    );
+    assert!(decode_frame::<EngineFrame>(unknown.as_bytes()).is_err());
+    let mismatch = String::from_utf8(body.to_vec()).unwrap().replacen(
+        "\"engine_generation\":\"gen-1\"",
+        "\"engine_generation\":\"gen-2\"",
+        1,
+    );
+    assert!(decode_frame::<EngineFrame>(mismatch.as_bytes()).is_err());
 }

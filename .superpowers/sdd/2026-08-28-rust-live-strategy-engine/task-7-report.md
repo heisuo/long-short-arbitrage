@@ -163,3 +163,85 @@ All commands exited `0`. The full run passed 71 tests:
 - `market-engine/tests/engine_versions.rs`
 - `market-engine/tests/protocol.rs`
 - `.superpowers/sdd/2026-08-28-rust-live-strategy-engine/task-7-report.md`
+
+## Review fix round 2 (2026-08-29)
+
+### Outcome
+
+- Conflict scopes are now bidirectional across add/order and reduce/inventory work on the same cycle, including batch-specific inventory. Pending or unknown work blocks the opposite operation on the same cycle without blocking unrelated cycles.
+- A failed multi-event batch rolls back quotes, trackers, candidates, and fences, but commits a fail-closed structured resnapshot request to the live engine for sequence rollback, unknown contract, invalid BBO/domain, candidate conflict, or version fault. Configuration/fill version-counter overflow follows the same path.
+- Aggregate recovery is keyed by the exact composite `{kind, id}` root and its baseline version/status. A valid full snapshot can recover from no-fill failure when that exact root advances or disappears, and from an asymmetric fill when only the filled leg/allocation/lock/position advances. Unchanged peer resources are accepted; active remaining locks are reinstalled.
+- Cross-symbol allocations now require exact group, leg, role, cycle, and batch ownership. Allocation keys are unique, per-leg allocation sums equal filled quantity, unapplied quantity cannot exceed authoritative active inventory, and quantity locks exactly match their leg plan/fill state. `error` legs and locks remain durable unresolved fences across restart.
+- Dynamic retarget and same-contract fallback no longer emit orders from an in-memory target. They latch one bounded typed `ResnapshotRequest`, freeze the overlapping source/old/new cycles, and require a matching authoritative full snapshot before PnL tracking restarts. The request contains exact config/state/root/selection/reference/position baselines, source and target identities, digest, exact sorted-index seed, real layer, complete sizing/formula fingerprint, and local quote sequence/time.
+- A genuinely new tie receives a deterministic in-range exact sorted index without modulo reduction. An unchanged authoritative tie retains its persisted exact index.
+- The cross-symbol runtime fingerprint covers target identity/side, real loss layer, selection seed/digest/share, source quantity/multiplier/fill price/notional, target reference quantity/price/multiplier, and raw/rounded target quantity. Any difference, including a same-target layer change, resets the tracker and requests persistence before another order.
+- Rust and Python protocol mirrors now carry the strict typed resnapshot payload. Python can encode/decode the request directly for Task 8 without recomputing strategy state; header generation/group identity remains bound to the payload.
+- Candidate quote timestamps use the local `BboEvent.received_at` clock. Removed-contract quotes are pruned, re-added contracts need a new BBO, and every cross-symbol peer quote must be no more than 200 ms old on that local clock.
+
+### RED
+
+Focused tests first demonstrated the remaining defects:
+
+- a later batch error rolled back data but did not leave the live engine latched;
+- pending add and reduce work on the same cycle did not fence each other;
+- no-fill aggregate recovery incorrectly required every leg/allocation/lock/position version to advance;
+- cross-symbol source allocations could point at a target batch, and duplicate allocations could exceed the leg plan;
+- `error` legs/locks did not survive restart as durable unresolved inventory;
+- dynamic retarget and same-contract fallback could act on an unpersisted in-memory target;
+- a typed Python `resnapshot_required` frame had no encoding factory;
+- config and position version-counter overflow returned `VersionGap` without committing the fail-closed request.
+
+Representative RED commands:
+
+```text
+cargo test --test engine_versions a_late_batch_error_rolls_back_data_but_commits_the_fail_closed_latch
+cargo test --test engine_sequence unresolved_add_and_reduce_locks_fence_each_other_on_the_same_cycle_only
+cargo test --test engine_sequence cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_complete_evidence
+cargo test --test engine_versions exhausted_config_and_position_version_counters_latch_resnapshot
+PYTHONPATH=. pytest -q tests/test_market_engine_protocol.py
+```
+
+### GREEN and coverage
+
+The final suite covers:
+
+- path ordering, interleaved global receive sequences, duplicate quotes, and transactional failure latches;
+- candidate freeze, unrelated-cycle concurrency, delayed rejection after submit, full dispatch/fill lifecycle, and exact intent identity;
+- stopped/paused/critical/`stop_adds` controls, max layer, rolling-base refill, and safe reduce-only exits;
+- partial same-symbol allocations, no simultaneous normal/aggregate inventory use, one aggregate leg fill followed by peer failure, no-fill recovery, and durable error locks;
+- exact active dependency coverage, composite kind/id routing, source/target allocation ownership, and partial aggregate recovery;
+- stale generation, version gaps/rollback/overflow, nested fill versions, ledger mismatch, and atomic snapshot rejection;
+- remove/re-add quote invalidation, stale peer rejection, deterministic retarget/fallback requests, same-target fingerprint change, exact tie index, restart identity, local candidate timestamps, and complete cross-symbol evidence;
+- strict canonical Fixed18 and typed Rust/Python resnapshot protocol validation.
+
+Final verification used the isolated server copy at `/tmp/rust-task7-fix2` and the official Rust 1.89 / Python 3.13 containers:
+
+```text
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets --all-features --no-fail-fast
+PYTHONPATH=. pytest -q tests/test_market_engine_protocol.py
+git diff --check
+```
+
+All commands exited `0`. Rust passed 76 tests (9 cross-symbol, 2 domain golden, 17 engine sequence, 15 engine version/lifecycle, 6 Fixed18, 12 Gate, 9 micro-batch, and 6 protocol); the focused Python protocol suite passed 11 tests.
+
+### Assumptions and handoff notes
+
+- The active snapshot collections contain only nonterminal aggregate roots; therefore an authoritative terminal aggregate is represented by absence of that exact composite root. A root version advance represents continued/replanned work.
+- A cross-symbol transition request is intentionally bounded to one pending request per engine. It blocks only its overlapping aggregate/cycles; unrelated direct or aggregate work remains eligible.
+- Aggregate `FillUpdate` cannot express aggregate leg/allocation/quantity-lock reconciliation. It therefore only latches recovery; the following full snapshot is the authoritative state transition.
+- The remaining quantity of every aggregate leg is `planned - filled/applied`; an already filled source leg is never resubmitted after asymmetric recovery.
+- Python trading mode, live services, databases, containers, orders, and configuration were not changed. The only Python production edit is the strict IPC protocol mirror/factory needed by Task 8.
+
+### Files changed in review fix round 2
+
+- `market-engine/src/engine.rs`
+- `market-engine/src/protocol.rs`
+- `market-engine/src/state.rs`
+- `market-engine/tests/engine_sequence.rs`
+- `market-engine/tests/engine_versions.rs`
+- `market-engine/tests/protocol.rs`
+- `backend/app/services/market_engine_protocol.py`
+- `backend/tests/test_market_engine_protocol.py`
+- `.superpowers/sdd/2026-08-28-rust-live-strategy-engine/task-7-report.md`

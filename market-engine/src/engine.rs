@@ -27,7 +27,11 @@ use crate::{
         },
     },
     market::BboEvent,
-    protocol::{CalculationEvidence, OrderCandidate},
+    protocol::{
+        AggregateRootExpectation, CalculationEvidence, CrossSymbolTransitionRequest,
+        OrderCandidate, PositionVersionExpectation, ResnapshotRequest, TransitionSourceIdentity,
+        TransitionTargetIdentity,
+    },
     state::{
         CycleTrackerSnapshot, PositionSnapshot, SideCycleSnapshot, StateError, StateSnapshot,
         VirtualBatchSnapshot, side,
@@ -146,6 +150,19 @@ struct ResourceScope {
 impl ResourceScope {
     fn overlaps(&self, other: &Self) -> bool {
         !self.order_cycles.is_disjoint(&other.order_cycles)
+            || !self.order_cycles.is_disjoint(&other.inventory_cycles)
+            || !self.inventory_cycles.is_disjoint(&other.order_cycles)
+            || self.order_cycles.iter().any(|cycle_id| {
+                other
+                    .inventory_batches
+                    .values()
+                    .any(|value| value == cycle_id)
+            })
+            || other.order_cycles.iter().any(|cycle_id| {
+                self.inventory_batches
+                    .values()
+                    .any(|value| value == cycle_id)
+            })
             || !self.inventory_cycles.is_disjoint(&other.inventory_cycles)
             || self
                 .inventory_batches
@@ -184,11 +201,7 @@ struct AggregateRecovery {
     aggregate: AggregateId,
     state_version: u64,
     aggregate_version: u64,
-    leg_versions: BTreeMap<u64, u64>,
-    same_allocation_applied: BTreeMap<u64, Fixed18>,
-    cross_allocation_applied: BTreeMap<u64, Fixed18>,
-    lock_versions: BTreeMap<u64, u64>,
-    position_versions: BTreeMap<u64, u64>,
+    aggregate_status: String,
 }
 
 impl AggregateRecovery {
@@ -196,54 +209,32 @@ impl AggregateRecovery {
         if snapshot.state_version <= self.state_version {
             return false;
         }
-        let aggregate_advanced = match self.aggregate.kind {
+        match self.aggregate.kind {
             AggregateKind::SameSymbol => snapshot
                 .same_symbol_aggregate_groups
                 .iter()
                 .find(|group| group.id == self.aggregate.id)
-                .is_none_or(|group| group.version > self.aggregate_version),
+                .is_none_or(|group| {
+                    group.version > self.aggregate_version
+                        || group.status != self.aggregate_status
+                            && !matches!(
+                                group.status.as_str(),
+                                "planned" | "prepared" | "active" | "draining"
+                            )
+                }),
             AggregateKind::CrossSymbol => snapshot
                 .cross_symbol_aggregate_groups
                 .iter()
                 .find(|group| group.id == self.aggregate.id)
-                .is_none_or(|group| group.version > self.aggregate_version),
-        };
-        aggregate_advanced
-            && self.leg_versions.iter().all(|(id, version)| {
-                snapshot
-                    .cross_symbol_legs
-                    .iter()
-                    .find(|leg| leg.id == *id)
-                    .is_none_or(|leg| leg.version > *version)
-            })
-            && self.same_allocation_applied.iter().all(|(id, applied)| {
-                snapshot
-                    .same_symbol_allocations
-                    .iter()
-                    .find(|allocation| allocation.id == *id)
-                    .is_none_or(|allocation| allocation.applied_quantity > *applied)
-            })
-            && self.cross_allocation_applied.iter().all(|(id, applied)| {
-                snapshot
-                    .cross_symbol_allocations
-                    .iter()
-                    .find(|allocation| allocation.id == *id)
-                    .is_none_or(|allocation| allocation.applied_quantity > *applied)
-            })
-            && self.lock_versions.iter().all(|(id, version)| {
-                snapshot
-                    .quantity_locks
-                    .iter()
-                    .find(|lock| lock.id == *id)
-                    .is_none_or(|lock| lock.version > *version)
-            })
-            && self.position_versions.iter().all(|(id, version)| {
-                snapshot
-                    .positions
-                    .iter()
-                    .find(|position| position.id == *id)
-                    .is_some_and(|position| position.position_version > *version)
-            })
+                .is_none_or(|group| {
+                    group.version > self.aggregate_version
+                        || group.status != self.aggregate_status
+                            && !matches!(
+                                group.status.as_str(),
+                                "tracking" | "prepared" | "submitting" | "draining"
+                            )
+                }),
+        }
     }
 }
 
@@ -252,6 +243,27 @@ struct QuoteState {
     bid: Fixed18,
     ask: Fixed18,
     received_at: Instant,
+    local_received_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CrossPlanFingerprint {
+    target_contract: String,
+    target_side: Side,
+    target_reference_version: u64,
+    real_loss_layers: u8,
+    selection_seed: u64,
+    candidate_digest: String,
+    selection_share: Fixed18,
+    source_quantity: Fixed18,
+    source_contract_multiplier: Fixed18,
+    source_entry_price: Fixed18,
+    source_notional_usdt: Fixed18,
+    target_reference_quantity: Fixed18,
+    target_reference_price: Fixed18,
+    target_contract_multiplier: Fixed18,
+    raw_target_quantity: Fixed18,
+    target_quantity: Fixed18,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -269,6 +281,8 @@ struct InstalledState {
     cycles: BTreeMap<u64, CycleRuntime>,
     aggregates: BTreeMap<AggregateId, TakeProfitTracker>,
     cross_selections: BTreeMap<u64, TargetSelection>,
+    cross_plan_fingerprints: BTreeMap<u64, CrossPlanFingerprint>,
+    received_at_origin: Option<Instant>,
     last_receive_sequence: Option<u64>,
 }
 
@@ -311,6 +325,7 @@ impl InstalledState {
         }
         let mut aggregates = BTreeMap::new();
         let mut cross_selections = BTreeMap::new();
+        let mut cross_plan_fingerprints = BTreeMap::new();
         for group in &snapshot.same_symbol_aggregate_groups {
             let tracker = advance_take_profit(None, group.peak_profit_rate, &take_profit_rules)?;
             if tracker.active_tier != group.active_tier {
@@ -392,6 +407,27 @@ impl InstalledState {
                     selection_seed: selection.selection_seed,
                 },
             );
+            cross_plan_fingerprints.insert(
+                group.id,
+                CrossPlanFingerprint {
+                    target_contract: group.target_contract.clone(),
+                    target_side: side(&group.target_side)?,
+                    target_reference_version: group.target_reference_version,
+                    real_loss_layers: group.target_loss_layers,
+                    selection_seed: selection.selection_seed,
+                    candidate_digest: selection.candidate_digest.clone(),
+                    selection_share: group.selection_share,
+                    source_quantity: group.source_quantity,
+                    source_contract_multiplier: group.source_contract_multiplier,
+                    source_entry_price: group.source_entry_price,
+                    source_notional_usdt: group.source_notional_usdt,
+                    target_reference_quantity: group.target_reference_quantity,
+                    target_reference_price: group.target_reference_price,
+                    target_contract_multiplier: group.target_contract_multiplier,
+                    raw_target_quantity: group.raw_target_quantity,
+                    target_quantity: group.target_quantity,
+                },
+            );
         }
         Ok(Self {
             snapshot,
@@ -401,6 +437,8 @@ impl InstalledState {
             cycles,
             aggregates,
             cross_selections,
+            cross_plan_fingerprints,
+            received_at_origin: None,
             last_receive_sequence: None,
         })
     }
@@ -417,6 +455,7 @@ impl InstalledState {
             .map(|(contract, quote)| (contract.clone(), *quote))
             .collect();
         self.last_receive_sequence = previous.last_receive_sequence;
+        self.received_at_origin = previous.received_at_origin;
         for (id, tracker) in &previous.cycles {
             if !excluded_cycles.contains(id)
                 && let Some(next) = self.cycles.get_mut(id)
@@ -425,7 +464,11 @@ impl InstalledState {
             }
         }
         for (id, tracker) in &previous.aggregates {
+            let fingerprint_unchanged = id.kind != AggregateKind::CrossSymbol
+                || previous.cross_plan_fingerprints.get(&id.id)
+                    == self.cross_plan_fingerprints.get(&id.id);
             if aggregate_version(&previous.snapshot, *id) == aggregate_version(&self.snapshot, *id)
+                && fingerprint_unchanged
                 && let Some(next) = self.aggregates.get_mut(id)
             {
                 *next = *tracker;
@@ -461,6 +504,7 @@ pub struct StrategyEngine {
     conflicts: BTreeMap<ConflictKey, BTreeSet<String>>,
     snapshot_locks: Vec<SnapshotLock>,
     requires_resnapshot: bool,
+    resnapshot_request: Option<ResnapshotRequest>,
     aggregate_recovery: Option<AggregateRecovery>,
     last_affected: Vec<AggregateId>,
 }
@@ -471,17 +515,24 @@ impl StrategyEngine {
     }
 
     pub fn install_snapshot(&mut self, snapshot: StateSnapshot) -> Result<(), EngineFault> {
+        let installed = InstalledState::install(snapshot)?;
         if let Some(recovery) = &self.aggregate_recovery
-            && !recovery.satisfied_by(&snapshot)
+            && !recovery.satisfied_by(&installed.snapshot)
         {
             return Err(EngineFault::InvalidSnapshot);
         }
-        let installed = InstalledState::install(snapshot)?;
+        if let Some(request) = &self.resnapshot_request
+            && request.reason == "cross_symbol_transition"
+            && !cross_transition_satisfied(request, &installed.snapshot)?
+        {
+            return Err(EngineFault::InvalidSnapshot);
+        }
         self.state = Some(installed);
         self.pending.clear();
         self.conflicts.clear();
         self.snapshot_locks.clear();
         self.requires_resnapshot = false;
+        self.resnapshot_request = None;
         self.aggregate_recovery = None;
         self.last_affected.clear();
         self.install_durable_locks()?;
@@ -489,32 +540,37 @@ impl StrategyEngine {
     }
 
     pub fn replace_config(&mut self, snapshot: StateSnapshot) -> Result<(), EngineFault> {
-        if self.requires_resnapshot {
+        if self.requires_resnapshot || self.resnapshot_request.is_some() {
             return Err(EngineFault::ResnapshotRequired);
         }
-        let previous = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
-        if snapshot.engine_generation != previous.snapshot.engine_generation
-            || snapshot.strategy_group_id != previous.snapshot.strategy_group_id
+        let (previous_generation, previous_group_id, current_config, current_state) = {
+            let previous = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+            (
+                previous.snapshot.engine_generation.clone(),
+                previous.snapshot.strategy_group_id,
+                previous.snapshot.config_version,
+                previous.snapshot.state_version,
+            )
+        };
+        if snapshot.engine_generation != previous_generation
+            || snapshot.strategy_group_id != previous_group_id
         {
             return Err(EngineFault::StaleGeneration);
         }
-        let expected_config = previous
-            .snapshot
-            .config_version
-            .checked_add(1)
-            .ok_or(EngineFault::VersionGap)?;
-        let expected_state = previous
-            .snapshot
-            .state_version
-            .checked_add(1)
-            .ok_or(EngineFault::VersionGap)?;
+        let (Some(expected_config), Some(expected_state)) =
+            (current_config.checked_add(1), current_state.checked_add(1))
+        else {
+            self.latch_resnapshot_fault(EngineFault::VersionGap)?;
+            return Err(EngineFault::VersionGap);
+        };
         if snapshot.config_version < expected_config || snapshot.state_version < expected_state {
             return Err(EngineFault::VersionRollback);
         }
         if snapshot.config_version > expected_config || snapshot.state_version > expected_state {
-            self.requires_resnapshot = true;
+            self.latch_resnapshot_fault(EngineFault::VersionGap)?;
             return Err(EngineFault::VersionGap);
         }
+        let previous = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
         let old_versions = previous
             .snapshot
             .positions
@@ -540,9 +596,21 @@ impl StrategyEngine {
         events: Vec<BboEvent>,
     ) -> Result<Vec<OrderCandidate>, EngineFault> {
         let mut working = self.clone();
-        let candidates = working.process_batch_inner(events)?;
-        *self = working;
-        Ok(candidates)
+        match working.process_batch_inner(events) {
+            Ok(candidates) => {
+                *self = working;
+                Ok(candidates)
+            }
+            Err(error) => {
+                if !matches!(
+                    error,
+                    EngineFault::NotInstalled | EngineFault::ResnapshotRequired
+                ) {
+                    self.latch_resnapshot_fault(error)?;
+                }
+                Err(error)
+            }
+        }
     }
 
     fn process_batch_inner(
@@ -660,7 +728,7 @@ impl StrategyEngine {
                     if let Some((id, scope)) = recovery {
                         self.latch_aggregate_recovery(id, &scope)?;
                     } else {
-                        self.requires_resnapshot = true;
+                        self.latch_resnapshot_fault(EngineFault::CandidateConflict)?;
                     }
                     return Ok(());
                 }
@@ -707,27 +775,31 @@ impl StrategyEngine {
             self.latch_aggregate_recovery(id, &pending.scope)?;
             return Ok(());
         }
-        let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
-        let current_position = state
-            .snapshot
-            .positions
-            .iter()
-            .find(|position| position.id == update.position_id)
-            .ok_or(EngineFault::CandidateConflict)?;
-        let expected_position = current_position
-            .position_version
-            .checked_add(1)
-            .ok_or(EngineFault::VersionGap)?;
-        let expected_state = state
-            .snapshot
-            .state_version
-            .checked_add(1)
-            .ok_or(EngineFault::VersionGap)?;
+        let (current_position_version, current_state_version) = {
+            let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+            let current_position = state
+                .snapshot
+                .positions
+                .iter()
+                .find(|position| position.id == update.position_id)
+                .ok_or(EngineFault::CandidateConflict)?;
+            (
+                current_position.position_version,
+                state.snapshot.state_version,
+            )
+        };
+        let (Some(expected_position), Some(expected_state)) = (
+            current_position_version.checked_add(1),
+            current_state_version.checked_add(1),
+        ) else {
+            self.latch_resnapshot_fault(EngineFault::VersionGap)?;
+            return Err(EngineFault::VersionGap);
+        };
         if update.position_version < expected_position || update.state_version < expected_state {
             return Err(EngineFault::VersionRollback);
         }
         if update.position_version > expected_position || update.state_version > expected_state {
-            self.requires_resnapshot = true;
+            self.latch_resnapshot_fault(EngineFault::VersionGap)?;
             return Err(EngineFault::VersionGap);
         }
 
@@ -738,7 +810,12 @@ impl StrategyEngine {
         {
             return Err(EngineFault::CandidateConflict);
         }
-        self.install_fill_state(&update, &pending.purpose)?;
+        if let Err(error) = self.install_fill_state(&update, &pending.purpose) {
+            if error == EngineFault::VersionGap {
+                self.latch_resnapshot_fault(error)?;
+            }
+            return Err(error);
+        }
         if update.terminal {
             self.release_candidate(&update.candidate_id)?;
         }
@@ -753,6 +830,10 @@ impl StrategyEngine {
 
     pub fn requires_resnapshot(&self) -> bool {
         self.requires_resnapshot
+    }
+
+    pub fn resnapshot_request(&self) -> Option<&ResnapshotRequest> {
+        self.resnapshot_request.as_ref()
     }
 
     pub fn pending_candidate_ids(&self) -> Vec<String> {
@@ -997,7 +1078,7 @@ impl StrategyEngine {
         for leg in &state.snapshot.cross_symbol_legs {
             if matches!(
                 leg.status.as_str(),
-                "prepared" | "submitted" | "unknown" | "partially_filled"
+                "prepared" | "submitted" | "unknown" | "partially_filled" | "error"
             ) {
                 let id = AggregateId {
                     kind: AggregateKind::CrossSymbol,
@@ -1013,7 +1094,9 @@ impl StrategyEngine {
             }
         }
         for lock in &state.snapshot.quantity_locks {
-            if lock.status == "active" && lock.consumed_quantity < lock.quantity {
+            if lock.status == "error"
+                || lock.status == "active" && lock.consumed_quantity < lock.quantity
+            {
                 let id = AggregateId {
                     kind: AggregateKind::CrossSymbol,
                     id: lock.aggregate_group_id,
@@ -1023,7 +1106,7 @@ impl StrategyEngine {
                 scope.inventory_cycles.insert(lock.cycle_id);
                 self.snapshot_locks.push(SnapshotLock {
                     scope,
-                    allowed_owner: Some(id),
+                    allowed_owner: (lock.status == "active").then_some(id),
                 });
             }
         }
@@ -1033,21 +1116,21 @@ impl StrategyEngine {
     fn latch_aggregate_recovery(
         &mut self,
         id: AggregateId,
-        scope: &ResourceScope,
+        _scope: &ResourceScope,
     ) -> Result<(), EngineFault> {
         let snapshot = &self
             .state
             .as_ref()
             .ok_or(EngineFault::NotInstalled)?
             .snapshot;
-        let aggregate_version = match id.kind {
+        let (aggregate_version, aggregate_status) = match id.kind {
             AggregateKind::SameSymbol => {
                 let group = snapshot
                     .same_symbol_aggregate_groups
                     .iter()
                     .find(|group| group.id == id.id)
                     .ok_or(EngineFault::InvalidSnapshot)?;
-                group.version
+                (group.version, group.status.clone())
             }
             AggregateKind::CrossSymbol => {
                 let group = snapshot
@@ -1055,69 +1138,254 @@ impl StrategyEngine {
                     .iter()
                     .find(|group| group.id == id.id)
                     .ok_or(EngineFault::InvalidSnapshot)?;
-                group.version
+                (group.version, group.status.clone())
             }
         };
-        let run_ids = snapshot
-            .cycles
-            .iter()
-            .filter(|cycle| {
-                scope.inventory_cycles.contains(&cycle.id)
-                    || scope
-                        .inventory_batches
-                        .values()
-                        .any(|cycle_id| *cycle_id == cycle.id)
-            })
-            .map(|cycle| cycle.run_id)
-            .collect::<BTreeSet<_>>();
         self.aggregate_recovery = Some(AggregateRecovery {
             aggregate: id,
             state_version: snapshot.state_version,
             aggregate_version,
-            leg_versions: snapshot
-                .cross_symbol_legs
-                .iter()
-                .filter(|leg| leg.aggregate_group_id == id.id)
-                .map(|leg| (leg.id, leg.version))
-                .collect(),
-            same_allocation_applied: if id.kind == AggregateKind::SameSymbol {
-                snapshot
-                    .same_symbol_allocations
-                    .iter()
-                    .filter(|allocation| allocation.aggregate_group_id == id.id)
-                    .map(|allocation| (allocation.id, allocation.applied_quantity))
-                    .collect()
-            } else {
-                BTreeMap::new()
-            },
-            cross_allocation_applied: if id.kind == AggregateKind::CrossSymbol {
-                snapshot
-                    .cross_symbol_allocations
-                    .iter()
-                    .filter(|allocation| allocation.aggregate_group_id == id.id)
-                    .map(|allocation| (allocation.id, allocation.applied_quantity))
-                    .collect()
-            } else {
-                BTreeMap::new()
-            },
-            lock_versions: if id.kind == AggregateKind::CrossSymbol {
-                snapshot
-                    .quantity_locks
-                    .iter()
-                    .filter(|lock| lock.aggregate_group_id == id.id)
-                    .map(|lock| (lock.id, lock.version))
-                    .collect()
-            } else {
-                BTreeMap::new()
-            },
-            position_versions: snapshot
-                .positions
-                .iter()
-                .filter(|position| run_ids.contains(&position.run_id))
-                .map(|position| (position.id, position.position_version))
-                .collect(),
+            aggregate_status,
         });
         self.requires_resnapshot = true;
+        self.resnapshot_request = Some(self.aggregate_resnapshot_request(id)?);
+        Ok(())
+    }
+
+    fn latch_resnapshot_fault(&mut self, error: EngineFault) -> Result<(), EngineFault> {
+        let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+        let reason = match error {
+            EngineFault::ReceiveSequenceOutOfOrder => "receive_sequence_out_of_order",
+            EngineFault::UnknownContract => "unknown_contract",
+            EngineFault::Domain => "domain_fault",
+            EngineFault::InvalidSnapshot => "invalid_snapshot",
+            EngineFault::VersionGap | EngineFault::VersionRollback => "version_gap",
+            EngineFault::CandidateConflict
+            | EngineFault::UnknownCandidate
+            | EngineFault::IntentIdentity => "candidate_conflict",
+            EngineFault::NotInstalled
+            | EngineFault::StaleGeneration
+            | EngineFault::ResnapshotRequired => return Ok(()),
+        };
+        let material = format!(
+            "{}|{}|{}|{}|{}",
+            state.snapshot.engine_generation,
+            state.snapshot.strategy_group_id,
+            state.snapshot.config_version,
+            state.snapshot.state_version,
+            reason,
+        );
+        self.resnapshot_request = Some(ResnapshotRequest {
+            request_id: format!("rs:{}", digest(&material)),
+            reason: reason.to_owned(),
+            engine_generation: state.snapshot.engine_generation.clone(),
+            strategy_group_id: state.snapshot.strategy_group_id,
+            expected_config_version: state.snapshot.config_version,
+            expected_state_version: state.snapshot.state_version,
+            aggregate: None,
+            transition: None,
+        });
+        self.requires_resnapshot = true;
+        Ok(())
+    }
+
+    fn aggregate_resnapshot_request(
+        &self,
+        id: AggregateId,
+    ) -> Result<ResnapshotRequest, EngineFault> {
+        let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+        let recovery = self
+            .aggregate_recovery
+            .as_ref()
+            .filter(|value| value.aggregate == id)
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let kind = match id.kind {
+            AggregateKind::SameSymbol => "same_symbol",
+            AggregateKind::CrossSymbol => "cross_symbol",
+        };
+        let material = format!(
+            "{}|{}|{}|{}|aggregate_recovery|{}|{}|{}",
+            state.snapshot.engine_generation,
+            state.snapshot.strategy_group_id,
+            state.snapshot.config_version,
+            state.snapshot.state_version,
+            kind,
+            id.id,
+            recovery.aggregate_version,
+        );
+        Ok(ResnapshotRequest {
+            request_id: format!("rs:{}", digest(&material)),
+            reason: "aggregate_recovery".to_owned(),
+            engine_generation: state.snapshot.engine_generation.clone(),
+            strategy_group_id: state.snapshot.strategy_group_id,
+            expected_config_version: state.snapshot.config_version,
+            expected_state_version: state.snapshot.state_version,
+            aggregate: Some(AggregateRootExpectation {
+                kind: kind.to_owned(),
+                id: id.id,
+                version: recovery.aggregate_version,
+                status: recovery.aggregate_status.clone(),
+            }),
+            transition: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn latch_cross_symbol_transition(
+        &mut self,
+        group: &crate::state::CrossSymbolAggregateSnapshot,
+        selected: &TargetSelection,
+        target_cycle_id: u64,
+        target_tracker: &CycleTrackerSnapshot,
+        fingerprint: &CrossPlanFingerprint,
+        mode: AggregationMode,
+        event: &BboEvent,
+    ) -> Result<(), EngineFault> {
+        if self.resnapshot_request.is_some() {
+            return Ok(());
+        }
+        let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+        let proposed_run_id = state
+            .snapshot
+            .cycles
+            .iter()
+            .find(|cycle| cycle.id == target_cycle_id)
+            .map(|cycle| cycle.run_id)
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let proposed_symbol_id = state
+            .snapshot
+            .runs
+            .iter()
+            .find(|run| run.id == proposed_run_id)
+            .map(|run| run.symbol_id)
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let position_ids = [
+            group.source_cycle_id,
+            group.target_cycle_id,
+            target_cycle_id,
+        ]
+        .into_iter()
+        .map(|cycle_id| self.position_for_cycle(cycle_id))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+        let expected_position_versions = state
+            .snapshot
+            .positions
+            .iter()
+            .filter(|position| position_ids.contains(&position.id))
+            .map(|position| PositionVersionExpectation {
+                position_id: position.id,
+                position_version: position.position_version,
+            })
+            .collect::<Vec<_>>();
+        if expected_position_versions.len() != position_ids.len() {
+            return Err(EngineFault::InvalidSnapshot);
+        }
+        let local_received_at_ms = state
+            .quotes
+            .get(event.contract.as_str())
+            .map(|quote| quote.local_received_at_ms)
+            .ok_or(EngineFault::UnknownContract)?;
+        let fallback_mode = match mode {
+            AggregationMode::CrossSymbol => "cross_symbol",
+            AggregationMode::SameSymbolFallback => "same_symbol",
+            AggregationMode::Ordinary => return Err(EngineFault::Domain),
+        };
+        let material = format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            state.snapshot.engine_generation,
+            state.snapshot.strategy_group_id,
+            state.snapshot.config_version,
+            state.snapshot.state_version,
+            group.id,
+            group.version,
+            group.selection_version,
+            selected.contract,
+            match selected.side {
+                Side::Long => "long",
+                Side::Short => "short",
+            },
+            selected.candidate_digest,
+            selected.selection_seed,
+            event.receive_sequence,
+        );
+        let request = ResnapshotRequest {
+            request_id: format!("rs:{}", digest(&material)),
+            reason: "cross_symbol_transition".to_owned(),
+            engine_generation: state.snapshot.engine_generation.clone(),
+            strategy_group_id: state.snapshot.strategy_group_id,
+            expected_config_version: state.snapshot.config_version,
+            expected_state_version: state.snapshot.state_version,
+            aggregate: Some(AggregateRootExpectation {
+                kind: "cross_symbol".to_owned(),
+                id: group.id,
+                version: group.version,
+                status: group.status.clone(),
+            }),
+            transition: Some(CrossSymbolTransitionRequest {
+                expected_selection_version: group.selection_version,
+                expected_target_reference_version: group.target_reference_version,
+                expected_position_versions,
+                source: TransitionSourceIdentity {
+                    symbol_id: group.source_symbol_id,
+                    run_id: group.source_run_id,
+                    cycle_id: group.source_cycle_id,
+                    batch_id: group.source_batch_id,
+                    contract: group.source_contract.clone(),
+                    side: group.source_side.clone(),
+                },
+                old_target: TransitionTargetIdentity {
+                    symbol_id: group.target_symbol_id,
+                    cycle_id: group.target_cycle_id,
+                    contract: group.target_contract.clone(),
+                    side: group.target_side.clone(),
+                },
+                proposed_target: TransitionTargetIdentity {
+                    symbol_id: proposed_symbol_id,
+                    cycle_id: target_cycle_id,
+                    contract: selected.contract.clone(),
+                    side: match selected.side {
+                        Side::Long => "long".to_owned(),
+                        Side::Short => "short".to_owned(),
+                    },
+                },
+                proposed_target_reference_version: target_tracker.rolling_base_reference_version,
+                candidate_digest: selected.candidate_digest.clone(),
+                selection_seed: selected.selection_seed,
+                real_loss_layers: u32::from(selected.loss_layers),
+                selection_share: fingerprint.selection_share,
+                source_quantity: fingerprint.source_quantity,
+                source_contract_multiplier: fingerprint.source_contract_multiplier,
+                source_entry_price: fingerprint.source_entry_price,
+                source_notional_usdt: fingerprint.source_notional_usdt,
+                target_reference_quantity: fingerprint.target_reference_quantity,
+                target_reference_price: fingerprint.target_reference_price,
+                target_contract_multiplier: fingerprint.target_contract_multiplier,
+                raw_target_quantity: fingerprint.raw_target_quantity,
+                target_quantity: fingerprint.target_quantity,
+                quote_sequence: event.receive_sequence,
+                quote_received_at: local_received_at_ms,
+                fallback_mode: fallback_mode.to_owned(),
+            }),
+        };
+        request
+            .validate()
+            .map_err(|_| EngineFault::InvalidSnapshot)?;
+        let id = AggregateId {
+            kind: AggregateKind::CrossSymbol,
+            id: group.id,
+        };
+        let mut scope = ResourceScope::default();
+        scope.aggregates.insert(id);
+        scope.inventory_cycles.extend([
+            group.source_cycle_id,
+            group.target_cycle_id,
+            target_cycle_id,
+        ]);
+        self.snapshot_locks.push(SnapshotLock {
+            scope,
+            allowed_owner: None,
+        });
+        self.resnapshot_request = Some(request);
         Ok(())
     }
 
@@ -1145,10 +1413,20 @@ impl StrategyEngine {
             self.requires_resnapshot = true;
             return Err(EngineFault::Domain);
         }
+        let origin = *state.received_at_origin.get_or_insert(event.received_at);
+        let elapsed = event
+            .received_at
+            .checked_duration_since(origin)
+            .ok_or(EngineFault::Domain)?;
+        let local_received_at_ms = u64::try_from(elapsed.as_millis())
+            .map_err(|_| EngineFault::Domain)?
+            .checked_add(1)
+            .ok_or(EngineFault::Domain)?;
         let quote = QuoteState {
             bid: event.bid,
             ask: event.ask,
             received_at: event.received_at,
+            local_received_at_ms,
         };
         let unchanged = state
             .quotes
@@ -1830,6 +2108,32 @@ impl StrategyEngine {
             .get(&group.id)
             .cloned()
             .ok_or(EngineFault::InvalidSnapshot)?;
+        if aggregation_mode(&group.source_contract, &group.target_contract)?
+            == AggregationMode::SameSymbolFallback
+        {
+            let target_tracker = state
+                .snapshot
+                .cycle_trackers
+                .iter()
+                .find(|tracker| tracker.cycle_id == group.target_cycle_id)
+                .cloned()
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            let fingerprint = state
+                .cross_plan_fingerprints
+                .get(&group.id)
+                .cloned()
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            self.latch_cross_symbol_transition(
+                &group,
+                &prior,
+                group.target_cycle_id,
+                &target_tracker,
+                &fingerprint,
+                AggregationMode::SameSymbolFallback,
+                event,
+            )?;
+            return Ok(Vec::new());
+        }
         let dynamic_candidates = self.target_candidates(event.received_at)?;
         let Some(maximum_loss) = dynamic_candidates
             .iter()
@@ -1849,17 +2153,10 @@ impl StrategyEngine {
         };
         let selection_changed = selected.contract != prior.contract
             || selected.side != prior.side
-            || selected.candidate_digest != prior.candidate_digest;
-        self.state
-            .as_mut()
-            .ok_or(EngineFault::NotInstalled)?
-            .cross_selections
-            .insert(group.id, selected.clone());
-        if aggregation_mode(&group.source_contract, &selected.contract)?
-            == AggregationMode::SameSymbolFallback
-        {
-            return Ok(Vec::new());
-        }
+            || selected.loss_layers != prior.loss_layers
+            || selected.candidate_digest != prior.candidate_digest
+            || selected.selection_seed != prior.selection_seed;
+        let mode = aggregation_mode(&group.source_contract, &selected.contract)?;
         let target_side = selected.side;
         let target_cycle_id = self.target_cycle(&selected.contract, target_side)?;
         let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
@@ -1909,6 +2206,26 @@ impl StrategyEngine {
             group.source_contract_multiplier,
             group.source_entry_price,
         )?;
+        let runtime_fingerprint = CrossPlanFingerprint {
+            target_contract: selected.contract.clone(),
+            target_side,
+            target_reference_version: target_tracker.rolling_base_reference_version,
+            real_loss_layers: selected.loss_layers,
+            selection_seed: selected.selection_seed,
+            candidate_digest: selected.candidate_digest.clone(),
+            selection_share: sizing.selection_share,
+            source_quantity: group.source_quantity,
+            source_contract_multiplier: group.source_contract_multiplier,
+            source_entry_price: group.source_entry_price,
+            source_notional_usdt: source_notional,
+            target_reference_quantity: target_tracker
+                .rolling_base_reference_quantity
+                .ok_or(EngineFault::InvalidSnapshot)?,
+            target_reference_price,
+            target_contract_multiplier: target_metadata.multiplier,
+            raw_target_quantity: sizing.raw_target_quantity,
+            target_quantity: sizing.target_quantity,
+        };
         let formula = CombinedPnlFormula::install(CrossSymbolPlanSnapshot {
             source_side,
             source_quantity: group.source_quantity,
@@ -1934,6 +2251,36 @@ impl StrategyEngine {
             target_metadata.quantity_min,
             target_metadata.quantity_max,
         )?;
+        let previous = state
+            .aggregates
+            .get(&id)
+            .copied()
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let rules = state.take_profit_rules;
+        let authoritative_fingerprint = state
+            .cross_plan_fingerprints
+            .get(&group.id)
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let plan_changed = selection_changed || *authoritative_fingerprint != runtime_fingerprint;
+        let tracker =
+            advance_take_profit((!plan_changed).then_some(&previous), metric.rate, &rules)?;
+        self.state
+            .as_mut()
+            .and_then(|state| state.aggregates.get_mut(&id))
+            .ok_or(EngineFault::InvalidSnapshot)?
+            .clone_from(&tracker);
+        if plan_changed || mode == AggregationMode::SameSymbolFallback {
+            self.latch_cross_symbol_transition(
+                &group,
+                &selected,
+                target_cycle_id,
+                &target_tracker,
+                &runtime_fingerprint,
+                mode,
+                event,
+            )?;
+            return Ok(Vec::new());
+        }
         let virtual_base_batch_id = target_tracker
             .rolling_base_batch_id
             .ok_or(EngineFault::InvalidSnapshot)?;
@@ -1942,25 +2289,6 @@ impl StrategyEngine {
             virtual_base_batch_id,
             metric.target_quantity,
         )?;
-        let previous = state
-            .aggregates
-            .get(&id)
-            .copied()
-            .ok_or(EngineFault::InvalidSnapshot)?;
-        let rules = state.take_profit_rules;
-        let tracker = advance_take_profit(
-            (!selection_changed).then_some(&previous),
-            metric.rate,
-            &rules,
-        )?;
-        self.state
-            .as_mut()
-            .and_then(|state| state.aggregates.get_mut(&id))
-            .ok_or(EngineFault::InvalidSnapshot)?
-            .clone_from(&tracker);
-        if selection_changed {
-            return Ok(Vec::new());
-        }
         let Some(trigger_rate) = tracker.trigger_rate else {
             return Ok(Vec::new());
         };
@@ -2125,7 +2453,11 @@ impl StrategyEngine {
                 reduce_only,
                 layer_no,
                 quote_sequence: event.receive_sequence,
-                quote_received_at: event.exchange_time_ms,
+                quote_received_at: state
+                    .quotes
+                    .get(event.contract.as_str())
+                    .map(|quote| quote.local_received_at_ms)
+                    .ok_or(EngineFault::UnknownContract)?,
                 config_version: state.snapshot.config_version,
                 position_version,
                 aggregate_group_version: aggregate_version,
@@ -2541,6 +2873,88 @@ fn aggregate_version(snapshot: &StateSnapshot, id: AggregateId) -> Option<u64> {
     }
 }
 
+fn cross_transition_satisfied(
+    request: &ResnapshotRequest,
+    snapshot: &StateSnapshot,
+) -> Result<bool, EngineFault> {
+    let root = request
+        .aggregate
+        .as_ref()
+        .filter(|root| root.kind == "cross_symbol")
+        .ok_or(EngineFault::InvalidSnapshot)?;
+    let transition = request
+        .transition
+        .as_ref()
+        .ok_or(EngineFault::InvalidSnapshot)?;
+    if snapshot.engine_generation != request.engine_generation
+        || snapshot.strategy_group_id != request.strategy_group_id
+        || snapshot.config_version != request.expected_config_version
+        || snapshot.state_version <= request.expected_state_version
+        || transition
+            .expected_position_versions
+            .iter()
+            .any(|expected| {
+                snapshot
+                    .positions
+                    .iter()
+                    .find(|position| position.id == expected.position_id)
+                    .is_none_or(|position| position.position_version != expected.position_version)
+            })
+    {
+        return Ok(false);
+    }
+    let group = snapshot
+        .cross_symbol_aggregate_groups
+        .iter()
+        .find(|group| group.id == root.id);
+    if transition.fallback_mode == "same_symbol" {
+        return Ok(group.is_none());
+    }
+    let Some(group) = group else {
+        return Ok(false);
+    };
+    let requested_layer =
+        u8::try_from(transition.real_loss_layers).map_err(|_| EngineFault::InvalidSnapshot)?;
+    if group.version <= root.version
+        || group.source_symbol_id != transition.source.symbol_id
+        || group.source_run_id != transition.source.run_id
+        || group.source_cycle_id != transition.source.cycle_id
+        || group.source_batch_id != transition.source.batch_id
+        || group.source_contract != transition.source.contract
+        || group.source_side != transition.source.side
+        || group.target_symbol_id != transition.proposed_target.symbol_id
+        || group.target_cycle_id != transition.proposed_target.cycle_id
+        || group.target_contract != transition.proposed_target.contract
+        || group.target_side != transition.proposed_target.side
+        || group.target_reference_version != transition.proposed_target_reference_version
+        || group.target_loss_layers != requested_layer
+        || group.selection_version <= transition.expected_selection_version
+        || group.selection_share != transition.selection_share
+        || group.source_quantity != transition.source_quantity
+        || group.source_contract_multiplier != transition.source_contract_multiplier
+        || group.source_entry_price != transition.source_entry_price
+        || group.source_notional_usdt != transition.source_notional_usdt
+        || group.target_reference_quantity != transition.target_reference_quantity
+        || group.target_reference_price != transition.target_reference_price
+        || group.target_contract_multiplier != transition.target_contract_multiplier
+        || group.raw_target_quantity != transition.raw_target_quantity
+        || group.target_quantity != transition.target_quantity
+    {
+        return Ok(false);
+    }
+    Ok(snapshot.target_selections.iter().any(|selection| {
+        selection.symbol_id == transition.proposed_target.symbol_id
+            && selection.contract == transition.proposed_target.contract
+            && selection.side == transition.proposed_target.side
+            && selection.version == group.selection_version
+            && selection.version > transition.expected_selection_version
+            && selection.target_reference_version == transition.proposed_target_reference_version
+            && selection.candidate_digest == transition.candidate_digest
+            && selection.selection_seed == transition.selection_seed
+            && u32::from(selection.max_loss_layers) == transition.real_loss_layers
+    }))
+}
+
 fn quote_is_fresh(quote: QuoteState, now: Instant) -> Result<bool, EngineFault> {
     let age = now
         .checked_duration_since(quote.received_at)
@@ -2576,12 +2990,22 @@ fn deterministic_tie_index(
         })
         .collect::<Vec<_>>();
     identities.sort();
-    let material = format!("{}|{}|{}", group.id, group.version, identities.join(","));
-    let digest = Sha256::digest(material.as_bytes());
-    let mut first = [0_u8; 8];
-    first.copy_from_slice(&digest[..8]);
-    let count = u64::try_from(tie_count).map_err(|_| EngineFault::Domain)?;
-    Ok(u64::from_be_bytes(first) % count)
+    let ranked = identities
+        .iter()
+        .enumerate()
+        .map(|(index, identity)| {
+            let material = format!(
+                "{}|{}|{}|{}",
+                group.id,
+                group.version,
+                identities.join(","),
+                identity,
+            );
+            (Sha256::digest(material.as_bytes()).to_vec(), index)
+        })
+        .min_by(|left, right| left.cmp(right))
+        .ok_or(EngineFault::Domain)?;
+    u64::try_from(ranked.1).map_err(|_| EngineFault::Domain)
 }
 
 fn validate_record_transition<T: Eq>(
