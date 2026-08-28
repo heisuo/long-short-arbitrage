@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
+import hashlib
+import re
 from typing import Literal, TypeAlias
 
 
@@ -197,6 +199,7 @@ class TargetSelection:
     loss_layers: int
     candidate_digest: str
     selection_seed: int
+    candidate_material: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.side, Side):
@@ -214,6 +217,31 @@ class TargetSelection:
             or not 0 <= self.selection_seed <= 2_147_483_647
         ):
             raise ValueError("selection_seed must be a database-safe integer")
+        if self.candidate_material is not None:
+            identities = self.candidate_material.split("|")
+            parsed: list[tuple[str, str]] = []
+            for identity in identities:
+                parts = identity.split(":")
+                if (
+                    len(parts) != 2
+                    or re.fullmatch(
+                        r"[A-Z0-9]{2,20}_[A-Z0-9]{2,20}", parts[0]
+                    )
+                    is None
+                    or parts[1] not in {"long", "short"}
+                ):
+                    raise ValueError("candidate material is invalid")
+                parsed.append((parts[0], parts[1]))
+            if (
+                not parsed
+                or parsed != sorted(parsed)
+                or len(set(parsed)) != len(parsed)
+                or hashlib.sha256(self.candidate_material.encode("ascii")).hexdigest()
+                != self.candidate_digest
+                or self.selection_seed >= len(parsed)
+                or parsed[self.selection_seed] != (self.symbol, self.side.value)
+            ):
+                raise ValueError("candidate material is inconsistent")
 
 
 @dataclass(frozen=True)

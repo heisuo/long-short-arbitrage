@@ -245,3 +245,90 @@ All commands exited `0`. Rust passed 76 tests (9 cross-symbol, 2 domain golden, 
 - `backend/app/services/market_engine_protocol.py`
 - `backend/tests/test_market_engine_protocol.py`
 - `.superpowers/sdd/2026-08-28-rust-live-strategy-engine/task-7-report.md`
+
+## Review fix round 3 (2026-08-29)
+
+### Outcome
+
+- Aggregate reconciliation now distinguishes a pre-POST no-fill rejection from an observed fill. No-fill recovery accepts an internally valid snapshot only after the exact composite root advances or disappears. Observed-fill recovery additionally binds the exact candidate, leg, and position; records the committed top/position versions and validated post-fill nested aggregate state; and requires the affected leg, allocation/lock consumption, and position proof before clearing the fence. A root-only snapshot cannot clear an observed asymmetric fill.
+- Cross-symbol target selection now persists the complete canonical sorted tie material (`CONTRACT:side|...`) in addition to the SHA-256 digest and exact sorted index. Python and Rust both reject unsorted, duplicate, malformed, digest-mismatched, out-of-range, or selected-identity-mismatched material. A `BTC_USDT:long|SOL_USDT:long` selection at index `1` survives snapshot reinstall exactly.
+- Alembic revision `20260829_21` adds nullable legacy storage for `candidate_material`. The coordinator deliberately treats legacy `NULL` as repair-required, recomputes through the shared selection helper, and publishes a new version before the strict Rust snapshot builder can emit the row.
+- `BboEvent.received_at` and `OrderCandidate.quote_received_at` are Unix epoch milliseconds. The engine rejects zero or globally decreasing receive epochs, compares peer freshness on that shared receive clock, and never substitutes exchange time.
+- Every unapplied same-symbol allocation installs a durable batch reservation for its full lifetime. Cross-symbol lock requirements are status-exact (`tracking`: none; `prepared`/`submitting`/`draining`: one source plus one target), source backing batches are unique, and exact batch reservations plus broad cycle reservations plus pending reduce orders are globally checked against authoritative remaining inventory.
+- Retarget requests are deferred while any source/old-target/new-target cycle or backing batch overlaps pending work or durable reservations. The reverse routing index contains the source and every target-eligible contract, so a quote received only for a newly unique target (including SOL) immediately reevaluates selection without first receiving a source/old-target quote.
+- A cross-symbol transition request carries the full canonical candidate material and all version, identity, sizing, formula, layer, quote sequence, and receive-time evidence required for Python persistence without strategy recomputation. Its exact index remains bounded by the Python database-safe maximum.
+- Any invalid decimal, overflow, snapshot relation, or version fault while validating an authoritative fill leaves installed data and fences unchanged and commits the fail-closed resnapshot latch.
+
+### RED
+
+The round began with focused regressions that exposed the remaining gaps:
+
+- an observed partial aggregate fill could be cleared by a root-only version advance;
+- a target tie could not be reconstructed from digest and index alone after restart;
+- local elapsed/instant-style timestamps were not a cross-process freshness contract;
+- a same-symbol allocation did not reserve its backing batch before the aggregate trigger;
+- a quote for a newly unique SOL target was absent from reverse dependency routing;
+- prepared cross-symbol state could omit one lock, and multiple roots could reserve the same backing inventory;
+- the migration head assertions still ended at revision `20260828_20` after adding revision 21;
+- strict Clippy identified one non-idiomatic error propagation branch after the recovery implementation.
+
+### GREEN and coverage
+
+Final verification used only isolated `/tmp/rust-task7-fix3` and `/tmp/rust-task7-backend` test copies on the server. No live application path, service, database, configuration, or order flow was touched.
+
+```text
+rustup component add rustfmt clippy
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets --all-features
+PYTHONPATH=. pytest -q \
+  tests/test_group_aggregation.py \
+  tests/test_group_aggregation_repository.py \
+  tests/test_group_cross_symbol_coordinator.py \
+  tests/test_market_engine_snapshot.py \
+  tests/test_market_engine_protocol.py \
+  tests/test_execution_migrations.py
+git diff --check
+```
+
+All Rust commands exited `0`; the full Rust run passed 77 tests (9 cross-symbol, 2 domain golden, 17 engine sequence, 16 engine version/lifecycle, 6 Fixed18, 12 Gate, 9 micro-batch, and 6 protocol). The six focused Python files passed all 263 tests. The first combined Python run produced 257 passes and six failures: five stale revision-20 head assertions and one isolated-mount README lookup. After updating the assertions, the five affected head tests plus the revision-21 repair regression passed 6/6; the documentation test passed separately with the repository README mounted, accounting for the same 263 unique tests.
+
+Coverage added in this round includes stale-root versus true asymmetric partial-fill recovery, canonical material validation and seed-1 restart, coordinator legacy repair, epoch-clock rollback, SOL-only retarget routing, fill-versus-transition race deferral, same-allocation durable reservation, missing/partial prepared locks, shared backing rejection, and fill-fault latching.
+
+### Assumptions and handoff notes
+
+- `candidate_material` is nullable only at the storage/migration boundary so legacy rows can be upgraded safely. The coordinator must repair such a row before Task 4's strict snapshot builder will serialize it; Rust never installs an empty or legacy material value.
+- A later authoritative snapshot may contain state beyond the immediately observed fill, so recovery compares the proven affected nested quantities/versions as lower bounds while still requiring the exact composite kind/id, an advanced root, and the committed position/state versions.
+- Active cross-symbol roots use status-specific locks exactly as modeled. Terminal roots are absent from the active snapshot; unresolved `error` locks remain durable and continue to fence inventory.
+- Python strategy execution behavior was not switched or deployed. The Python changes are persistence, migration, shared selection validation, snapshot construction, and IPC schema support required for the Rust transition handoff.
+
+### Files changed in review fix round 3
+
+- `backend/alembic/versions/20260829_21_target_selection_material.py`
+- `backend/app/core/schema_compat.py`
+- `backend/app/domain/execution/group_aggregation.py`
+- `backend/app/domain/execution/types.py`
+- `backend/app/models.py`
+- `backend/app/services/group_aggregation_repository.py`
+- `backend/app/services/group_cross_symbol_coordinator.py`
+- `backend/app/services/market_engine_protocol.py`
+- `backend/app/services/market_engine_snapshot.py`
+- `backend/tests/cross_symbol_fixtures.py`
+- `backend/tests/test_execution_migrations.py`
+- `backend/tests/test_group_aggregation.py`
+- `backend/tests/test_group_aggregation_repository.py`
+- `backend/tests/test_group_cross_symbol_coordinator.py`
+- `backend/tests/test_market_engine_protocol.py`
+- `backend/tests/test_market_engine_snapshot.py`
+- `market-engine/src/domain/cross_symbol.rs`
+- `market-engine/src/engine.rs`
+- `market-engine/src/gate.rs`
+- `market-engine/src/market.rs`
+- `market-engine/src/protocol.rs`
+- `market-engine/src/state.rs`
+- `market-engine/tests/cross_symbol_golden.rs`
+- `market-engine/tests/engine_sequence.rs`
+- `market-engine/tests/engine_versions.rs`
+- `market-engine/tests/gate.rs`
+- `market-engine/tests/micro_batch.rs`
+- `.superpowers/sdd/2026-08-28-rust-live-strategy-engine/task-7-report.md`

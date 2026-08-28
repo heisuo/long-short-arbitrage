@@ -1,7 +1,4 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 use market_engine::{
     Fixed18,
@@ -17,7 +14,7 @@ fn bbo(sequence: u64, contract: &str, bid: &str, ask: &str) -> BboEvent {
         bid: Fixed18::parse(bid).unwrap(),
         ask: Fixed18::parse(ask).unwrap(),
         exchange_time_ms: sequence,
-        received_at: Instant::now(),
+        received_at: 1_786_330_923_000 + sequence,
     }
 }
 

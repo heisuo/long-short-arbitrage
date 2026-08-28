@@ -187,6 +187,13 @@ fn terminal_close_fill(initial: &StateSnapshot, candidate_id: &str, intent_id: &
         cycles: vec![cycle],
         cycle_trackers: vec![tracker],
         virtual_batches: vec![],
+        same_symbol_aggregate_groups: vec![],
+        same_symbol_allocations: vec![],
+        cross_symbol_aggregate_groups: vec![],
+        cross_symbol_legs: vec![],
+        cross_symbol_allocations: vec![],
+        quantity_locks: vec![],
+        aggregate_dependencies: vec![],
     }
 }
 
@@ -285,7 +292,6 @@ fn dispatch_and_fill_require_known_candidate_and_exact_intent_identity() {
 #[test]
 fn prepared_unknown_dispatch_stays_frozen_until_matching_terminal_fill() {
     use market_engine::{gate::Contract, market::BboEvent};
-    use std::time::{Duration, Instant};
 
     let quote = |sequence, price: &str| BboEvent {
         receive_sequence: sequence,
@@ -293,7 +299,7 @@ fn prepared_unknown_dispatch_stays_frozen_until_matching_terminal_fill() {
         bid: fixed(price),
         ask: fixed(price),
         exchange_time_ms: 1_000 + sequence,
-        received_at: Instant::now() + Duration::from_millis(sequence),
+        received_at: 1_786_330_923_000 + sequence,
     };
     let initial = snapshot("gen-a");
     let mut engine = StrategyEngine::new();
@@ -398,7 +404,6 @@ fn typed_protocol_snapshot_requires_payload_identity_to_match_frame_header() {
 #[test]
 fn delayed_or_identity_free_rejection_after_submit_keeps_the_candidate_frozen() {
     use market_engine::{gate::Contract, market::BboEvent};
-    use std::time::Instant;
 
     let event = |sequence, price: &str| BboEvent {
         receive_sequence: sequence,
@@ -406,7 +411,7 @@ fn delayed_or_identity_free_rejection_after_submit_keeps_the_candidate_frozen() 
         bid: fixed(price),
         ask: fixed(price),
         exchange_time_ms: 1_000 + sequence,
-        received_at: Instant::now(),
+        received_at: 1_786_330_923_000,
     };
     let mut engine = StrategyEngine::new();
     engine.install_snapshot(snapshot("gen-a")).unwrap();
@@ -458,7 +463,6 @@ fn delayed_or_identity_free_rejection_after_submit_keeps_the_candidate_frozen() 
 #[test]
 fn a_late_batch_error_rolls_back_data_but_commits_the_fail_closed_latch() {
     use market_engine::{gate::Contract, market::BboEvent};
-    use std::time::Instant;
 
     let event = |sequence, contract: &str, price: &str| BboEvent {
         receive_sequence: sequence,
@@ -466,7 +470,7 @@ fn a_late_batch_error_rolls_back_data_but_commits_the_fail_closed_latch() {
         bid: fixed(price),
         ask: fixed(price),
         exchange_time_ms: 1_000 + sequence,
-        received_at: Instant::now(),
+        received_at: 1_786_330_923_000,
     };
     let mut engine = StrategyEngine::new();
     engine.install_snapshot(snapshot("gen-a")).unwrap();
@@ -505,7 +509,6 @@ fn a_late_batch_error_rolls_back_data_but_commits_the_fail_closed_latch() {
 #[test]
 fn receive_sequence_rollback_fails_closed() {
     use market_engine::{gate::Contract, market::BboEvent};
-    use std::time::Instant;
 
     let event = |sequence| BboEvent {
         receive_sequence: sequence,
@@ -513,7 +516,7 @@ fn receive_sequence_rollback_fails_closed() {
         bid: fixed("100"),
         ask: fixed("100"),
         exchange_time_ms: 1_000 + sequence,
-        received_at: Instant::now(),
+        received_at: 1_786_330_923_000,
     };
     let mut engine = StrategyEngine::new();
     engine.install_snapshot(snapshot("gen-a")).unwrap();
@@ -535,7 +538,6 @@ fn receive_sequence_rollback_fails_closed() {
 #[test]
 fn invalid_bbo_fails_closed_without_committing_the_quote() {
     use market_engine::{gate::Contract, market::BboEvent};
-    use std::time::Instant;
 
     let mut engine = StrategyEngine::new();
     engine.install_snapshot(snapshot("gen-a")).unwrap();
@@ -546,7 +548,7 @@ fn invalid_bbo_fails_closed_without_committing_the_quote() {
             bid: fixed("101"),
             ask: fixed("100"),
             exchange_time_ms: 1_001,
-            received_at: Instant::now(),
+            received_at: 1_786_330_923_000,
         }]),
         Err(EngineFault::Domain)
     );
@@ -556,9 +558,32 @@ fn invalid_bbo_fails_closed_without_committing_the_quote() {
 }
 
 #[test]
+fn local_epoch_receive_clock_rollback_fails_closed() {
+    use market_engine::{gate::Contract, market::BboEvent};
+
+    let quote = |sequence, received_at| BboEvent {
+        receive_sequence: sequence,
+        contract: Contract::parse("SOXL_USDT").unwrap(),
+        bid: fixed("100"),
+        ask: fixed("101"),
+        exchange_time_ms: 1_000 + sequence,
+        received_at,
+    };
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot("gen-a")).unwrap();
+    engine
+        .process_batch(vec![quote(1, 1_786_330_923_100)])
+        .unwrap();
+    assert_eq!(
+        engine.process_batch(vec![quote(2, 1_786_330_923_099)]),
+        Err(EngineFault::Domain)
+    );
+    assert!(engine.requires_resnapshot());
+}
+
+#[test]
 fn fill_position_gap_latches_until_full_snapshot() {
     use market_engine::{gate::Contract, market::BboEvent};
-    use std::time::Instant;
 
     let event = |sequence, price: &str| BboEvent {
         receive_sequence: sequence,
@@ -566,7 +591,7 @@ fn fill_position_gap_latches_until_full_snapshot() {
         bid: fixed(price),
         ask: fixed(price),
         exchange_time_ms: 1_000 + sequence,
-        received_at: Instant::now(),
+        received_at: 1_786_330_923_000,
     };
     let mut engine = StrategyEngine::new();
     engine.install_snapshot(snapshot("gen-a")).unwrap();
@@ -604,7 +629,6 @@ fn fill_position_gap_latches_until_full_snapshot() {
 #[test]
 fn exhausted_config_and_position_version_counters_latch_resnapshot() {
     use market_engine::{gate::Contract, market::BboEvent};
-    use std::time::Instant;
 
     let mut exhausted_config = snapshot("gen-config");
     exhausted_config.config_version = u64::MAX;
@@ -630,7 +654,7 @@ fn exhausted_config_and_position_version_counters_latch_resnapshot() {
         bid: fixed(price),
         ask: fixed(price),
         exchange_time_ms: 1_000 + sequence,
-        received_at: Instant::now(),
+        received_at: 1_786_330_923_000,
     };
     let mut fill_engine = StrategyEngine::new();
     fill_engine.install_snapshot(exhausted_position).unwrap();
@@ -669,7 +693,6 @@ fn exhausted_config_and_position_version_counters_latch_resnapshot() {
 #[test]
 fn full_fill_state_replaces_the_closed_cycle_before_releasing_its_fence() {
     use market_engine::{gate::Contract, market::BboEvent};
-    use std::time::Instant;
 
     let event = |sequence, price: &str| BboEvent {
         receive_sequence: sequence,
@@ -677,7 +700,7 @@ fn full_fill_state_replaces_the_closed_cycle_before_releasing_its_fence() {
         bid: fixed(price),
         ask: fixed(price),
         exchange_time_ms: 1_000 + sequence,
-        received_at: Instant::now(),
+        received_at: 1_786_330_923_000,
     };
     let initial = snapshot("gen-a");
     let mut engine = StrategyEngine::new();
@@ -728,6 +751,13 @@ fn full_fill_state_replaces_the_closed_cycle_before_releasing_its_fence() {
             cycles: vec![cycle],
             cycle_trackers: vec![tracker],
             virtual_batches: vec![],
+            same_symbol_aggregate_groups: vec![],
+            same_symbol_allocations: vec![],
+            cross_symbol_aggregate_groups: vec![],
+            cross_symbol_legs: vec![],
+            cross_symbol_allocations: vec![],
+            quantity_locks: vec![],
+            aggregate_dependencies: vec![],
         })
         .unwrap();
     assert!(engine.pending_candidate_ids().is_empty());
@@ -742,7 +772,6 @@ fn full_fill_state_replaces_the_closed_cycle_before_releasing_its_fence() {
 #[test]
 fn direct_fill_rejects_nested_version_gaps_and_position_ledger_mismatches_atomically() {
     use market_engine::{gate::Contract, market::BboEvent};
-    use std::time::Instant;
 
     let event = |sequence, price: &str| BboEvent {
         receive_sequence: sequence,
@@ -750,7 +779,7 @@ fn direct_fill_rejects_nested_version_gaps_and_position_ledger_mismatches_atomic
         bid: fixed(price),
         ask: fixed(price),
         exchange_time_ms: 1_000 + sequence,
-        received_at: Instant::now(),
+        received_at: 1_786_330_923_000,
     };
     let initial = snapshot("gen-a");
     let mut engine = StrategyEngine::new();
@@ -802,12 +831,15 @@ fn direct_fill_rejects_nested_version_gaps_and_position_ledger_mismatches_atomic
     );
     assert_eq!(mismatch_engine.pending_candidate_ids().len(), 1);
 
-    mismatch_engine
-        .apply_fill(terminal_close_fill(
+    assert_eq!(
+        mismatch_engine.apply_fill(terminal_close_fill(
             &initial,
             &mismatch_candidate.candidate_id,
             "intent-2",
-        ))
-        .unwrap();
+        )),
+        Err(EngineFault::ResnapshotRequired)
+    );
+    assert_eq!(mismatch_engine.pending_candidate_ids().len(), 1);
+    mismatch_engine.install_snapshot(initial).unwrap();
     assert!(mismatch_engine.pending_candidate_ids().is_empty());
 }

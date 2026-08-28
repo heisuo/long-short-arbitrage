@@ -1383,6 +1383,7 @@ class GroupTargetSelection(Base, ExecutionTimestampMixin):
     selection_seed: Mapped[int] = mapped_column(
         Integer, default=0, server_default=text("0")
     )
+    candidate_material: Mapped[str | None] = mapped_column(Text, nullable=True)
     target_reference_version: Mapped[int] = mapped_column(Integer)
     version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
 

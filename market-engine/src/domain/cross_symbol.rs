@@ -43,6 +43,7 @@ pub struct TargetSelection {
     pub loss_layers: u8,
     pub candidate_digest: String,
     pub selection_seed: u64,
+    pub candidate_material: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -324,7 +325,9 @@ pub fn select_target(
             || previous.loss_layers == 0
             || previous.loss_layers > MAX_LAYERS
             || previous.selection_seed > MAX_SELECTION_SEED
-            || !valid_candidate_digest(&previous.candidate_digest))
+            || !valid_candidate_digest(&previous.candidate_digest)
+            || (!previous.candidate_material.is_empty()
+                && validate_selection_material(previous).is_err()))
     {
         return Err(DomainError::InvalidInput(
             "persisted target selection is invalid",
@@ -353,6 +356,7 @@ pub fn select_target(
             side: candidate.side,
         })
         .collect::<Vec<_>>();
+    let candidate_material = target_identity_material(&identities);
     let candidate_digest = target_identity_digest(&identities);
 
     let retained = prior.filter(|value| {
@@ -394,7 +398,80 @@ pub fn select_target(
         loss_layers: selected.loss_layers,
         candidate_digest,
         selection_seed: persisted_seed,
+        candidate_material,
     }))
+}
+
+pub fn target_identity_material(identities: &[TargetIdentity]) -> String {
+    identities
+        .iter()
+        .map(|identity| {
+            format!(
+                "{}:{}",
+                identity.contract,
+                match identity.side {
+                    Side::Long => "long",
+                    Side::Short => "short",
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+pub fn parse_target_identity_material(material: &str) -> DomainResult<Vec<TargetIdentity>> {
+    if material.is_empty() {
+        return Err(DomainError::InvalidInput(
+            "target candidate material is empty",
+        ));
+    }
+    let mut identities = Vec::new();
+    for item in material.split('|') {
+        let (contract, side) = item.split_once(':').ok_or(DomainError::InvalidInput(
+            "target candidate material is invalid",
+        ))?;
+        if contract.contains(':') || !valid_contract(contract) {
+            return Err(DomainError::InvalidInput(
+                "target candidate material is invalid",
+            ));
+        }
+        identities.push(TargetIdentity {
+            contract: contract.to_owned(),
+            side: match side {
+                "long" => Side::Long,
+                "short" => Side::Short,
+                _ => {
+                    return Err(DomainError::InvalidInput(
+                        "target candidate material is invalid",
+                    ));
+                }
+            },
+        });
+    }
+    let sorted = sorted_target_identities(&identities)?;
+    if sorted != identities || target_identity_material(&identities) != material {
+        return Err(DomainError::InvalidInput(
+            "target candidate material is not canonical",
+        ));
+    }
+    Ok(identities)
+}
+
+pub fn validate_selection_material(selection: &TargetSelection) -> DomainResult<()> {
+    let identities = parse_target_identity_material(&selection.candidate_material)?;
+    if target_identity_digest(&identities) != selection.candidate_digest
+        || usize::try_from(selection.selection_seed)
+            .ok()
+            .and_then(|index| identities.get(index))
+            .is_none_or(|selected| {
+                selected.contract != selection.contract || selected.side != selection.side
+            })
+    {
+        return Err(DomainError::InvalidInput(
+            "target selection material is inconsistent",
+        ));
+    }
+    Ok(())
 }
 
 pub fn aggregation_mode(
@@ -717,7 +794,7 @@ fn sorted_target_identities(values: &[TargetIdentity]) -> DomainResult<Vec<Targe
     Ok(ordered)
 }
 
-fn target_identity_digest(values: &[TargetIdentity]) -> String {
+pub fn target_identity_digest(values: &[TargetIdentity]) -> String {
     let material = values
         .iter()
         .map(|value| {

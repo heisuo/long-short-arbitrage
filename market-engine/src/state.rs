@@ -13,6 +13,7 @@ use crate::{
     dependency::{AggregateDependency, AggregateId, AggregateKind, DependencyIndex},
     domain::{
         Side,
+        cross_symbol::{TargetSelection, validate_selection_material},
         take_profit::{TakeProfitRules, TakeProfitTier},
     },
     gate::Contract,
@@ -225,6 +226,7 @@ snapshot_record!(TargetSelectionSnapshot {
     target_active_layers: u8,
     candidate_digest: String,
     selection_seed: u64,
+    candidate_material: String,
     target_reference_version: u64,
     version: u64,
 });
@@ -1062,6 +1064,15 @@ impl StateSnapshot {
             {
                 return Err(StateError::InvalidSelection);
             }
+            validate_selection_material(&TargetSelection {
+                contract: selection.contract.clone(),
+                side: side(&selection.side).map_err(|_| StateError::InvalidSelection)?,
+                loss_layers: selection.max_loss_layers,
+                candidate_digest: selection.candidate_digest.clone(),
+                selection_seed: selection.selection_seed,
+                candidate_material: selection.candidate_material.clone(),
+            })
+            .map_err(|_| StateError::InvalidSelection)?;
         }
 
         let cross = self
@@ -1312,6 +1323,110 @@ impl StateSnapshot {
                 || lock.consumed_quantity != leg.filled_quantity
                 || !matches!(lock.status.as_str(), "active" | "error")
                 || lock.version == 0
+            {
+                return Err(StateError::InvalidRelation);
+            }
+        }
+        let mut active_source_batches = BTreeSet::new();
+        for group in &self.cross_symbol_aggregate_groups {
+            if !active_source_batches.insert(group.source_batch_id) {
+                return Err(StateError::InvalidRelation);
+            }
+            let locks = self
+                .quantity_locks
+                .iter()
+                .filter(|lock| lock.aggregate_group_id == group.id)
+                .collect::<Vec<_>>();
+            match group.status.as_str() {
+                "tracking" if !locks.is_empty() => return Err(StateError::InvalidRelation),
+                "prepared" | "submitting" | "draining"
+                    if locks.len() != 2
+                        || locks.iter().filter(|lock| lock.role == "source").count() != 1
+                        || locks.iter().filter(|lock| lock.role == "target").count() != 1 =>
+                {
+                    return Err(StateError::InvalidRelation);
+                }
+                _ => {}
+            }
+        }
+
+        let mut exact_by_batch = same_pending_by_batch;
+        let mut broad_by_cycle: BTreeMap<u64, Fixed18> = BTreeMap::new();
+        for lock in &self.quantity_locks {
+            let remaining = lock
+                .quantity
+                .checked_sub(lock.consumed_quantity)
+                .map_err(|_| StateError::InvalidDecimal)?;
+            if remaining == Fixed18::from_scaled(0) {
+                continue;
+            }
+            let group = cross
+                .get(&lock.aggregate_group_id)
+                .ok_or(StateError::InvalidRelation)?;
+            let total = if lock.role == "source" {
+                exact_by_batch
+                    .entry(group.source_batch_id)
+                    .or_insert(Fixed18::from_scaled(0))
+            } else {
+                broad_by_cycle
+                    .entry(lock.cycle_id)
+                    .or_insert(Fixed18::from_scaled(0))
+            };
+            *total = total
+                .checked_add(remaining)
+                .map_err(|_| StateError::InvalidDecimal)?;
+        }
+        for order in self
+            .pending_order_locks
+            .iter()
+            .filter(|order| order.reduce_only)
+        {
+            let remaining = order
+                .requested_quantity
+                .checked_sub(order.filled_quantity)
+                .map_err(|_| StateError::InvalidDecimal)?;
+            let total = broad_by_cycle
+                .entry(order.cycle_id)
+                .or_insert(Fixed18::from_scaled(0));
+            *total = total
+                .checked_add(remaining)
+                .map_err(|_| StateError::InvalidDecimal)?;
+        }
+        for (batch_id, reserved) in &exact_by_batch {
+            if batches
+                .get(batch_id)
+                .is_none_or(|batch| *reserved > batch.remaining_quantity)
+            {
+                return Err(StateError::InvalidRelation);
+            }
+        }
+        for cycle_id in cycles.keys() {
+            let available = batches
+                .values()
+                .filter(|batch| batch.cycle_id == *cycle_id)
+                .try_fold(Fixed18::from_scaled(0), |total, batch| {
+                    total.checked_add(batch.remaining_quantity)
+                })
+                .map_err(|_| StateError::InvalidDecimal)?;
+            let exact = exact_by_batch
+                .iter()
+                .filter(|(batch_id, _)| {
+                    batches
+                        .get(batch_id)
+                        .is_some_and(|batch| batch.cycle_id == *cycle_id)
+                })
+                .try_fold(Fixed18::from_scaled(0), |total, (_, quantity)| {
+                    total.checked_add(*quantity)
+                })
+                .map_err(|_| StateError::InvalidDecimal)?;
+            let broad = broad_by_cycle
+                .get(cycle_id)
+                .copied()
+                .unwrap_or(Fixed18::from_scaled(0));
+            if exact
+                .checked_add(broad)
+                .map_err(|_| StateError::InvalidDecimal)?
+                > available
             {
                 return Err(StateError::InvalidRelation);
             }

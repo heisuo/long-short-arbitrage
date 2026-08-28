@@ -2522,7 +2522,9 @@ def strategy_group_schema_mismatch(connection: Connection) -> str | None:
     )
 
 
-def _cross_symbol_aggregate_metadata(*, include_selection_seed: bool) -> MetaData:
+def _cross_symbol_aggregate_metadata(
+    *, include_selection_seed: bool, include_candidate_material: bool = False
+) -> MetaData:
     metadata = MetaData()
     for table in STRATEGY_GROUP_METADATA.tables.values():
         table.to_metadata(metadata)
@@ -2536,9 +2538,21 @@ def _cross_symbol_aggregate_metadata(*, include_selection_seed: bool) -> MetaDat
         "cross_symbol_leg_fills",
     ):
         Base.metadata.tables[table_name].to_metadata(metadata)
-    if include_selection_seed:
+    if include_candidate_material:
         Base.metadata.tables["group_target_selections"].to_metadata(metadata)
     else:
+        selection_columns = []
+        selection_constraints = []
+        if include_selection_seed:
+            selection_columns.append(
+                Column("selection_seed", Integer(), nullable=False, server_default=text("0"))
+            )
+            selection_constraints.append(
+                CheckConstraint(
+                    "selection_seed BETWEEN 0 AND 2147483647",
+                    name="ck_group_target_selection_seed",
+                )
+            )
         target_selections = Table(
             "group_target_selections",
             metadata,
@@ -2560,6 +2574,7 @@ def _cross_symbol_aggregate_metadata(*, include_selection_seed: bool) -> MetaDat
             Column("max_loss_layers", Integer(), nullable=False),
             Column("target_active_layers", Integer(), nullable=False),
             Column("candidate_digest", String(64), nullable=False),
+            *selection_columns,
             Column("target_reference_version", Integer(), nullable=False),
             Column("version", Integer(), nullable=False, server_default=text("1")),
             Column(
@@ -2593,6 +2608,7 @@ def _cross_symbol_aggregate_metadata(*, include_selection_seed: bool) -> MetaDat
                 "candidate_digest NOT GLOB '*[^0-9a-f]*'",
                 name="ck_group_target_digest",
             ),
+            *selection_constraints,
             CheckConstraint(
                 "target_reference_version >= 1",
                 name="ck_group_target_reference_version",
@@ -2645,7 +2661,18 @@ def target_selection_seed_schema_mismatch(connection: Connection) -> str | None:
     )
 
 
-trading_connection_schema_mismatch = target_selection_seed_schema_mismatch
+def target_selection_material_schema_mismatch(connection: Connection) -> str | None:
+    return _frozen_schema_mismatch(
+        connection,
+        _cross_symbol_aggregate_metadata(
+            include_selection_seed=True, include_candidate_material=True
+        ),
+        versioned=True,
+        sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
+    )
+
+
+trading_connection_schema_mismatch = target_selection_material_schema_mismatch
 
 
 SchemaValidator = Callable[[Connection], str | None]
@@ -2672,4 +2699,5 @@ REVISION_SCHEMA_VALIDATORS: dict[str, SchemaValidator] = {
     "20260825_18": strategy_group_schema_mismatch,
     "20260825_19": cross_symbol_aggregate_schema_mismatch,
     "20260828_20": target_selection_seed_schema_mismatch,
+    "20260829_21": target_selection_material_schema_mismatch,
 }

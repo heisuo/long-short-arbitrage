@@ -1,5 +1,3 @@
-use std::time::{Duration, Instant};
-
 use market_engine::{
     Fixed18,
     dependency::{AggregateId, AggregateKind},
@@ -27,7 +25,7 @@ fn bbo(sequence: u64, contract: &str, bid: &str, ask: &str) -> BboEvent {
         bid: fixed(bid),
         ask: fixed(ask),
         exchange_time_ms: 1_000 + sequence,
-        received_at: Instant::now() + Duration::from_millis(sequence),
+        received_at: 1_786_330_923_000 + sequence,
     }
 }
 
@@ -789,7 +787,7 @@ fn identical_snapshot_and_ordered_quotes_reproduce_candidate_identity_after_rest
     let second = run(snapshot);
     assert_eq!(first, second);
     assert_eq!(first[0].quote_sequence, 2);
-    assert_eq!(first[0].quote_received_at, 2);
+    assert_eq!(first[0].quote_received_at, 1_786_330_923_002);
     assert_ne!(first[0].quote_received_at, 1_002);
 }
 
@@ -833,6 +831,7 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
         candidate_digest: "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9"
             .to_owned(),
         selection_seed: 0,
+        candidate_material: "BTC_USDT:long".to_owned(),
         target_reference_version: 1,
         version: 1,
     });
@@ -906,32 +905,6 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
             version: 1,
         },
     ]);
-    snapshot.quantity_locks.extend([
-        QuantityLockSnapshot {
-            id: 901,
-            aggregate_group_id: 7,
-            cycle_id: 201,
-            role: "source".to_owned(),
-            contract: "SOXL_USDT".to_owned(),
-            side: "long".to_owned(),
-            quantity: fixed("1"),
-            consumed_quantity: fixed("0"),
-            status: "active".to_owned(),
-            version: 1,
-        },
-        QuantityLockSnapshot {
-            id: 902,
-            aggregate_group_id: 7,
-            cycle_id: 202,
-            role: "target".to_owned(),
-            contract: "BTC_USDT".to_owned(),
-            side: "long".to_owned(),
-            quantity: fixed("25"),
-            consumed_quantity: fixed("0"),
-            status: "active".to_owned(),
-            version: 1,
-        },
-    ]);
     snapshot
         .aggregate_dependencies
         .push(AggregateDependencySnapshot {
@@ -950,8 +923,101 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
     );
 
     let stale_snapshot = snapshot.clone();
+    let mut prepared_without_locks = stale_snapshot.clone();
+    prepared_without_locks.cross_symbol_aggregate_groups[0].status = "prepared".to_owned();
+    assert_eq!(
+        StrategyEngine::new().install_snapshot(prepared_without_locks),
+        Err(EngineFault::InvalidSnapshot),
+        "prepared aggregate requires both source and target locks"
+    );
+    let mut prepared_with_one_lock = stale_snapshot.clone();
+    prepared_with_one_lock.cross_symbol_aggregate_groups[0].status = "prepared".to_owned();
+    prepared_with_one_lock
+        .quantity_locks
+        .push(QuantityLockSnapshot {
+            id: 901,
+            aggregate_group_id: 7,
+            cycle_id: 201,
+            role: "source".to_owned(),
+            contract: "SOXL_USDT".to_owned(),
+            side: "long".to_owned(),
+            quantity: fixed("1"),
+            consumed_quantity: fixed("0"),
+            status: "active".to_owned(),
+            version: 1,
+        });
+    assert_eq!(
+        StrategyEngine::new().install_snapshot(prepared_with_one_lock),
+        Err(EngineFault::InvalidSnapshot),
+        "one aggregate lock cannot stand in for the exact role pair"
+    );
+    let mut shared_backing = stale_snapshot.clone();
+    let mut second_group = shared_backing.cross_symbol_aggregate_groups[0].clone();
+    second_group.id = 8;
+    shared_backing
+        .cross_symbol_aggregate_groups
+        .push(second_group);
+    for (id, mut leg) in shared_backing
+        .cross_symbol_legs
+        .clone()
+        .into_iter()
+        .enumerate()
+    {
+        leg.id = 811 + u64::try_from(id).unwrap();
+        leg.aggregate_group_id = 8;
+        leg.client_tag = format!("shared-{id}");
+        shared_backing.cross_symbol_legs.push(leg);
+    }
+    let mut dependency = shared_backing.aggregate_dependencies[0].clone();
+    dependency.id = 8;
+    shared_backing.aggregate_dependencies.push(dependency);
+    assert_eq!(
+        StrategyEngine::new().install_snapshot(shared_backing),
+        Err(EngineFault::InvalidSnapshot),
+        "two active groups cannot reserve the same source backing batch"
+    );
     let mut retarget_snapshot = snapshot.clone();
     add_sol_long_three_layers(&mut retarget_snapshot);
+
+    let mut raced = StrategyEngine::new();
+    raced.install_snapshot(retarget_snapshot.clone()).unwrap();
+    let direct = raced
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "105", "105"),
+            bbo(2, "SOXL_USDT", "102", "102"),
+        ])
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.purpose == "take_profit")
+        .unwrap();
+    raced
+        .process_batch(vec![
+            bbo(3, "BTC_USDT", "85", "85"),
+            bbo(4, "SOL_USDT", "50", "50"),
+        ])
+        .unwrap();
+    assert!(
+        raced.resnapshot_request().is_none(),
+        "retarget must defer while overlapping source inventory is pending"
+    );
+    raced
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: direct.candidate_id,
+            intent_id: None,
+            outcome: DispatchOutcome::Rejected,
+        })
+        .unwrap();
+    raced
+        .process_batch(vec![bbo(5, "SOL_USDT", "49", "49")])
+        .unwrap();
+    assert_eq!(
+        raced
+            .resnapshot_request()
+            .and_then(|request| request.transition.as_ref())
+            .map(|transition| transition.proposed_target.contract.as_str()),
+        Some("SOL_USDT")
+    );
 
     let select_new_tie = || {
         let mut tied = StrategyEngine::new();
@@ -1028,8 +1094,34 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
     );
 
     let mut error_locked_snapshot = stale_snapshot.clone();
+    error_locked_snapshot.cross_symbol_aggregate_groups[0].status = "prepared".to_owned();
     error_locked_snapshot.cross_symbol_legs[0].status = "error".to_owned();
-    error_locked_snapshot.quantity_locks[0].status = "error".to_owned();
+    error_locked_snapshot.quantity_locks.extend([
+        QuantityLockSnapshot {
+            id: 901,
+            aggregate_group_id: 7,
+            cycle_id: 201,
+            role: "source".to_owned(),
+            contract: "SOXL_USDT".to_owned(),
+            side: "long".to_owned(),
+            quantity: fixed("1"),
+            consumed_quantity: fixed("0"),
+            status: "error".to_owned(),
+            version: 1,
+        },
+        QuantityLockSnapshot {
+            id: 902,
+            aggregate_group_id: 7,
+            cycle_id: 202,
+            role: "target".to_owned(),
+            contract: "BTC_USDT".to_owned(),
+            side: "long".to_owned(),
+            quantity: fixed("25"),
+            consumed_quantity: fixed("0"),
+            status: "active".to_owned(),
+            version: 1,
+        },
+    ]);
     let mut error_locked = StrategyEngine::new();
     error_locked
         .install_snapshot(error_locked_snapshot)
@@ -1075,26 +1167,6 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
             })
             .unwrap();
     }
-    partial
-        .apply_fill(FillUpdate::version_only(
-            "gen-a",
-            &partial_candidates[0].candidate_id,
-            "source-intent",
-            101,
-            2,
-            2,
-            true,
-        ))
-        .unwrap();
-    assert_eq!(
-        partial.apply_dispatch_result(DispatchUpdate {
-            engine_generation: "gen-a".to_owned(),
-            candidate_id: partial_candidates[1].candidate_id.clone(),
-            intent_id: Some("target-intent".to_owned()),
-            outcome: DispatchOutcome::DefinitiveFailure,
-        }),
-        Err(EngineFault::ResnapshotRequired)
-    );
     let mut partial_recovery = stale_snapshot.clone();
     partial_recovery.state_version = 2;
     partial_recovery.group_status = "paused".to_owned();
@@ -1113,8 +1185,6 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
             batch_id: 401,
             applied_quantity: fixed("1"),
         });
-    partial_recovery.quantity_locks[0].consumed_quantity = fixed("1");
-    partial_recovery.quantity_locks[0].version = 2;
     partial_recovery.virtual_batches[0].remaining_quantity = fixed("0");
     partial_recovery.positions[0].position_version = 2;
     partial_recovery.positions[0].local_long_size = fixed("0");
@@ -1122,6 +1192,52 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
     partial_recovery.positions[0].gate_long_size = Some(fixed("0"));
     partial_recovery.positions[0].gate_long_entry_price = None;
     partial_recovery.runs[0].position_version = 2;
+    assert_eq!(partial_recovery.validate(), Ok(()));
+    StrategyEngine::new()
+        .install_snapshot(partial_recovery.clone())
+        .unwrap();
+    partial
+        .apply_fill(FillUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: partial_candidates[0].candidate_id.clone(),
+            intent_id: "source-intent".to_owned(),
+            position_id: 101,
+            position_version: 2,
+            state_version: 2,
+            terminal: true,
+            position: Some(partial_recovery.positions[0].clone()),
+            cycles: vec![partial_recovery.cycles[0].clone()],
+            cycle_trackers: vec![partial_recovery.cycle_trackers[0].clone()],
+            virtual_batches: vec![partial_recovery.virtual_batches[0].clone()],
+            same_symbol_aggregate_groups: vec![],
+            same_symbol_allocations: vec![],
+            cross_symbol_aggregate_groups: partial_recovery.cross_symbol_aggregate_groups.clone(),
+            cross_symbol_legs: partial_recovery.cross_symbol_legs.clone(),
+            cross_symbol_allocations: partial_recovery.cross_symbol_allocations.clone(),
+            quantity_locks: partial_recovery.quantity_locks.clone(),
+            aggregate_dependencies: partial_recovery.aggregate_dependencies.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        partial.apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: partial_candidates[1].candidate_id.clone(),
+            intent_id: Some("target-intent".to_owned()),
+            outcome: DispatchOutcome::DefinitiveFailure,
+        }),
+        Err(EngineFault::ResnapshotRequired)
+    );
+    let mut stale_root_only = stale_snapshot.clone();
+    stale_root_only.state_version = 2;
+    stale_root_only.cross_symbol_aggregate_groups[0].version = 2;
+    stale_root_only.aggregate_dependencies[0].version = 2;
+    stale_root_only.positions[0].position_version = 2;
+    stale_root_only.runs[0].position_version = 2;
+    assert_eq!(
+        partial.install_snapshot(stale_root_only),
+        Err(EngineFault::InvalidSnapshot),
+        "a root-only snapshot cannot prove an observed aggregate fill"
+    );
     partial.install_snapshot(partial_recovery).unwrap();
     assert!(!partial.requires_resnapshot());
     assert!(partial.resnapshot_request().is_none());
@@ -1227,14 +1343,13 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
     assert_eq!(changed_plan.raw_target_quantity, fixed("50"));
     assert_eq!(changed_plan.target_quantity, fixed("50"));
 
-    let base = Instant::now();
-    let timed = |sequence, contract: &str, price: &str, milliseconds| BboEvent {
+    let timed = |sequence, contract: &str, price: &str, milliseconds: u64| BboEvent {
         receive_sequence: sequence,
         contract: Contract::parse(contract).unwrap(),
         bid: fixed(price),
         ask: fixed(price),
         exchange_time_ms: 50_000 + sequence,
-        received_at: base + Duration::from_millis(milliseconds),
+        received_at: 1_786_330_923_000 + milliseconds,
     };
     let mut stale = StrategyEngine::new();
     stale.install_snapshot(stale_snapshot).unwrap();
@@ -1284,8 +1399,8 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
         transition.candidate_digest,
         "3d07ec70b9f73c2c71e58eeb2db5268a36f9ae34a1699b47a27e8566359189fe"
     );
-    assert_eq!(transition.quote_sequence, 4);
-    assert_ne!(transition.quote_received_at, 1_004);
+    assert_eq!(transition.quote_sequence, 3);
+    assert_eq!(transition.quote_received_at, 1_786_330_923_003);
     assert_eq!(
         retarget.install_snapshot(retarget_snapshot.clone()),
         Err(EngineFault::InvalidSnapshot)
@@ -1314,6 +1429,7 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
     selection.target_active_layers = 3;
     selection.candidate_digest = transition.candidate_digest.clone();
     selection.selection_seed = transition.selection_seed;
+    selection.candidate_material = transition.candidate_material.clone();
     selection.target_reference_version = transition.proposed_target_reference_version;
     selection.version = 2;
     let target_leg = transitioned
@@ -1325,18 +1441,18 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
     target_leg.cycle_id = 203;
     target_leg.planned_quantity = fixed("17");
     target_leg.version = 2;
-    let target_lock = transitioned
-        .quantity_locks
-        .iter_mut()
-        .find(|lock| lock.role == "target")
-        .unwrap();
-    target_lock.contract = "SOL_USDT".to_owned();
-    target_lock.cycle_id = 203;
-    target_lock.quantity = fixed("17");
-    target_lock.version = 2;
     transitioned.aggregate_dependencies[0].contracts =
         vec!["SOL_USDT".to_owned(), "SOXL_USDT".to_owned()];
     transitioned.aggregate_dependencies[0].version = 2;
+    let mut seed_one_restart = transitioned.clone();
+    seed_one_restart.target_selections[0].candidate_material =
+        "BTC_USDT:long|SOL_USDT:long".to_owned();
+    seed_one_restart.target_selections[0].candidate_digest =
+        "12c8ae98b84337f5216d783d482e74b75af12366095ca204ed8ee51e5998f542".to_owned();
+    seed_one_restart.target_selections[0].selection_seed = 1;
+    StrategyEngine::new()
+        .install_snapshot(seed_one_restart)
+        .unwrap();
     retarget.install_snapshot(transitioned).unwrap();
     assert!(retarget.resnapshot_request().is_none());
 }
@@ -1491,7 +1607,7 @@ fn unresolved_add_and_reduce_locks_fence_each_other_on_the_same_cycle_only() {
         "an unresolved add allowed an overlapping reduce"
     );
 
-    let mut reduce_pending = one_symbol_snapshot("gen-b", "running", false);
+    let mut reduce_pending = one_symbol_snapshot("gen-b", "running", true);
     reduce_pending
         .pending_order_locks
         .push(lock(502, true, "take_profit"));
@@ -1499,7 +1615,10 @@ fn unresolved_add_and_reduce_locks_fence_each_other_on_the_same_cycle_only() {
     engine.install_snapshot(reduce_pending).unwrap();
     assert!(
         engine
-            .process_batch(vec![bbo(1, "SOXL_USDT", "100", "101")])
+            .process_batch(vec![
+                bbo(1, "SOXL_USDT", "94", "94"),
+                bbo(2, "SOXL_USDT", "96", "96"),
+            ])
             .unwrap()
             .is_empty(),
         "an unresolved reduce allowed an overlapping initial order"
@@ -1599,6 +1718,7 @@ fn same_contract_selection_falls_back_to_normal_same_symbol_exit() {
         candidate_digest: "1c7760efc5c2d7c327829e22d35409f91686645c0b4eb1fd147063048b341d55"
             .to_owned(),
         selection_seed: 0,
+        candidate_material: "SOXL_USDT:long".to_owned(),
         target_reference_version: 1,
         version: 1,
     });

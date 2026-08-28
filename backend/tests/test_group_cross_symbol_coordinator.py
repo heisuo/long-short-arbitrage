@@ -350,13 +350,14 @@ async def test_revision19_seed_backfill_repairs_selected_sol_before_snapshot(tmp
     with database.engine.begin() as connection:
         config.attributes["connection"] = connection
         command.downgrade(config, "20260825_19")
-        command.upgrade(config, "20260828_20")
+        command.upgrade(config, "20260829_21")
 
     repository = GroupAggregationRepository(database)
     migrated = repository.target_selection(ids["group"])
     assert migrated is not None
     assert migrated.selected_contract == "SOL_USDT"
     assert migrated.selection_seed == 0
+    assert migrated.candidate_material is None
     assert migrated.version == 7
 
     hub = LiveMarketHub(
@@ -388,11 +389,16 @@ async def test_revision19_seed_backfill_repairs_selected_sol_before_snapshot(tmp
     assert repaired is not None
     assert repaired.selected_contract == "SOL_USDT"
     assert repaired.selection_seed == 1
+    assert repaired.candidate_material == "BTC_USDT:long|SOL_USDT:short"
     assert repaired.version == 8
     snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-legacy")
     assert len(snapshot.target_selections) == 1
     assert snapshot.target_selections[0].contract == "SOL_USDT"
     assert snapshot.target_selections[0].selection_seed == 1
+    assert (
+        snapshot.target_selections[0].candidate_material
+        == "BTC_USDT:long|SOL_USDT:short"
+    )
     header = FrameHeader(
         protocol_version=1,
         engine_generation="gen-legacy",

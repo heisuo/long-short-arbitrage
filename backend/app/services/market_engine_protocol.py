@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal, InvalidOperation, localcontext
+import hashlib
 import json
 import re
 import types
@@ -34,6 +35,22 @@ _CLIENT_TYPES = frozenset(
         "order_dispatch_result",
     }
 )
+
+
+def _candidate_material_identities(material: str) -> tuple[tuple[str, str], ...]:
+    identities: list[tuple[str, str]] = []
+    for item in material.split("|"):
+        parts = item.split(":")
+        if (
+            len(parts) != 2
+            or _CONTRACT_RE.fullmatch(parts[0]) is None
+            or parts[1] not in {"long", "short"}
+        ):
+            raise ValueError("candidate material is invalid")
+        identities.append((parts[0], parts[1]))
+    if not identities or identities != sorted(identities) or len(set(identities)) != len(identities):
+        raise ValueError("candidate material is not sorted and unique")
+    return tuple(identities)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +139,7 @@ class CrossSymbolTransitionRequest:
     proposed_target_reference_version: int
     candidate_digest: str
     selection_seed: int
+    candidate_material: str
     real_loss_layers: int
     selection_share: str
     source_quantity: str
@@ -362,6 +380,7 @@ class TargetSelectionSnapshot:
     target_active_layers: int
     candidate_digest: str
     selection_seed: int
+    candidate_material: str
     target_reference_version: int
     version: int
 
@@ -933,6 +952,15 @@ def _decode_cross_symbol_transition(
     selection_seed = payload.get("selection_seed")
     if type(selection_seed) is not int or not 0 <= selection_seed <= 2_147_483_647:
         raise ValueError("transition selection seed is invalid")
+    candidate_material = _text(payload.get("candidate_material"))
+    identities = _candidate_material_identities(candidate_material)
+    if (
+        hashlib.sha256(candidate_material.encode("ascii")).hexdigest() != digest
+        or selection_seed >= len(identities)
+        or identities[selection_seed]
+        != (proposed_target.contract, proposed_target.side)
+    ):
+        raise ValueError("transition candidate material is inconsistent")
     real_loss_layers = _positive_int(payload.get("real_loss_layers"))
     if real_loss_layers > 31:
         raise ValueError("transition loss layer is invalid")
@@ -955,6 +983,7 @@ def _decode_cross_symbol_transition(
         ),
         candidate_digest=digest,
         selection_seed=selection_seed,
+        candidate_material=candidate_material,
         real_loss_layers=real_loss_layers,
         selection_share=_positive_fixed18(payload.get("selection_share")),
         source_quantity=_positive_fixed18(payload.get("source_quantity")),
@@ -1583,6 +1612,16 @@ def _validate_snapshot_record_relations(
             raise ValueError(f"{path} quantity bounds are invalid")
         if record["contract_revision"] is not None:
             _identifier(record["contract_revision"])
+    elif record_type is TargetSelectionSnapshot:
+        identities = _candidate_material_identities(_text(record["candidate_material"]))
+        if (
+            hashlib.sha256(record["candidate_material"].encode("ascii")).hexdigest()
+            != record["candidate_digest"]
+            or record["selection_seed"] >= len(identities)
+            or identities[record["selection_seed"]]
+            != (record["contract"], record["side"])
+        ):
+            raise ValueError(f"{path} candidate material is inconsistent")
     elif record_type is CycleTrackerSnapshot:
         if record["replenishment_armed"] != (
             record["replenishment_target_price"] is not None

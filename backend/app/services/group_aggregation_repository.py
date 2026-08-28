@@ -16,7 +16,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import Database
+from app.domain.execution.group_aggregation import validate_target_selection_material
 from app.domain.execution.pricing import validated_execution_decimal
+from app.domain.execution.types import Side
 from app.services.cross_symbol_price_index import AggregateMetric
 from app.models import (
     CrossSymbolAggregateGroup,
@@ -167,6 +169,7 @@ class GroupAggregationRepository:
         target_active_layers: int,
         candidate_digest: str,
         selection_seed: int,
+        candidate_material: str,
         target_reference_version: int,
         expected_version: int | None = None,
     ) -> GroupTargetSelection:
@@ -189,6 +192,18 @@ class GroupAggregationRepository:
             or target_reference_version < 1
         ):
             raise GroupAggregationValidationError("target selection snapshot is invalid")
+        try:
+            validate_target_selection_material(
+                material=candidate_material,
+                digest=candidate_digest,
+                selection_seed=selection_seed,
+                selected_contract=selected_contract,
+                selected_side=Side(selected_side),
+            )
+        except (TypeError, ValueError) as error:
+            raise GroupAggregationValidationError(
+                "target selection candidate material is invalid"
+            ) from error
         try:
             with self._database.immediate_session() as session:
                 symbol = session.get(StrategyGroupSymbol, selected_symbol_id)
@@ -216,6 +231,7 @@ class GroupAggregationRepository:
                         target_active_layers=target_active_layers,
                         candidate_digest=candidate_digest,
                         selection_seed=selection_seed,
+                        candidate_material=candidate_material,
                         target_reference_version=target_reference_version,
                     )
                     session.add(selection)
@@ -229,6 +245,7 @@ class GroupAggregationRepository:
                     selection.target_active_layers = target_active_layers
                     selection.candidate_digest = candidate_digest
                     selection.selection_seed = selection_seed
+                    selection.candidate_material = candidate_material
                     selection.target_reference_version = target_reference_version
                     selection.version += 1
                 session.flush()

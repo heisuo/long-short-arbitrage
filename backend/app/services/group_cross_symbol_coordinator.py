@@ -265,6 +265,7 @@ class GroupCrossSymbolCoordinator:
                 loss_layers=prior_row.max_loss_layers,
                 candidate_digest=prior_row.candidate_digest,
                 selection_seed=prior_row.selection_seed,
+                candidate_material=prior_row.candidate_material,
             )
         )
         selected = select_group_target(
@@ -287,11 +288,13 @@ class GroupCrossSymbolCoordinator:
             and prior_row.target_active_layers == candidate.active_layers
             and prior_row.candidate_digest == selected.candidate_digest
             and prior_row.selection_seed == selected.selection_seed
+            and prior_row.candidate_material == selected.candidate_material
             and prior_row.target_reference_version == context.reference_version
         )
         prior_version = None if prior_row is None else prior_row.version
         selection_version = None if prior_row is None else prior_row.version
         if not unchanged:
+            assert selected.candidate_material is not None
             persisted = self._repository.publish_candidate_snapshot(
                 strategy_group_id=self._group_id,
                 selected_symbol_id=context.symbol_id,
@@ -301,6 +304,7 @@ class GroupCrossSymbolCoordinator:
                 target_active_layers=candidate.active_layers,
                 candidate_digest=selected.candidate_digest,
                 selection_seed=selected.selection_seed,
+                candidate_material=selected.candidate_material,
                 target_reference_version=context.reference_version,
                 expected_version=prior_version,
             )

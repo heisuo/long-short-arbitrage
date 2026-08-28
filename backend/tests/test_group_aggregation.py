@@ -11,6 +11,7 @@ from app.domain.execution.group_aggregation import (
     minimum_target_contract_is_safe,
     plan_cross_symbol_quantity,
     select_group_target,
+    target_candidate_identities,
 )
 from app.domain.execution.types import (
     BatchQuote,
@@ -67,6 +68,7 @@ def test_target_selection_uses_floating_loss_layers_not_total_layers():
         loss_layers=7,
         candidate_digest=hashlib.sha256(b"SOL_USDT:short").hexdigest(),
         selection_seed=0,
+        candidate_material="SOL_USDT:short",
     )
 
 
@@ -79,6 +81,7 @@ def test_unchanged_tie_keeps_persisted_target_without_randomizing_again():
             b"BTC_USDT:long|SOL_USDT:short"
         ).hexdigest(),
         selection_seed=0,
+        candidate_material="BTC_USDT:long|SOL_USDT:short",
     )
     choose_calls = 0
 
@@ -158,12 +161,36 @@ def test_new_tie_persists_injected_sorted_index_across_restart_and_deeper_layers
         loss_layers=5,
         candidate_digest=hashlib.sha256(material).hexdigest(),
         selection_seed=1,
+        candidate_material=material.decode("ascii"),
     )
     assert restarted.symbol == initial.symbol
     assert restarted.side == initial.side
     assert restarted.loss_layers == 7
     assert restarted.candidate_digest == initial.candidate_digest
     assert restarted.selection_seed == 1
+    assert restarted.candidate_material == "BTC_USDT:long|SOL_USDT:short"
+    assert target_candidate_identities(restarted.candidate_material) == (
+        ("BTC_USDT", Side.LONG),
+        ("SOL_USDT", Side.SHORT),
+    )
+
+
+def test_target_selection_rejects_noncanonical_or_mismatched_candidate_material():
+    digest = hashlib.sha256(b"BTC_USDT:long|SOL_USDT:short").hexdigest()
+    for material, seed, symbol, side in (
+        ("SOL_USDT:short|BTC_USDT:long", 1, "SOL_USDT", Side.SHORT),
+        ("BTC_USDT:long|BTC_USDT:long", 0, "BTC_USDT", Side.LONG),
+        ("BTC_USDT:long|SOL_USDT:short", 0, "SOL_USDT", Side.SHORT),
+    ):
+        with pytest.raises(ValueError, match="candidate material"):
+            TargetSelection(
+                symbol=symbol,
+                side=side,
+                loss_layers=5,
+                candidate_digest=digest,
+                selection_seed=seed,
+                candidate_material=material,
+            )
 
 
 @pytest.mark.parametrize("legacy_seed", (0, 2, 2_147_483_647))

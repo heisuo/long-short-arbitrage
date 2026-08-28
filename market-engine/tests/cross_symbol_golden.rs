@@ -90,6 +90,7 @@ fn prior(value: &Value, seed: u64) -> Option<TargetSelection> {
             .expect("prior digest is valid")
             .into(),
         selection_seed: item["selection_seed"].as_u64().unwrap_or(seed),
+        candidate_material: item["candidate_material"].as_str().unwrap_or("").into(),
     })
 }
 
@@ -372,6 +373,7 @@ fn legacy_retained_seed_is_canonicalized_without_retargeting_and_installs() {
         loss_layers: 6,
         candidate_digest: digest.into(),
         selection_seed: 0,
+        candidate_material: String::new(),
     };
 
     let repaired = select_target(&candidates, Some(&legacy), 0)

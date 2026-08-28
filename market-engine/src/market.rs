@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     mem,
     sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use tokio::sync::watch;
@@ -18,7 +18,8 @@ pub struct BboEvent {
     pub bid: Fixed18,
     pub ask: Fixed18,
     pub exchange_time_ms: u64,
-    pub received_at: Instant,
+    /// Unix epoch milliseconds captured by the local receiver.
+    pub received_at: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

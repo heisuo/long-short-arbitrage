@@ -62,8 +62,13 @@ def _candidate_key(candidate: TargetCandidate) -> tuple[str, str]:
 
 def target_candidate_digest(candidates: Sequence[TargetCandidate]) -> str:
     """Hash a sorted target identity set using the persisted protocol material."""
+    return hashlib.sha256(target_candidate_material(candidates).encode("ascii")).hexdigest()
+
+
+def target_candidate_material(candidates: Sequence[TargetCandidate]) -> str:
+    """Return the canonical sorted identity material persisted with a selection."""
     if not candidates:
-        raise ValueError("target candidate digest requires at least one candidate")
+        raise ValueError("target candidate material requires at least one candidate")
     ordered = sorted(candidates, key=_candidate_key)
     identities = [
         (candidate.symbol, candidate.side)
@@ -71,10 +76,47 @@ def target_candidate_digest(candidates: Sequence[TargetCandidate]) -> str:
     ]
     if len(set(identities)) != len(identities):
         raise ValueError("target candidate identities must be unique")
-    digest_material = "|".join(
+    return "|".join(
         f"{candidate.symbol}:{candidate.side.value}" for candidate in ordered
     )
-    return hashlib.sha256(digest_material.encode("ascii")).hexdigest()
+
+
+def target_candidate_identities(material: str) -> tuple[tuple[str, Side], ...]:
+    """Parse and validate canonical persisted target identity material."""
+    if not isinstance(material, str) or not material:
+        raise ValueError("candidate material is invalid")
+    identities: list[tuple[str, Side]] = []
+    for item in material.split("|"):
+        parts = item.split(":")
+        if (
+            len(parts) != 2
+            or _CONTRACT_RE.fullmatch(parts[0]) is None
+            or parts[1] not in {"long", "short"}
+        ):
+            raise ValueError("candidate material is invalid")
+        identities.append((parts[0], Side(parts[1])))
+    keys = [(contract, side.value) for contract, side in identities]
+    if keys != sorted(keys) or len(set(keys)) != len(keys):
+        raise ValueError("candidate material must be sorted and unique")
+    return tuple(identities)
+
+
+def validate_target_selection_material(
+    *,
+    material: str,
+    digest: str,
+    selection_seed: int,
+    selected_contract: str,
+    selected_side: Side,
+) -> None:
+    identities = target_candidate_identities(material)
+    if (
+        hashlib.sha256(material.encode("ascii")).hexdigest() != digest
+        or type(selection_seed) is not int
+        or not 0 <= selection_seed < len(identities)
+        or identities[selection_seed] != (selected_contract, selected_side)
+    ):
+        raise ValueError("candidate material is inconsistent")
 
 
 def select_group_target(
@@ -95,7 +137,8 @@ def select_group_target(
             key=_candidate_key,
         )
     )
-    digest = target_candidate_digest(tied)
+    material = target_candidate_material(tied)
+    digest = hashlib.sha256(material.encode("ascii")).hexdigest()
 
     picked: TargetCandidate
     retained = (
@@ -132,6 +175,7 @@ def select_group_target(
         loss_layers=maximum,
         candidate_digest=digest,
         selection_seed=selection_seed,
+        candidate_material=material,
     )
 
 

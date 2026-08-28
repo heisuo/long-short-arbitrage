@@ -7,7 +7,14 @@ use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use crate::{Fixed18, state::StateSnapshot};
+use crate::{
+    Fixed18,
+    domain::{
+        Side,
+        cross_symbol::{parse_target_identity_material, target_identity_digest},
+    },
+    state::StateSnapshot,
+};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_CONTROL_FRAME_BYTES: usize = 1_048_576;
@@ -131,6 +138,7 @@ pub struct CrossSymbolTransitionRequest {
     pub proposed_target_reference_version: u64,
     pub candidate_digest: String,
     pub selection_seed: u64,
+    pub candidate_material: String,
     pub real_loss_layers: u32,
     pub selection_share: Fixed18,
     pub source_quantity: Fixed18,
@@ -385,6 +393,7 @@ fn validate_transition(value: &CrossSymbolTransitionRequest) -> Result<(), Proto
         || value.quote_received_at == 0
         || !matches!(value.fallback_mode.as_str(), "cross_symbol" | "same_symbol")
         || value.candidate_digest.len() != 64
+        || value.selection_seed > 2_147_483_647
         || !value
             .candidate_digest
             .bytes()
@@ -402,6 +411,23 @@ fn validate_transition(value: &CrossSymbolTransitionRequest) -> Result<(), Proto
         || value.target_contract_multiplier <= Fixed18::from_scaled(0)
         || value.raw_target_quantity <= Fixed18::from_scaled(0)
         || value.target_quantity <= Fixed18::from_scaled(0)
+    {
+        return Err(ProtocolError::InvalidHeader);
+    }
+    let identities = parse_target_identity_material(&value.candidate_material)
+        .map_err(|_| ProtocolError::InvalidHeader)?;
+    let selected = usize::try_from(value.selection_seed)
+        .ok()
+        .and_then(|index| identities.get(index))
+        .ok_or(ProtocolError::InvalidHeader)?;
+    let proposed_side = match value.proposed_target.side.as_str() {
+        "long" => Side::Long,
+        "short" => Side::Short,
+        _ => return Err(ProtocolError::InvalidHeader),
+    };
+    if target_identity_digest(&identities) != value.candidate_digest
+        || selected.contract != value.proposed_target.contract
+        || selected.side != proposed_side
     {
         return Err(ProtocolError::InvalidHeader);
     }

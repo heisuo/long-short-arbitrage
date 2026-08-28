@@ -217,11 +217,7 @@ impl GatePublicStream {
         Ok(requests)
     }
 
-    pub fn decode_text(
-        &mut self,
-        raw: &str,
-        received_at: Instant,
-    ) -> Result<GateInbound, GateFault> {
+    pub fn decode_text(&mut self, raw: &str, received_at: u64) -> Result<GateInbound, GateFault> {
         if let Some(fault) = self.fault {
             return Err(fault);
         }
@@ -338,18 +334,15 @@ impl GatePublicStream {
         Err(fault)
     }
 
-    fn decode_bbo(
-        &mut self,
-        result: Value,
-        received_at: Instant,
-    ) -> Result<GateInbound, GateFault> {
+    fn decode_bbo(&mut self, result: Value, received_at: u64) -> Result<GateInbound, GateFault> {
         let update: BookTicker = serde_json::from_value(result).map_err(|_| GateFault::Protocol)?;
         let contract = Contract::parse(&update.contract)?;
         if !self.subscribed_contracts.contains(&contract) {
             return Err(GateFault::SubscriptionNotAcknowledged);
         }
         let zero = Fixed18::parse("0").expect("zero is representable");
-        if update.update_id == 0
+        if received_at == 0
+            || update.update_id == 0
             || update.exchange_time_ms == 0
             || update.exchange_time_ms > i64::MAX as u64
             || update.bid <= zero

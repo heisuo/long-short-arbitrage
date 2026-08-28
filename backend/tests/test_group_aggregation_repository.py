@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
+import hashlib
 
 import pytest
 from sqlalchemy import select
@@ -68,6 +69,7 @@ def publish_selection(
     reference_version: int = 1,
     selection_seed: int = 0,
 ):
+    material = f"{contract}:{side}"
     return repo.publish_candidate_snapshot(
         strategy_group_id=ids["group"],
         selected_symbol_id=ids[f"{contract}:symbol"],
@@ -75,8 +77,9 @@ def publish_selection(
         selected_side=side,
         max_loss_layers=2,
         target_active_layers=10,
-        candidate_digest=("b" if contract == "BTC_USDT" else "e") * 64,
+        candidate_digest=hashlib.sha256(material.encode("ascii")).hexdigest(),
         selection_seed=selection_seed,
+        candidate_material=material,
         target_reference_version=reference_version,
         expected_version=expected_version,
     )
@@ -213,7 +216,8 @@ def test_freeze_rejects_missing_authoritative_target_selection(tmp_path) -> None
 def test_target_selection_snapshot_is_versioned_and_stable(tmp_path) -> None:
     database, ids = cross_symbol_context(tmp_path)
     repo = GroupAggregationRepository(database)
-    digest = "a" * 64
+    material = "AAA_USDT:long|BTC_USDT:long"
+    digest = hashlib.sha256(material.encode("ascii")).hexdigest()
 
     first = repo.publish_candidate_snapshot(
         strategy_group_id=ids["group"],
@@ -224,6 +228,7 @@ def test_target_selection_snapshot_is_versioned_and_stable(tmp_path) -> None:
         target_active_layers=10,
         candidate_digest=digest,
         selection_seed=1,
+        candidate_material=material,
         target_reference_version=1,
         expected_version=1,
     )
@@ -236,6 +241,7 @@ def test_target_selection_snapshot_is_versioned_and_stable(tmp_path) -> None:
         target_active_layers=10,
         candidate_digest=digest,
         selection_seed=1,
+        candidate_material=material,
         target_reference_version=1,
         expected_version=first.version,
     )
@@ -265,6 +271,7 @@ def test_target_selection_seed_is_db_safe_and_bounded(tmp_path, selection_seed) 
             target_active_layers=10,
             candidate_digest="a" * 64,
             selection_seed=selection_seed,
+            candidate_material="BTC_USDT:long",
             target_reference_version=1,
             expected_version=1,
         )

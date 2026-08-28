@@ -535,6 +535,7 @@ class MarketEngineSnapshotBuilder:
                         GroupTargetSelection.target_active_layers,
                         GroupTargetSelection.candidate_digest,
                         GroupTargetSelection.selection_seed,
+                        GroupTargetSelection.candidate_material,
                         GroupTargetSelection.target_reference_version,
                         GroupTargetSelection.version,
                     )
@@ -543,6 +544,10 @@ class MarketEngineSnapshotBuilder:
                 .order_by(GroupTargetSelection.id)
             ).all()
         )
+        if any(item.candidate_material is None for item in target_selections):
+            raise MarketEngineSnapshotError(
+                "target selection candidate material requires coordinator repair"
+            )
 
         intents_by_order: dict[int, list[ExecutionIntent]] = defaultdict(list)
         pending_orders = []
@@ -850,6 +855,7 @@ class MarketEngineSnapshotBuilder:
                     target_active_layers=item.target_active_layers,
                     candidate_digest=item.candidate_digest,
                     selection_seed=item.selection_seed,
+                    candidate_material=item.candidate_material,
                     target_reference_version=item.target_reference_version,
                     version=item.version,
                 )
