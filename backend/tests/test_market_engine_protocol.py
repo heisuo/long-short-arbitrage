@@ -327,6 +327,22 @@ def test_resnapshot_required_payload_is_typed_strict_and_header_bound() -> None:
         )
 
 
+def test_public_ws_reconnect_resnapshot_reason_is_shared_with_rust() -> None:
+    body = (
+        b'{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,'
+        b'"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1786330923123,'
+        b'"type":"resnapshot_required","payload":{"request_id":"rs:ws:abc",'
+        b'"reason":"public_ws_reconnect","engine_generation":"gen-1","strategy_group_id":7,'
+        b'"expected_config_version":4,"expected_state_version":9,'
+        b'"aggregate":null,"transition":null}}'
+    )
+
+    frame = decode_engine_frame(body)
+
+    assert frame.resnapshot_request is not None
+    assert frame.resnapshot_request.reason == "public_ws_reconnect"
+
+
 def test_resnapshot_required_factory_round_trips_the_typed_request() -> None:
     header = FrameHeader(
         protocol_version=1,

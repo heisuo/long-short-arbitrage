@@ -1154,6 +1154,7 @@ def _decode_resnapshot_request(payload: Mapping[str, object]) -> ResnapshotReque
         "receive_sequence_out_of_order",
         "unknown_contract",
         "invalid_bbo",
+        "public_ws_reconnect",
         "domain_fault",
         "invalid_snapshot",
         "version_gap",

@@ -1,0 +1,1085 @@
+#![cfg(unix)]
+
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use market_engine::{
+    Fixed18,
+    engine::FillUpdate,
+    protocol::{
+        CandidatePrepared, ClientFrame, ClientMessage, EngineFrame, EngineMessage, FrameHeader,
+        decode_frame, encode_frame,
+    },
+    server::{
+        GateConnection, GateConnector, GateTransportMessage, ServerConfig, ServerFault,
+        run_with_connector,
+    },
+    state::{
+        ContractMetadataSnapshot, CycleTrackerSnapshot, PositionSnapshot, RunTrackerSnapshot,
+        SideCycleSnapshot, StateSnapshot, StrategyRunSnapshot, StrategySymbolSnapshot,
+        TakeProfitTierSnapshot, VirtualBatchSnapshot,
+    },
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    sync::{Mutex, mpsc},
+};
+
+fn fixed(value: &str) -> Fixed18 {
+    Fixed18::parse(value).unwrap()
+}
+
+fn snapshot(generation: &str, with_position: bool) -> StateSnapshot {
+    StateSnapshot {
+        engine_generation: generation.to_owned(),
+        strategy_group_id: 1,
+        config_version: 1,
+        state_version: 1,
+        group_status: "running".to_owned(),
+        cross_symbol_aggregate_enabled: false,
+        desired_contracts: vec!["SOXL_USDT".to_owned()],
+        replenishment_rules: vec![],
+        take_profit_tiers: [
+            (1, "1.5", "15"),
+            (2, "2.2", "10"),
+            (3, "3.5", "10"),
+            (4, "4", "10"),
+        ]
+        .into_iter()
+        .map(|(tier_no, activation, drawdown)| TakeProfitTierSnapshot {
+            id: tier_no,
+            tier_no: tier_no as u8,
+            activation_profit_rate: fixed(activation),
+            peak_drawdown_rate: fixed(drawdown),
+        })
+        .collect(),
+        symbols: vec![StrategySymbolSnapshot {
+            id: 1,
+            strategy_id: 11,
+            contract: "SOXL_USDT".to_owned(),
+            lifecycle_state: "running".to_owned(),
+            direction: "long".to_owned(),
+            cycle_mode: "cycle".to_owned(),
+            leverage: fixed("5"),
+            base_margin_usdt: fixed("30"),
+            opening_double_enabled: false,
+            cross_first_order_aggregate_enabled: false,
+            first_order_share: fixed("0.10"),
+            max_layers: 30,
+            risk_warning_layer: 20,
+            replenishment_enabled: true,
+            source_enabled: true,
+            target_enabled: true,
+            version: 1,
+        }],
+        contracts: vec![ContractMetadataSnapshot {
+            id: 1,
+            contract: "SOXL_USDT".to_owned(),
+            status: "trading".to_owned(),
+            multiplier: fixed("1"),
+            quantity_min: fixed("1"),
+            quantity_max: Some(fixed("1000")),
+            quantity_step: fixed("1"),
+            price_step: fixed("0.01"),
+            leverage_max: fixed("5"),
+            contract_revision: None,
+        }],
+        runs: vec![StrategyRunSnapshot {
+            id: 101,
+            symbol_id: 1,
+            strategy_id: 11,
+            contract: "SOXL_USDT".to_owned(),
+            status: "running".to_owned(),
+            desired_state: "running".to_owned(),
+            position_version: 1,
+        }],
+        cycles: vec![SideCycleSnapshot {
+            id: 201,
+            run_id: 101,
+            side: "long".to_owned(),
+            cycle_no: 1,
+            status: if with_position { "running" } else { "opening" }.to_owned(),
+            next_layer: if with_position { 2 } else { 1 },
+            last_fill_price: with_position.then(|| fixed("100")),
+            armed: false,
+            extremum_price: None,
+            peak_profit_rate: fixed("0"),
+            active_tier: None,
+            version: 1,
+        }],
+        run_trackers: vec![RunTrackerSnapshot {
+            id: 251,
+            run_id: 101,
+            command_kind: "start".to_owned(),
+            command_sequence: 1,
+            risk_action: "normal".to_owned(),
+            consecutive_rest_failures: 0,
+            cross_first_order_aggregate_status: "disabled".to_owned(),
+            last_market_at_ms: None,
+            version: 1,
+        }],
+        cycle_trackers: vec![CycleTrackerSnapshot {
+            id: 301,
+            cycle_id: 201,
+            replenishment_armed: false,
+            replenishment_target_price: None,
+            active_tier_snapshot: None,
+            take_profit_target_price: None,
+            base_exit_entitlement_carry: fixed("0"),
+            rolling_base_batch_id: with_position.then_some(401),
+            rolling_base_reference_quantity: with_position.then(|| fixed("1")),
+            rolling_base_reference_average_price: with_position.then(|| fixed("100")),
+            rolling_base_refill_order_id: None,
+            rolling_base_reference_version: 1,
+            last_market_at_ms: None,
+            version: 1,
+        }],
+        positions: vec![PositionSnapshot {
+            id: 101,
+            run_id: 101,
+            contract: "SOXL_USDT".to_owned(),
+            position_version: 1,
+            local_long_size: if with_position {
+                fixed("1")
+            } else {
+                fixed("0")
+            },
+            local_long_average_price: with_position.then(|| fixed("100")),
+            local_short_size: fixed("0"),
+            local_short_average_price: None,
+            gate_observation_id: Some(501),
+            gate_long_size: Some(if with_position {
+                fixed("1")
+            } else {
+                fixed("0")
+            }),
+            gate_long_entry_price: with_position.then(|| fixed("100")),
+            gate_short_size: Some(fixed("0")),
+            gate_short_entry_price: None,
+        }],
+        virtual_batches: if with_position {
+            vec![VirtualBatchSnapshot {
+                id: 401,
+                cycle_id: 201,
+                sequence_no: 1,
+                layer_no: 0,
+                source_order_id: 601,
+                original_quantity: fixed("1"),
+                remaining_quantity: fixed("1"),
+                average_price: fixed("100"),
+            }]
+        } else {
+            vec![]
+        },
+        pending_order_locks: vec![],
+        same_symbol_aggregate_groups: vec![],
+        same_symbol_allocations: vec![],
+        target_selections: vec![],
+        cross_symbol_aggregate_groups: vec![],
+        cross_symbol_legs: vec![],
+        cross_symbol_allocations: vec![],
+        quantity_locks: vec![],
+        aggregate_dependencies: vec![],
+    }
+}
+
+fn header(message_no: u128) -> FrameHeader {
+    FrameHeader {
+        protocol_version: 1,
+        engine_generation: "gen-1".to_owned(),
+        strategy_group_id: 1,
+        message_id: format!("00000000-0000-0000-0000-{message_no:012x}"),
+        sent_at: 1_786_330_923_223,
+    }
+}
+
+fn ack(event: &str, status: &str) -> String {
+    ack_contracts(event, status, &["SOXL_USDT"])
+}
+
+fn ack_contracts(event: &str, status: &str, contracts: &[&str]) -> String {
+    let mut value = serde_json::json!({
+        "time": 1_786_330_923,
+        "time_ms": 1_786_330_923_223_u64,
+        "conn_id": "0123456789abcdef",
+        "trace_id": "0123456789abcdef0123456789abcdef",
+        "channel": "futures.book_ticker",
+        "event": event,
+        "payload": contracts,
+        "result": {"status": status}
+    });
+    if status == "fail" {
+        value["error"] = serde_json::json!({"code": 2, "message": "rejected"});
+    }
+    value.to_string()
+}
+
+fn bbo(bid: &str, ask: &str, update_id: u64) -> String {
+    bbo_contract("SOXL_USDT", bid, ask, update_id)
+}
+
+fn bbo_contract(contract: &str, bid: &str, ask: &str, update_id: u64) -> String {
+    serde_json::json!({
+        "time": 1_786_330_923,
+        "time_ms": 1_786_330_923_223_u64,
+        "channel": "futures.book_ticker",
+        "event": "update",
+        "result": {
+            "t": 1_786_330_923_223_u64,
+            "u": update_id,
+            "s": contract,
+            "b": bid,
+            "B": "2.5",
+            "a": ask,
+            "A": "3.5"
+        }
+    })
+    .to_string()
+}
+
+fn add_empty_btc(state: &mut StateSnapshot) {
+    state.desired_contracts = vec!["BTC_USDT".to_owned(), "SOXL_USDT".to_owned()];
+    let mut symbol = state.symbols[0].clone();
+    symbol.id = 2;
+    symbol.contract = "BTC_USDT".to_owned();
+    state.symbols.push(symbol);
+    let mut metadata = state.contracts[0].clone();
+    metadata.id = 2;
+    metadata.contract = "BTC_USDT".to_owned();
+    state.contracts.push(metadata);
+    let mut run = state.runs[0].clone();
+    run.id = 102;
+    run.symbol_id = 2;
+    run.contract = "BTC_USDT".to_owned();
+    state.runs.push(run);
+    let mut cycle = state.cycles[0].clone();
+    cycle.id = 202;
+    cycle.run_id = 102;
+    cycle.status = "opening".to_owned();
+    cycle.next_layer = 1;
+    cycle.last_fill_price = None;
+    state.cycles.push(cycle);
+    let mut run_tracker = state.run_trackers[0].clone();
+    run_tracker.id = 252;
+    run_tracker.run_id = 102;
+    state.run_trackers.push(run_tracker);
+    let mut cycle_tracker = state.cycle_trackers[0].clone();
+    cycle_tracker.id = 302;
+    cycle_tracker.cycle_id = 202;
+    cycle_tracker.rolling_base_batch_id = None;
+    cycle_tracker.rolling_base_reference_quantity = None;
+    cycle_tracker.rolling_base_reference_average_price = None;
+    state.cycle_trackers.push(cycle_tracker);
+    let mut position = state.positions[0].clone();
+    position.id = 102;
+    position.run_id = 102;
+    position.contract = "BTC_USDT".to_owned();
+    position.local_long_size = fixed("0");
+    position.local_long_average_price = None;
+    position.gate_observation_id = Some(502);
+    position.gate_long_size = Some(fixed("0"));
+    position.gate_long_entry_price = None;
+    state.positions.push(position);
+}
+
+fn filled_snapshot_after_initial() -> StateSnapshot {
+    let mut state = snapshot("gen-1", false);
+    state.state_version = 2;
+    state.runs[0].position_version = 2;
+    state.cycles[0].status = "running".to_owned();
+    state.cycles[0].next_layer = 2;
+    state.cycles[0].last_fill_price = Some(fixed("100"));
+    state.cycles[0].version = 2;
+    state.cycle_trackers[0].version = 2;
+    state.positions[0].position_version = 2;
+    state.positions[0].local_long_size = fixed("1");
+    state.positions[0].local_long_average_price = Some(fixed("100"));
+    state.positions[0].gate_long_size = Some(fixed("1"));
+    state.positions[0].gate_long_entry_price = Some(fixed("100"));
+    state.virtual_batches = vec![VirtualBatchSnapshot {
+        id: 401,
+        cycle_id: 201,
+        sequence_no: 1,
+        layer_no: 0,
+        source_order_id: 601,
+        original_quantity: fixed("1"),
+        remaining_quantity: fixed("1"),
+        average_price: fixed("100"),
+    }];
+    state
+}
+
+struct FakeConnection {
+    inbound: mpsc::Receiver<GateTransportMessage>,
+    outbound: mpsc::Sender<GateTransportMessage>,
+}
+
+#[async_trait]
+impl GateConnection for FakeConnection {
+    async fn send(&mut self, message: GateTransportMessage) -> Result<(), ServerFault> {
+        self.outbound
+            .send(message)
+            .await
+            .map_err(|_| ServerFault::GateDisconnected)
+    }
+
+    async fn receive(&mut self) -> Result<GateTransportMessage, ServerFault> {
+        self.inbound
+            .recv()
+            .await
+            .ok_or(ServerFault::GateDisconnected)
+    }
+}
+
+#[derive(Clone)]
+struct FakeConnector {
+    connections: Arc<Mutex<VecDeque<FakeConnection>>>,
+}
+
+#[async_trait]
+impl GateConnector for FakeConnector {
+    async fn connect(&self) -> Result<Box<dyn GateConnection>, ServerFault> {
+        self.connections
+            .lock()
+            .await
+            .pop_front()
+            .map(|connection| Box::new(connection) as Box<dyn GateConnection>)
+            .ok_or(ServerFault::GateDisconnected)
+    }
+}
+
+struct FakeGate {
+    connector: FakeConnector,
+    inbound: mpsc::Sender<GateTransportMessage>,
+    outbound: mpsc::Receiver<GateTransportMessage>,
+}
+
+fn fake_gate() -> FakeGate {
+    let (inbound_tx, inbound_rx) = mpsc::channel(32);
+    let (outbound_tx, outbound_rx) = mpsc::channel(32);
+    FakeGate {
+        connector: FakeConnector {
+            connections: Arc::new(Mutex::new(VecDeque::from([FakeConnection {
+                inbound: inbound_rx,
+                outbound: outbound_tx,
+            }]))),
+        },
+        inbound: inbound_tx,
+        outbound: outbound_rx,
+    }
+}
+
+struct FakeGateHandle {
+    inbound: mpsc::Sender<GateTransportMessage>,
+    outbound: mpsc::Receiver<GateTransportMessage>,
+}
+
+fn fake_gate_connections(count: usize) -> (FakeConnector, Vec<FakeGateHandle>) {
+    let mut connections = VecDeque::new();
+    let mut handles = Vec::new();
+    for _ in 0..count {
+        let (inbound_tx, inbound_rx) = mpsc::channel(32);
+        let (outbound_tx, outbound_rx) = mpsc::channel(32);
+        connections.push_back(FakeConnection {
+            inbound: inbound_rx,
+            outbound: outbound_tx,
+        });
+        handles.push(FakeGateHandle {
+            inbound: inbound_tx,
+            outbound: outbound_rx,
+        });
+    }
+    (
+        FakeConnector {
+            connections: Arc::new(Mutex::new(connections)),
+        },
+        handles,
+    )
+}
+
+fn socket_path(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "market-engine-{label}-{}-{}.sock",
+        std::process::id(),
+        header(99).sent_at
+    ))
+}
+
+fn config(path: &Path) -> ServerConfig {
+    ServerConfig {
+        socket_path: path.to_owned(),
+        market_buffer_capacity: 16,
+        control_queue_capacity: 16,
+        candidate_queue_capacity: 16,
+        health_interval: Duration::from_millis(200),
+        ping_interval: Duration::from_secs(5),
+        ping_timeout: Duration::from_secs(10),
+    }
+}
+
+async fn connect(path: &Path) -> UnixStream {
+    for _ in 0..100 {
+        match UnixStream::connect(path).await {
+            Ok(stream) => return stream,
+            Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
+        }
+    }
+    panic!("server did not bind {}", path.display());
+}
+
+async fn write_frame(stream: &mut UnixStream, frame: &ClientFrame) {
+    stream
+        .write_all(&encode_frame(frame).unwrap())
+        .await
+        .unwrap();
+}
+
+async fn read_frame(stream: &mut UnixStream) -> EngineFrame {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let length = stream.read_u32().await.unwrap() as usize;
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        decode_frame(&body).unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+async fn send_handshake(stream: &mut UnixStream, state: StateSnapshot) {
+    write_frame(
+        stream,
+        &ClientFrame {
+            header: header(1),
+            message: ClientMessage::Hello(serde_json::json!({})),
+        },
+    )
+    .await;
+    write_frame(
+        stream,
+        &ClientFrame {
+            header: header(2),
+            message: ClientMessage::StateSnapshot(Box::new(state)),
+        },
+    )
+    .await;
+}
+
+async fn acknowledge_and_quote(gate: &mut FakeGate, bid: &str, ask: &str) {
+    let request = gate.outbound.recv().await.unwrap();
+    let GateTransportMessage::Text(request) = request else {
+        panic!("expected subscription request");
+    };
+    let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+    assert_eq!(request["channel"], "futures.book_ticker");
+    assert_eq!(request["event"], "subscribe");
+    assert_eq!(request["payload"], serde_json::json!(["SOXL_USDT"]));
+    gate.inbound
+        .send(GateTransportMessage::Text(ack("subscribe", "success")))
+        .await
+        .unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo(bid, ask, 1)))
+        .await
+        .unwrap();
+}
+
+async fn next_message(stream: &mut UnixStream, wanted: &str) -> EngineFrame {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let frame = read_frame(stream).await;
+            let matches = matches!(
+                (&frame.message, wanted),
+                (EngineMessage::EngineReady(_), "engine_ready")
+                    | (EngineMessage::OrderCandidate(_), "order_candidate")
+                    | (EngineMessage::EngineHealth(_), "engine_health")
+                    | (EngineMessage::ResnapshotRequired(_), "resnapshot_required")
+            );
+            if matches {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("wanted engine frame was not emitted")
+}
+
+#[tokio::test]
+async fn full_handshake_requires_ack_and_fresh_bbo_then_disconnect_stops_server() {
+    let path = socket_path("ready");
+    let mut gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", true)).await;
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), read_frame(&mut control))
+            .await
+            .is_err()
+    );
+    acknowledge_and_quote(&mut gate, "100", "101").await;
+
+    let ready = next_message(&mut control, "engine_ready").await;
+    let EngineMessage::EngineReady(payload) = ready.message else {
+        unreachable!();
+    };
+    assert_eq!(
+        payload["desired_contracts"],
+        serde_json::json!(["SOXL_USDT"])
+    );
+    assert_eq!(payload["ws_generation"], 1);
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn first_ready_quote_can_produce_a_candidate_only_after_engine_ready() {
+    let path = socket_path("candidate");
+    let mut gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", false)).await;
+    acknowledge_and_quote(&mut gate, "100", "101").await;
+
+    let ready = next_message(&mut control, "engine_ready").await;
+    assert!(matches!(ready.message, EngineMessage::EngineReady(_)));
+    let candidate = next_message(&mut control, "order_candidate").await;
+    assert_eq!(candidate.order_candidate().purpose, "initial");
+    assert_eq!(candidate.order_candidate().contract, "SOXL_USDT");
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn duplicate_control_message_id_is_a_fatal_protocol_error() {
+    let path = socket_path("duplicate");
+    let gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(config(&path), Arc::new(gate.connector)));
+    let mut control = connect(&path).await;
+    let hello = ClientFrame {
+        header: header(1),
+        message: ClientMessage::Hello(serde_json::json!({})),
+    };
+    write_frame(&mut control, &hello).await;
+    write_frame(&mut control, &hello).await;
+
+    assert_eq!(task.await.unwrap(), Err(ServerFault::DuplicateControlFrame));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn malformed_frame_fails_closed_and_removes_the_owned_socket() {
+    let path = socket_path("malformed");
+    let gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(config(&path), Arc::new(gate.connector)));
+    let mut control = connect(&path).await;
+    control.write_u32(2).await.unwrap();
+    control.write_all(b"{}").await.unwrap();
+
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlProtocol));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn subscription_rejection_fails_closed_without_readiness() {
+    let path = socket_path("ack-reject");
+    let mut gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", true)).await;
+    let _ = gate.outbound.recv().await.unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text(ack("subscribe", "fail")))
+        .await
+        .unwrap();
+
+    assert_eq!(task.await.unwrap(), Err(ServerFault::GateSubscription));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn market_buffer_overflow_is_fatal_and_never_overwrites_an_event() {
+    let path = socket_path("overflow");
+    let mut gate = fake_gate();
+    let mut server_config = config(&path);
+    server_config.market_buffer_capacity = 1;
+    let task = tokio::spawn(run_with_connector(
+        server_config,
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", true)).await;
+    let _ = gate.outbound.recv().await.unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text(ack("subscribe", "success")))
+        .await
+        .unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("100", "101", 1)))
+        .await
+        .unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 2)))
+        .await
+        .unwrap();
+
+    assert_eq!(task.await.unwrap(), Err(ServerFault::MarketBufferOverflow));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn cleanup_does_not_remove_a_path_replaced_after_bind() {
+    let path = socket_path("ownership");
+    let gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(config(&path), Arc::new(gate.connector)));
+    let control = connect(&path).await;
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"replacement").unwrap();
+    drop(control);
+
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+    assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn skipped_config_version_emits_resnapshot_and_matching_full_snapshot_restores_readiness() {
+    let path = socket_path("version-gap");
+    let mut gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", true)).await;
+    acknowledge_and_quote(&mut gate, "100", "101").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    let mut skipped = snapshot("gen-1", true);
+    skipped.config_version = 3;
+    skipped.state_version = 3;
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(3),
+            message: ClientMessage::ReplaceConfig(serde_json::to_value(skipped).unwrap()),
+        },
+    )
+    .await;
+    let resnapshot = next_message(&mut control, "resnapshot_required").await;
+    let EngineMessage::ResnapshotRequired(request) = resnapshot.message else {
+        unreachable!();
+    };
+    assert_eq!(request.reason, "version_gap");
+    assert_eq!(request.expected_config_version, 1);
+    assert_eq!(request.expected_state_version, 1);
+
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 2)))
+        .await
+        .unwrap();
+    loop {
+        let health = next_message(&mut control, "engine_health").await;
+        let EngineMessage::EngineHealth(payload) = health.message else {
+            unreachable!();
+        };
+        if payload["resnapshot_reason"] == "version_gap"
+            && !payload["last_public_frame_at"].is_null()
+        {
+            break;
+        }
+    }
+
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(4),
+            message: ClientMessage::StateSnapshot(Box::new(snapshot("gen-1", true))),
+        },
+    )
+    .await;
+    loop {
+        let frame = read_frame(&mut control).await;
+        match frame.message {
+            EngineMessage::EngineReady(_) => {
+                panic!("pre-snapshot BBO incorrectly restored engine readiness")
+            }
+            EngineMessage::EngineHealth(payload)
+                if payload["resnapshot_reason"].is_null()
+                    && payload["gate_plan_epoch"] == payload["plan_epoch"] =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("102", "103", 3)))
+        .await
+        .unwrap();
+    let restored = next_message(&mut control, "engine_ready").await;
+    let EngineMessage::EngineReady(payload) = restored.message else {
+        unreachable!();
+    };
+    assert_eq!(payload["config_version"], 1);
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn prepared_then_rejected_candidate_releases_the_frozen_trigger() {
+    let path = socket_path("candidate-control");
+    let mut gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", false)).await;
+    acknowledge_and_quote(&mut gate, "100", "101").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+    let first = next_message(&mut control, "order_candidate")
+        .await
+        .order_candidate()
+        .clone();
+
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(3),
+            message: ClientMessage::CandidatePrepared(CandidatePrepared {
+                candidate_id: first.candidate_id.clone(),
+                trigger_identity: first.trigger_identity.clone(),
+                intent_id: "intent-1".to_owned(),
+                aggregate_allocations: vec![],
+            }),
+        },
+    )
+    .await;
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(4),
+            message: ClientMessage::CandidateRejected(serde_json::json!({
+                "candidate_id": first.candidate_id,
+                "intent_id": "intent-1"
+            })),
+        },
+    )
+    .await;
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 2)))
+        .await
+        .unwrap();
+
+    let second = next_message(&mut control, "order_candidate").await;
+    assert_eq!(second.order_candidate().purpose, "initial");
+    assert_ne!(
+        second.order_candidate().quote_sequence,
+        first.quote_sequence
+    );
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn ping_timeout_reconnects_with_new_ws_generation_and_requires_resnapshot() {
+    let path = socket_path("ping-timeout");
+    let (connector, mut gates) = fake_gate_connections(2);
+    let mut first_gate = gates.remove(0);
+    let mut second_gate = gates.remove(0);
+    let mut server_config = config(&path);
+    server_config.ping_interval = Duration::from_millis(10);
+    server_config.ping_timeout = Duration::from_millis(25);
+    let task = tokio::spawn(run_with_connector(server_config, Arc::new(connector)));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", true)).await;
+
+    let _ = first_gate.outbound.recv().await.unwrap();
+    first_gate
+        .inbound
+        .send(GateTransportMessage::Text(ack("subscribe", "success")))
+        .await
+        .unwrap();
+    first_gate
+        .inbound
+        .send(GateTransportMessage::Text(bbo("100", "101", 1)))
+        .await
+        .unwrap();
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    let resnapshot = next_message(&mut control, "resnapshot_required").await;
+    let EngineMessage::ResnapshotRequired(request) = resnapshot.message else {
+        unreachable!();
+    };
+    assert_eq!(request.reason, "public_ws_reconnect");
+
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(3),
+            message: ClientMessage::StateSnapshot(Box::new(snapshot("gen-1", true))),
+        },
+    )
+    .await;
+    let request = second_gate.outbound.recv().await.unwrap();
+    assert!(matches!(request, GateTransportMessage::Text(_)));
+    second_gate
+        .inbound
+        .send(GateTransportMessage::Text(ack("subscribe", "success")))
+        .await
+        .unwrap();
+    second_gate
+        .inbound
+        .send(GateTransportMessage::Text(bbo("100", "101", 1)))
+        .await
+        .unwrap();
+    let ready = next_message(&mut control, "engine_ready").await;
+    let EngineMessage::EngineReady(payload) = ready.message else {
+        unreachable!();
+    };
+    assert_eq!(payload["ws_generation"], 2);
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn health_reports_batch_and_buffer_counters_without_tick_level_socket_writes() {
+    let path = socket_path("health");
+    let mut gate = fake_gate();
+    let mut server_config = config(&path);
+    server_config.health_interval = Duration::from_millis(20);
+    let task = tokio::spawn(run_with_connector(
+        server_config,
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", true)).await;
+    acknowledge_and_quote(&mut gate, "100", "101").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    loop {
+        let frame = next_message(&mut control, "engine_health").await;
+        let EngineMessage::EngineHealth(payload) = frame.message else {
+            unreachable!();
+        };
+        if payload["batch_count"].as_u64().unwrap() > 0 {
+            assert_eq!(payload["ws_generation"], 1);
+            assert_eq!(payload["subscription_count"], 1);
+            assert_eq!(payload["subscriptions"], serde_json::json!(["SOXL_USDT"]));
+            assert!(payload["buffer_high_water"].as_u64().unwrap() >= 1);
+            assert!(payload["last_control_frame_at"].as_u64().unwrap() > 0);
+            assert!(payload["last_public_receipt_at"].as_u64().unwrap() > 0);
+            break;
+        }
+    }
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn replace_config_subscribes_only_the_delta_and_waits_for_its_ack_and_fresh_quote() {
+    let path = socket_path("dynamic-subscription");
+    let mut gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", true)).await;
+    acknowledge_and_quote(&mut gate, "100", "101").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    let mut replaced = snapshot("gen-1", true);
+    replaced.config_version = 2;
+    replaced.state_version = 2;
+    add_empty_btc(&mut replaced);
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(3),
+            message: ClientMessage::ReplaceConfig(serde_json::to_value(replaced).unwrap()),
+        },
+    )
+    .await;
+    let request = gate.outbound.recv().await.unwrap();
+    let GateTransportMessage::Text(request) = request else {
+        panic!("expected dynamic subscription request");
+    };
+    let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+    assert_eq!(request["event"], "subscribe");
+    assert_eq!(request["payload"], serde_json::json!(["BTC_USDT"]));
+    gate.inbound
+        .send(GateTransportMessage::Text(ack_contracts(
+            "subscribe",
+            "success",
+            &["BTC_USDT"],
+        )))
+        .await
+        .unwrap();
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo_contract(
+            "BTC_USDT", "68000", "68001", 2,
+        )))
+        .await
+        .unwrap();
+
+    let ready = next_message(&mut control, "engine_ready").await;
+    let EngineMessage::EngineReady(payload) = ready.message else {
+        unreachable!();
+    };
+    assert_eq!(
+        payload["desired_contracts"],
+        serde_json::json!(["BTC_USDT", "SOXL_USDT"])
+    );
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn prepared_submitted_and_committed_fill_advance_the_engine_before_next_config() {
+    let path = socket_path("apply-fill");
+    let mut gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", false)).await;
+    acknowledge_and_quote(&mut gate, "99", "100").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+    let candidate = next_message(&mut control, "order_candidate")
+        .await
+        .order_candidate()
+        .clone();
+
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(3),
+            message: ClientMessage::CandidatePrepared(CandidatePrepared {
+                candidate_id: candidate.candidate_id.clone(),
+                trigger_identity: candidate.trigger_identity.clone(),
+                intent_id: "intent-fill-1".to_owned(),
+                aggregate_allocations: vec![],
+            }),
+        },
+    )
+    .await;
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(4),
+            message: ClientMessage::OrderDispatchResult(serde_json::json!({
+                "candidate_id": candidate.candidate_id,
+                "intent_id": "intent-fill-1",
+                "outcome": "submitted"
+            })),
+        },
+    )
+    .await;
+
+    let filled = filled_snapshot_after_initial();
+    let update = FillUpdate {
+        engine_generation: "gen-1".to_owned(),
+        candidate_id: candidate.candidate_id.clone(),
+        intent_id: "intent-fill-1".to_owned(),
+        position_id: 101,
+        position_version: 2,
+        state_version: 2,
+        terminal: true,
+        position: Some(filled.positions[0].clone()),
+        cycles: filled.cycles.clone(),
+        cycle_trackers: filled.cycle_trackers.clone(),
+        virtual_batches: filled.virtual_batches.clone(),
+        same_symbol_aggregate_groups: vec![],
+        same_symbol_allocations: vec![],
+        cross_symbol_aggregate_groups: vec![],
+        cross_symbol_legs: vec![],
+        cross_symbol_allocations: vec![],
+        quantity_locks: vec![],
+        aggregate_dependencies: vec![],
+        aggregate_transition: None,
+    };
+    let mut fill_payload = serde_json::to_value(update).unwrap();
+    fill_payload
+        .as_object_mut()
+        .unwrap()
+        .remove("engine_generation");
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(5),
+            message: ClientMessage::ApplyFill(fill_payload),
+        },
+    )
+    .await;
+
+    let mut replaced = filled;
+    replaced.config_version = 2;
+    replaced.state_version = 3;
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(6),
+            message: ClientMessage::ReplaceConfig(serde_json::to_value(replaced).unwrap()),
+        },
+    )
+    .await;
+    let ready = next_message(&mut control, "engine_ready").await;
+    let EngineMessage::EngineReady(payload) = ready.message else {
+        unreachable!();
+    };
+    assert_eq!(payload["config_version"], 2);
+    assert_eq!(payload["state_version"], 3);
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn stale_control_generation_fails_closed() {
+    let path = socket_path("stale-generation");
+    let gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(config(&path), Arc::new(gate.connector)));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", true)).await;
+    let mut stale_header = header(3);
+    stale_header.engine_generation = "gen-old".to_owned();
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: stale_header,
+            message: ClientMessage::CandidateRejected(serde_json::json!({
+                "candidate_id": "cand:stale",
+                "intent_id": null
+            })),
+        },
+    )
+    .await;
+
+    assert_eq!(task.await.unwrap(), Err(ServerFault::UnexpectedControl));
+    assert!(!path.exists());
+}

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ethnum::I256;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -68,7 +69,8 @@ impl From<DomainError> for EngineFault {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DispatchOutcome {
     Prepared,
     Rejected,
@@ -78,7 +80,8 @@ pub enum DispatchOutcome {
     ReconciledNoFill,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DispatchUpdate {
     pub engine_generation: String,
     pub candidate_id: String,
@@ -86,7 +89,8 @@ pub struct DispatchUpdate {
     pub outcome: DispatchOutcome,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FillUpdate {
     pub engine_generation: String,
     pub candidate_id: String,

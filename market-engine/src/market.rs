@@ -125,6 +125,19 @@ impl MicroBatchBuffer {
         self.lock().fault
     }
 
+    /// Starts a new public-WebSocket receive-sequence domain after a full
+    /// authoritative resnapshot has closed the execution fence.
+    pub fn reset_generation(&self) -> Result<(), MarketFault> {
+        let mut state = self.lock();
+        if let Some(fault) = state.fault {
+            return Err(fault);
+        }
+        state.active.clear();
+        state.latest_quotes.clear();
+        state.last_receive_sequence = None;
+        Ok(())
+    }
+
     fn lock(&self) -> MutexGuard<'_, BufferState> {
         self.state
             .lock()

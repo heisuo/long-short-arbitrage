@@ -474,6 +474,7 @@ impl ResnapshotRequest {
                 "receive_sequence_out_of_order"
                     | "unknown_contract"
                     | "invalid_bbo"
+                    | "public_ws_reconnect"
                     | "domain_fault"
                     | "invalid_snapshot"
                     | "version_gap"
@@ -546,7 +547,7 @@ pub struct EngineFrame {
     pub message: EngineMessage,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct FrameTracker {
     seen: BTreeMap<String, u64>,
 }
