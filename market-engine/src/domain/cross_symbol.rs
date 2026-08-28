@@ -1,0 +1,584 @@
+//! Checked cross-symbol target selection, sizing, allocation, and affine PnL.
+
+use std::collections::HashSet;
+
+use ethnum::I256;
+
+use crate::Fixed18;
+
+use super::{
+    DivisionRounding, DomainError, DomainResult, Side, checked_add, checked_mul, divide,
+    from_units, units, validate_execution,
+};
+
+const MAX_LAYERS: u8 = 31;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchQuote {
+    pub id: u64,
+    pub remaining_quantity: Fixed18,
+    pub average_price: Fixed18,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetCandidate {
+    pub contract: String,
+    pub side: Side,
+    pub loss_layers: u8,
+    pub active_layers: u8,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetSelection {
+    pub contract: String,
+    pub side: Side,
+    pub loss_layers: u8,
+    pub candidate_digest: String,
+    pub selection_seed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AggregationMode {
+    Ordinary,
+    SameSymbolFallback,
+    CrossSymbol,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TargetQuantityPlan {
+    pub real_target_layer: u8,
+    pub selection_share: Fixed18,
+    pub raw_target_quantity: Fixed18,
+    pub target_quantity: Fixed18,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PnlLegSnapshot {
+    pub side: Side,
+    pub quantity: Fixed18,
+    pub contract_multiplier: Fixed18,
+    pub entry_price: Fixed18,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AffineLeg {
+    coefficient_numerator: I256,
+    constant_numerator: I256,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CombinedPnlFormula {
+    source: AffineLeg,
+    target: AffineLeg,
+    source_notional_numerator: I256,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CombinedPnl {
+    pub source_pnl_usdt: Fixed18,
+    pub target_pnl_usdt: Fixed18,
+    pub combined_pnl_usdt: Fixed18,
+    pub source_notional_usdt: Fixed18,
+    pub rate: Fixed18,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CrossSymbolCalculationEvidence {
+    pub source_pnl_usdt: Fixed18,
+    pub target_pnl_usdt: Fixed18,
+    pub combined_pnl_usdt: Fixed18,
+    pub source_notional_usdt: Fixed18,
+    pub rate: Fixed18,
+    pub real_target_layer: u8,
+    pub selection_share: Fixed18,
+    pub raw_target_quantity: Fixed18,
+    pub target_quantity: Fixed18,
+    pub selection_seed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TargetAllocationBatch {
+    pub id: u64,
+    pub sequence_no: u32,
+    pub remaining_quantity: Fixed18,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TargetAllocation {
+    pub batch_id: u64,
+    pub quantity: Fixed18,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetAllocationPlan {
+    pub virtual_base_batch_id: u64,
+    pub planned_quantity: Fixed18,
+    pub actual_quantity: Fixed18,
+    pub allocations: Vec<TargetAllocation>,
+}
+
+impl CombinedPnlFormula {
+    pub fn install(source: PnlLegSnapshot, target: PnlLegSnapshot) -> DomainResult<Self> {
+        let (source_leg, source_notional_numerator) = install_leg(source)?;
+        let (target_leg, _) = install_leg(target)?;
+        let decimal_denominator =
+            checked_mul(I256::from(Fixed18::SCALE), I256::from(Fixed18::SCALE))?;
+        let source_notional = from_units(divide_half_even(
+            source_notional_numerator,
+            decimal_denominator,
+        )?)?;
+        validate_execution(source_notional, false)?;
+        Ok(Self {
+            source: source_leg,
+            target: target_leg,
+            source_notional_numerator,
+        })
+    }
+}
+
+pub fn executable_close(side: Side, bid: Fixed18, ask: Fixed18) -> DomainResult<Fixed18> {
+    validate_execution(bid, false)?;
+    validate_execution(ask, false)?;
+    if bid > ask {
+        return Err(DomainError::InvalidInput("best bid exceeds best ask"));
+    }
+    Ok(match side {
+        Side::Long => bid,
+        Side::Short => ask,
+    })
+}
+
+pub fn floating_loss_layers(
+    batches: &[BatchQuote],
+    side: Side,
+    close_price: Fixed18,
+) -> DomainResult<u8> {
+    validate_execution(close_price, false)?;
+    let mut ids = HashSet::new();
+    let mut active = 0_u8;
+    let mut losses = 0_u8;
+    for batch in batches {
+        if batch.id == 0 || !ids.insert(batch.id) {
+            return Err(DomainError::InvalidInput(
+                "target batch identity is invalid",
+            ));
+        }
+        let remaining = validate_execution(batch.remaining_quantity, true)?;
+        validate_execution(batch.average_price, false)?;
+        if remaining > 0 {
+            active = active.checked_add(1).ok_or(DomainError::Overflow)?;
+            if active > MAX_LAYERS {
+                return Err(DomainError::InvalidInput(
+                    "target exceeds thirty-one active batches",
+                ));
+            }
+        }
+        if remaining > 0
+            && match side {
+                Side::Long => close_price < batch.average_price,
+                Side::Short => close_price > batch.average_price,
+            }
+        {
+            losses = losses.checked_add(1).ok_or(DomainError::Overflow)?;
+        }
+    }
+    Ok(losses)
+}
+
+pub fn select_target(
+    candidates: &[TargetCandidate],
+    prior: Option<&TargetSelection>,
+    selection_seed: u64,
+) -> DomainResult<Option<TargetSelection>> {
+    let mut keys = HashSet::new();
+    for candidate in candidates {
+        if !valid_contract(&candidate.contract)
+            || candidate.active_layers == 0
+            || candidate.active_layers > MAX_LAYERS
+            || candidate.loss_layers > candidate.active_layers
+            || !keys.insert(format!(
+                "{}:{}",
+                candidate.contract,
+                match candidate.side {
+                    Side::Long => "long",
+                    Side::Short => "short",
+                }
+            ))
+        {
+            return Err(DomainError::InvalidInput("target candidate is invalid"));
+        }
+    }
+    let Some(maximum) = candidates
+        .iter()
+        .map(|candidate| candidate.loss_layers)
+        .filter(|layers| *layers > 0)
+        .max()
+    else {
+        return Ok(None);
+    };
+    let mut tied: Vec<_> = candidates
+        .iter()
+        .filter(|candidate| candidate.loss_layers == maximum)
+        .collect();
+    tied.sort_by(|left, right| {
+        (left.contract.as_str(), side_rank(left.side))
+            .cmp(&(right.contract.as_str(), side_rank(right.side)))
+    });
+    let candidate_digest = tied
+        .iter()
+        .map(|candidate| {
+            format!(
+                "{}:{}",
+                candidate.contract,
+                match candidate.side {
+                    Side::Long => "long",
+                    Side::Short => "short",
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+
+    let retained = prior.filter(|value| {
+        value.candidate_digest == candidate_digest
+            && tied.iter().any(|candidate| {
+                candidate.contract == value.contract && candidate.side == value.side
+            })
+    });
+    let selected = if let Some(previous) = retained {
+        tied.iter()
+            .copied()
+            .find(|candidate| {
+                candidate.contract == previous.contract && candidate.side == previous.side
+            })
+            .ok_or(DomainError::InvalidInput("persisted target is invalid"))?
+    } else {
+        let length = u64::try_from(tied.len()).map_err(|_| DomainError::Overflow)?;
+        let index = usize::try_from(selection_seed % length).map_err(|_| DomainError::Overflow)?;
+        tied.get(index)
+            .copied()
+            .ok_or(DomainError::InvalidInput("target tie is empty"))?
+    };
+    Ok(Some(TargetSelection {
+        contract: selected.contract.clone(),
+        side: selected.side,
+        loss_layers: selected.loss_layers,
+        candidate_digest,
+        selection_seed: retained.map_or(selection_seed, |previous| previous.selection_seed),
+    }))
+}
+
+pub fn aggregation_mode(
+    source_contract: &str,
+    target_contract: &str,
+) -> DomainResult<AggregationMode> {
+    if !valid_contract(source_contract) || !valid_contract(target_contract) {
+        return Err(DomainError::InvalidInput("aggregate contract is invalid"));
+    }
+    if source_contract == target_contract {
+        Ok(AggregationMode::SameSymbolFallback)
+    } else {
+        Ok(AggregationMode::CrossSymbol)
+    }
+}
+
+pub fn aggregate_share(real_target_layer: u8) -> DomainResult<Fixed18> {
+    if !(1..=MAX_LAYERS).contains(&real_target_layer) {
+        return Err(DomainError::InvalidInput(
+            "real target layer must be from one to thirty-one",
+        ));
+    }
+    fixed_ratio(I256::from(1), I256::from(u16::from(real_target_layer) * 2))
+}
+
+pub fn source_notional_value(
+    source_quantity: Fixed18,
+    source_contract_multiplier: Fixed18,
+    source_tail_fill_price: Fixed18,
+) -> DomainResult<Fixed18> {
+    let numerator = source_notional_numerator(
+        source_quantity,
+        source_contract_multiplier,
+        source_tail_fill_price,
+    )?;
+    let denominator = checked_mul(I256::from(Fixed18::SCALE), I256::from(Fixed18::SCALE))?;
+    let result = from_units(divide_half_even(numerator, denominator)?)?;
+    validate_execution(result, false)?;
+    Ok(result)
+}
+
+pub fn target_contracts(
+    source_quantity: Fixed18,
+    source_contract_multiplier: Fixed18,
+    source_tail_fill_price: Fixed18,
+    target_contract_multiplier: Fixed18,
+    target_reference_price: Fixed18,
+    real_target_layer: u8,
+    size_step: Fixed18,
+) -> DomainResult<TargetQuantityPlan> {
+    let source_value_numerator = source_notional_numerator(
+        source_quantity,
+        source_contract_multiplier,
+        source_tail_fill_price,
+    )?;
+    let multiplier = I256::from(validate_execution(target_contract_multiplier, false)?);
+    let price = I256::from(validate_execution(target_reference_price, false)?);
+    let step = I256::from(validate_execution(size_step, false)?);
+    let selection_share = aggregate_share(real_target_layer)?;
+    let contract_value = checked_mul(multiplier, price)?;
+    let layer_denominator = I256::from(u16::from(real_target_layer) * 2);
+    let raw_denominator = checked_mul(contract_value, layer_denominator)?;
+    let raw_target_quantity =
+        from_units(divide_half_even(source_value_numerator, raw_denominator)?)?;
+    validate_execution(raw_target_quantity, true)?;
+
+    let step_denominator = checked_mul(raw_denominator, step)?;
+    let rounded_steps = divide(
+        source_value_numerator,
+        step_denominator,
+        DivisionRounding::HalfUp,
+    )?;
+    let minimum_steps = divide(I256::from(Fixed18::SCALE), step, DivisionRounding::Ceil)?;
+    let target_quantity = from_units(checked_mul(step, rounded_steps.max(minimum_steps))?)?;
+    validate_execution(target_quantity, false)?;
+    Ok(TargetQuantityPlan {
+        real_target_layer,
+        selection_share,
+        raw_target_quantity,
+        target_quantity,
+    })
+}
+
+pub fn minimum_target_contract_is_safe(
+    source_notional: Fixed18,
+    target_contract_multiplier: Fixed18,
+    target_close_price: Fixed18,
+) -> DomainResult<bool> {
+    let source = I256::from(validate_execution(source_notional, false)?);
+    let multiplier = I256::from(validate_execution(target_contract_multiplier, false)?);
+    let close = I256::from(validate_execution(target_close_price, false)?);
+    Ok(checked_mul(multiplier, close)? < checked_mul(source, I256::from(Fixed18::SCALE))?)
+}
+
+pub fn combined_pnl(
+    formula: &CombinedPnlFormula,
+    source_close_price: Fixed18,
+    target_close_price: Fixed18,
+) -> DomainResult<CombinedPnl> {
+    let source_close = I256::from(validate_execution(source_close_price, false)?);
+    let target_close = I256::from(validate_execution(target_close_price, false)?);
+    let source_numerator = checked_add(
+        checked_mul(formula.source.coefficient_numerator, source_close)?,
+        formula.source.constant_numerator,
+    )?;
+    let target_numerator = checked_add(
+        checked_mul(formula.target.coefficient_numerator, target_close)?,
+        formula.target.constant_numerator,
+    )?;
+    let combined_numerator = checked_add(source_numerator, target_numerator)?;
+    let decimal_denominator = checked_mul(I256::from(Fixed18::SCALE), I256::from(Fixed18::SCALE))?;
+    let source_pnl_usdt = from_units(divide_half_even(source_numerator, decimal_denominator)?)?;
+    let target_pnl_usdt = from_units(divide_half_even(target_numerator, decimal_denominator)?)?;
+    let combined_pnl_usdt = from_units(divide_half_even(combined_numerator, decimal_denominator)?)?;
+    let source_notional_usdt = from_units(divide_half_even(
+        formula.source_notional_numerator,
+        decimal_denominator,
+    )?)?;
+    validate_execution(source_notional_usdt, false)?;
+    let percentage_numerator = checked_mul(
+        checked_mul(combined_numerator, I256::from(100))?,
+        I256::from(Fixed18::SCALE),
+    )?;
+    let rate = from_units(divide_half_even(
+        percentage_numerator,
+        formula.source_notional_numerator,
+    )?)?;
+    Ok(CombinedPnl {
+        source_pnl_usdt,
+        target_pnl_usdt,
+        combined_pnl_usdt,
+        source_notional_usdt,
+        rate,
+    })
+}
+
+pub fn calculation_evidence(
+    formula: &CombinedPnlFormula,
+    source_close_price: Fixed18,
+    target_close_price: Fixed18,
+    plan: TargetQuantityPlan,
+    selection_seed: u64,
+) -> DomainResult<CrossSymbolCalculationEvidence> {
+    if plan.selection_share != aggregate_share(plan.real_target_layer)? {
+        return Err(DomainError::InvalidInput(
+            "target plan share does not match its real layer",
+        ));
+    }
+    let pnl = combined_pnl(formula, source_close_price, target_close_price)?;
+    Ok(CrossSymbolCalculationEvidence {
+        source_pnl_usdt: pnl.source_pnl_usdt,
+        target_pnl_usdt: pnl.target_pnl_usdt,
+        combined_pnl_usdt: pnl.combined_pnl_usdt,
+        source_notional_usdt: pnl.source_notional_usdt,
+        rate: pnl.rate,
+        real_target_layer: plan.real_target_layer,
+        selection_share: plan.selection_share,
+        raw_target_quantity: plan.raw_target_quantity,
+        target_quantity: plan.target_quantity,
+        selection_seed,
+    })
+}
+
+pub fn allocate_target_contracts(
+    batches: &[TargetAllocationBatch],
+    virtual_base_batch_id: u64,
+    planned_quantity: Fixed18,
+) -> DomainResult<TargetAllocationPlan> {
+    if virtual_base_batch_id == 0 {
+        return Err(DomainError::InvalidInput(
+            "virtual base identity is invalid",
+        ));
+    }
+    let planned = validate_execution(planned_quantity, false)?;
+    if batches.is_empty() {
+        return Err(DomainError::InvalidInput(
+            "target allocation ledger is invalid",
+        ));
+    }
+    let mut ids = HashSet::new();
+    let mut sequences = HashSet::new();
+    let mut ordered = batches.to_vec();
+    for batch in &ordered {
+        if batch.id == 0
+            || batch.sequence_no == 0
+            || !ids.insert(batch.id)
+            || !sequences.insert(batch.sequence_no)
+        {
+            return Err(DomainError::InvalidInput(
+                "target allocation identity is invalid",
+            ));
+        }
+        validate_execution(batch.remaining_quantity, true)?;
+    }
+    ordered.sort_by_key(|batch| batch.sequence_no);
+    ordered.retain(|batch| units(batch.remaining_quantity) > 0);
+    if ordered.len() > usize::from(MAX_LAYERS) {
+        return Err(DomainError::InvalidInput(
+            "target exceeds thirty-one active batches",
+        ));
+    }
+    if ordered.first().map(|batch| batch.id) != Some(virtual_base_batch_id) {
+        return Err(DomainError::InvalidInput(
+            "virtual base is not the oldest target batch",
+        ));
+    }
+
+    let mut remaining = planned;
+    let mut allocations = Vec::new();
+    for batch in ordered {
+        if remaining == 0 {
+            break;
+        }
+        let available = units(batch.remaining_quantity);
+        let applied = available.min(remaining);
+        if applied > 0 {
+            allocations.push(TargetAllocation {
+                batch_id: batch.id,
+                quantity: from_units(I256::from(applied))?,
+            });
+            remaining = remaining
+                .checked_sub(applied)
+                .ok_or(DomainError::Overflow)?;
+        }
+    }
+    if remaining != 0 {
+        return Err(DomainError::InvalidInput("target quantity is unavailable"));
+    }
+    Ok(TargetAllocationPlan {
+        virtual_base_batch_id,
+        planned_quantity,
+        actual_quantity: planned_quantity,
+        allocations,
+    })
+}
+
+fn install_leg(snapshot: PnlLegSnapshot) -> DomainResult<(AffineLeg, I256)> {
+    let quantity = I256::from(validate_execution(snapshot.quantity, false)?);
+    let multiplier = I256::from(validate_execution(snapshot.contract_multiplier, false)?);
+    let entry = I256::from(validate_execution(snapshot.entry_price, false)?);
+    let unsigned_coefficient = checked_mul(quantity, multiplier)?;
+    let coefficient_numerator = match snapshot.side {
+        Side::Long => unsigned_coefficient,
+        Side::Short => unsigned_coefficient
+            .checked_neg()
+            .ok_or(DomainError::Overflow)?,
+    };
+    let constant_numerator = checked_mul(coefficient_numerator, entry)?
+        .checked_neg()
+        .ok_or(DomainError::Overflow)?;
+    let notional_numerator = checked_mul(unsigned_coefficient, entry)?;
+    Ok((
+        AffineLeg {
+            coefficient_numerator,
+            constant_numerator,
+        },
+        notional_numerator,
+    ))
+}
+
+fn source_notional_numerator(
+    source_quantity: Fixed18,
+    source_contract_multiplier: Fixed18,
+    source_tail_fill_price: Fixed18,
+) -> DomainResult<I256> {
+    let quantity = I256::from(validate_execution(source_quantity, false)?);
+    let multiplier = I256::from(validate_execution(source_contract_multiplier, false)?);
+    let price = I256::from(validate_execution(source_tail_fill_price, false)?);
+    checked_mul(checked_mul(quantity, multiplier)?, price)
+}
+
+fn fixed_ratio(numerator: I256, denominator: I256) -> DomainResult<Fixed18> {
+    let scaled = checked_mul(numerator, I256::from(Fixed18::SCALE))?;
+    from_units(divide_half_even(scaled, denominator)?)
+}
+
+fn divide_half_even(numerator: I256, denominator: I256) -> DomainResult<I256> {
+    if denominator <= I256::ZERO {
+        return Err(DomainError::InvalidInput(
+            "division denominator must be positive",
+        ));
+    }
+    let quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    if remainder == I256::ZERO {
+        return Ok(quotient);
+    }
+    let doubled = checked_mul(remainder.abs(), I256::from(2))?;
+    if doubled < denominator || (doubled == denominator && quotient % I256::from(2) == I256::ZERO) {
+        Ok(quotient)
+    } else if remainder > I256::ZERO {
+        quotient.checked_add(I256::ONE).ok_or(DomainError::Overflow)
+    } else {
+        quotient.checked_sub(I256::ONE).ok_or(DomainError::Overflow)
+    }
+}
+
+fn side_rank(side: Side) -> u8 {
+    match side {
+        Side::Long => 0,
+        Side::Short => 1,
+    }
+}
+
+fn valid_contract(value: &str) -> bool {
+    let mut parts = value.split('_');
+    let valid_part = |part: &str| {
+        (2..=20).contains(&part.len())
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    };
+    parts.next().is_some_and(valid_part)
+        && parts.next().is_some_and(valid_part)
+        && parts.next().is_none()
+}

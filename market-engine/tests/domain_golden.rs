@@ -31,6 +31,7 @@ struct Fixture {
     schema_version: u32,
     decimal_scale: u32,
     cases: Vec<GoldenCase>,
+    cross_symbol_cases: Vec<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -458,6 +459,7 @@ fn rust_domain_matches_python_golden_vectors() {
     assert_eq!(fixture.schema_version, 1);
     assert_eq!(fixture.decimal_scale, 18);
     assert_eq!(fixture.cases.len(), 47);
+    assert_eq!(fixture.cross_symbol_cases.len(), 15);
     for case in fixture.cases {
         assert!(
             !case.source.is_empty(),

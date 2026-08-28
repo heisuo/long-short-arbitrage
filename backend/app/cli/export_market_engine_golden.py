@@ -8,12 +8,20 @@ from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from app.domain.execution.ledger import (
     allocate_exit,
     effective_aggregate_tail_layer,
+    plan_rounded_aggregate_exit,
     select_aggregate_slice,
+)
+from app.domain.execution.group_aggregation import (
+    combined_profit_rate,
+    floating_loss_layer_count,
+    plan_cross_symbol_quantity,
+    select_group_target,
 )
 from app.domain.execution.pricing import (
     contracts_for_margin,
@@ -28,11 +36,16 @@ from app.domain.execution.take_profit import (
     should_take_profit_from_prices,
 )
 from app.domain.execution.types import (
+    BatchQuote,
+    PnlLeg,
     ReplenishmentTracker,
     Side,
     TakeProfitTracker,
+    TargetCandidate,
+    TargetSelection,
     VirtualBatchView,
 )
+from app.services.cross_symbol_executor import CrossSymbolExecutor
 from app.services.live_market_hub import ExecutableQuote
 from app.services.local_trigger_engine import (
     LocalTriggerEngine,
@@ -319,6 +332,183 @@ def _pricing_trigger(value: dict[str, Any]) -> str:
     )
 
 
+def _target_candidate(value: dict[str, Any]) -> TargetCandidate:
+    return TargetCandidate(
+        symbol=value["symbol"],
+        side=_side(value["side"]),
+        loss_layers=value["loss_layers"],
+        active_layers=value["active_layers"],
+    )
+
+
+def _target_selection(value: dict[str, Any] | None) -> TargetSelection | None:
+    if value is None:
+        return None
+    return TargetSelection(
+        symbol=value["symbol"],
+        side=_side(value["side"]),
+        loss_layers=value["loss_layers"],
+        candidate_digest=value["candidate_digest"],
+    )
+
+
+def _selection_result(value: TargetSelection | None, seed: int) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    return {
+        "symbol": value.symbol,
+        "side": value.side.value,
+        "loss_layers": value.loss_layers,
+        "candidate_digest": value.candidate_digest,
+        "selection_seed": seed,
+    }
+
+
+def _run_cross_symbol_select(value: dict[str, Any]) -> dict[str, Any] | None:
+    seed = value["selection_seed"]
+    candidates = tuple(_target_candidate(item) for item in value["candidates"])
+
+    def choose(rows: tuple[TargetCandidate, ...]) -> TargetCandidate:
+        return rows[seed % len(rows)]
+
+    selected = select_group_target(
+        candidates,
+        prior=_target_selection(value.get("prior")),
+        choose=choose,
+    )
+    prior = value.get("prior")
+    retained = (
+        selected is not None
+        and prior is not None
+        and selected.symbol == prior["symbol"]
+        and selected.side.value == prior["side"]
+        and selected.candidate_digest == prior["candidate_digest"]
+    )
+    effective_seed = prior.get("selection_seed", seed) if retained else seed
+    return _selection_result(selected, effective_seed)
+
+
+def _run_cross_symbol_floating_layers(value: dict[str, Any]) -> int:
+    batches = tuple(
+        BatchQuote(
+            batch_id=item["id"],
+            remaining_quantity=Decimal(item["remaining_quantity"]),
+            average_price=Decimal(item["average_price"]),
+        )
+        for item in value["batches"]
+    )
+    return floating_loss_layer_count(
+        batches,
+        side=_side(value["side"]),
+        close_price=Decimal(value["close_price"]),
+    )
+
+
+def _run_cross_symbol_plan(value: dict[str, Any]) -> dict[str, Any]:
+    source_close_price = CrossSymbolExecutor._close_price(
+        value["source_side"],
+        SimpleNamespace(
+            bid=Decimal(value["source_bid"]),
+            ask=Decimal(value["source_ask"]),
+        ),
+    )
+    target_close_price = CrossSymbolExecutor._close_price(
+        value["target_side"],
+        SimpleNamespace(
+            bid=Decimal(value["target_bid"]),
+            ask=Decimal(value["target_ask"]),
+        ),
+    )
+    real_target_layer = _run_cross_symbol_floating_layers(
+        {
+            "side": value["target_side"],
+            "close_price": str(target_close_price),
+            "batches": value["target_batches"],
+        }
+    )
+    plan = plan_cross_symbol_quantity(
+        source_quantity=Decimal(value["source_quantity"]),
+        source_contract_multiplier=Decimal(value["source_contract_multiplier"]),
+        source_entry_price=Decimal(value["source_tail_fill_price"]),
+        target_contract_multiplier=Decimal(value["target_contract_multiplier"]),
+        target_reference_price=Decimal(value["target_reference_price"]),
+        target_active_layers=real_target_layer,
+        size_step=Decimal(value["target_size_step"]),
+    )
+    metrics = combined_profit_rate(
+        source=PnlLeg(
+            side=_side(value["source_side"]),
+            quantity=Decimal(value["source_quantity"]),
+            contract_multiplier=Decimal(value["source_contract_multiplier"]),
+            entry_price=Decimal(value["source_tail_fill_price"]),
+            close_price=source_close_price,
+        ),
+        target=PnlLeg(
+            side=_side(value["target_side"]),
+            quantity=plan.target_quantity,
+            contract_multiplier=Decimal(value["target_contract_multiplier"]),
+            entry_price=Decimal(value["target_reference_price"]),
+            close_price=target_close_price,
+        ),
+    )
+    return {
+        "source_pnl_usdt": _decimal(metrics.source_pnl_usdt),
+        "target_pnl_usdt": _decimal(metrics.target_pnl_usdt),
+        "combined_pnl_usdt": _decimal(metrics.combined_pnl_usdt),
+        "source_notional_usdt": _decimal(metrics.source_notional_usdt),
+        "rate": _decimal(metrics.rate),
+        "real_target_layer": real_target_layer,
+        "selection_share": _decimal(plan.selection_share),
+        "raw_target_quantity": _decimal(plan.raw_target_quantity),
+        "target_quantity": _decimal(plan.target_quantity),
+        "selection_seed": value["selection_seed"],
+    }
+
+
+def _run_cross_symbol_allocation(value: dict[str, Any]) -> dict[str, Any]:
+    cross_plan = plan_cross_symbol_quantity(
+        source_quantity=Decimal(value["source_quantity"]),
+        source_contract_multiplier=Decimal(value["source_contract_multiplier"]),
+        source_entry_price=Decimal(value["source_tail_fill_price"]),
+        target_contract_multiplier=Decimal(value["target_contract_multiplier"]),
+        target_reference_price=Decimal(value["target_reference_price"]),
+        target_active_layers=value["real_target_layer"],
+        size_step=Decimal(value["target_size_step"]),
+    )
+    allocation = plan_rounded_aggregate_exit(
+        _batches({"batches": value["target_batches"]}),
+        tail_layer=value["real_target_layer"],
+        rolling_base_batch_id=value["rolling_base_batch_id"],
+        base_reference_quantity=Decimal(value["virtual_base_reference_quantity"]),
+        size_step=Decimal(value["target_size_step"]),
+    )
+    if allocation.planned_base_quantity != cross_plan.target_quantity:
+        raise ValueError("allocation fixture does not match the cross-symbol quantity")
+    return {
+        "virtual_base_batch_id": allocation.rolling_base_batch_id,
+        "planned_target_quantity": _decimal(cross_plan.target_quantity),
+        "actual_target_quantity": _decimal(allocation.actual_base_quantity),
+        "allocations": [
+            {"batch_id": batch_id, "quantity": _decimal(quantity)}
+            for batch_id, quantity in allocation.base_allocations
+        ],
+    }
+
+
+def _run_cross_symbol_mode(value: dict[str, Any]) -> dict[str, Any]:
+    selected = _run_cross_symbol_select(value)
+    if selected is None:
+        return {"mode": "ordinary", "selection": None}
+    return {
+        "mode": (
+            "same_symbol_fallback"
+            if selected["symbol"] == value["source_contract"]
+            else "cross_symbol"
+        ),
+        "selection": selected,
+    }
+
+
 RUNNERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "pricing_contracts": _pricing_contracts,
     "pricing_floor": _pricing_floor,
@@ -333,6 +523,11 @@ RUNNERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "ledger_select": _run_ledger_select,
     "ledger_select_nonrepresentable": _run_ledger_select_nonrepresentable,
     "ledger_allocate": _run_ledger_allocate,
+    "cross_symbol_select": _run_cross_symbol_select,
+    "cross_symbol_floating_layers": _run_cross_symbol_floating_layers,
+    "cross_symbol_plan": _run_cross_symbol_plan,
+    "cross_symbol_allocation": _run_cross_symbol_allocation,
+    "cross_symbol_mode": _run_cross_symbol_mode,
 }
 
 
@@ -388,6 +583,275 @@ def _case_definitions() -> list[tuple[str, str, str, dict[str, Any]]]:
         _batch_input(2, 2, "1", "1", "95"),
         _batch_input(3, 3, "0.8", "0.8", "90"),
     ]
+    return _legacy_case_definitions(
+        max_value=max_value,
+        contracts=contracts,
+        local_long_open=local_long_open,
+        local_short_close=local_short_close,
+        allocation_batches=allocation_batches,
+    )
+
+
+def _cross_batch(
+    batch_id: int,
+    sequence_no: int,
+    original: str,
+    remaining: str,
+    price: str,
+) -> dict[str, Any]:
+    return _batch_input(batch_id, sequence_no, original, remaining, price)
+
+
+def _cross_symbol_plan_input(**overrides: Any) -> dict[str, Any]:
+    value: dict[str, Any] = {
+        "source_side": "short",
+        "source_quantity": "3",
+        "source_contract_multiplier": "0.001",
+        "source_tail_fill_price": "10000",
+        "source_bid": "9899",
+        "source_ask": "9900",
+        "target_side": "long",
+        "target_contract_multiplier": "0.01",
+        "target_reference_price": "50",
+        "target_configured_base_quantity": "100",
+        "target_size_step": "1",
+        "target_bid": "50",
+        "target_ask": "50.2",
+        "target_batches": [
+            _cross_batch(10, 1, "10", "10", "55"),
+            _cross_batch(11, 2, "10", "10", "54"),
+            _cross_batch(12, 3, "10", "10", "53"),
+            _cross_batch(13, 4, "10", "10", "52"),
+            _cross_batch(14, 5, "10", "10", "51"),
+            _cross_batch(15, 6, "10", "10", "40"),
+        ],
+        "selection_seed": 41,
+    }
+    value.update(overrides)
+    return value
+
+
+def _cross_symbol_case_definitions() -> list[tuple[str, str, str, dict[str, Any]]]:
+    seven_long_batches = [
+        _cross_batch(index, index, "1", "1", str(108 - index))
+        for index in range(1, 8)
+    ]
+    return [
+        (
+            "cross_symbol.layers.long_boundary_five",
+            "cross_symbol_floating_layers",
+            "floating_loss_layer_count",
+            {"side": "long", "close_price": "102", "batches": seven_long_batches},
+        ),
+        (
+            "cross_symbol.layers.long_boundary_seven",
+            "cross_symbol_floating_layers",
+            "floating_loss_layer_count",
+            {"side": "long", "close_price": "100", "batches": seven_long_batches},
+        ),
+        (
+            "cross_symbol.layers.short_ask_equality_not_loss",
+            "cross_symbol_floating_layers",
+            "floating_loss_layer_count",
+            {
+                "side": "short",
+                "close_price": "100",
+                "batches": [
+                    _cross_batch(20, 1, "1", "1", "90"),
+                    _cross_batch(21, 2, "1", "1", "100"),
+                    _cross_batch(22, 3, "1", "1", "110"),
+                ],
+            },
+        ),
+        (
+            "cross_symbol.selection.direction_agnostic_max_loss",
+            "cross_symbol_select",
+            "select_group_target",
+            {
+                "selection_seed": 0,
+                "candidates": [
+                    {"symbol": "BTC_USDT", "side": "long", "loss_layers": 4, "active_layers": 10},
+                    {"symbol": "SOL_USDT", "side": "short", "loss_layers": 7, "active_layers": 7},
+                ],
+            },
+        ),
+        (
+            "cross_symbol.selection.deterministic_tie_seed",
+            "cross_symbol_select",
+            "select_group_target",
+            {
+                "selection_seed": 1,
+                "candidates": [
+                    {"symbol": "SOL_USDT", "side": "short", "loss_layers": 6, "active_layers": 8},
+                    {"symbol": "BTC_USDT", "side": "long", "loss_layers": 6, "active_layers": 11},
+                ],
+            },
+        ),
+        (
+            "cross_symbol.selection.restart_keeps_stable_tie",
+            "cross_symbol_select",
+            "select_group_target",
+            {
+                "selection_seed": 0,
+                "prior": {
+                    "symbol": "SOL_USDT",
+                    "side": "short",
+                    "loss_layers": 6,
+                    "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+                    "selection_seed": 1,
+                },
+                "candidates": [
+                    {"symbol": "BTC_USDT", "side": "long", "loss_layers": 6, "active_layers": 11},
+                    {"symbol": "SOL_USDT", "side": "short", "loss_layers": 6, "active_layers": 8},
+                ],
+            },
+        ),
+        (
+            "cross_symbol.selection.same_tie_at_deeper_layer_keeps_target",
+            "cross_symbol_select",
+            "select_group_target",
+            {
+                "selection_seed": 0,
+                "prior": {
+                    "symbol": "SOL_USDT",
+                    "side": "short",
+                    "loss_layers": 6,
+                    "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+                    "selection_seed": 1,
+                },
+                "candidates": [
+                    {"symbol": "BTC_USDT", "side": "long", "loss_layers": 7, "active_layers": 11},
+                    {"symbol": "SOL_USDT", "side": "short", "loss_layers": 7, "active_layers": 8},
+                ],
+            },
+        ),
+        (
+            "cross_symbol.selection.unique_sol_switches_immediately",
+            "cross_symbol_select",
+            "select_group_target",
+            {
+                "selection_seed": 0,
+                "prior": {
+                    "symbol": "BTC_USDT",
+                    "side": "long",
+                    "loss_layers": 4,
+                    "candidate_digest": "BTC_USDT:long",
+                },
+                "candidates": [
+                    {"symbol": "BTC_USDT", "side": "long", "loss_layers": 4, "active_layers": 10},
+                    {"symbol": "SOL_USDT", "side": "short", "loss_layers": 5, "active_layers": 7},
+                ],
+            },
+        ),
+        (
+            "cross_symbol.plan.unequal_notionals_multipliers_bbo",
+            "cross_symbol_plan",
+            "floating_loss_layer_count/plan_cross_symbol_quantity/combined_profit_rate/CrossSymbolExecutor._close_price",
+            _cross_symbol_plan_input(),
+        ),
+        (
+            "cross_symbol.plan.fixed_tail_fill_ignores_live_source_price_for_quantity",
+            "cross_symbol_plan",
+            "floating_loss_layer_count/plan_cross_symbol_quantity/combined_profit_rate/CrossSymbolExecutor._close_price",
+            _cross_symbol_plan_input(source_bid="9499", source_ask="9500"),
+        ),
+        (
+            "cross_symbol.plan.nonterminating_dynamic_layer_share",
+            "cross_symbol_plan",
+            "floating_loss_layer_count/plan_cross_symbol_quantity/combined_profit_rate/CrossSymbolExecutor._close_price",
+            _cross_symbol_plan_input(
+                target_batches=[
+                    _cross_batch(60 + index, index, "1", "1", str(50 + index))
+                    for index in range(1, 8)
+                ]
+            ),
+        ),
+        (
+            "cross_symbol.plan.exact_source_value_precedes_target_rounding",
+            "cross_symbol_plan",
+            "floating_loss_layer_count/plan_cross_symbol_quantity/combined_profit_rate/CrossSymbolExecutor._close_price",
+            _cross_symbol_plan_input(
+                source_quantity="2.1",
+                source_contract_multiplier="0.999999999999999999",
+                source_tail_fill_price="1.000000000000000001",
+                source_bid="0.8",
+                source_ask="0.9",
+                target_contract_multiplier="1",
+                target_reference_price="1",
+                target_size_step="0.1",
+                target_bid="0.9",
+                target_ask="1",
+                target_batches=[_cross_batch(70, 1, "2", "2", "1")],
+            ),
+        ),
+        (
+            "cross_symbol.plan.minimum_one_contract",
+            "cross_symbol_plan",
+            "floating_loss_layer_count/plan_cross_symbol_quantity/combined_profit_rate/CrossSymbolExecutor._close_price",
+            _cross_symbol_plan_input(
+                source_side="long",
+                source_quantity="1",
+                source_contract_multiplier="0.01",
+                source_tail_fill_price="40",
+                source_bid="44",
+                source_ask="45",
+                target_side="short",
+                target_contract_multiplier="0.01",
+                target_reference_price="100",
+                target_bid="109",
+                target_ask="110",
+                target_batches=[
+                    _cross_batch(30 + index, index, "1", "1", str(100 + index))
+                    for index in range(1, 6)
+                ],
+                selection_seed=7,
+            ),
+        ),
+        (
+            "cross_symbol.allocation.virtual_base_carries_to_next_layer",
+            "cross_symbol_allocation",
+            "plan_cross_symbol_quantity/plan_rounded_aggregate_exit",
+            {
+                "source_quantity": "3",
+                "source_contract_multiplier": "0.001",
+                "source_tail_fill_price": "10000",
+                "target_contract_multiplier": "0.01",
+                "target_reference_price": "100",
+                "target_size_step": "1",
+                "real_target_layer": 5,
+                "rolling_base_batch_id": 40,
+                "virtual_base_reference_quantity": "30",
+                "target_batches": [
+                    _cross_batch(40, 1, "30", "0.4", "100"),
+                    _cross_batch(41, 2, "5", "5", "95"),
+                    _cross_batch(42, 3, "1", "1", "90"),
+                ],
+            },
+        ),
+        (
+            "cross_symbol.mode.same_contract_falls_back_without_second_best",
+            "cross_symbol_mode",
+            "select_group_target",
+            {
+                "source_contract": "SOXL_USDT",
+                "selection_seed": 0,
+                "candidates": [
+                    {"symbol": "SOXL_USDT", "side": "long", "loss_layers": 6, "active_layers": 8},
+                    {"symbol": "ETH_USDT", "side": "short", "loss_layers": 5, "active_layers": 7},
+                ],
+            },
+        ),
+    ]
+
+
+def _legacy_case_definitions(
+    *,
+    max_value: str,
+    contracts: dict[str, Any],
+    local_long_open: dict[str, Any],
+    local_short_close: dict[str, Any],
+    allocation_batches: list[dict[str, Any]],
+) -> list[tuple[str, str, str, dict[str, Any]]]:
     thirty_layers = [
         _batch_input(index, index * 10, "1", "1", "100")
         for index in range(1, 32)
@@ -478,7 +942,35 @@ def build_fixture() -> dict[str, Any]:
                 "expected": expected,
             }
         )
-    return {"schema_version": 1, "decimal_scale": 18, "cases": cases}
+    cross_symbol_cases: list[dict[str, Any]] = []
+    for name, operation, source, inputs in _cross_symbol_case_definitions():
+        if name in names:
+            raise RuntimeError(f"duplicate golden case name: {name}")
+        names.add(name)
+        try:
+            value = RUNNERS[operation](inputs)
+        except (TypeError, ValueError) as exc:
+            expected = {
+                "error": "invalid_input",
+                "python_exception": type(exc).__name__,
+            }
+        else:
+            expected = {"ok": value}
+        cross_symbol_cases.append(
+            {
+                "name": name,
+                "operation": operation,
+                "source": source,
+                "input": inputs,
+                "expected": expected,
+            }
+        )
+    return {
+        "schema_version": 1,
+        "decimal_scale": 18,
+        "cases": cases,
+        "cross_symbol_cases": cross_symbol_cases,
+    }
 
 
 def encode_fixture() -> bytes:

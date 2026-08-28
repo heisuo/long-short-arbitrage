@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Fixed18, FixedError};
 
+pub mod cross_symbol;
 pub mod ledger;
 pub mod pricing;
 pub mod replenishment;

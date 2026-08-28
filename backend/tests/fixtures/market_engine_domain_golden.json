@@ -1474,6 +1474,795 @@
       "source": "select_aggregate_slice/allocate_exit"
     }
   ],
+  "cross_symbol_cases": [
+    {
+      "expected": {
+        "ok": 5
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "107",
+            "id": 1,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "106",
+            "id": 2,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 2
+          },
+          {
+            "average_price": "105",
+            "id": 3,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 3
+          },
+          {
+            "average_price": "104",
+            "id": 4,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 4
+          },
+          {
+            "average_price": "103",
+            "id": 5,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 5
+          },
+          {
+            "average_price": "102",
+            "id": 6,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 6
+          },
+          {
+            "average_price": "101",
+            "id": 7,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 7
+          }
+        ],
+        "close_price": "102",
+        "side": "long"
+      },
+      "name": "cross_symbol.layers.long_boundary_five",
+      "operation": "cross_symbol_floating_layers",
+      "source": "floating_loss_layer_count"
+    },
+    {
+      "expected": {
+        "ok": 7
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "107",
+            "id": 1,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "106",
+            "id": 2,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 2
+          },
+          {
+            "average_price": "105",
+            "id": 3,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 3
+          },
+          {
+            "average_price": "104",
+            "id": 4,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 4
+          },
+          {
+            "average_price": "103",
+            "id": 5,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 5
+          },
+          {
+            "average_price": "102",
+            "id": 6,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 6
+          },
+          {
+            "average_price": "101",
+            "id": 7,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 7
+          }
+        ],
+        "close_price": "100",
+        "side": "long"
+      },
+      "name": "cross_symbol.layers.long_boundary_seven",
+      "operation": "cross_symbol_floating_layers",
+      "source": "floating_loss_layer_count"
+    },
+    {
+      "expected": {
+        "ok": 1
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "90",
+            "id": 20,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "100",
+            "id": 21,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 2
+          },
+          {
+            "average_price": "110",
+            "id": 22,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 3
+          }
+        ],
+        "close_price": "100",
+        "side": "short"
+      },
+      "name": "cross_symbol.layers.short_ask_equality_not_loss",
+      "operation": "cross_symbol_floating_layers",
+      "source": "floating_loss_layer_count"
+    },
+    {
+      "expected": {
+        "ok": {
+          "candidate_digest": "SOL_USDT:short",
+          "loss_layers": 7,
+          "selection_seed": 0,
+          "side": "short",
+          "symbol": "SOL_USDT"
+        }
+      },
+      "input": {
+        "candidates": [
+          {
+            "active_layers": 10,
+            "loss_layers": 4,
+            "side": "long",
+            "symbol": "BTC_USDT"
+          },
+          {
+            "active_layers": 7,
+            "loss_layers": 7,
+            "side": "short",
+            "symbol": "SOL_USDT"
+          }
+        ],
+        "selection_seed": 0
+      },
+      "name": "cross_symbol.selection.direction_agnostic_max_loss",
+      "operation": "cross_symbol_select",
+      "source": "select_group_target"
+    },
+    {
+      "expected": {
+        "ok": {
+          "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+          "loss_layers": 6,
+          "selection_seed": 1,
+          "side": "short",
+          "symbol": "SOL_USDT"
+        }
+      },
+      "input": {
+        "candidates": [
+          {
+            "active_layers": 8,
+            "loss_layers": 6,
+            "side": "short",
+            "symbol": "SOL_USDT"
+          },
+          {
+            "active_layers": 11,
+            "loss_layers": 6,
+            "side": "long",
+            "symbol": "BTC_USDT"
+          }
+        ],
+        "selection_seed": 1
+      },
+      "name": "cross_symbol.selection.deterministic_tie_seed",
+      "operation": "cross_symbol_select",
+      "source": "select_group_target"
+    },
+    {
+      "expected": {
+        "ok": {
+          "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+          "loss_layers": 6,
+          "selection_seed": 1,
+          "side": "short",
+          "symbol": "SOL_USDT"
+        }
+      },
+      "input": {
+        "candidates": [
+          {
+            "active_layers": 11,
+            "loss_layers": 6,
+            "side": "long",
+            "symbol": "BTC_USDT"
+          },
+          {
+            "active_layers": 8,
+            "loss_layers": 6,
+            "side": "short",
+            "symbol": "SOL_USDT"
+          }
+        ],
+        "prior": {
+          "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+          "loss_layers": 6,
+          "selection_seed": 1,
+          "side": "short",
+          "symbol": "SOL_USDT"
+        },
+        "selection_seed": 0
+      },
+      "name": "cross_symbol.selection.restart_keeps_stable_tie",
+      "operation": "cross_symbol_select",
+      "source": "select_group_target"
+    },
+    {
+      "expected": {
+        "ok": {
+          "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+          "loss_layers": 7,
+          "selection_seed": 1,
+          "side": "short",
+          "symbol": "SOL_USDT"
+        }
+      },
+      "input": {
+        "candidates": [
+          {
+            "active_layers": 11,
+            "loss_layers": 7,
+            "side": "long",
+            "symbol": "BTC_USDT"
+          },
+          {
+            "active_layers": 8,
+            "loss_layers": 7,
+            "side": "short",
+            "symbol": "SOL_USDT"
+          }
+        ],
+        "prior": {
+          "candidate_digest": "BTC_USDT:long|SOL_USDT:short",
+          "loss_layers": 6,
+          "selection_seed": 1,
+          "side": "short",
+          "symbol": "SOL_USDT"
+        },
+        "selection_seed": 0
+      },
+      "name": "cross_symbol.selection.same_tie_at_deeper_layer_keeps_target",
+      "operation": "cross_symbol_select",
+      "source": "select_group_target"
+    },
+    {
+      "expected": {
+        "ok": {
+          "candidate_digest": "SOL_USDT:short",
+          "loss_layers": 5,
+          "selection_seed": 0,
+          "side": "short",
+          "symbol": "SOL_USDT"
+        }
+      },
+      "input": {
+        "candidates": [
+          {
+            "active_layers": 10,
+            "loss_layers": 4,
+            "side": "long",
+            "symbol": "BTC_USDT"
+          },
+          {
+            "active_layers": 7,
+            "loss_layers": 5,
+            "side": "short",
+            "symbol": "SOL_USDT"
+          }
+        ],
+        "prior": {
+          "candidate_digest": "BTC_USDT:long",
+          "loss_layers": 4,
+          "side": "long",
+          "symbol": "BTC_USDT"
+        },
+        "selection_seed": 0
+      },
+      "name": "cross_symbol.selection.unique_sol_switches_immediately",
+      "operation": "cross_symbol_select",
+      "source": "select_group_target"
+    },
+    {
+      "expected": {
+        "ok": {
+          "combined_pnl_usdt": "0.300000000000000000",
+          "rate": "1.000000000000000000",
+          "raw_target_quantity": "6.000000000000000000",
+          "real_target_layer": 5,
+          "selection_seed": 41,
+          "selection_share": "0.100000000000000000",
+          "source_notional_usdt": "30.000000000000000000",
+          "source_pnl_usdt": "0.300000000000000000",
+          "target_pnl_usdt": "0.000000000000000000",
+          "target_quantity": "6.000000000000000000"
+        }
+      },
+      "input": {
+        "selection_seed": 41,
+        "source_ask": "9900",
+        "source_bid": "9899",
+        "source_contract_multiplier": "0.001",
+        "source_quantity": "3",
+        "source_side": "short",
+        "source_tail_fill_price": "10000",
+        "target_ask": "50.2",
+        "target_batches": [
+          {
+            "average_price": "55",
+            "id": 10,
+            "original_quantity": "10",
+            "remaining_quantity": "10",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "54",
+            "id": 11,
+            "original_quantity": "10",
+            "remaining_quantity": "10",
+            "sequence_no": 2
+          },
+          {
+            "average_price": "53",
+            "id": 12,
+            "original_quantity": "10",
+            "remaining_quantity": "10",
+            "sequence_no": 3
+          },
+          {
+            "average_price": "52",
+            "id": 13,
+            "original_quantity": "10",
+            "remaining_quantity": "10",
+            "sequence_no": 4
+          },
+          {
+            "average_price": "51",
+            "id": 14,
+            "original_quantity": "10",
+            "remaining_quantity": "10",
+            "sequence_no": 5
+          },
+          {
+            "average_price": "40",
+            "id": 15,
+            "original_quantity": "10",
+            "remaining_quantity": "10",
+            "sequence_no": 6
+          }
+        ],
+        "target_bid": "50",
+        "target_configured_base_quantity": "100",
+        "target_contract_multiplier": "0.01",
+        "target_reference_price": "50",
+        "target_side": "long",
+        "target_size_step": "1"
+      },
+      "name": "cross_symbol.plan.unequal_notionals_multipliers_bbo",
+      "operation": "cross_symbol_plan",
+      "source": "floating_loss_layer_count/plan_cross_symbol_quantity/combined_profit_rate/CrossSymbolExecutor._close_price"
+    },
+    {
+      "expected": {
+        "ok": {
+          "combined_pnl_usdt": "1.500000000000000000",
+          "rate": "5.000000000000000000",
+          "raw_target_quantity": "6.000000000000000000",
+          "real_target_layer": 5,
+          "selection_seed": 41,
+          "selection_share": "0.100000000000000000",
+          "source_notional_usdt": "30.000000000000000000",
+          "source_pnl_usdt": "1.500000000000000000",
+          "target_pnl_usdt": "0.000000000000000000",
+          "target_quantity": "6.000000000000000000"
+        }
+      },
+      "input": {
+        "selection_seed": 41,
+        "source_ask": "9500",
+        "source_bid": "9499",
+        "source_contract_multiplier": "0.001",
+        "source_quantity": "3",
+        "source_side": "short",
+        "source_tail_fill_price": "10000",
+        "target_ask": "50.2",
+        "target_batches": [
+          {
+            "average_price": "55",
+            "id": 10,
+            "original_quantity": "10",
+            "remaining_quantity": "10",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "54",
+            "id": 11,
+            "original_quantity": "10",
+            "remaining_quantity": "10",
+            "sequence_no": 2
+          },
+          {
+            "average_price": "53",
+            "id": 12,
+            "original_quantity": "10",
+            "remaining_quantity": "10",
+            "sequence_no": 3
+          },
+          {
+            "average_price": "52",
+            "id": 13,
+            "original_quantity": "10",
+            "remaining_quantity": "10",
+            "sequence_no": 4
+          },
+          {
+            "average_price": "51",
+            "id": 14,
+            "original_quantity": "10",
+            "remaining_quantity": "10",
+            "sequence_no": 5
+          },
+          {
+            "average_price": "40",
+            "id": 15,
+            "original_quantity": "10",
+            "remaining_quantity": "10",
+            "sequence_no": 6
+          }
+        ],
+        "target_bid": "50",
+        "target_configured_base_quantity": "100",
+        "target_contract_multiplier": "0.01",
+        "target_reference_price": "50",
+        "target_side": "long",
+        "target_size_step": "1"
+      },
+      "name": "cross_symbol.plan.fixed_tail_fill_ignores_live_source_price_for_quantity",
+      "operation": "cross_symbol_plan",
+      "source": "floating_loss_layer_count/plan_cross_symbol_quantity/combined_profit_rate/CrossSymbolExecutor._close_price"
+    },
+    {
+      "expected": {
+        "ok": {
+          "combined_pnl_usdt": "0.300000000000000000",
+          "rate": "1.000000000000000000",
+          "raw_target_quantity": "4.285714285714285714",
+          "real_target_layer": 7,
+          "selection_seed": 41,
+          "selection_share": "0.071428571428571429",
+          "source_notional_usdt": "30.000000000000000000",
+          "source_pnl_usdt": "0.300000000000000000",
+          "target_pnl_usdt": "0.000000000000000000",
+          "target_quantity": "4.000000000000000000"
+        }
+      },
+      "input": {
+        "selection_seed": 41,
+        "source_ask": "9900",
+        "source_bid": "9899",
+        "source_contract_multiplier": "0.001",
+        "source_quantity": "3",
+        "source_side": "short",
+        "source_tail_fill_price": "10000",
+        "target_ask": "50.2",
+        "target_batches": [
+          {
+            "average_price": "51",
+            "id": 61,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "52",
+            "id": 62,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 2
+          },
+          {
+            "average_price": "53",
+            "id": 63,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 3
+          },
+          {
+            "average_price": "54",
+            "id": 64,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 4
+          },
+          {
+            "average_price": "55",
+            "id": 65,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 5
+          },
+          {
+            "average_price": "56",
+            "id": 66,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 6
+          },
+          {
+            "average_price": "57",
+            "id": 67,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 7
+          }
+        ],
+        "target_bid": "50",
+        "target_configured_base_quantity": "100",
+        "target_contract_multiplier": "0.01",
+        "target_reference_price": "50",
+        "target_side": "long",
+        "target_size_step": "1"
+      },
+      "name": "cross_symbol.plan.nonterminating_dynamic_layer_share",
+      "operation": "cross_symbol_plan",
+      "source": "floating_loss_layer_count/plan_cross_symbol_quantity/combined_profit_rate/CrossSymbolExecutor._close_price"
+    },
+    {
+      "expected": {
+        "ok": {
+          "combined_pnl_usdt": "0.110000000000000002",
+          "rate": "5.238095238095238185",
+          "raw_target_quantity": "1.050000000000000000",
+          "real_target_layer": 1,
+          "selection_seed": 41,
+          "selection_share": "0.500000000000000000",
+          "source_notional_usdt": "2.100000000000000000",
+          "source_pnl_usdt": "0.210000000000000002",
+          "target_pnl_usdt": "-0.100000000000000000",
+          "target_quantity": "1.000000000000000000"
+        }
+      },
+      "input": {
+        "selection_seed": 41,
+        "source_ask": "0.9",
+        "source_bid": "0.8",
+        "source_contract_multiplier": "0.999999999999999999",
+        "source_quantity": "2.1",
+        "source_side": "short",
+        "source_tail_fill_price": "1.000000000000000001",
+        "target_ask": "1",
+        "target_batches": [
+          {
+            "average_price": "1",
+            "id": 70,
+            "original_quantity": "2",
+            "remaining_quantity": "2",
+            "sequence_no": 1
+          }
+        ],
+        "target_bid": "0.9",
+        "target_configured_base_quantity": "100",
+        "target_contract_multiplier": "1",
+        "target_reference_price": "1",
+        "target_side": "long",
+        "target_size_step": "0.1"
+      },
+      "name": "cross_symbol.plan.exact_source_value_precedes_target_rounding",
+      "operation": "cross_symbol_plan",
+      "source": "floating_loss_layer_count/plan_cross_symbol_quantity/combined_profit_rate/CrossSymbolExecutor._close_price"
+    },
+    {
+      "expected": {
+        "ok": {
+          "combined_pnl_usdt": "-0.060000000000000000",
+          "rate": "-15.000000000000000000",
+          "raw_target_quantity": "0.040000000000000000",
+          "real_target_layer": 5,
+          "selection_seed": 7,
+          "selection_share": "0.100000000000000000",
+          "source_notional_usdt": "0.400000000000000000",
+          "source_pnl_usdt": "0.040000000000000000",
+          "target_pnl_usdt": "-0.100000000000000000",
+          "target_quantity": "1.000000000000000000"
+        }
+      },
+      "input": {
+        "selection_seed": 7,
+        "source_ask": "45",
+        "source_bid": "44",
+        "source_contract_multiplier": "0.01",
+        "source_quantity": "1",
+        "source_side": "long",
+        "source_tail_fill_price": "40",
+        "target_ask": "110",
+        "target_batches": [
+          {
+            "average_price": "101",
+            "id": 31,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "102",
+            "id": 32,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 2
+          },
+          {
+            "average_price": "103",
+            "id": 33,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 3
+          },
+          {
+            "average_price": "104",
+            "id": 34,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 4
+          },
+          {
+            "average_price": "105",
+            "id": 35,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 5
+          }
+        ],
+        "target_bid": "109",
+        "target_configured_base_quantity": "100",
+        "target_contract_multiplier": "0.01",
+        "target_reference_price": "100",
+        "target_side": "short",
+        "target_size_step": "1"
+      },
+      "name": "cross_symbol.plan.minimum_one_contract",
+      "operation": "cross_symbol_plan",
+      "source": "floating_loss_layer_count/plan_cross_symbol_quantity/combined_profit_rate/CrossSymbolExecutor._close_price"
+    },
+    {
+      "expected": {
+        "ok": {
+          "actual_target_quantity": "3.000000000000000000",
+          "allocations": [
+            {
+              "batch_id": 40,
+              "quantity": "0.400000000000000000"
+            },
+            {
+              "batch_id": 41,
+              "quantity": "2.600000000000000000"
+            }
+          ],
+          "planned_target_quantity": "3.000000000000000000",
+          "virtual_base_batch_id": 40
+        }
+      },
+      "input": {
+        "real_target_layer": 5,
+        "rolling_base_batch_id": 40,
+        "source_contract_multiplier": "0.001",
+        "source_quantity": "3",
+        "source_tail_fill_price": "10000",
+        "target_batches": [
+          {
+            "average_price": "100",
+            "id": 40,
+            "original_quantity": "30",
+            "remaining_quantity": "0.4",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "95",
+            "id": 41,
+            "original_quantity": "5",
+            "remaining_quantity": "5",
+            "sequence_no": 2
+          },
+          {
+            "average_price": "90",
+            "id": 42,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 3
+          }
+        ],
+        "target_contract_multiplier": "0.01",
+        "target_reference_price": "100",
+        "target_size_step": "1",
+        "virtual_base_reference_quantity": "30"
+      },
+      "name": "cross_symbol.allocation.virtual_base_carries_to_next_layer",
+      "operation": "cross_symbol_allocation",
+      "source": "plan_cross_symbol_quantity/plan_rounded_aggregate_exit"
+    },
+    {
+      "expected": {
+        "ok": {
+          "mode": "same_symbol_fallback",
+          "selection": {
+            "candidate_digest": "SOXL_USDT:long",
+            "loss_layers": 6,
+            "selection_seed": 0,
+            "side": "long",
+            "symbol": "SOXL_USDT"
+          }
+        }
+      },
+      "input": {
+        "candidates": [
+          {
+            "active_layers": 8,
+            "loss_layers": 6,
+            "side": "long",
+            "symbol": "SOXL_USDT"
+          },
+          {
+            "active_layers": 7,
+            "loss_layers": 5,
+            "side": "short",
+            "symbol": "ETH_USDT"
+          }
+        ],
+        "selection_seed": 0,
+        "source_contract": "SOXL_USDT"
+      },
+      "name": "cross_symbol.mode.same_contract_falls_back_without_second_best",
+      "operation": "cross_symbol_mode",
+      "source": "select_group_target"
+    }
+  ],
   "decimal_scale": 18,
   "schema_version": 1
 }
