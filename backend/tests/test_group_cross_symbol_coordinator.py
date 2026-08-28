@@ -2,15 +2,19 @@ from __future__ import annotations
 
 from datetime import timedelta
 from decimal import Decimal
+import hashlib
 
 import pytest
+from alembic import command
 
+from app.core.database import _alembic_config
 from app.models import (
     ContractCache,
     CrossSymbolAggregateGroup,
     ExecutionCycleRuntime,
     GroupTargetSelection,
     ManagedOrder,
+    PositionAuditSnapshot,
     SideCycle,
     StrategyGroupSymbol,
     StrategyRun,
@@ -21,6 +25,13 @@ from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.group_aggregation_repository import GroupAggregationRepository
 from app.services.group_cross_symbol_coordinator import GroupCrossSymbolCoordinator
 from app.services.live_market_hub import LiveMarketHub
+from app.services.market_engine_protocol import (
+    FrameHeader,
+    decode_client_frame,
+    encode_frame,
+    state_snapshot_frame,
+)
+from app.services.market_engine_snapshot import MarketEngineSnapshotBuilder
 from tests.cross_symbol_fixtures import NOW, cross_symbol_context
 
 
@@ -248,6 +259,151 @@ async def test_same_contract_max_target_cancels_stale_tracking_without_a_success
         assert selection.selected_contract == "ETH_USDT"
         groups = list(session.scalars(select(CrossSymbolAggregateGroup)))
         assert [(item.id, item.status) for item in groups] == [(stale.id, "canceled")]
+
+
+@pytest.mark.asyncio
+async def test_revision19_seed_backfill_repairs_selected_sol_before_snapshot(tmp_path):
+    database, ids = cross_symbol_context(
+        tmp_path,
+        allowed_contracts_json='["BTC_USDT","SOL_USDT"]',
+        source_contract="SOL_USDT",
+    )
+    digest = hashlib.sha256(
+        b"BTC_USDT:long|SOL_USDT:short"
+    ).hexdigest()
+    with database.session() as session:
+        symbol = session.get(StrategyGroupSymbol, ids["SOL_USDT:symbol"])
+        selection = session.scalar(
+            select(GroupTargetSelection).where(
+                GroupTargetSelection.strategy_group_id == ids["group"]
+            )
+        )
+        selection.selected_symbol_id = symbol.id
+        selection.selected_contract = "SOL_USDT"
+        selection.selected_side = "short"
+        selection.max_loss_layers = 2
+        selection.target_active_layers = 2
+        selection.candidate_digest = digest
+        selection.selection_seed = 1
+        selection.version = 7
+        for environment in ("live", "testnet"):
+            for contract, multiplier in (
+                ("BTC_USDT", "0.001"),
+                ("SOL_USDT", "0.01"),
+            ):
+                session.add(
+                    ContractCache(
+                        environment=environment,
+                        settle="usdt",
+                        symbol=contract,
+                        status="trading",
+                        quanto_multiplier=Decimal(multiplier),
+                        order_size_min=Decimal("1"),
+                        order_size_step=Decimal("1"),
+                        price_precision=8,
+                        leverage_max=Decimal("100"),
+                        raw_version=f"{environment}-{contract}",
+                        synced_at=NOW,
+                    )
+                )
+        for contract, long_size, short_size in (
+            ("BTC_USDT", Decimal("3"), Decimal("0")),
+            ("SOL_USDT", Decimal("0"), Decimal("4")),
+        ):
+            run = session.get(StrategyRun, ids[f"{contract}:run"])
+            session.add(
+                PositionAuditSnapshot(
+                    run_id=run.id,
+                    strategy_id=run.strategy_id,
+                    api_connection_id=ids["connection"],
+                    environment="testnet",
+                    settle="usdt",
+                    contract=contract,
+                    observed_at=NOW,
+                    reason="startup_reconcile",
+                    consistency_status="matched",
+                    event_fingerprint=format(run.id, "064x"),
+                    gate_long_size=long_size,
+                    gate_long_entry_price=(
+                        Decimal("101") if long_size > 0 else None
+                    ),
+                    gate_short_size=short_size,
+                    gate_short_entry_price=(
+                        Decimal("101") if short_size > 0 else None
+                    ),
+                    local_long_size=long_size,
+                    local_long_average_price=(
+                        Decimal("101") if long_size > 0 else None
+                    ),
+                    local_short_size=short_size,
+                    local_short_average_price=(
+                        Decimal("101") if short_size > 0 else None
+                    ),
+                    open_ordinary_orders=0,
+                    open_condition_orders=0,
+                    created_at=NOW,
+                )
+            )
+        session.commit()
+
+    config = _alembic_config(str(database.engine.url))
+    with database.engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "20260825_19")
+        command.upgrade(config, "20260828_20")
+
+    repository = GroupAggregationRepository(database)
+    migrated = repository.target_selection(ids["group"])
+    assert migrated is not None
+    assert migrated.selected_contract == "SOL_USDT"
+    assert migrated.selection_seed == 0
+    assert migrated.version == 7
+
+    hub = LiveMarketHub(
+        {"BTC_USDT", "SOL_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    await hub.publish(market("trade", "BTC_USDT", price="89"))
+    await hub.publish(
+        market("book_ticker", "BTC_USDT", bid="89", ask="90")
+    )
+    await hub.publish(market("trade", "SOL_USDT", price="103"))
+    await hub.publish(
+        market("book_ticker", "SOL_USDT", bid="102", ask="103")
+    )
+    coordinator = GroupCrossSymbolCoordinator(
+        database=database,
+        repository=repository,
+        market_hub=hub,
+        strategy_group_id=ids["group"],
+        selection_index_factory=lambda _length: (_ for _ in ()).throw(
+            AssertionError("legacy seed repair must not randomize")
+        ),
+    )
+
+    coordinator.refresh()
+
+    repaired = repository.target_selection(ids["group"])
+    assert repaired is not None
+    assert repaired.selected_contract == "SOL_USDT"
+    assert repaired.selection_seed == 1
+    assert repaired.version == 8
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "gen-legacy")
+    assert len(snapshot.target_selections) == 1
+    assert snapshot.target_selections[0].contract == "SOL_USDT"
+    assert snapshot.target_selections[0].selection_seed == 1
+    header = FrameHeader(
+        protocol_version=1,
+        engine_generation="gen-legacy",
+        strategy_group_id=ids["group"],
+        message_id="123e4567-e89b-12d3-a456-426614174000",
+        sent_at=1,
+    )
+    encoded = encode_frame(state_snapshot_frame(header, snapshot))
+    decoded = decode_client_frame(encoded[4:])
+    assert decoded.payload["target_selections"][0]["contract"] == "SOL_USDT"
+    assert decoded.payload["target_selections"][0]["selection_seed"] == 1
 
 
 def test_tracking_plan_accepts_minimum_one_above_point_nine_five_raw(tmp_path):

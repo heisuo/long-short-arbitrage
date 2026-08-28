@@ -1740,6 +1740,44 @@
       "expected": {
         "ok": {
           "candidate_digest": "97083efd39da216a274f603f7e0b1ce20e920e4b9d7f5f4c31db0a192161e5e2",
+          "loss_layers": 6,
+          "selection_seed": 1,
+          "side": "short",
+          "symbol": "SOL_USDT"
+        }
+      },
+      "input": {
+        "candidates": [
+          {
+            "active_layers": 11,
+            "loss_layers": 6,
+            "side": "long",
+            "symbol": "BTC_USDT"
+          },
+          {
+            "active_layers": 8,
+            "loss_layers": 6,
+            "side": "short",
+            "symbol": "SOL_USDT"
+          }
+        ],
+        "prior": {
+          "candidate_digest": "97083efd39da216a274f603f7e0b1ce20e920e4b9d7f5f4c31db0a192161e5e2",
+          "loss_layers": 6,
+          "selection_seed": 0,
+          "side": "short",
+          "symbol": "SOL_USDT"
+        },
+        "selection_seed": 0
+      },
+      "name": "cross_symbol.selection.legacy_seed_repairs_retained_sol",
+      "operation": "cross_symbol_select",
+      "source": "select_group_target"
+    },
+    {
+      "expected": {
+        "ok": {
+          "candidate_digest": "97083efd39da216a274f603f7e0b1ce20e920e4b9d7f5f4c31db0a192161e5e2",
           "loss_layers": 7,
           "selection_seed": 1,
           "side": "short",

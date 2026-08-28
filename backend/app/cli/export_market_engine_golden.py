@@ -719,6 +719,25 @@ def _cross_symbol_case_definitions() -> list[tuple[str, str, str, dict[str, Any]
             },
         ),
         (
+            "cross_symbol.selection.legacy_seed_repairs_retained_sol",
+            "cross_symbol_select",
+            "select_group_target",
+            {
+                "selection_seed": 0,
+                "prior": {
+                    "symbol": "SOL_USDT",
+                    "side": "short",
+                    "loss_layers": 6,
+                    "candidate_digest": "97083efd39da216a274f603f7e0b1ce20e920e4b9d7f5f4c31db0a192161e5e2",
+                    "selection_seed": 0,
+                },
+                "candidates": [
+                    {"symbol": "BTC_USDT", "side": "long", "loss_layers": 6, "active_layers": 11},
+                    {"symbol": "SOL_USDT", "side": "short", "loss_layers": 6, "active_layers": 8},
+                ],
+            },
+        ),
+        (
             "cross_symbol.selection.same_tie_at_deeper_layer_keeps_target",
             "cross_symbol_select",
             "select_group_target",

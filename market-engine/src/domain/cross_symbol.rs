@@ -362,14 +362,18 @@ pub fn select_target(
             })
     });
     let (selected, persisted_seed) = if let Some(previous) = retained {
-        let selected = tied
+        let (index, selected) = tied
             .iter()
             .copied()
-            .find(|candidate| {
+            .enumerate()
+            .find(|(_, candidate)| {
                 candidate.contract == previous.contract && candidate.side == previous.side
             })
             .ok_or(DomainError::InvalidInput("persisted target is invalid"))?;
-        (selected, previous.selection_seed)
+        (
+            selected,
+            u64::try_from(index).map_err(|_| DomainError::Overflow)?,
+        )
     } else if tied.len() == 1 {
         (tied[0], 0)
     } else {

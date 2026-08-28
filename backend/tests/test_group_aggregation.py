@@ -78,7 +78,7 @@ def test_unchanged_tie_keeps_persisted_target_without_randomizing_again():
         candidate_digest=hashlib.sha256(
             b"BTC_USDT:long|SOL_USDT:short"
         ).hexdigest(),
-        selection_seed=1,
+        selection_seed=0,
     )
     choose_calls = 0
 
@@ -164,6 +164,34 @@ def test_new_tie_persists_injected_sorted_index_across_restart_and_deeper_layers
     assert restarted.loss_layers == 7
     assert restarted.candidate_digest == initial.candidate_digest
     assert restarted.selection_seed == 1
+
+
+@pytest.mark.parametrize("legacy_seed", (0, 2, 2_147_483_647))
+def test_retained_tie_repairs_legacy_seed_to_selected_sorted_index(legacy_seed):
+    prior = TargetSelection(
+        symbol="SOL_USDT",
+        side=Side.SHORT,
+        loss_layers=6,
+        candidate_digest=hashlib.sha256(
+            b"BTC_USDT:long|SOL_USDT:short"
+        ).hexdigest(),
+        selection_seed=legacy_seed,
+    )
+
+    selected = select_group_target(
+        (
+            candidate("BTC_USDT", Side.LONG, loss_layers=6, active_layers=11),
+            candidate("SOL_USDT", Side.SHORT, loss_layers=6, active_layers=8),
+        ),
+        prior=prior,
+        choose_index=lambda _length: (_ for _ in ()).throw(
+            AssertionError("legacy seed repair must not randomize the retained target")
+        ),
+    )
+
+    assert selected.symbol == "SOL_USDT"
+    assert selected.side is Side.SHORT
+    assert selected.selection_seed == 1
 
 
 def test_selection_index_factory_must_return_a_bounded_integer():

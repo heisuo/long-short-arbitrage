@@ -7,7 +7,7 @@ from app.cli.export_market_engine_golden import encode_fixture
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "market_engine_domain_golden.json"
-EXPECTED_SHA256 = "ef5899d5487ebc2bfbce32c60eb29f897447cd93220a099362e90e70d6e95353"
+EXPECTED_SHA256 = "5d9d54b1f1f11b4750d92b21d0f7e8fdb4ae480486e3ce0ede3a6e0c47c4f306"
 
 
 def test_committed_market_engine_domain_fixture_matches_production_export() -> None:

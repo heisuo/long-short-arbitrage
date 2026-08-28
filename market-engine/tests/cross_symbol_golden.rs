@@ -288,7 +288,7 @@ fn rust_cross_symbol_domain_matches_python_golden_vectors() {
     .expect("the committed golden fixture is valid JSON");
     assert_eq!(fixture.schema_version, 1);
     assert_eq!(fixture.decimal_scale, 18);
-    assert_eq!(fixture.cross_symbol_cases.len(), 15);
+    assert_eq!(fixture.cross_symbol_cases.len(), 16);
     for case in fixture.cross_symbol_cases {
         assert!(
             !case.source.is_empty(),
@@ -347,6 +347,57 @@ fn installed_snapshot() -> CrossSymbolPlanSnapshot {
             side: Side::Long,
         }],
     }
+}
+
+#[test]
+fn legacy_retained_seed_is_canonicalized_without_retargeting_and_installs() {
+    let digest = "97083efd39da216a274f603f7e0b1ce20e920e4b9d7f5f4c31db0a192161e5e2";
+    let candidates = [
+        TargetCandidate {
+            contract: "BTC_USDT".into(),
+            side: Side::Long,
+            loss_layers: 6,
+            active_layers: 11,
+        },
+        TargetCandidate {
+            contract: "SOL_USDT".into(),
+            side: Side::Short,
+            loss_layers: 6,
+            active_layers: 8,
+        },
+    ];
+    let legacy = TargetSelection {
+        contract: "SOL_USDT".into(),
+        side: Side::Short,
+        loss_layers: 6,
+        candidate_digest: digest.into(),
+        selection_seed: 0,
+    };
+
+    let repaired = select_target(&candidates, Some(&legacy), 0)
+        .expect("legacy selection is valid")
+        .expect("a target remains selected");
+
+    assert_eq!(repaired.contract, "SOL_USDT");
+    assert_eq!(repaired.side, Side::Short);
+    assert_eq!(repaired.selection_seed, 1);
+    assert!(select_target(&candidates, None, 2).is_err());
+    let mut snapshot = installed_snapshot();
+    snapshot.target_contract = repaired.contract;
+    snapshot.target_side = repaired.side;
+    snapshot.selection_seed = repaired.selection_seed;
+    snapshot.candidate_digest = repaired.candidate_digest;
+    snapshot.selection_candidates = vec![
+        TargetIdentity {
+            contract: "BTC_USDT".into(),
+            side: Side::Long,
+        },
+        TargetIdentity {
+            contract: "SOL_USDT".into(),
+            side: Side::Short,
+        },
+    ];
+    assert!(CombinedPnlFormula::install(snapshot).is_ok());
 }
 
 #[test]

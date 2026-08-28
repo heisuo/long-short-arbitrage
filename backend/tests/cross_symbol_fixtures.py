@@ -41,6 +41,7 @@ def cross_symbol_context(
     *,
     environment: str = "testnet",
     allowed_contracts_json: str = '["BTC_USDT","ETH_USDT"]',
+    source_contract: str = "ETH_USDT",
 ):
     database = Database(f"sqlite:///{tmp_path / 'cross-symbol.db'}")
     database.migrate()
@@ -85,7 +86,7 @@ def cross_symbol_context(
                 )
             )
         ids: dict[str, int] = {"group": group.id, "connection": connection.id}
-        for contract in ("ETH_USDT", "BTC_USDT"):
+        for contract in (source_contract, "BTC_USDT"):
             strategy = StrategyConfig(
                 name=contract,
                 connection=connection,
@@ -126,7 +127,7 @@ def cross_symbol_context(
             )
             session.add(run)
             session.flush()
-            side = "short" if contract == "ETH_USDT" else "long"
+            side = "short" if contract == source_contract else "long"
             cycle = SideCycle(
                 run_id=run.id,
                 side=side,
@@ -160,7 +161,7 @@ def cross_symbol_context(
                     (Decimal("2"), Decimal("2")),
                     (Decimal("2"), Decimal("2")),
                 )
-                if contract == "ETH_USDT"
+                if contract == source_contract
                 else (
                     (Decimal("1"), Decimal("1")),
                     (Decimal("2"), Decimal("2")),
@@ -207,7 +208,7 @@ def cross_symbol_context(
                 ids[f"{contract}:batch:{index}"] = batch.id
             runtime.rolling_base_batch_id = first_batch_id
             runtime.rolling_base_reference_quantity = (
-                Decimal("2") if contract == "ETH_USDT" else Decimal("20")
+                Decimal("2") if contract == source_contract else Decimal("20")
             )
             runtime.rolling_base_reference_average_price = Decimal("101")
         session.add(

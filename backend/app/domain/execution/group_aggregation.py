@@ -109,12 +109,12 @@ def select_group_target(
         else None
     )
     if retained is not None:
-        picked = next(
-            candidate
-            for candidate in tied
-            if (candidate.symbol, candidate.side) == (retained.symbol, retained.side)
+        selection_seed, picked = next(
+            (index, candidate)
+            for index, candidate in enumerate(tied)
+            if (candidate.symbol, candidate.side)
+            == (retained.symbol, retained.side)
         )
-        selection_seed = retained.selection_seed
     elif len(tied) == 1:
         picked = tied[0]
         selection_seed = 0
