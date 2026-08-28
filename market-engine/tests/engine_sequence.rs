@@ -3,12 +3,13 @@ use std::time::{Duration, Instant};
 use market_engine::{
     Fixed18,
     dependency::{AggregateId, AggregateKind},
-    engine::StrategyEngine,
+    engine::{DispatchOutcome, DispatchUpdate, EngineFault, FillUpdate, StrategyEngine},
     gate::Contract,
     market::BboEvent,
     state::{
         AggregateDependencySnapshot, ContractMetadataSnapshot, CrossSymbolAggregateSnapshot,
-        CrossSymbolLegSnapshot, CycleTrackerSnapshot, PositionSnapshot, RunTrackerSnapshot,
+        CrossSymbolLegSnapshot, CycleTrackerSnapshot, PositionSnapshot, QuantityLockSnapshot,
+        RunTrackerSnapshot, SameSymbolAggregateSnapshot, SameSymbolAllocationSnapshot,
         SideCycleSnapshot, StateSnapshot, StrategyRuleSnapshot, StrategyRunSnapshot,
         StrategySymbolSnapshot, TakeProfitTierSnapshot, TargetSelectionSnapshot,
         VirtualBatchSnapshot,
@@ -302,6 +303,247 @@ fn add_btc_short(snapshot: &mut StateSnapshot) {
     });
 }
 
+fn same_symbol_aggregate_snapshot(generation: &str) -> StateSnapshot {
+    let mut snapshot = one_symbol_snapshot(generation, "running", true);
+    snapshot.symbols[0].direction = "both".to_owned();
+    snapshot.positions[0].local_long_size = fixed("2");
+    snapshot.positions[0].local_long_average_price = Some(fixed("100"));
+    snapshot.positions[0].local_short_size = fixed("1");
+    snapshot.positions[0].local_short_average_price = Some(fixed("110"));
+    snapshot.positions[0].gate_long_size = Some(fixed("2"));
+    snapshot.positions[0].gate_long_entry_price = Some(fixed("100"));
+    snapshot.positions[0].gate_short_size = Some(fixed("1"));
+    snapshot.positions[0].gate_short_entry_price = Some(fixed("110"));
+    snapshot.virtual_batches[0].original_quantity = fixed("2");
+    snapshot.virtual_batches[0].remaining_quantity = fixed("2");
+    snapshot.cycle_trackers[0].rolling_base_reference_quantity = Some(fixed("2"));
+    snapshot.cycles.push(SideCycleSnapshot {
+        id: 202,
+        run_id: 101,
+        side: "short".to_owned(),
+        cycle_no: 2,
+        status: "running".to_owned(),
+        next_layer: 2,
+        last_fill_price: Some(fixed("110")),
+        armed: false,
+        extremum_price: None,
+        peak_profit_rate: fixed("0"),
+        active_tier: None,
+        version: 1,
+    });
+    snapshot.cycle_trackers.push(CycleTrackerSnapshot {
+        id: 302,
+        cycle_id: 202,
+        replenishment_armed: false,
+        replenishment_target_price: None,
+        active_tier_snapshot: None,
+        take_profit_target_price: None,
+        base_exit_entitlement_carry: fixed("0"),
+        rolling_base_batch_id: Some(402),
+        rolling_base_reference_quantity: Some(fixed("1")),
+        rolling_base_reference_average_price: Some(fixed("110")),
+        rolling_base_refill_order_id: None,
+        rolling_base_reference_version: 1,
+        last_market_at_ms: None,
+        version: 1,
+    });
+    snapshot.virtual_batches.push(VirtualBatchSnapshot {
+        id: 402,
+        cycle_id: 202,
+        sequence_no: 1,
+        layer_no: 0,
+        source_order_id: 602,
+        original_quantity: fixed("1"),
+        remaining_quantity: fixed("1"),
+        average_price: fixed("110"),
+    });
+    snapshot
+        .same_symbol_aggregate_groups
+        .push(SameSymbolAggregateSnapshot {
+            id: 7,
+            run_id: 101,
+            initiator_cycle_id: 201,
+            opposite_cycle_id: 202,
+            initiator_side: "long".to_owned(),
+            status: "active".to_owned(),
+            opposite_layer_count: 1,
+            total_layer_count: 2,
+            replan_requested: false,
+            selection_share: fixed("0.5"),
+            initiator_quantity: fixed("2"),
+            aggregate_quantity: fixed("1"),
+            net_quantity: fixed("1"),
+            initiator_reference_price: fixed("100"),
+            opposite_reference_quantity: Some(fixed("1")),
+            opposite_reference_price: fixed("110"),
+            virtual_price: fixed("100"),
+            active_tier: None,
+            peak_profit_rate: fixed("0"),
+            trigger_price: None,
+            version: 1,
+        });
+    snapshot.same_symbol_allocations.extend([
+        SameSymbolAllocationSnapshot {
+            id: 901,
+            aggregate_group_id: 7,
+            leg: "initiator".to_owned(),
+            batch_id: 401,
+            planned_quantity: fixed("2"),
+            applied_quantity: fixed("1"),
+        },
+        SameSymbolAllocationSnapshot {
+            id: 902,
+            aggregate_group_id: 7,
+            leg: "opposite".to_owned(),
+            batch_id: 402,
+            planned_quantity: fixed("1"),
+            applied_quantity: fixed("0.25"),
+        },
+    ]);
+    snapshot
+        .aggregate_dependencies
+        .push(AggregateDependencySnapshot {
+            id: 7,
+            kind: "same_symbol".to_owned(),
+            contracts: vec!["SOXL_USDT".to_owned()],
+            version: 1,
+        });
+    snapshot
+}
+
+fn add_sol_long_three_layers(snapshot: &mut StateSnapshot) {
+    snapshot.desired_contracts.push("SOL_USDT".to_owned());
+    snapshot.desired_contracts.sort();
+    snapshot.symbols.push(StrategySymbolSnapshot {
+        id: 3,
+        strategy_id: 13,
+        contract: "SOL_USDT".to_owned(),
+        lifecycle_state: "running".to_owned(),
+        direction: "long".to_owned(),
+        cycle_mode: "cycle".to_owned(),
+        leverage: fixed("10"),
+        base_margin_usdt: fixed("30"),
+        opening_double_enabled: false,
+        cross_first_order_aggregate_enabled: false,
+        first_order_share: fixed("0.10"),
+        max_layers: 30,
+        risk_warning_layer: 20,
+        replenishment_enabled: true,
+        source_enabled: true,
+        target_enabled: true,
+        version: 1,
+    });
+    snapshot.contracts.push(ContractMetadataSnapshot {
+        id: 3,
+        contract: "SOL_USDT".to_owned(),
+        status: "trading".to_owned(),
+        multiplier: fixed("0.01"),
+        quantity_min: fixed("1"),
+        quantity_max: Some(fixed("100000")),
+        quantity_step: fixed("1"),
+        price_step: fixed("0.01"),
+        leverage_max: fixed("10"),
+        contract_revision: Some("rev-1".to_owned()),
+    });
+    snapshot.runs.push(StrategyRunSnapshot {
+        id: 103,
+        symbol_id: 3,
+        strategy_id: 13,
+        contract: "SOL_USDT".to_owned(),
+        status: "running".to_owned(),
+        desired_state: "running".to_owned(),
+        position_version: 1,
+    });
+    snapshot.run_trackers.push(RunTrackerSnapshot {
+        id: 253,
+        run_id: 103,
+        command_kind: "start".to_owned(),
+        command_sequence: 1,
+        risk_action: "normal".to_owned(),
+        consecutive_rest_failures: 0,
+        cross_first_order_aggregate_status: "disabled".to_owned(),
+        last_market_at_ms: None,
+        version: 1,
+    });
+    snapshot.cycles.push(SideCycleSnapshot {
+        id: 203,
+        run_id: 103,
+        side: "long".to_owned(),
+        cycle_no: 1,
+        status: "running".to_owned(),
+        next_layer: 4,
+        last_fill_price: Some(fixed("80")),
+        armed: false,
+        extremum_price: None,
+        peak_profit_rate: fixed("0"),
+        active_tier: None,
+        version: 1,
+    });
+    snapshot.cycle_trackers.push(CycleTrackerSnapshot {
+        id: 303,
+        cycle_id: 203,
+        replenishment_armed: false,
+        replenishment_target_price: None,
+        active_tier_snapshot: None,
+        take_profit_target_price: None,
+        base_exit_entitlement_carry: fixed("0"),
+        rolling_base_batch_id: Some(404),
+        rolling_base_reference_quantity: Some(fixed("50")),
+        rolling_base_reference_average_price: Some(fixed("100")),
+        rolling_base_refill_order_id: None,
+        rolling_base_reference_version: 1,
+        last_market_at_ms: None,
+        version: 1,
+    });
+    snapshot.positions.push(PositionSnapshot {
+        id: 103,
+        run_id: 103,
+        contract: "SOL_USDT".to_owned(),
+        position_version: 1,
+        local_long_size: fixed("150"),
+        local_long_average_price: Some(fixed("90")),
+        local_short_size: fixed("0"),
+        local_short_average_price: None,
+        gate_observation_id: Some(503),
+        gate_long_size: Some(fixed("150")),
+        gate_long_entry_price: Some(fixed("90")),
+        gate_short_size: Some(fixed("0")),
+        gate_short_entry_price: None,
+    });
+    snapshot.virtual_batches.extend([
+        VirtualBatchSnapshot {
+            id: 404,
+            cycle_id: 203,
+            sequence_no: 1,
+            layer_no: 0,
+            source_order_id: 604,
+            original_quantity: fixed("50"),
+            remaining_quantity: fixed("50"),
+            average_price: fixed("100"),
+        },
+        VirtualBatchSnapshot {
+            id: 405,
+            cycle_id: 203,
+            sequence_no: 2,
+            layer_no: 1,
+            source_order_id: 605,
+            original_quantity: fixed("50"),
+            remaining_quantity: fixed("50"),
+            average_price: fixed("90"),
+        },
+        VirtualBatchSnapshot {
+            id: 406,
+            cycle_id: 203,
+            sequence_no: 3,
+            layer_no: 2,
+            source_order_id: 606,
+            original_quantity: fixed("50"),
+            remaining_quantity: fixed("50"),
+            average_price: fixed("80"),
+        },
+    ]);
+}
+
 #[test]
 fn peak_then_retrace_fires_but_retrace_then_peak_does_not() {
     let run = |prices: [&str; 3]| {
@@ -389,6 +631,43 @@ fn candidate_freezes_identity_and_duplicate_prices_do_not_retrigger() {
         engine.pending_candidate_ids(),
         vec![first[0].candidate_id.clone()]
     );
+}
+
+#[test]
+fn remove_then_readd_contract_discards_the_old_quote_and_requires_a_new_bbo() {
+    let initial = one_symbol_snapshot("gen-a", "running", false);
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(initial.clone()).unwrap();
+    let first = engine
+        .process_batch(vec![bbo(1, "SOXL_USDT", "100", "101")])
+        .unwrap()
+        .pop()
+        .unwrap();
+    engine
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: first.candidate_id,
+            intent_id: None,
+            outcome: DispatchOutcome::Rejected,
+        })
+        .unwrap();
+
+    let mut removed = initial.clone();
+    removed.config_version = 2;
+    removed.state_version = 2;
+    removed.desired_contracts.clear();
+    removed.contracts.clear();
+    engine.replace_config(removed).unwrap();
+    let mut readded = initial;
+    readded.config_version = 3;
+    readded.state_version = 3;
+    engine.replace_config(readded).unwrap();
+    assert!(engine.process_batch(Vec::new()).unwrap().is_empty());
+    let candidates = engine
+        .process_batch(vec![bbo(2, "SOXL_USDT", "100", "101")])
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "initial");
 }
 
 #[test]
@@ -513,40 +792,7 @@ fn identical_snapshot_and_ordered_quotes_reproduce_candidate_identity_after_rest
 }
 
 #[test]
-fn dependency_routing_uses_composite_kind_and_only_changed_contract() {
-    let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
-    add_btc_short(&mut snapshot);
-    snapshot.aggregate_dependencies = vec![
-        AggregateDependencySnapshot {
-            id: 7,
-            kind: "cross_symbol".to_owned(),
-            contracts: vec!["BTC_USDT".to_owned(), "SOXL_USDT".to_owned()],
-            version: 1,
-        },
-        AggregateDependencySnapshot {
-            id: 7,
-            kind: "same_symbol".to_owned(),
-            contracts: vec!["SOXL_USDT".to_owned()],
-            version: 1,
-        },
-    ];
-    let mut engine = StrategyEngine::new();
-    engine.install_snapshot(snapshot).unwrap();
-
-    engine
-        .process_batch(vec![bbo(1, "BTC_USDT", "100", "100")])
-        .unwrap();
-    assert_eq!(
-        engine.last_affected_aggregates(),
-        &[AggregateId {
-            kind: AggregateKind::CrossSymbol,
-            id: 7,
-        }]
-    );
-}
-
-#[test]
-fn cross_symbol_trigger_emits_both_legs_with_complete_fixed_evidence() {
+fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_complete_evidence() {
     let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
     add_btc_short(&mut snapshot);
     snapshot.symbols[1].direction = "long".to_owned();
@@ -658,6 +904,32 @@ fn cross_symbol_trigger_emits_both_legs_with_complete_fixed_evidence() {
             version: 1,
         },
     ]);
+    snapshot.quantity_locks.extend([
+        QuantityLockSnapshot {
+            id: 901,
+            aggregate_group_id: 7,
+            cycle_id: 201,
+            role: "source".to_owned(),
+            contract: "SOXL_USDT".to_owned(),
+            side: "long".to_owned(),
+            quantity: fixed("1"),
+            consumed_quantity: fixed("0"),
+            status: "active".to_owned(),
+            version: 1,
+        },
+        QuantityLockSnapshot {
+            id: 902,
+            aggregate_group_id: 7,
+            cycle_id: 202,
+            role: "target".to_owned(),
+            contract: "BTC_USDT".to_owned(),
+            side: "long".to_owned(),
+            quantity: fixed("50"),
+            consumed_quantity: fixed("0"),
+            status: "active".to_owned(),
+            version: 1,
+        },
+    ]);
     snapshot
         .aggregate_dependencies
         .push(AggregateDependencySnapshot {
@@ -667,17 +939,34 @@ fn cross_symbol_trigger_emits_both_legs_with_complete_fixed_evidence() {
             version: 1,
         });
 
+    let mut missing_dependency = StrategyEngine::new();
+    let mut missing = snapshot.clone();
+    missing.aggregate_dependencies.clear();
+    assert_eq!(
+        missing_dependency.install_snapshot(missing),
+        Err(market_engine::engine::EngineFault::InvalidSnapshot)
+    );
+
+    let stale_snapshot = snapshot.clone();
+    let mut retarget_snapshot = snapshot.clone();
+    add_sol_long_three_layers(&mut retarget_snapshot);
     let mut engine = StrategyEngine::new();
     engine.install_snapshot(snapshot).unwrap();
-    let candidates = engine
-        .process_batch(vec![
-            bbo(1, "SOXL_USDT", "100", "100"),
-            bbo(2, "BTC_USDT", "100", "100"),
-            bbo(3, "SOXL_USDT", "120", "120"),
-            bbo(4, "BTC_USDT", "85", "85"),
-            bbo(5, "SOXL_USDT", "116", "116"),
-        ])
-        .unwrap();
+    let mut candidates = Vec::new();
+    for event in vec![
+        bbo(1, "SOXL_USDT", "100", "100"),
+        bbo(2, "BTC_USDT", "100", "100"),
+        bbo(3, "SOXL_USDT", "120", "120"),
+        bbo(4, "BTC_USDT", "85", "85"),
+        bbo(5, "SOXL_USDT", "116", "116"),
+    ] {
+        let sequence = event.receive_sequence;
+        candidates.extend(
+            engine
+                .process_batch(vec![event])
+                .unwrap_or_else(|error| panic!("sequence {sequence} failed: {error:?}")),
+        );
+    }
 
     assert_eq!(candidates.len(), 2);
     assert_eq!(
@@ -704,6 +993,258 @@ fn cross_symbol_trigger_emits_both_legs_with_complete_fixed_evidence() {
         assert_eq!(evidence.quantity_after_rounding, Some(fixed("25")));
         assert!(!evidence.batch_ids.is_empty());
     }
+    assert_eq!(
+        engine.last_affected_aggregates(),
+        &[AggregateId {
+            kind: AggregateKind::CrossSymbol,
+            id: 7,
+        }]
+    );
+
+    let base = Instant::now();
+    let timed = |sequence, contract: &str, price: &str, milliseconds| BboEvent {
+        receive_sequence: sequence,
+        contract: Contract::parse(contract).unwrap(),
+        bid: fixed(price),
+        ask: fixed(price),
+        exchange_time_ms: 50_000 + sequence,
+        received_at: base + Duration::from_millis(milliseconds),
+    };
+    let mut stale = StrategyEngine::new();
+    stale.install_snapshot(stale_snapshot).unwrap();
+    let candidates = stale
+        .process_batch(vec![
+            timed(1, "SOXL_USDT", "100", 0),
+            timed(2, "BTC_USDT", "100", 10),
+            timed(3, "SOXL_USDT", "120", 20),
+            timed(4, "BTC_USDT", "85", 30),
+            timed(5, "SOXL_USDT", "116", 250),
+        ])
+        .unwrap();
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate.calculation_evidence.share.is_none())
+    );
+
+    let mut retarget = StrategyEngine::new();
+    retarget.install_snapshot(retarget_snapshot).unwrap();
+    let candidates = retarget
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "100", "100"),
+            bbo(2, "BTC_USDT", "85", "85"),
+            bbo(3, "SOL_USDT", "50", "50"),
+            bbo(4, "SOXL_USDT", "120", "120"),
+        ])
+        .unwrap();
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate.purpose != "cross_take_profit"),
+        "retarget itself emitted an order"
+    );
+    let candidates = retarget
+        .process_batch(vec![bbo(5, "SOXL_USDT", "116", "116")])
+        .unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate.contract.as_str())
+            .collect::<Vec<_>>(),
+        vec!["SOXL_USDT", "SOL_USDT"]
+    );
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate.calculation_evidence.actual_layer == Some(3))
+    );
+}
+
+#[test]
+fn opening_and_add_controls_block_new_risk_but_not_reduce_only_exits() {
+    for risk_action in ["stop_adds", "pause", "critical"] {
+        let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
+        snapshot.run_trackers[0].risk_action = risk_action.to_owned();
+        let mut engine = StrategyEngine::new();
+        engine.install_snapshot(snapshot).unwrap();
+        assert!(
+            engine
+                .process_batch(vec![
+                    bbo(1, "SOXL_USDT", "94", "94"),
+                    bbo(2, "SOXL_USDT", "96", "96"),
+                ])
+                .unwrap()
+                .is_empty(),
+            "risk action {risk_action} allowed replenishment"
+        );
+    }
+
+    let mut paused_group = one_symbol_snapshot("gen-a", "running", false);
+    paused_group.group_status = "paused".to_owned();
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(paused_group).unwrap();
+    assert!(
+        engine
+            .process_batch(vec![bbo(1, "SOXL_USDT", "100", "101")])
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut stopped = one_symbol_snapshot("gen-a", "running", true);
+    stopped.run_trackers[0].risk_action = "critical".to_owned();
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(stopped).unwrap();
+    assert_eq!(
+        engine
+            .process_batch(vec![
+                bbo(1, "SOXL_USDT", "105", "105"),
+                bbo(2, "SOXL_USDT", "102", "102"),
+            ])
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn replenishment_respects_symbol_max_layers() {
+    let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
+    snapshot.symbols[0].max_layers = 1;
+    snapshot.symbols[0].risk_warning_layer = 1;
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+    assert!(
+        engine
+            .process_batch(vec![
+                bbo(1, "SOXL_USDT", "94", "94"),
+                bbo(2, "SOXL_USDT", "96", "96"),
+            ])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn rolling_base_deficit_emits_a_market_base_refill_at_its_reference_crossing() {
+    let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
+    snapshot.symbols[0].cross_first_order_aggregate_enabled = true;
+    snapshot.run_trackers[0].cross_first_order_aggregate_status = "enabled".to_owned();
+    snapshot.positions[0].local_long_size = fixed("0.5");
+    snapshot.positions[0].local_long_average_price = Some(fixed("100"));
+    snapshot.positions[0].gate_long_size = Some(fixed("0.5"));
+    snapshot.virtual_batches[0].remaining_quantity = fixed("0.5");
+    snapshot.contracts[0].quantity_min = fixed("0.1");
+    snapshot.contracts[0].quantity_step = fixed("0.1");
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+    let candidates = engine
+        .process_batch(vec![bbo(1, "SOXL_USDT", "100", "100")])
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "base_refill");
+    assert_eq!(candidates[0].quantity, fixed("0.5"));
+    assert!(!candidates[0].reduce_only);
+    assert_eq!(candidates[0].layer_no, 1);
+}
+
+#[test]
+fn same_symbol_partial_allocations_emit_only_unapplied_inventory_and_fence_direct_exit() {
+    let mut engine = StrategyEngine::new();
+    engine
+        .install_snapshot(same_symbol_aggregate_snapshot("gen-a"))
+        .unwrap();
+    let candidates = engine
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "105", "105"),
+            bbo(2, "SOXL_USDT", "102", "102"),
+        ])
+        .unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().all(|candidate| {
+        candidate.purpose == "cross_take_profit"
+            && candidate.calculation_evidence.share == Some(fixed("0.5"))
+    }));
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| (candidate.side.as_str(), candidate.quantity))
+            .collect::<Vec<_>>(),
+        vec![("sell", fixed("1")), ("buy", fixed("0.75"))]
+    );
+}
+
+#[test]
+fn active_aggregate_snapshot_rejects_dependency_omission_atomically() {
+    let mut snapshot = same_symbol_aggregate_snapshot("gen-a");
+    snapshot.aggregate_dependencies.clear();
+    let mut engine = StrategyEngine::new();
+    assert_eq!(
+        engine.install_snapshot(snapshot),
+        Err(EngineFault::InvalidSnapshot)
+    );
+    assert_eq!(engine.engine_generation(), None);
+}
+
+#[test]
+fn one_aggregate_leg_fill_then_other_failure_requires_advanced_full_snapshot() {
+    let initial = same_symbol_aggregate_snapshot("gen-a");
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(initial.clone()).unwrap();
+    let candidates = engine
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "105", "105"),
+            bbo(2, "SOXL_USDT", "102", "102"),
+        ])
+        .unwrap();
+    for (candidate, intent) in candidates.iter().zip(["intent-a", "intent-b"]) {
+        engine
+            .apply_dispatch_result(DispatchUpdate {
+                engine_generation: "gen-a".to_owned(),
+                candidate_id: candidate.candidate_id.clone(),
+                intent_id: Some(intent.to_owned()),
+                outcome: DispatchOutcome::Prepared,
+            })
+            .unwrap();
+    }
+    engine
+        .apply_fill(FillUpdate::version_only(
+            "gen-a",
+            &candidates[0].candidate_id,
+            "intent-a",
+            101,
+            2,
+            2,
+            true,
+        ))
+        .unwrap();
+    assert!(engine.requires_resnapshot());
+    assert_eq!(
+        engine.apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidates[1].candidate_id.clone(),
+            intent_id: Some("intent-b".to_owned()),
+            outcome: DispatchOutcome::DefinitiveFailure,
+        }),
+        Err(EngineFault::ResnapshotRequired)
+    );
+    assert_eq!(
+        engine.install_snapshot(initial.clone()),
+        Err(EngineFault::InvalidSnapshot)
+    );
+    assert_eq!(engine.pending_candidate_ids().len(), 2);
+
+    let mut recovered = initial;
+    recovered.state_version = 2;
+    recovered.runs[0].position_version = 2;
+    recovered.positions[0].position_version = 2;
+    recovered.same_symbol_aggregate_groups[0].version = 2;
+    recovered.same_symbol_allocations[0].applied_quantity = fixed("2");
+    recovered.same_symbol_allocations[1].applied_quantity = fixed("1");
+    recovered.aggregate_dependencies[0].version = 2;
+    engine.install_snapshot(recovered).unwrap();
+    assert!(!engine.requires_resnapshot());
+    assert!(engine.pending_candidate_ids().is_empty());
 }
 
 #[test]
@@ -723,6 +1264,84 @@ fn same_contract_selection_falls_back_to_normal_same_symbol_exit() {
         target_reference_version: 1,
         version: 1,
     });
+    snapshot
+        .cross_symbol_aggregate_groups
+        .push(CrossSymbolAggregateSnapshot {
+            id: 9,
+            owner_symbol_id: 1,
+            source_symbol_id: 1,
+            target_symbol_id: 1,
+            source_run_id: 101,
+            source_cycle_id: 201,
+            source_batch_id: 401,
+            target_cycle_id: 201,
+            source_contract: "SOXL_USDT".to_owned(),
+            source_side: "long".to_owned(),
+            target_contract: "SOXL_USDT".to_owned(),
+            target_side: "long".to_owned(),
+            target_loss_layers: 1,
+            target_active_layers: 1,
+            target_reference_version: 1,
+            config_version: 1,
+            selection_version: 1,
+            selection_share: fixed("0.5"),
+            source_quantity: fixed("1"),
+            target_reference_quantity: fixed("1"),
+            source_entry_price: fixed("100"),
+            target_reference_price: fixed("100"),
+            source_contract_multiplier: fixed("1"),
+            target_contract_multiplier: fixed("1"),
+            raw_target_quantity: fixed("0.5"),
+            target_quantity: fixed("1"),
+            source_notional_usdt: fixed("100"),
+            source_projected_pnl_usdt: fixed("0"),
+            target_projected_pnl_usdt: fixed("0"),
+            combined_projected_pnl_usdt: fixed("0"),
+            current_profit_rate: fixed("0"),
+            status: "tracking".to_owned(),
+            active_tier: None,
+            peak_profit_rate: fixed("0"),
+            trigger_profit_rate: None,
+            version: 1,
+        });
+    snapshot.cross_symbol_legs.extend([
+        CrossSymbolLegSnapshot {
+            id: 811,
+            aggregate_group_id: 9,
+            role: "source".to_owned(),
+            contract: "SOXL_USDT".to_owned(),
+            side: "long".to_owned(),
+            cycle_id: 201,
+            planned_quantity: fixed("1"),
+            filled_quantity: fixed("0"),
+            average_fill_price: None,
+            client_tag: "fallback-source".to_owned(),
+            status: "pending".to_owned(),
+            version: 1,
+        },
+        CrossSymbolLegSnapshot {
+            id: 812,
+            aggregate_group_id: 9,
+            role: "target".to_owned(),
+            contract: "SOXL_USDT".to_owned(),
+            side: "long".to_owned(),
+            cycle_id: 201,
+            planned_quantity: fixed("1"),
+            filled_quantity: fixed("0"),
+            average_fill_price: None,
+            client_tag: "fallback-target".to_owned(),
+            status: "pending".to_owned(),
+            version: 1,
+        },
+    ]);
+    snapshot
+        .aggregate_dependencies
+        .push(AggregateDependencySnapshot {
+            id: 9,
+            kind: "cross_symbol".to_owned(),
+            contracts: vec!["SOXL_USDT".to_owned()],
+            version: 1,
+        });
 
     let mut engine = StrategyEngine::new();
     engine.install_snapshot(snapshot).unwrap();

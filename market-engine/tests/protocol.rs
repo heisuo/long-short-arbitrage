@@ -117,3 +117,17 @@ fn protocol_rejects_duplicate_keys_unknown_types_and_decimal_floats() {
     assert!(decode_frame::<EngineFrame>(unknown).is_err());
     assert!(decode_frame::<EngineFrame>(decimal_float).is_err());
 }
+
+#[test]
+fn fixed18_wire_format_requires_exactly_eighteen_canonical_fractional_digits() {
+    for rejected in [r#""1""#, r#""01.0""#, r#""-0""#] {
+        assert!(
+            serde_json::from_str::<Fixed18>(rejected).is_err(),
+            "accepted noncanonical decimal {rejected}"
+        );
+    }
+    assert_eq!(
+        serde_json::from_str::<Fixed18>(r#""1.000000000000000000""#).unwrap(),
+        Fixed18::parse("1").unwrap()
+    );
+}

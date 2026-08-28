@@ -203,7 +203,30 @@ struct LedgerInput {
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(value: &Value) -> T {
-    serde_json::from_value(value.clone()).expect("the Python exporter emitted valid input")
+    fn canonicalize_fixture_decimals(value: &mut Value) {
+        match value {
+            Value::String(raw) => {
+                if let Ok(decimal) = Fixed18::parse(raw) {
+                    *raw = decimal.to_string();
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    canonicalize_fixture_decimals(value);
+                }
+            }
+            Value::Object(values) => {
+                for value in values.values_mut() {
+                    canonicalize_fixture_decimals(value);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+
+    let mut canonical = value.clone();
+    canonicalize_fixture_decimals(&mut canonical);
+    serde_json::from_value(canonical).expect("the Python exporter emitted valid input")
 }
 
 fn invalid() -> Value {

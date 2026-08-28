@@ -155,10 +155,46 @@ fn snapshot(generation: &str) -> StateSnapshot {
     }
 }
 
+fn terminal_close_fill(initial: &StateSnapshot, candidate_id: &str, intent_id: &str) -> FillUpdate {
+    let mut position = initial.positions[0].clone();
+    position.position_version = 2;
+    position.local_long_size = fixed("0");
+    position.local_long_average_price = None;
+    position.gate_long_size = Some(fixed("0"));
+    position.gate_long_entry_price = None;
+    let mut cycle = initial.cycles[0].clone();
+    cycle.status = "complete".to_owned();
+    cycle.last_fill_price = None;
+    cycle.peak_profit_rate = fixed("0");
+    cycle.active_tier = None;
+    cycle.version = 2;
+    let mut tracker = initial.cycle_trackers[0].clone();
+    tracker.active_tier_snapshot = None;
+    tracker.take_profit_target_price = None;
+    tracker.rolling_base_batch_id = None;
+    tracker.rolling_base_reference_quantity = None;
+    tracker.rolling_base_reference_average_price = None;
+    tracker.version = 2;
+    FillUpdate {
+        engine_generation: initial.engine_generation.clone(),
+        candidate_id: candidate_id.to_owned(),
+        intent_id: intent_id.to_owned(),
+        position_id: 101,
+        position_version: 2,
+        state_version: 2,
+        terminal: true,
+        position: Some(position),
+        cycles: vec![cycle],
+        cycle_trackers: vec![tracker],
+        virtual_batches: vec![],
+    }
+}
+
 #[test]
 fn snapshot_rejection_is_atomic_and_full_snapshot_recovers_a_version_gap() {
+    let initial = snapshot("gen-a");
     let mut engine = StrategyEngine::new();
-    engine.install_snapshot(snapshot("gen-a")).unwrap();
+    engine.install_snapshot(initial.clone()).unwrap();
     let mut invalid = snapshot("gen-b");
     invalid.positions[0].position_version = 2;
     assert_eq!(
@@ -179,8 +215,9 @@ fn snapshot_rejection_is_atomic_and_full_snapshot_recovers_a_version_gap() {
 
 #[test]
 fn snapshot_rejects_incomplete_or_invalid_run_tracker_state_atomically() {
+    let initial = snapshot("gen-a");
     let mut engine = StrategyEngine::new();
-    engine.install_snapshot(snapshot("gen-a")).unwrap();
+    engine.install_snapshot(initial.clone()).unwrap();
 
     let mut missing = snapshot("gen-b");
     missing.run_trackers.clear();
@@ -258,8 +295,9 @@ fn prepared_unknown_dispatch_stays_frozen_until_matching_terminal_fill() {
         exchange_time_ms: 1_000 + sequence,
         received_at: Instant::now() + Duration::from_millis(sequence),
     };
+    let initial = snapshot("gen-a");
     let mut engine = StrategyEngine::new();
-    engine.install_snapshot(snapshot("gen-a")).unwrap();
+    engine.install_snapshot(initial.clone()).unwrap();
     let candidate = engine
         .process_batch(vec![quote(1, "105"), quote(2, "102")])
         .unwrap()
@@ -310,14 +348,10 @@ fn prepared_unknown_dispatch_stays_frozen_until_matching_terminal_fill() {
         Err(EngineFault::IntentIdentity)
     );
     engine
-        .apply_fill(FillUpdate::version_only(
-            "gen-a",
+        .apply_fill(terminal_close_fill(
+            &initial,
             &candidate.candidate_id,
             "intent-1",
-            101,
-            2,
-            2,
-            true,
         ))
         .unwrap();
     assert!(engine.pending_candidate_ids().is_empty());
@@ -344,6 +378,121 @@ fn typed_protocol_snapshot_rejects_unknown_nested_fields() {
 }
 
 #[test]
+fn typed_protocol_snapshot_requires_payload_identity_to_match_frame_header() {
+    let payload = serde_json::to_value(snapshot("gen-payload")).unwrap();
+    for (generation, group_id) in [("gen-header", 1_u64), ("gen-payload", 2_u64)] {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "protocol_version": 1,
+            "engine_generation": generation,
+            "strategy_group_id": group_id,
+            "message_id": "00112233-4455-6677-8899-aabbccddeeff",
+            "sent_at": 1,
+            "type": "state_snapshot",
+            "payload": payload,
+        }))
+        .unwrap();
+        assert!(decode_frame::<ClientFrame>(&body).is_err());
+    }
+}
+
+#[test]
+fn delayed_or_identity_free_rejection_after_submit_keeps_the_candidate_frozen() {
+    use market_engine::{gate::Contract, market::BboEvent};
+    use std::time::Instant;
+
+    let event = |sequence, price: &str| BboEvent {
+        receive_sequence: sequence,
+        contract: Contract::parse("SOXL_USDT").unwrap(),
+        bid: fixed(price),
+        ask: fixed(price),
+        exchange_time_ms: 1_000 + sequence,
+        received_at: Instant::now(),
+    };
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot("gen-a")).unwrap();
+    let candidate = engine
+        .process_batch(vec![event(1, "105"), event(2, "102")])
+        .unwrap()
+        .pop()
+        .unwrap();
+    for outcome in [DispatchOutcome::Prepared, DispatchOutcome::Submitted] {
+        engine
+            .apply_dispatch_result(DispatchUpdate {
+                engine_generation: "gen-a".to_owned(),
+                candidate_id: candidate.candidate_id.clone(),
+                intent_id: Some("intent-1".to_owned()),
+                outcome,
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        engine.apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id.clone(),
+            intent_id: None,
+            outcome: DispatchOutcome::Rejected,
+        }),
+        Err(EngineFault::IntentIdentity)
+    );
+    assert_eq!(
+        engine.apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id.clone(),
+            intent_id: Some("intent-1".to_owned()),
+            outcome: DispatchOutcome::Rejected,
+        }),
+        Err(EngineFault::CandidateConflict)
+    );
+    engine
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id.clone(),
+            intent_id: Some("intent-1".to_owned()),
+            outcome: DispatchOutcome::DefinitiveFailure,
+        })
+        .unwrap();
+    assert!(engine.requires_resnapshot());
+    assert_eq!(engine.pending_candidate_ids(), vec![candidate.candidate_id]);
+}
+
+#[test]
+fn a_late_batch_error_rolls_back_quotes_trackers_sequences_and_candidate_fences() {
+    use market_engine::{gate::Contract, market::BboEvent};
+    use std::time::Instant;
+
+    let event = |sequence, contract: &str, price: &str| BboEvent {
+        receive_sequence: sequence,
+        contract: Contract::parse(contract).unwrap(),
+        bid: fixed(price),
+        ask: fixed(price),
+        exchange_time_ms: 1_000 + sequence,
+        received_at: Instant::now(),
+    };
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot("gen-a")).unwrap();
+    assert_eq!(
+        engine.process_batch(vec![
+            event(1, "SOXL_USDT", "105"),
+            event(2, "SOXL_USDT", "102"),
+            event(3, "BTC_USDT", "100"),
+        ]),
+        Err(EngineFault::UnknownContract)
+    );
+    assert!(engine.pending_candidate_ids().is_empty());
+    assert!(!engine.requires_resnapshot());
+    assert_eq!(
+        engine
+            .process_batch(vec![
+                event(1, "SOXL_USDT", "105"),
+                event(2, "SOXL_USDT", "102"),
+            ])
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn receive_sequence_rollback_fails_closed() {
     use market_engine::{gate::Contract, market::BboEvent};
     use std::time::Instant;
@@ -362,7 +511,8 @@ fn receive_sequence_rollback_fails_closed() {
         engine.process_batch(vec![event(2), event(1)]),
         Err(EngineFault::ReceiveSequenceOutOfOrder)
     );
-    assert!(engine.requires_resnapshot());
+    assert!(!engine.requires_resnapshot());
+    assert!(engine.process_batch(vec![event(1)]).is_ok());
 }
 
 #[test]
@@ -481,4 +631,59 @@ fn full_fill_state_replaces_the_closed_cycle_before_releasing_its_fence() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn direct_fill_rejects_nested_version_gaps_and_position_ledger_mismatches_atomically() {
+    use market_engine::{gate::Contract, market::BboEvent};
+    use std::time::Instant;
+
+    let event = |sequence, price: &str| BboEvent {
+        receive_sequence: sequence,
+        contract: Contract::parse("SOXL_USDT").unwrap(),
+        bid: fixed(price),
+        ask: fixed(price),
+        exchange_time_ms: 1_000 + sequence,
+        received_at: Instant::now(),
+    };
+    let initial = snapshot("gen-a");
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(initial.clone()).unwrap();
+    let candidate = engine
+        .process_batch(vec![event(1, "105"), event(2, "102")])
+        .unwrap()
+        .pop()
+        .unwrap();
+    engine
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id.clone(),
+            intent_id: Some("intent-1".to_owned()),
+            outcome: DispatchOutcome::Prepared,
+        })
+        .unwrap();
+
+    let mut gap = terminal_close_fill(&initial, &candidate.candidate_id, "intent-1");
+    gap.cycle_trackers[0].version = 3;
+    assert_eq!(engine.apply_fill(gap), Err(EngineFault::VersionGap));
+    assert_eq!(engine.pending_candidate_ids().len(), 1);
+
+    let mut mismatch = terminal_close_fill(&initial, &candidate.candidate_id, "intent-1");
+    let position = mismatch.position.as_mut().unwrap();
+    position.local_long_size = fixed("1");
+    position.local_long_average_price = Some(fixed("100"));
+    assert_eq!(
+        engine.apply_fill(mismatch),
+        Err(EngineFault::InvalidSnapshot)
+    );
+    assert_eq!(engine.pending_candidate_ids().len(), 1);
+
+    engine
+        .apply_fill(terminal_close_fill(
+            &initial,
+            &candidate.candidate_id,
+            "intent-1",
+        ))
+        .unwrap();
+    assert!(engine.pending_candidate_ids().is_empty());
 }

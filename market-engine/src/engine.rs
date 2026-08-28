@@ -1,6 +1,9 @@
 //! Versioned, fail-closed strategy advancement over globally ordered BBO batches.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
 
 use sha2::{Digest, Sha256};
 
@@ -128,23 +131,127 @@ enum PendingPhase {
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum ConflictKey {
-    Cycle(u64),
     Aggregate(AggregateId),
+    Cycle(u64),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct ResourceScope {
+    order_cycles: BTreeSet<u64>,
+    inventory_cycles: BTreeSet<u64>,
+    inventory_batches: BTreeMap<u64, u64>,
+    aggregates: BTreeSet<AggregateId>,
+}
+
+impl ResourceScope {
+    fn overlaps(&self, other: &Self) -> bool {
+        !self.order_cycles.is_disjoint(&other.order_cycles)
+            || !self.inventory_cycles.is_disjoint(&other.inventory_cycles)
+            || self
+                .inventory_batches
+                .keys()
+                .any(|batch_id| other.inventory_batches.contains_key(batch_id))
+            || self
+                .inventory_batches
+                .values()
+                .any(|cycle_id| other.inventory_cycles.contains(cycle_id))
+            || other
+                .inventory_batches
+                .values()
+                .any(|cycle_id| self.inventory_cycles.contains(cycle_id))
+            || !self.aggregates.is_disjoint(&other.aggregates)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SnapshotLock {
+    scope: ResourceScope,
+    allowed_owner: Option<AggregateId>,
 }
 
 #[derive(Clone, Debug)]
 struct PendingCandidate {
     conflict: ConflictKey,
+    scope: ResourceScope,
     position_id: u64,
+    purpose: String,
     intent_id: Option<String>,
     phase: PendingPhase,
+}
+
+#[derive(Clone, Debug)]
+struct AggregateRecovery {
+    aggregate: AggregateId,
+    state_version: u64,
+    aggregate_version: u64,
+    leg_versions: BTreeMap<u64, u64>,
+    same_allocation_applied: BTreeMap<u64, Fixed18>,
+    cross_allocation_applied: BTreeMap<u64, Fixed18>,
+    lock_versions: BTreeMap<u64, u64>,
+    position_versions: BTreeMap<u64, u64>,
+}
+
+impl AggregateRecovery {
+    fn satisfied_by(&self, snapshot: &StateSnapshot) -> bool {
+        if snapshot.state_version <= self.state_version {
+            return false;
+        }
+        let aggregate_advanced = match self.aggregate.kind {
+            AggregateKind::SameSymbol => snapshot
+                .same_symbol_aggregate_groups
+                .iter()
+                .find(|group| group.id == self.aggregate.id)
+                .is_none_or(|group| group.version > self.aggregate_version),
+            AggregateKind::CrossSymbol => snapshot
+                .cross_symbol_aggregate_groups
+                .iter()
+                .find(|group| group.id == self.aggregate.id)
+                .is_none_or(|group| group.version > self.aggregate_version),
+        };
+        aggregate_advanced
+            && self.leg_versions.iter().all(|(id, version)| {
+                snapshot
+                    .cross_symbol_legs
+                    .iter()
+                    .find(|leg| leg.id == *id)
+                    .is_none_or(|leg| leg.version > *version)
+            })
+            && self.same_allocation_applied.iter().all(|(id, applied)| {
+                snapshot
+                    .same_symbol_allocations
+                    .iter()
+                    .find(|allocation| allocation.id == *id)
+                    .is_none_or(|allocation| allocation.applied_quantity > *applied)
+            })
+            && self.cross_allocation_applied.iter().all(|(id, applied)| {
+                snapshot
+                    .cross_symbol_allocations
+                    .iter()
+                    .find(|allocation| allocation.id == *id)
+                    .is_none_or(|allocation| allocation.applied_quantity > *applied)
+            })
+            && self.lock_versions.iter().all(|(id, version)| {
+                snapshot
+                    .quantity_locks
+                    .iter()
+                    .find(|lock| lock.id == *id)
+                    .is_none_or(|lock| lock.version > *version)
+            })
+            && self.position_versions.iter().all(|(id, version)| {
+                snapshot
+                    .positions
+                    .iter()
+                    .find(|position| position.id == *id)
+                    .is_some_and(|position| position.position_version > *version)
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct QuoteState {
     bid: Fixed18,
     ask: Fixed18,
-    exchange_time_ms: u64,
+    received_at: Instant,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -161,6 +268,7 @@ struct InstalledState {
     quotes: BTreeMap<String, QuoteState>,
     cycles: BTreeMap<u64, CycleRuntime>,
     aggregates: BTreeMap<AggregateId, TakeProfitTracker>,
+    cross_selections: BTreeMap<u64, TargetSelection>,
     last_receive_sequence: Option<u64>,
 }
 
@@ -202,6 +310,7 @@ impl InstalledState {
             );
         }
         let mut aggregates = BTreeMap::new();
+        let mut cross_selections = BTreeMap::new();
         for group in &snapshot.same_symbol_aggregate_groups {
             let tracker = advance_take_profit(None, group.peak_profit_rate, &take_profit_rules)?;
             if tracker.active_tier != group.active_tier {
@@ -273,6 +382,16 @@ impl InstalledState {
                 },
                 tracker,
             );
+            cross_selections.insert(
+                group.id,
+                TargetSelection {
+                    contract: selection.contract.clone(),
+                    side: side(&selection.side)?,
+                    loss_layers: selection.max_loss_layers,
+                    candidate_digest: selection.candidate_digest.clone(),
+                    selection_seed: selection.selection_seed,
+                },
+            );
         }
         Ok(Self {
             snapshot,
@@ -281,6 +400,7 @@ impl InstalledState {
             quotes: BTreeMap::new(),
             cycles,
             aggregates,
+            cross_selections,
             last_receive_sequence: None,
         })
     }
@@ -290,7 +410,12 @@ impl InstalledState {
     }
 
     fn preserve_runtime_excluding(&mut self, previous: &Self, excluded_cycles: &BTreeSet<u64>) {
-        self.quotes = previous.quotes.clone();
+        self.quotes = previous
+            .quotes
+            .iter()
+            .filter(|(contract, _)| self.snapshot.desired_contracts.contains(contract))
+            .map(|(contract, quote)| (contract.clone(), *quote))
+            .collect();
         self.last_receive_sequence = previous.last_receive_sequence;
         for (id, tracker) in &previous.cycles {
             if !excluded_cycles.contains(id)
@@ -300,8 +425,22 @@ impl InstalledState {
             }
         }
         for (id, tracker) in &previous.aggregates {
-            if let Some(next) = self.aggregates.get_mut(id) {
+            if aggregate_version(&previous.snapshot, *id) == aggregate_version(&self.snapshot, *id)
+                && let Some(next) = self.aggregates.get_mut(id)
+            {
                 *next = *tracker;
+            }
+        }
+        for (id, selection) in &previous.cross_selections {
+            let aggregate_id = AggregateId {
+                kind: AggregateKind::CrossSymbol,
+                id: *id,
+            };
+            if aggregate_version(&previous.snapshot, aggregate_id)
+                == aggregate_version(&self.snapshot, aggregate_id)
+                && let Some(next) = self.cross_selections.get_mut(id)
+            {
+                *next = selection.clone();
             }
         }
     }
@@ -311,16 +450,18 @@ impl InstalledState {
 struct CandidateDraft {
     candidate: OrderCandidate,
     conflict: ConflictKey,
+    scope: ResourceScope,
     position_id: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct StrategyEngine {
     state: Option<InstalledState>,
     pending: BTreeMap<String, PendingCandidate>,
     conflicts: BTreeMap<ConflictKey, BTreeSet<String>>,
-    snapshot_locks: BTreeSet<ConflictKey>,
+    snapshot_locks: Vec<SnapshotLock>,
     requires_resnapshot: bool,
+    aggregate_recovery: Option<AggregateRecovery>,
     last_affected: Vec<AggregateId>,
 }
 
@@ -330,12 +471,18 @@ impl StrategyEngine {
     }
 
     pub fn install_snapshot(&mut self, snapshot: StateSnapshot) -> Result<(), EngineFault> {
+        if let Some(recovery) = &self.aggregate_recovery
+            && !recovery.satisfied_by(&snapshot)
+        {
+            return Err(EngineFault::InvalidSnapshot);
+        }
         let installed = InstalledState::install(snapshot)?;
         self.state = Some(installed);
         self.pending.clear();
         self.conflicts.clear();
         self.snapshot_locks.clear();
         self.requires_resnapshot = false;
+        self.aggregate_recovery = None;
         self.last_affected.clear();
         self.install_durable_locks()?;
         Ok(())
@@ -389,6 +536,16 @@ impl StrategyEngine {
     }
 
     pub fn process_batch(
+        &mut self,
+        events: Vec<BboEvent>,
+    ) -> Result<Vec<OrderCandidate>, EngineFault> {
+        let mut working = self.clone();
+        let candidates = working.process_batch_inner(events)?;
+        *self = working;
+        Ok(candidates)
+    }
+
+    fn process_batch_inner(
         &mut self,
         events: Vec<BboEvent>,
     ) -> Result<Vec<OrderCandidate>, EngineFault> {
@@ -482,15 +639,48 @@ impl StrategyEngine {
                 pending.phase = PendingPhase::Unknown;
             }
             DispatchOutcome::Rejected | DispatchOutcome::DefinitiveFailure => {
-                if let Some(intent) = update.intent_id.as_deref() {
-                    let intent = checked_identity(Some(intent))?;
-                    if pending
-                        .intent_id
-                        .as_deref()
-                        .is_some_and(|known| known != intent)
-                    {
+                let is_aggregate = matches!(pending.conflict, ConflictKey::Aggregate(_));
+                if update.outcome == DispatchOutcome::DefinitiveFailure
+                    && (is_aggregate
+                        || matches!(
+                            pending.phase,
+                            PendingPhase::Submitted | PendingPhase::Unknown
+                        ))
+                {
+                    if pending.phase != PendingPhase::Candidate {
+                        let intent = checked_identity(update.intent_id.as_deref())?;
+                        if pending.intent_id.as_deref() != Some(intent) {
+                            return Err(EngineFault::IntentIdentity);
+                        }
+                    }
+                    let recovery = match pending.conflict {
+                        ConflictKey::Aggregate(id) => Some((id, pending.scope.clone())),
+                        ConflictKey::Cycle(_) => None,
+                    };
+                    if let Some((id, scope)) = recovery {
+                        self.latch_aggregate_recovery(id, &scope)?;
+                    } else {
+                        self.requires_resnapshot = true;
+                    }
+                    return Ok(());
+                }
+                if matches!(
+                    pending.phase,
+                    PendingPhase::Submitted | PendingPhase::Unknown
+                ) {
+                    let intent = checked_identity(update.intent_id.as_deref())?;
+                    if pending.intent_id.as_deref() != Some(intent) {
                         return Err(EngineFault::IntentIdentity);
                     }
+                    return Err(EngineFault::CandidateConflict);
+                }
+                if pending.phase == PendingPhase::Prepared {
+                    let intent = checked_identity(update.intent_id.as_deref())?;
+                    if pending.intent_id.as_deref() != Some(intent) {
+                        return Err(EngineFault::IntentIdentity);
+                    }
+                } else if let Some(intent) = update.intent_id.as_deref() {
+                    checked_identity(Some(intent))?;
                 }
                 self.release_candidate(&update.candidate_id)?;
             }
@@ -512,6 +702,10 @@ impl StrategyEngine {
         if pending.position_id != update.position_id || pending.intent_id.as_deref() != Some(intent)
         {
             return Err(EngineFault::IntentIdentity);
+        }
+        if let ConflictKey::Aggregate(id) = pending.conflict {
+            self.latch_aggregate_recovery(id, &pending.scope)?;
+            return Ok(());
         }
         let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
         let current_position = state
@@ -537,35 +731,14 @@ impl StrategyEngine {
             return Err(EngineFault::VersionGap);
         }
 
-        if let Some(position) = &update.position {
-            if position.id != update.position_id
-                || position.position_version != update.position_version
-                || update.cycles.is_empty()
-            {
-                return Err(EngineFault::CandidateConflict);
-            }
-            self.install_fill_state(&update)?;
-        } else {
-            let state = self.state.as_mut().ok_or(EngineFault::NotInstalled)?;
-            state.snapshot.state_version = update.state_version;
-            let run = state
-                .snapshot
-                .runs
-                .iter_mut()
-                .find(|run| run.id == update.position_id)
-                .ok_or(EngineFault::CandidateConflict)?;
-            run.position_version = update.position_version;
-            let position = state
-                .snapshot
-                .positions
-                .iter_mut()
-                .find(|position| position.id == update.position_id)
-                .ok_or(EngineFault::CandidateConflict)?;
-            position.position_version = update.position_version;
-            if update.terminal {
-                self.snapshot_locks.insert(pending.conflict.clone());
-            }
+        let Some(position) = &update.position else {
+            return Err(EngineFault::CandidateConflict);
+        };
+        if position.id != update.position_id || position.position_version != update.position_version
+        {
+            return Err(EngineFault::CandidateConflict);
         }
+        self.install_fill_state(&update, &pending.purpose)?;
         if update.terminal {
             self.release_candidate(&update.candidate_id)?;
         }
@@ -598,7 +771,11 @@ impl StrategyEngine {
         Ok(())
     }
 
-    fn install_fill_state(&mut self, update: &FillUpdate) -> Result<(), EngineFault> {
+    fn install_fill_state(
+        &mut self,
+        update: &FillUpdate,
+        purpose: &str,
+    ) -> Result<(), EngineFault> {
         let previous = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
         let mut snapshot = previous.snapshot.clone();
         snapshot.state_version = update.state_version;
@@ -608,12 +785,15 @@ impl StrategyEngine {
             .ok_or(EngineFault::CandidateConflict)?;
         let run_id = replacement.run_id;
         let position_id = replacement.id;
-        let affected_cycle_ids = update
+        let replacement_cycle_ids = update
             .cycles
             .iter()
             .map(|cycle| cycle.id)
             .collect::<BTreeSet<_>>();
-        let expected_cycle_ids = previous
+        if replacement_cycle_ids.len() != update.cycles.len() {
+            return Err(EngineFault::CandidateConflict);
+        }
+        let previous_cycle_ids = previous
             .snapshot
             .cycles
             .iter()
@@ -625,15 +805,143 @@ impl StrategyEngine {
             .iter()
             .map(|tracker| tracker.cycle_id)
             .collect::<BTreeSet<_>>();
-        if affected_cycle_ids != expected_cycle_ids
-            || tracker_cycle_ids != affected_cycle_ids
+        if tracker_cycle_ids != replacement_cycle_ids
             || update.cycles.iter().any(|cycle| cycle.run_id != run_id)
             || update
                 .virtual_batches
                 .iter()
-                .any(|batch| !affected_cycle_ids.contains(&batch.cycle_id))
+                .any(|batch| !replacement_cycle_ids.contains(&batch.cycle_id))
+            || (!update.terminal && replacement_cycle_ids != previous_cycle_ids)
         {
             return Err(EngineFault::CandidateConflict);
+        }
+        for cycle in &update.cycles {
+            if let Some(old) = previous
+                .snapshot
+                .cycles
+                .iter()
+                .find(|old| old.id == cycle.id)
+            {
+                validate_record_transition(old, old.version, cycle, cycle.version)?;
+            } else if cycle.version != 1 {
+                return Err(EngineFault::VersionGap);
+            }
+        }
+        for tracker in &update.cycle_trackers {
+            if let Some(old) = previous
+                .snapshot
+                .cycle_trackers
+                .iter()
+                .find(|old| old.cycle_id == tracker.cycle_id)
+            {
+                if tracker.id != old.id {
+                    return Err(EngineFault::CandidateConflict);
+                }
+                validate_record_transition(old, old.version, tracker, tracker.version)?;
+            } else if tracker.version != 1 {
+                return Err(EngineFault::VersionGap);
+            }
+        }
+        let old_batches = previous
+            .snapshot
+            .virtual_batches
+            .iter()
+            .filter(|batch| previous_cycle_ids.contains(&batch.cycle_id))
+            .map(|batch| (batch.id, batch))
+            .collect::<BTreeMap<_, _>>();
+        let new_batch_ids = update
+            .virtual_batches
+            .iter()
+            .map(|batch| batch.id)
+            .collect::<BTreeSet<_>>();
+        if new_batch_ids.len() != update.virtual_batches.len()
+            || (!update.terminal
+                && old_batches
+                    .keys()
+                    .any(|batch_id| !new_batch_ids.contains(batch_id)))
+        {
+            return Err(EngineFault::CandidateConflict);
+        }
+        for batch in &update.virtual_batches {
+            if let Some(old) = old_batches.get(&batch.id)
+                && (batch.cycle_id != old.cycle_id
+                    || batch.sequence_no != old.sequence_no
+                    || batch.layer_no != old.layer_no
+                    || batch.source_order_id != old.source_order_id)
+            {
+                return Err(EngineFault::CandidateConflict);
+            }
+        }
+        match purpose {
+            "take_profit" => {
+                if update
+                    .virtual_batches
+                    .iter()
+                    .any(|batch| !old_batches.contains_key(&batch.id))
+                {
+                    return Err(EngineFault::CandidateConflict);
+                }
+                for batch in &update.virtual_batches {
+                    let old = old_batches
+                        .get(&batch.id)
+                        .ok_or(EngineFault::CandidateConflict)?;
+                    if batch.original_quantity != old.original_quantity
+                        || batch.average_price != old.average_price
+                        || batch.remaining_quantity > old.remaining_quantity
+                    {
+                        return Err(EngineFault::CandidateConflict);
+                    }
+                }
+            }
+            "initial" | "replenishment" => {
+                if old_batches.values().any(|old| {
+                    update
+                        .virtual_batches
+                        .iter()
+                        .find(|batch| batch.id == old.id)
+                        != Some(*old)
+                }) {
+                    return Err(EngineFault::CandidateConflict);
+                }
+            }
+            "base_refill" => {
+                if new_batch_ids.len() != old_batches.len()
+                    || update
+                        .virtual_batches
+                        .iter()
+                        .any(|batch| !old_batches.contains_key(&batch.id))
+                {
+                    return Err(EngineFault::CandidateConflict);
+                }
+                let rolling_ids = previous
+                    .snapshot
+                    .cycle_trackers
+                    .iter()
+                    .filter(|tracker| previous_cycle_ids.contains(&tracker.cycle_id))
+                    .filter_map(|tracker| tracker.rolling_base_batch_id)
+                    .collect::<BTreeSet<_>>();
+                for batch in &update.virtual_batches {
+                    let old = old_batches
+                        .get(&batch.id)
+                        .ok_or(EngineFault::CandidateConflict)?;
+                    if rolling_ids.contains(&batch.id) {
+                        let original_delta = batch
+                            .original_quantity
+                            .checked_sub(old.original_quantity)
+                            .map_err(|_| EngineFault::CandidateConflict)?;
+                        let remaining_delta = batch
+                            .remaining_quantity
+                            .checked_sub(old.remaining_quantity)
+                            .map_err(|_| EngineFault::CandidateConflict)?;
+                        if original_delta != remaining_delta {
+                            return Err(EngineFault::CandidateConflict);
+                        }
+                    } else if batch != *old {
+                        return Err(EngineFault::CandidateConflict);
+                    }
+                }
+            }
+            _ => return Err(EngineFault::CandidateConflict),
         }
         *snapshot
             .positions
@@ -646,28 +954,27 @@ impl StrategyEngine {
             .find(|run| run.id == run_id)
             .ok_or(EngineFault::CandidateConflict)?
             .position_version = update.position_version;
-        if !update.cycles.is_empty() {
-            let ids = affected_cycle_ids.clone();
-            snapshot.cycles.retain(|cycle| !ids.contains(&cycle.id));
-            snapshot.cycles.extend(update.cycles.clone());
-            snapshot.cycles.sort_by_key(|cycle| cycle.id);
-            snapshot
-                .cycle_trackers
-                .retain(|tracker| !ids.contains(&tracker.cycle_id));
-            snapshot
-                .cycle_trackers
-                .extend(update.cycle_trackers.clone());
-            snapshot.cycle_trackers.sort_by_key(|tracker| tracker.id);
-            snapshot
-                .virtual_batches
-                .retain(|batch| !ids.contains(&batch.cycle_id));
-            snapshot
-                .virtual_batches
-                .extend(update.virtual_batches.clone());
-            snapshot.virtual_batches.sort_by_key(|batch| batch.id);
-        }
+        snapshot.cycles.retain(|cycle| cycle.run_id != run_id);
+        snapshot.cycles.extend(update.cycles.clone());
+        snapshot.cycles.sort_by_key(|cycle| cycle.id);
+        snapshot
+            .cycle_trackers
+            .retain(|tracker| !previous_cycle_ids.contains(&tracker.cycle_id));
+        snapshot
+            .cycle_trackers
+            .extend(update.cycle_trackers.clone());
+        snapshot.cycle_trackers.sort_by_key(|tracker| tracker.id);
+        snapshot
+            .virtual_batches
+            .retain(|batch| !previous_cycle_ids.contains(&batch.cycle_id));
+        snapshot
+            .virtual_batches
+            .extend(update.virtual_batches.clone());
+        snapshot.virtual_batches.sort_by_key(|batch| batch.id);
         let mut installed = InstalledState::install(snapshot)?;
-        installed.preserve_runtime_excluding(previous, &affected_cycle_ids);
+        let mut affected = previous_cycle_ids;
+        affected.extend(replacement_cycle_ids);
+        installed.preserve_runtime_excluding(previous, &affected);
         self.state = Some(installed);
         Ok(())
     }
@@ -676,21 +983,141 @@ impl StrategyEngine {
         self.snapshot_locks.clear();
         let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
         for order in &state.snapshot.pending_order_locks {
-            self.snapshot_locks
-                .insert(ConflictKey::Cycle(order.cycle_id));
+            let mut scope = ResourceScope::default();
+            if order.reduce_only {
+                scope.inventory_cycles.insert(order.cycle_id);
+            } else {
+                scope.order_cycles.insert(order.cycle_id);
+            }
+            self.snapshot_locks.push(SnapshotLock {
+                scope,
+                allowed_owner: None,
+            });
         }
         for leg in &state.snapshot.cross_symbol_legs {
             if matches!(
                 leg.status.as_str(),
                 "prepared" | "submitted" | "unknown" | "partially_filled"
             ) {
-                self.snapshot_locks
-                    .insert(ConflictKey::Aggregate(AggregateId {
-                        kind: AggregateKind::CrossSymbol,
-                        id: leg.aggregate_group_id,
-                    }));
+                let id = AggregateId {
+                    kind: AggregateKind::CrossSymbol,
+                    id: leg.aggregate_group_id,
+                };
+                let mut scope = ResourceScope::default();
+                scope.aggregates.insert(id);
+                scope.inventory_cycles.insert(leg.cycle_id);
+                self.snapshot_locks.push(SnapshotLock {
+                    scope,
+                    allowed_owner: None,
+                });
             }
         }
+        for lock in &state.snapshot.quantity_locks {
+            if lock.status == "active" && lock.consumed_quantity < lock.quantity {
+                let id = AggregateId {
+                    kind: AggregateKind::CrossSymbol,
+                    id: lock.aggregate_group_id,
+                };
+                let mut scope = ResourceScope::default();
+                scope.aggregates.insert(id);
+                scope.inventory_cycles.insert(lock.cycle_id);
+                self.snapshot_locks.push(SnapshotLock {
+                    scope,
+                    allowed_owner: Some(id),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn latch_aggregate_recovery(
+        &mut self,
+        id: AggregateId,
+        scope: &ResourceScope,
+    ) -> Result<(), EngineFault> {
+        let snapshot = &self
+            .state
+            .as_ref()
+            .ok_or(EngineFault::NotInstalled)?
+            .snapshot;
+        let aggregate_version = match id.kind {
+            AggregateKind::SameSymbol => {
+                let group = snapshot
+                    .same_symbol_aggregate_groups
+                    .iter()
+                    .find(|group| group.id == id.id)
+                    .ok_or(EngineFault::InvalidSnapshot)?;
+                group.version
+            }
+            AggregateKind::CrossSymbol => {
+                let group = snapshot
+                    .cross_symbol_aggregate_groups
+                    .iter()
+                    .find(|group| group.id == id.id)
+                    .ok_or(EngineFault::InvalidSnapshot)?;
+                group.version
+            }
+        };
+        let run_ids = snapshot
+            .cycles
+            .iter()
+            .filter(|cycle| {
+                scope.inventory_cycles.contains(&cycle.id)
+                    || scope
+                        .inventory_batches
+                        .values()
+                        .any(|cycle_id| *cycle_id == cycle.id)
+            })
+            .map(|cycle| cycle.run_id)
+            .collect::<BTreeSet<_>>();
+        self.aggregate_recovery = Some(AggregateRecovery {
+            aggregate: id,
+            state_version: snapshot.state_version,
+            aggregate_version,
+            leg_versions: snapshot
+                .cross_symbol_legs
+                .iter()
+                .filter(|leg| leg.aggregate_group_id == id.id)
+                .map(|leg| (leg.id, leg.version))
+                .collect(),
+            same_allocation_applied: if id.kind == AggregateKind::SameSymbol {
+                snapshot
+                    .same_symbol_allocations
+                    .iter()
+                    .filter(|allocation| allocation.aggregate_group_id == id.id)
+                    .map(|allocation| (allocation.id, allocation.applied_quantity))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
+            cross_allocation_applied: if id.kind == AggregateKind::CrossSymbol {
+                snapshot
+                    .cross_symbol_allocations
+                    .iter()
+                    .filter(|allocation| allocation.aggregate_group_id == id.id)
+                    .map(|allocation| (allocation.id, allocation.applied_quantity))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
+            lock_versions: if id.kind == AggregateKind::CrossSymbol {
+                snapshot
+                    .quantity_locks
+                    .iter()
+                    .filter(|lock| lock.aggregate_group_id == id.id)
+                    .map(|lock| (lock.id, lock.version))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
+            position_versions: snapshot
+                .positions
+                .iter()
+                .filter(|position| run_ids.contains(&position.run_id))
+                .map(|position| (position.id, position.position_version))
+                .collect(),
+        });
+        self.requires_resnapshot = true;
         Ok(())
     }
 
@@ -721,7 +1148,7 @@ impl StrategyEngine {
         let quote = QuoteState {
             bid: event.bid,
             ask: event.ask,
-            exchange_time_ms: event.exchange_time_ms,
+            received_at: event.received_at,
         };
         let unchanged = state
             .quotes
@@ -778,6 +1205,30 @@ impl StrategyEngine {
                 })
                 .cloned()
                 .ok_or(EngineFault::InvalidSnapshot)?;
+            let run_tracker = self
+                .state
+                .as_ref()
+                .and_then(|state| {
+                    state
+                        .snapshot
+                        .run_trackers
+                        .iter()
+                        .find(|tracker| tracker.run_id == run.id)
+                })
+                .cloned()
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            let run_open_allowed = allows_open(
+                self.state
+                    .as_ref()
+                    .ok_or(EngineFault::NotInstalled)?
+                    .snapshot
+                    .group_status
+                    .as_str(),
+                &symbol.lifecycle_state,
+                &run.status,
+                &run.desired_state,
+                &run_tracker.risk_action,
+            );
             let cycles = self
                 .state
                 .as_ref()
@@ -789,17 +1240,16 @@ impl StrategyEngine {
                 .cloned()
                 .collect::<Vec<_>>();
             for cycle in cycles {
-                if self.cycle_bound_to_cross(cycle.id)? {
-                    continue;
-                }
                 let cycle_side = side(&cycle.side)?;
                 if !direction_allows(&symbol.direction, cycle_side) {
                     continue;
                 }
+                let open_allowed =
+                    run_open_allowed && matches!(cycle.status.as_str(), "opening" | "running");
                 let batches = self.active_batches(cycle.id)?;
                 if batches.is_empty() {
                     if !matches!(cycle.status.as_str(), "paused" | "complete" | "error")
-                        && allows_open(&symbol.lifecycle_state, &run.status, &run.desired_state)
+                        && open_allowed
                     {
                         let executable = operation_price(cycle_side, false, event.bid, event.ask);
                         let mut quantity = contracts_for_margin(
@@ -858,8 +1308,23 @@ impl StrategyEngine {
                     result.push(candidate);
                     continue;
                 }
-                if allows_open(&symbol.lifecycle_state, &run.status, &run.desired_state)
+                if open_allowed
+                    && let Some(candidate) = self.evaluate_base_refill(
+                        &run,
+                        &cycle,
+                        &position,
+                        &symbol,
+                        &metadata,
+                        &run_tracker,
+                        event,
+                    )?
+                {
+                    result.push(candidate);
+                    continue;
+                }
+                if open_allowed
                     && symbol.replenishment_enabled
+                    && cycle.next_layer <= symbol.max_layers
                     && let Some(candidate) = self.evaluate_replenishment(
                         &run, &cycle, &position, &symbol, &metadata, event,
                     )?
@@ -869,6 +1334,100 @@ impl StrategyEngine {
             }
         }
         Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_base_refill(
+        &self,
+        run: &crate::state::StrategyRunSnapshot,
+        cycle: &SideCycleSnapshot,
+        position: &PositionSnapshot,
+        symbol: &crate::state::StrategySymbolSnapshot,
+        metadata: &crate::state::ContractMetadataSnapshot,
+        run_tracker: &crate::state::RunTrackerSnapshot,
+        event: &BboEvent,
+    ) -> Result<Option<CandidateDraft>, EngineFault> {
+        if !symbol.cross_first_order_aggregate_enabled
+            || !matches!(
+                run_tracker.cross_first_order_aggregate_status.as_str(),
+                "enabled_waiting_cycle" | "enabled"
+            )
+        {
+            return Ok(None);
+        }
+        let tracker = self
+            .state
+            .as_ref()
+            .ok_or(EngineFault::NotInstalled)?
+            .snapshot
+            .cycle_trackers
+            .iter()
+            .find(|tracker| tracker.cycle_id == cycle.id)
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        if tracker.rolling_base_refill_order_id.is_some() {
+            return Ok(None);
+        }
+        let (Some(batch_id), Some(reference_quantity), Some(reference_price)) = (
+            tracker.rolling_base_batch_id,
+            tracker.rolling_base_reference_quantity,
+            tracker.rolling_base_reference_average_price,
+        ) else {
+            return Ok(None);
+        };
+        let batch = self
+            .state
+            .as_ref()
+            .ok_or(EngineFault::NotInstalled)?
+            .snapshot
+            .virtual_batches
+            .iter()
+            .find(|batch| batch.id == batch_id && batch.cycle_id == cycle.id)
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let quantity = reference_quantity
+            .checked_sub(batch.remaining_quantity)
+            .map_err(|_| EngineFault::Domain)?;
+        if quantity <= Fixed18::from_scaled(0) {
+            return Ok(None);
+        }
+        let cycle_side = side(&cycle.side)?;
+        let executable = operation_price(cycle_side, false, event.bid, event.ask);
+        let crossed = match cycle_side {
+            Side::Long => executable >= reference_price,
+            Side::Short => executable <= reference_price,
+        };
+        if !crossed {
+            return Ok(None);
+        }
+        validate_contract_quantity(quantity, metadata.quantity_min, metadata.quantity_max)?;
+        if quantity.scaled() % metadata.quantity_step.scaled() != 0 {
+            return Err(EngineFault::Domain);
+        }
+        Ok(Some(self.candidate(
+            ConflictKey::Cycle(cycle.id),
+            position.id,
+            "base_refill",
+            &run.contract,
+            cycle_side,
+            quantity,
+            false,
+            1,
+            event,
+            tracker.rolling_base_reference_version,
+            CalculationEvidence {
+                trigger_price: reference_price,
+                bid: event.bid,
+                ask: event.ask,
+                interval_peak: None,
+                callback_price: Some(executable),
+                actual_layer: Some(1),
+                share: None,
+                source_value: None,
+                target_reference_price: Some(reference_price),
+                quantity_before_rounding: Some(quantity),
+                quantity_after_rounding: Some(quantity),
+                batch_ids: vec![batch_id.to_string()],
+            },
+        )?))
     }
 
     fn evaluate_take_profit(
@@ -910,7 +1469,11 @@ impl StrategyEngine {
                 })
                 .map(|symbol| symbol.first_order_share)
                 .ok_or(EngineFault::InvalidSnapshot)?;
-            let slice = select_aggregate_slice(batches, symbol_share)?;
+            let slice = match select_aggregate_slice(batches, symbol_share) {
+                Ok(slice) => slice,
+                Err(DomainError::NonRepresentable) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
             (
                 slice.average_price,
                 slice.quantity,
@@ -1145,6 +1708,36 @@ impl StrategyEngine {
         let trigger = tracker.trigger_rate.ok_or(EngineFault::Domain)?;
         let initiator_position = self.position_for_cycle(group.initiator_cycle_id)?;
         let opposite_position = self.position_for_cycle(group.opposite_cycle_id)?;
+        let allocations = self
+            .state
+            .as_ref()
+            .ok_or(EngineFault::NotInstalled)?
+            .snapshot
+            .same_symbol_allocations
+            .iter()
+            .filter(|allocation| allocation.aggregate_group_id == group.id)
+            .collect::<Vec<_>>();
+        let remaining_for = |leg: &str| -> Result<Fixed18, EngineFault> {
+            allocations
+                .iter()
+                .filter(|allocation| allocation.leg == leg)
+                .try_fold(Fixed18::from_scaled(0), |total, allocation| {
+                    let remaining = allocation
+                        .planned_quantity
+                        .checked_sub(allocation.applied_quantity)
+                        .map_err(|_| EngineFault::Domain)?;
+                    total
+                        .checked_add(remaining)
+                        .map_err(|_| EngineFault::Domain)
+                })
+        };
+        let initiator_remaining = remaining_for("initiator")?;
+        let opposite_remaining = remaining_for("opposite")?;
+        let batch_ids = allocations
+            .iter()
+            .filter(|allocation| allocation.applied_quantity < allocation.planned_quantity)
+            .map(|allocation| allocation.batch_id.to_string())
+            .collect::<Vec<_>>();
         let common = CalculationEvidence {
             trigger_price: trigger_price_for_rate(initiator_side, group.virtual_price, trigger)?,
             bid: event.bid,
@@ -1155,47 +1748,48 @@ impl StrategyEngine {
             share: Some(group.selection_share),
             source_value: None,
             target_reference_price: Some(group.opposite_reference_price),
-            quantity_before_rounding: Some(group.net_quantity),
-            quantity_after_rounding: Some(group.net_quantity),
-            batch_ids: self
-                .state
-                .as_ref()
-                .ok_or(EngineFault::NotInstalled)?
-                .snapshot
-                .same_symbol_allocations
-                .iter()
-                .filter(|allocation| allocation.aggregate_group_id == group.id)
-                .map(|allocation| allocation.batch_id.to_string())
-                .collect(),
+            quantity_before_rounding: None,
+            quantity_after_rounding: None,
+            batch_ids,
         };
-        Ok(vec![
-            self.candidate(
+        let mut drafts = Vec::new();
+        if initiator_remaining > Fixed18::from_scaled(0) {
+            let mut evidence = common.clone();
+            evidence.quantity_before_rounding = Some(initiator_remaining);
+            evidence.quantity_after_rounding = Some(initiator_remaining);
+            drafts.push(self.candidate(
                 ConflictKey::Aggregate(id),
                 initiator_position,
                 "cross_take_profit",
                 &run.contract,
                 initiator_side,
-                group.initiator_quantity,
+                initiator_remaining,
                 true,
                 u32::from(group.opposite_layer_count),
                 event,
                 group.version,
-                common.clone(),
-            )?,
-            self.candidate(
+                evidence,
+            )?);
+        }
+        if opposite_remaining > Fixed18::from_scaled(0) {
+            let mut evidence = common;
+            evidence.quantity_before_rounding = Some(opposite_remaining);
+            evidence.quantity_after_rounding = Some(opposite_remaining);
+            drafts.push(self.candidate(
                 ConflictKey::Aggregate(id),
                 opposite_position,
                 "cross_take_profit",
                 &run.contract,
                 opposite_side(initiator_side),
-                group.aggregate_quantity,
+                opposite_remaining,
                 true,
                 u32::from(group.opposite_layer_count),
                 event,
                 group.version,
-                common,
-            )?,
-        ])
+                evidence,
+            )?);
+        }
+        Ok(drafts)
     }
 
     fn evaluate_cross_symbol(
@@ -1217,11 +1811,6 @@ impl StrategyEngine {
         let Some(group) = group else {
             return Ok(Vec::new());
         };
-        if aggregation_mode(&group.source_contract, &group.target_contract)?
-            == AggregationMode::SameSymbolFallback
-        {
-            return Ok(Vec::new());
-        }
         if event.contract.as_str() != group.source_contract
             && event.contract.as_str() != group.target_contract
         {
@@ -1231,44 +1820,56 @@ impl StrategyEngine {
         let Some(source_quote) = state.quotes.get(&group.source_contract).copied() else {
             return Ok(Vec::new());
         };
-        let Some(target_quote) = state.quotes.get(&group.target_contract).copied() else {
+        if !quote_is_fresh(source_quote, event.received_at)? {
             return Ok(Vec::new());
-        };
+        }
         let source_side = side(&group.source_side)?;
-        let target_side = side(&group.target_side)?;
         let source_close = executable_close(source_side, source_quote.bid, source_quote.ask)?;
-        let target_close = executable_close(target_side, target_quote.bid, target_quote.ask)?;
-        let selection = state
-            .snapshot
-            .target_selections
-            .iter()
-            .find(|selection| {
-                selection.symbol_id == group.target_symbol_id
-                    && selection.contract == group.target_contract
-                    && selection.side == group.target_side
-                    && selection.version == group.selection_version
-            })
+        let prior = state
+            .cross_selections
+            .get(&group.id)
             .cloned()
             .ok_or(EngineFault::InvalidSnapshot)?;
-        let dynamic_candidates = self.target_candidates()?;
-        let prior = TargetSelection {
-            contract: selection.contract.clone(),
-            side: side(&selection.side)?,
-            loss_layers: selection.max_loss_layers,
-            candidate_digest: selection.candidate_digest.clone(),
-            selection_seed: selection.selection_seed,
-        };
-        let Some(selected) =
-            select_target(&dynamic_candidates, Some(&prior), selection.selection_seed)?
+        let dynamic_candidates = self.target_candidates(event.received_at)?;
+        let Some(maximum_loss) = dynamic_candidates
+            .iter()
+            .map(|candidate| candidate.loss_layers)
+            .filter(|layers| *layers > 0)
+            .max()
         else {
             return Ok(Vec::new());
         };
-        if selected.contract == group.source_contract {
+        let tie_count = dynamic_candidates
+            .iter()
+            .filter(|candidate| candidate.loss_layers == maximum_loss)
+            .count();
+        let new_tie_seed = deterministic_tie_index(&group, &dynamic_candidates, tie_count)?;
+        let Some(selected) = select_target(&dynamic_candidates, Some(&prior), new_tie_seed)? else {
+            return Ok(Vec::new());
+        };
+        let selection_changed = selected.contract != prior.contract
+            || selected.side != prior.side
+            || selected.candidate_digest != prior.candidate_digest;
+        self.state
+            .as_mut()
+            .ok_or(EngineFault::NotInstalled)?
+            .cross_selections
+            .insert(group.id, selected.clone());
+        if aggregation_mode(&group.source_contract, &selected.contract)?
+            == AggregationMode::SameSymbolFallback
+        {
             return Ok(Vec::new());
         }
-        if selected.contract != group.target_contract || selected.side != target_side {
+        let target_side = selected.side;
+        let target_cycle_id = self.target_cycle(&selected.contract, target_side)?;
+        let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+        let Some(target_quote) = state.quotes.get(&selected.contract).copied() else {
+            return Ok(Vec::new());
+        };
+        if !quote_is_fresh(target_quote, event.received_at)? {
             return Ok(Vec::new());
         }
+        let target_close = executable_close(target_side, target_quote.bid, target_quote.ask)?;
         let candidates = dynamic_candidates
             .iter()
             .filter(|candidate| candidate.loss_layers == selected.loss_layers)
@@ -1277,21 +1878,31 @@ impl StrategyEngine {
                 side: candidate.side,
             })
             .collect::<Vec<_>>();
-        let size_step = state
+        let target_metadata = state
             .snapshot
             .contracts
             .iter()
-            .find(|metadata| metadata.contract == group.target_contract)
-            .map(|metadata| metadata.quantity_step)
+            .find(|metadata| metadata.contract == selected.contract)
+            .cloned()
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let target_tracker = state
+            .snapshot
+            .cycle_trackers
+            .iter()
+            .find(|tracker| tracker.cycle_id == target_cycle_id)
+            .cloned()
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let target_reference_price = target_tracker
+            .rolling_base_reference_average_price
             .ok_or(EngineFault::InvalidSnapshot)?;
         let sizing = target_contracts(
             group.source_quantity,
             group.source_contract_multiplier,
             group.source_entry_price,
-            group.target_contract_multiplier,
-            group.target_reference_price,
+            target_metadata.multiplier,
+            target_reference_price,
             selected.loss_layers,
-            size_step,
+            target_metadata.quantity_step,
         )?;
         let source_notional = source_notional_value(
             group.source_quantity,
@@ -1303,48 +1914,31 @@ impl StrategyEngine {
             source_quantity: group.source_quantity,
             source_contract_multiplier: group.source_contract_multiplier,
             source_tail_fill_price: group.source_entry_price,
-            target_contract: group.target_contract.clone(),
+            target_contract: selected.contract.clone(),
             target_side,
-            target_contract_multiplier: group.target_contract_multiplier,
-            target_reference_price: group.target_reference_price,
+            target_contract_multiplier: target_metadata.multiplier,
+            target_reference_price,
             real_target_layer: selected.loss_layers,
-            size_step,
+            size_step: target_metadata.quantity_step,
             source_notional_usdt: source_notional,
             selection_share: sizing.selection_share,
             raw_target_quantity: sizing.raw_target_quantity,
             target_quantity: sizing.target_quantity,
             selection_seed: selected.selection_seed,
-            candidate_digest: selected.candidate_digest,
+            candidate_digest: selected.candidate_digest.clone(),
             selection_candidates: candidates,
         })?;
         let metric = cross_calculation_evidence(&formula, source_close, target_close)?;
         validate_contract_quantity(
             metric.target_quantity,
-            state
-                .snapshot
-                .contracts
-                .iter()
-                .find(|metadata| metadata.contract == group.target_contract)
-                .map(|metadata| metadata.quantity_min)
-                .ok_or(EngineFault::InvalidSnapshot)?,
-            state
-                .snapshot
-                .contracts
-                .iter()
-                .find(|metadata| metadata.contract == group.target_contract)
-                .and_then(|metadata| metadata.quantity_max),
+            target_metadata.quantity_min,
+            target_metadata.quantity_max,
         )?;
-        let target_tracker = state
-            .snapshot
-            .cycle_trackers
-            .iter()
-            .find(|tracker| tracker.cycle_id == group.target_cycle_id)
-            .ok_or(EngineFault::InvalidSnapshot)?;
         let virtual_base_batch_id = target_tracker
             .rolling_base_batch_id
             .ok_or(EngineFault::InvalidSnapshot)?;
         let allocation = allocate_target_contracts(
-            &self.target_allocation_batches(group.target_cycle_id)?,
+            &self.target_allocation_batches(target_cycle_id)?,
             virtual_base_batch_id,
             metric.target_quantity,
         )?;
@@ -1354,12 +1948,19 @@ impl StrategyEngine {
             .copied()
             .ok_or(EngineFault::InvalidSnapshot)?;
         let rules = state.take_profit_rules;
-        let tracker = advance_take_profit(Some(&previous), metric.rate, &rules)?;
+        let tracker = advance_take_profit(
+            (!selection_changed).then_some(&previous),
+            metric.rate,
+            &rules,
+        )?;
         self.state
             .as_mut()
             .and_then(|state| state.aggregates.get_mut(&id))
             .ok_or(EngineFault::InvalidSnapshot)?
             .clone_from(&tracker);
+        if selection_changed {
+            return Ok(Vec::new());
+        }
         let Some(trigger_rate) = tracker.trigger_rate else {
             return Ok(Vec::new());
         };
@@ -1375,7 +1976,7 @@ impl StrategyEngine {
         );
         batch_ids.sort();
         batch_ids.dedup();
-        let legs = self
+        let persisted_legs = self
             .state
             .as_ref()
             .ok_or(EngineFault::NotInstalled)?
@@ -1385,25 +1986,44 @@ impl StrategyEngine {
             .filter(|leg| leg.aggregate_group_id == group.id)
             .cloned()
             .collect::<Vec<_>>();
+        let source_leg = persisted_legs
+            .iter()
+            .find(|leg| leg.role == "source")
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let persisted_target_fill = persisted_legs
+            .iter()
+            .find(|leg| {
+                leg.role == "target"
+                    && leg.contract == selected.contract
+                    && side(&leg.side).ok() == Some(target_side)
+            })
+            .map_or(Fixed18::from_scaled(0), |leg| leg.filled_quantity);
+        let legs = [
+            (
+                group.source_contract.clone(),
+                source_side,
+                group.source_cycle_id,
+                group.source_quantity,
+                source_leg.filled_quantity,
+                source_quote,
+            ),
+            (
+                selected.contract.clone(),
+                target_side,
+                target_cycle_id,
+                allocation.actual_quantity,
+                persisted_target_fill,
+                target_quote,
+            ),
+        ];
         let mut drafts = Vec::new();
-        for leg in legs {
-            let planned_quantity = match leg.role.as_str() {
-                "source" => group.source_quantity,
-                "target" => allocation.actual_quantity,
-                _ => return Err(EngineFault::InvalidSnapshot),
-            };
+        for (contract, leg_side, cycle_id, planned_quantity, filled_quantity, leg_quote) in legs {
             let quantity = planned_quantity
-                .checked_sub(leg.filled_quantity)
+                .checked_sub(filled_quantity)
                 .map_err(|_| EngineFault::Domain)?;
             if quantity <= fixed("0")? {
                 continue;
             }
-            let leg_side = side(&leg.side)?;
-            let leg_quote = if leg.contract == group.source_contract {
-                source_quote
-            } else {
-                target_quote
-            };
             let evidence = CalculationEvidence {
                 trigger_price: trigger_rate,
                 bid: leg_quote.bid,
@@ -1413,16 +2033,16 @@ impl StrategyEngine {
                 actual_layer: Some(u32::from(metric.real_target_layer)),
                 share: Some(metric.selection_share),
                 source_value: Some(metric.source_notional_usdt),
-                target_reference_price: Some(group.target_reference_price),
+                target_reference_price: Some(target_reference_price),
                 quantity_before_rounding: Some(metric.raw_target_quantity),
                 quantity_after_rounding: Some(metric.target_quantity),
                 batch_ids: batch_ids.clone(),
             };
             drafts.push(self.candidate(
                 ConflictKey::Aggregate(id),
-                self.position_for_cycle(leg.cycle_id)?,
+                self.position_for_cycle(cycle_id)?,
                 "cross_take_profit",
-                &leg.contract,
+                &contract,
                 leg_side,
                 quantity,
                 true,
@@ -1492,6 +2112,8 @@ impl StrategyEngine {
             "{trigger_identity}|{contract}|{order_side}|{quantity}|{reduce_only}|{position_version}"
         );
         let candidate_id = format!("cand:{}", digest(&candidate_material));
+        let scope =
+            self.scope_for_candidate(&conflict, reduce_only, &calculation_evidence.batch_ids)?;
         Ok(CandidateDraft {
             candidate: OrderCandidate {
                 candidate_id,
@@ -1509,6 +2131,7 @@ impl StrategyEngine {
                 aggregate_group_version: aggregate_version,
                 calculation_evidence,
             },
+            scope,
             conflict,
             position_id,
         })
@@ -1527,7 +2150,23 @@ impl StrategyEngine {
         }
         let mut result = Vec::new();
         for (conflict, group) in grouped {
-            if self.snapshot_locks.contains(&conflict) || self.conflicts.contains_key(&conflict) {
+            let scope = group
+                .first()
+                .map(|draft| draft.scope.clone())
+                .ok_or(EngineFault::CandidateConflict)?;
+            if group.iter().any(|draft| draft.scope != scope)
+                || self.snapshot_locks.iter().any(|lock| {
+                    let owner_bypass = matches!(
+                        (lock.allowed_owner, &conflict),
+                        (Some(owner), ConflictKey::Aggregate(id)) if owner == *id
+                    );
+                    lock.scope.overlaps(&scope) && !owner_bypass
+                })
+                || self
+                    .pending
+                    .values()
+                    .any(|pending| pending.scope.overlaps(&scope))
+            {
                 continue;
             }
             let mut ids = BTreeSet::new();
@@ -1543,7 +2182,9 @@ impl StrategyEngine {
                     draft.candidate.candidate_id.clone(),
                     PendingCandidate {
                         conflict: conflict.clone(),
+                        scope: scope.clone(),
                         position_id: draft.position_id,
+                        purpose: draft.candidate.purpose.clone(),
                         intent_id: None,
                         phase: PendingPhase::Candidate,
                     },
@@ -1567,6 +2208,91 @@ impl StrategyEngine {
         ids.remove(candidate_id);
         if ids.is_empty() {
             self.conflicts.remove(&pending.conflict);
+        }
+        Ok(())
+    }
+
+    fn scope_for_candidate(
+        &self,
+        conflict: &ConflictKey,
+        reduce_only: bool,
+        batch_ids: &[String],
+    ) -> Result<ResourceScope, EngineFault> {
+        let mut scope = ResourceScope::default();
+        match conflict {
+            ConflictKey::Cycle(cycle_id) if reduce_only => {
+                self.add_inventory_batches(&mut scope, batch_ids)?;
+                if scope.inventory_batches.is_empty() {
+                    scope.inventory_cycles.insert(*cycle_id);
+                }
+            }
+            ConflictKey::Cycle(cycle_id) => {
+                scope.order_cycles.insert(*cycle_id);
+            }
+            ConflictKey::Aggregate(id) => {
+                scope.aggregates.insert(*id);
+                self.add_inventory_batches(&mut scope, batch_ids)?;
+                let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+                match id.kind {
+                    AggregateKind::SameSymbol => {
+                        let group = state
+                            .snapshot
+                            .same_symbol_aggregate_groups
+                            .iter()
+                            .find(|group| group.id == id.id)
+                            .ok_or(EngineFault::InvalidSnapshot)?;
+                        if scope.inventory_batches.is_empty() {
+                            scope
+                                .inventory_cycles
+                                .extend([group.initiator_cycle_id, group.opposite_cycle_id]);
+                        }
+                    }
+                    AggregateKind::CrossSymbol => {
+                        let group = state
+                            .snapshot
+                            .cross_symbol_aggregate_groups
+                            .iter()
+                            .find(|group| group.id == id.id)
+                            .ok_or(EngineFault::InvalidSnapshot)?;
+                        let target_cycle_id = state
+                            .cross_selections
+                            .get(&id.id)
+                            .and_then(|selection| {
+                                self.target_cycle(&selection.contract, selection.side).ok()
+                            })
+                            .unwrap_or(group.target_cycle_id);
+                        if scope.inventory_batches.is_empty() {
+                            scope
+                                .inventory_cycles
+                                .extend([group.source_cycle_id, target_cycle_id]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(scope)
+    }
+
+    fn add_inventory_batches(
+        &self,
+        scope: &mut ResourceScope,
+        batch_ids: &[String],
+    ) -> Result<(), EngineFault> {
+        let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+        for raw in batch_ids {
+            let id = raw
+                .parse::<u64>()
+                .map_err(|_| EngineFault::InvalidSnapshot)?;
+            let cycle_id = state
+                .snapshot
+                .virtual_batches
+                .iter()
+                .find(|batch| batch.id == id)
+                .map(|batch| batch.cycle_id)
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            if scope.inventory_batches.insert(id, cycle_id).is_some() {
+                return Err(EngineFault::InvalidSnapshot);
+            }
         }
         Ok(())
     }
@@ -1622,18 +2348,6 @@ impl StrategyEngine {
             .collect()
     }
 
-    fn cycle_bound_to_cross(&self, cycle_id: u64) -> Result<bool, EngineFault> {
-        let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
-        Ok(state
-            .snapshot
-            .cross_symbol_aggregate_groups
-            .iter()
-            .any(|group| {
-                group.source_contract != group.target_contract
-                    && (group.source_cycle_id == cycle_id || group.target_cycle_id == cycle_id)
-            }))
-    }
-
     fn position_for_cycle(&self, cycle_id: u64) -> Result<u64, EngineFault> {
         let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
         let run_id = state
@@ -1652,7 +2366,7 @@ impl StrategyEngine {
             .ok_or(EngineFault::InvalidSnapshot)
     }
 
-    fn target_candidates(&self) -> Result<Vec<TargetCandidate>, EngineFault> {
+    fn target_candidates(&self, now: Instant) -> Result<Vec<TargetCandidate>, EngineFault> {
         let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
         let mut candidates = BTreeMap::new();
         for symbol in state
@@ -1664,6 +2378,9 @@ impl StrategyEngine {
             let Some(quote) = state.quotes.get(&symbol.contract).copied() else {
                 continue;
             };
+            if !quote_is_fresh(quote, now)? {
+                continue;
+            }
             for run in state
                 .snapshot
                 .runs
@@ -1715,6 +2432,39 @@ impl StrategyEngine {
         Ok(candidates.into_values().collect())
     }
 
+    fn target_cycle(&self, contract: &str, side_value: Side) -> Result<u64, EngineFault> {
+        let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+        let symbol_ids = state
+            .snapshot
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.contract == contract && symbol.target_enabled)
+            .map(|symbol| symbol.id)
+            .collect::<BTreeSet<_>>();
+        let run_ids = state
+            .snapshot
+            .runs
+            .iter()
+            .filter(|run| symbol_ids.contains(&run.symbol_id))
+            .map(|run| run.id)
+            .collect::<BTreeSet<_>>();
+        let matches = state
+            .snapshot
+            .cycles
+            .iter()
+            .filter(|cycle| {
+                run_ids.contains(&cycle.run_id)
+                    && cycle.status != "complete"
+                    && side(&cycle.side).ok() == Some(side_value)
+            })
+            .map(|cycle| cycle.id)
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(EngineFault::InvalidSnapshot);
+        }
+        matches.first().copied().ok_or(EngineFault::Domain)
+    }
+
     fn conflict_position_versions(&self, conflict: &ConflictKey) -> Result<String, EngineFault> {
         let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
         let cycle_ids = match conflict {
@@ -1736,7 +2486,14 @@ impl StrategyEngine {
                         .iter()
                         .find(|group| group.id == id.id)
                         .ok_or(EngineFault::InvalidSnapshot)?;
-                    vec![group.source_cycle_id, group.target_cycle_id]
+                    let target_cycle_id = state
+                        .cross_selections
+                        .get(&id.id)
+                        .and_then(|selection| {
+                            self.target_cycle(&selection.contract, selection.side).ok()
+                        })
+                        .unwrap_or(group.target_cycle_id);
+                    vec![group.source_cycle_id, target_cycle_id]
                 }
             },
         };
@@ -1767,6 +2524,85 @@ impl StrategyEngine {
 
 fn fixed(value: &str) -> Result<Fixed18, EngineFault> {
     Fixed18::parse(value).map_err(|_| EngineFault::Domain)
+}
+
+fn aggregate_version(snapshot: &StateSnapshot, id: AggregateId) -> Option<u64> {
+    match id.kind {
+        AggregateKind::SameSymbol => snapshot
+            .same_symbol_aggregate_groups
+            .iter()
+            .find(|group| group.id == id.id)
+            .map(|group| group.version),
+        AggregateKind::CrossSymbol => snapshot
+            .cross_symbol_aggregate_groups
+            .iter()
+            .find(|group| group.id == id.id)
+            .map(|group| group.version),
+    }
+}
+
+fn quote_is_fresh(quote: QuoteState, now: Instant) -> Result<bool, EngineFault> {
+    let age = now
+        .checked_duration_since(quote.received_at)
+        .ok_or(EngineFault::Domain)?;
+    Ok(age <= Duration::from_millis(200))
+}
+
+fn deterministic_tie_index(
+    group: &crate::state::CrossSymbolAggregateSnapshot,
+    candidates: &[TargetCandidate],
+    tie_count: usize,
+) -> Result<u64, EngineFault> {
+    if tie_count <= 1 {
+        return Ok(0);
+    }
+    let maximum = candidates
+        .iter()
+        .map(|candidate| candidate.loss_layers)
+        .max()
+        .ok_or(EngineFault::Domain)?;
+    let mut identities = candidates
+        .iter()
+        .filter(|candidate| candidate.loss_layers == maximum)
+        .map(|candidate| {
+            format!(
+                "{}:{}",
+                candidate.contract,
+                match candidate.side {
+                    Side::Long => "long",
+                    Side::Short => "short",
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    identities.sort();
+    let material = format!("{}|{}|{}", group.id, group.version, identities.join(","));
+    let digest = Sha256::digest(material.as_bytes());
+    let mut first = [0_u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    let count = u64::try_from(tie_count).map_err(|_| EngineFault::Domain)?;
+    Ok(u64::from_be_bytes(first) % count)
+}
+
+fn validate_record_transition<T: Eq>(
+    previous: &T,
+    previous_version: u64,
+    replacement: &T,
+    replacement_version: u64,
+) -> Result<(), EngineFault> {
+    if previous == replacement {
+        return Ok(());
+    }
+    let expected = previous_version
+        .checked_add(1)
+        .ok_or(EngineFault::VersionGap)?;
+    if replacement_version < expected {
+        Err(EngineFault::VersionRollback)
+    } else if replacement_version > expected {
+        Err(EngineFault::VersionGap)
+    } else {
+        Ok(())
+    }
 }
 
 fn checked_identity(value: Option<&str>) -> Result<&str, EngineFault> {
@@ -1818,10 +2654,18 @@ fn opposite_side(side: Side) -> Side {
     }
 }
 
-fn allows_open(lifecycle: &str, run_status: &str, desired_state: &str) -> bool {
-    matches!(lifecycle, "running" | "start_requested")
-        && matches!(run_status, "running" | "starting")
+fn allows_open(
+    group_status: &str,
+    lifecycle: &str,
+    run_status: &str,
+    desired_state: &str,
+    risk_action: &str,
+) -> bool {
+    group_status == "running"
+        && lifecycle == "running"
+        && run_status == "running"
         && desired_state == "running"
+        && risk_action == "normal"
 }
 
 fn direction_allows(direction: &str, side: Side) -> bool {

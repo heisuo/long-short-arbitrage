@@ -459,14 +459,22 @@ struct BookTicker {
     update_id: u64,
     #[serde(rename = "s")]
     contract: String,
-    #[serde(rename = "b")]
+    #[serde(rename = "b", deserialize_with = "deserialize_gate_fixed18")]
     bid: Fixed18,
-    #[serde(rename = "B")]
+    #[serde(rename = "B", deserialize_with = "deserialize_gate_fixed18")]
     bid_size: Fixed18,
-    #[serde(rename = "a")]
+    #[serde(rename = "a", deserialize_with = "deserialize_gate_fixed18")]
     ask: Fixed18,
-    #[serde(rename = "A")]
+    #[serde(rename = "A", deserialize_with = "deserialize_gate_fixed18")]
     ask_size: Fixed18,
+}
+
+fn deserialize_gate_fixed18<'de, D>(deserializer: D) -> Result<Fixed18, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Fixed18::parse(&raw).map_err(serde::de::Error::custom)
 }
 
 struct RejectDuplicateKeys;

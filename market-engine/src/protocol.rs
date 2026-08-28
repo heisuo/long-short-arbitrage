@@ -224,6 +224,13 @@ fn validate_type_and_candidate(value: &Value) -> Result<(), ProtocolError> {
         snapshot
             .validate()
             .map_err(|_| ProtocolError::InvalidHeader)?;
+        if object.get("engine_generation").and_then(Value::as_str)
+            != Some(snapshot.engine_generation.as_str())
+            || object.get("strategy_group_id").and_then(Value::as_u64)
+                != Some(snapshot.strategy_group_id)
+        {
+            return Err(ProtocolError::InvalidHeader);
+        }
     }
     Ok(())
 }

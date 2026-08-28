@@ -5,6 +5,7 @@ use std::{
     fmt::{self, Display, Formatter},
 };
 
+use ethnum::I256;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -453,6 +454,37 @@ impl StateSnapshot {
     }
 
     pub fn dependency_index(&self) -> Result<DependencyIndex, StateError> {
+        let runs = self
+            .runs
+            .iter()
+            .map(|run| (run.id, run))
+            .collect::<BTreeMap<_, _>>();
+        let mut expected = BTreeMap::new();
+        for group in &self.same_symbol_aggregate_groups {
+            let run = runs.get(&group.run_id).ok_or(StateError::InvalidRelation)?;
+            expected.insert(
+                AggregateId {
+                    kind: AggregateKind::SameSymbol,
+                    id: group.id,
+                },
+                (group.version, vec![run.contract.clone()]),
+            );
+        }
+        for group in &self.cross_symbol_aggregate_groups {
+            let mut contracts = vec![group.source_contract.clone(), group.target_contract.clone()];
+            contracts.sort();
+            contracts.dedup();
+            expected.insert(
+                AggregateId {
+                    kind: AggregateKind::CrossSymbol,
+                    id: group.id,
+                },
+                (group.version, contracts),
+            );
+        }
+        if expected.len() != self.aggregate_dependencies.len() {
+            return Err(StateError::InvalidRelation);
+        }
         let mut previous: Option<(&str, u64)> = None;
         let mut dependencies = Vec::with_capacity(self.aggregate_dependencies.len());
         for value in &self.aggregate_dependencies {
@@ -472,12 +504,18 @@ impl StateSnapshot {
             previous = Some(wire_identity);
             if value.contracts.is_empty()
                 || value.contracts.windows(2).any(|pair| pair[0] >= pair[1])
-                || value
-                    .contracts
-                    .iter()
-                    .any(|contract| !desired_contract_name(contract))
+                || value.contracts.iter().any(|contract| {
+                    !desired_contract_name(contract)
+                        || self.desired_contracts.binary_search(contract).is_err()
+                })
             {
                 return Err(StateError::InvalidOrdering);
+            }
+            let Some((expected_version, expected_contracts)) = expected.get(&id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            if value.version != *expected_version || value.contracts != *expected_contracts {
+                return Err(StateError::InvalidRelation);
             }
             dependencies.push(AggregateDependency::new(id, value.contracts.clone()));
         }
@@ -796,6 +834,26 @@ impl StateSnapshot {
             }
         }
 
+        for position in &self.positions {
+            let long =
+                ledger_position_side(position.run_id, "long", &self.cycles, &self.virtual_batches)?;
+            let short = ledger_position_side(
+                position.run_id,
+                "short",
+                &self.cycles,
+                &self.virtual_batches,
+            )?;
+            if long != (position.local_long_size, position.local_long_average_price)
+                || short
+                    != (
+                        position.local_short_size,
+                        position.local_short_average_price,
+                    )
+            {
+                return Err(StateError::InvalidRelation);
+            }
+        }
+
         self.validate_pending(&runs, &cycles)?;
         self.validate_aggregates(&symbols, &runs, &cycles, &batches)?;
         Ok(())
@@ -881,9 +939,24 @@ impl StateSnapshot {
             .map(|item| (item.id, item))
             .collect::<BTreeMap<_, _>>();
         for group in &self.same_symbol_aggregate_groups {
-            if !runs.contains_key(&group.run_id)
-                || !cycles.contains_key(&group.initiator_cycle_id)
-                || !cycles.contains_key(&group.opposite_cycle_id)
+            let Some(run) = runs.get(&group.run_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let Some(initiator) = cycles.get(&group.initiator_cycle_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let Some(opposite) = cycles.get(&group.opposite_cycle_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let initiator_side = side(&group.initiator_side)?;
+            if initiator.run_id != run.id
+                || opposite.run_id != run.id
+                || side(&initiator.side)? != initiator_side
+                || side(&opposite.side)?
+                    != match initiator_side {
+                        Side::Long => Side::Short,
+                        Side::Short => Side::Long,
+                    }
                 || side(&group.initiator_side).is_err()
                 || group.version == 0
                 || !matches!(
@@ -911,12 +984,41 @@ impl StateSnapshot {
             }
         }
         for allocation in &self.same_symbol_allocations {
-            if !same.contains_key(&allocation.aggregate_group_id)
+            let Some(group) = same.get(&allocation.aggregate_group_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let Some(batch) = batches.get(&allocation.batch_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let expected_cycle = match allocation.leg.as_str() {
+                "initiator" => group.initiator_cycle_id,
+                "opposite" => group.opposite_cycle_id,
+                _ => return Err(StateError::InvalidRelation),
+            };
+            if batch.cycle_id != expected_cycle
                 || !matches!(allocation.leg.as_str(), "initiator" | "opposite")
-                || !batches.contains_key(&allocation.batch_id)
                 || !positive(allocation.planned_quantity)
                 || !nonnegative(allocation.applied_quantity)
                 || allocation.applied_quantity > allocation.planned_quantity
+            {
+                return Err(StateError::InvalidRelation);
+            }
+        }
+        for group in &self.same_symbol_aggregate_groups {
+            let planned = |leg: &str| {
+                self.same_symbol_allocations
+                    .iter()
+                    .filter(|allocation| {
+                        allocation.aggregate_group_id == group.id && allocation.leg == leg
+                    })
+                    .try_fold(Fixed18::from_scaled(0), |total, allocation| {
+                        total.checked_add(allocation.planned_quantity)
+                    })
+            };
+            if planned("initiator").map_err(|_| StateError::InvalidDecimal)?
+                != group.initiator_quantity
+                || planned("opposite").map_err(|_| StateError::InvalidDecimal)?
+                    != group.aggregate_quantity
             {
                 return Err(StateError::InvalidRelation);
             }
@@ -944,19 +1046,45 @@ impl StateSnapshot {
             .map(|item| (item.id, item))
             .collect::<BTreeMap<_, _>>();
         for group in &self.cross_symbol_aggregate_groups {
+            let Some(source_symbol) = symbols.get(&group.source_symbol_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let Some(target_symbol) = symbols.get(&group.target_symbol_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let Some(source_run) = runs.get(&group.source_run_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let Some(source_cycle) = cycles.get(&group.source_cycle_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let Some(target_cycle) = cycles.get(&group.target_cycle_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let Some(target_run) = runs.get(&target_cycle.run_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let Some(source_batch) = batches.get(&group.source_batch_id) else {
+                return Err(StateError::InvalidRelation);
+            };
             if !symbols.contains_key(&group.owner_symbol_id)
-                || !symbols.contains_key(&group.source_symbol_id)
-                || !symbols.contains_key(&group.target_symbol_id)
-                || !runs.contains_key(&group.source_run_id)
-                || !cycles.contains_key(&group.source_cycle_id)
-                || !cycles.contains_key(&group.target_cycle_id)
-                || !batches.contains_key(&group.source_batch_id)
+                || source_run.symbol_id != group.source_symbol_id
+                || source_run.contract != group.source_contract
+                || source_symbol.contract != group.source_contract
+                || source_cycle.run_id != source_run.id
+                || source_cycle.side != group.source_side
+                || source_batch.cycle_id != source_cycle.id
+                || target_run.symbol_id != group.target_symbol_id
+                || target_run.contract != group.target_contract
+                || target_symbol.contract != group.target_contract
+                || target_cycle.side != group.target_side
                 || side(&group.source_side).is_err()
                 || side(&group.target_side).is_err()
                 || !(1..=31).contains(&group.target_loss_layers)
                 || group.target_loss_layers > group.target_active_layers
                 || group.target_active_layers > 31
                 || group.config_version == 0
+                || group.config_version != self.config_version
                 || group.selection_version == 0
                 || group.target_reference_version == 0
                 || group.version == 0
@@ -982,6 +1110,15 @@ impl StateSnapshot {
             {
                 return Err(StateError::InvalidRelation);
             }
+            if self.target_selections.iter().all(|selection| {
+                selection.symbol_id != group.target_symbol_id
+                    || selection.contract != group.target_contract
+                    || selection.side != group.target_side
+                    || selection.version != group.selection_version
+                    || selection.target_reference_version != group.target_reference_version
+            }) {
+                return Err(StateError::InvalidSelection);
+            }
         }
         let legs = self
             .cross_symbol_legs
@@ -989,7 +1126,28 @@ impl StateSnapshot {
             .map(|item| (item.id, item))
             .collect::<BTreeMap<_, _>>();
         for leg in &self.cross_symbol_legs {
-            if !cross.contains_key(&leg.aggregate_group_id)
+            let Some(group) = cross.get(&leg.aggregate_group_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let expected = match leg.role.as_str() {
+                "source" => (
+                    group.source_contract.as_str(),
+                    group.source_side.as_str(),
+                    group.source_cycle_id,
+                    group.source_quantity,
+                ),
+                "target" => (
+                    group.target_contract.as_str(),
+                    group.target_side.as_str(),
+                    group.target_cycle_id,
+                    group.target_quantity,
+                ),
+                _ => return Err(StateError::InvalidRelation),
+            };
+            if leg.contract != expected.0
+                || leg.side != expected.1
+                || leg.cycle_id != expected.2
+                || leg.planned_quantity != expected.3
                 || !matches!(leg.role.as_str(), "source" | "target")
                 || side(&leg.side).is_err()
                 || !cycles.contains_key(&leg.cycle_id)
@@ -1015,9 +1173,25 @@ impl StateSnapshot {
                 return Err(StateError::InvalidRelation);
             }
         }
+        for group in &self.cross_symbol_aggregate_groups {
+            let group_legs = self
+                .cross_symbol_legs
+                .iter()
+                .filter(|leg| leg.aggregate_group_id == group.id)
+                .collect::<Vec<_>>();
+            if group_legs.len() != 2
+                || group_legs.iter().filter(|leg| leg.role == "source").count() != 1
+                || group_legs.iter().filter(|leg| leg.role == "target").count() != 1
+            {
+                return Err(StateError::InvalidRelation);
+            }
+        }
         for allocation in &self.cross_symbol_allocations {
             if !cross.contains_key(&allocation.aggregate_group_id)
-                || !legs.contains_key(&allocation.leg_id)
+                || legs.get(&allocation.leg_id).is_none_or(|leg| {
+                    leg.aggregate_group_id != allocation.aggregate_group_id
+                        || allocation.applied_quantity > leg.planned_quantity
+                })
                 || !batches.contains_key(&allocation.batch_id)
                 || !nonnegative(allocation.applied_quantity)
             {
@@ -1025,7 +1199,25 @@ impl StateSnapshot {
             }
         }
         for lock in &self.quantity_locks {
-            if !cross.contains_key(&lock.aggregate_group_id)
+            let Some(group) = cross.get(&lock.aggregate_group_id) else {
+                return Err(StateError::InvalidRelation);
+            };
+            let expected = match lock.role.as_str() {
+                "source" => (
+                    group.source_contract.as_str(),
+                    group.source_side.as_str(),
+                    group.source_cycle_id,
+                ),
+                "target" => (
+                    group.target_contract.as_str(),
+                    group.target_side.as_str(),
+                    group.target_cycle_id,
+                ),
+                _ => return Err(StateError::InvalidRelation),
+            };
+            if lock.contract != expected.0
+                || lock.side != expected.1
+                || lock.cycle_id != expected.2
                 || !cycles.contains_key(&lock.cycle_id)
                 || !matches!(lock.role.as_str(), "source" | "target")
                 || side(&lock.side).is_err()
@@ -1055,4 +1247,58 @@ fn position_pair(size: Fixed18, average: Option<Fixed18>) -> bool {
     nonnegative(size)
         && (size == Fixed18::from_scaled(0)) == average.is_none()
         && average.is_none_or(positive)
+}
+
+fn ledger_position_side(
+    run_id: u64,
+    side_value: &str,
+    cycles: &[SideCycleSnapshot],
+    batches: &[VirtualBatchSnapshot],
+) -> Result<(Fixed18, Option<Fixed18>), StateError> {
+    let cycle_ids = cycles
+        .iter()
+        .filter(|cycle| cycle.run_id == run_id && cycle.side == side_value)
+        .map(|cycle| cycle.id)
+        .collect::<BTreeSet<_>>();
+    let mut quantity = I256::ZERO;
+    let mut notional = I256::ZERO;
+    for batch in batches.iter().filter(|batch| {
+        cycle_ids.contains(&batch.cycle_id) && batch.remaining_quantity > Fixed18::from_scaled(0)
+    }) {
+        let batch_quantity = I256::from(batch.remaining_quantity.scaled());
+        quantity = quantity
+            .checked_add(batch_quantity)
+            .ok_or(StateError::InvalidDecimal)?;
+        let weighted = batch_quantity
+            .checked_mul(I256::from(batch.average_price.scaled()))
+            .ok_or(StateError::InvalidDecimal)?;
+        notional = notional
+            .checked_add(weighted)
+            .ok_or(StateError::InvalidDecimal)?;
+    }
+    let quantity = i128::try_from(quantity).map_err(|_| StateError::InvalidDecimal)?;
+    if quantity == 0 {
+        return Ok((Fixed18::from_scaled(0), None));
+    }
+    let denominator = I256::from(quantity);
+    let quotient = notional / denominator;
+    let remainder = notional % denominator;
+    let doubled = remainder
+        .checked_mul(I256::from(2))
+        .ok_or(StateError::InvalidDecimal)?;
+    let average = if doubled > denominator
+        || (doubled == denominator && quotient % I256::from(2) != I256::ZERO)
+    {
+        quotient
+            .checked_add(I256::ONE)
+            .ok_or(StateError::InvalidDecimal)?
+    } else {
+        quotient
+    };
+    Ok((
+        Fixed18::from_scaled(quantity),
+        Some(Fixed18::from_scaled(
+            i128::try_from(average).map_err(|_| StateError::InvalidDecimal)?,
+        )),
+    ))
 }

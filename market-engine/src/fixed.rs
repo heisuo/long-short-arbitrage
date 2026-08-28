@@ -181,6 +181,12 @@ impl<'de> Deserialize<'de> for Fixed18 {
         D: Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
+        let value = Self::parse(&raw).map_err(serde::de::Error::custom)?;
+        if raw != value.to_string() {
+            return Err(serde::de::Error::custom(
+                "fixed-point decimal must use canonical scale-18 syntax",
+            ));
+        }
+        Ok(value)
     }
 }

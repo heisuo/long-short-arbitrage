@@ -1,0 +1,165 @@
+# Task 7 report: Versioned Rust strategy engine and order candidates
+
+## Outcome
+
+- Added a strict, secret-free Rust mirror of the Task 4 `StateSnapshot`, including persisted cross-symbol selection seeds and composite aggregate dependencies.
+- Added atomic snapshot installation, strictly contiguous config/state/position version transitions, full-snapshot-only gap recovery, and fail-closed generation/candidate/intent checks.
+- Added globally ordered BBO advancement, path-dependent replenishment and trailing take-profit state, affected-only aggregate evaluation, deterministic trigger/candidate identities, and conflict fences through dispatch/fill resolution.
+- Added direct, same-symbol, and cross-symbol candidate generation using the Task 5/6 checked domain functions. Cross-symbol target quantity and batch evidence are recomputed from the executable-price real loss layer and allocated through the active virtual ledger.
+- No Python production source, live service, database, container, or order state was changed.
+
+## TDD evidence
+
+### RED
+
+The following failures were observed in the isolated Rust 1.89 builder before their implementations:
+
+- `engine_sequence` / `engine_versions` initially failed to compile because `market_engine::engine` and `market_engine::state` did not exist.
+- A typed protocol regression accepted a nested `api_key` in `state_snapshot` instead of rejecting the frame.
+- The first cross-symbol test reported persisted layer `1` instead of executable-price layer `2`.
+- A full terminal fill left the closed cycle able to emit another candidate.
+- A snapshot with a missing run tracker installed successfully instead of failing atomically.
+- The two legs of one aggregate trigger received different `trigger_identity` values.
+- A target leg retained its persisted quantity `50` after the real loss layer changed; the expected Task 6 dynamic quantity was `25`.
+
+Representative commands:
+
+```text
+cargo test --test engine_sequence --test engine_versions
+cargo test --test engine_versions snapshot_rejects_incomplete_or_invalid_run_tracker_state_atomically
+cargo test --test engine_sequence cross_symbol_trigger_emits_both_legs_with_complete_fixed_evidence
+```
+
+### GREEN
+
+Final verification used the repository-relative sibling Python golden fixture and an isolated server `/tmp` copy:
+
+```text
+rustup component add rustfmt clippy
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets --all-features
+```
+
+All commands exited `0`. The final Rust test run passed 60 tests:
+
+- 9 cross-symbol/dependency tests
+- 2 Python/Rust domain golden tests
+- 9 engine sequence tests
+- 9 engine version/lifecycle tests
+- 6 Fixed18 tests
+- 12 Gate tests
+- 9 micro-batch tests
+- 4 protocol tests
+
+`git diff --check` also exited `0`.
+
+## Coverage
+
+- Strict snapshot schema: exact top-level/nested fields, `deny_unknown_fields`, canonical `Fixed18`, bounded enums/integers, deterministic ordering, complete run/cycle tracker and position coverage, relationship validation, and no credential fields.
+- Atomicity and versions: rejected snapshot leaves prior state installed; config and fill updates accept only the exact next versions; rollback, gaps, stale generation, unknown candidates, and wrong intents fail closed; only a full snapshot clears the gap latch.
+- Ordered paths: peak then retrace fires while retrace then peak does not; interleaved contracts advance by the single global `receive_sequence`; exact duplicate quotes do not reevaluate.
+- Candidate lifecycle: same conflict stays frozen from candidate through prepared/submitted/unknown until a definitive rejection/failure or matching fill; unrelated cycles can still emit independently; completed fill state replaces cycles, trackers, and batches before releasing its fence.
+- Stop behavior: stopped flat symbols cannot open, while stopped symbols with positions remain exit-only.
+- Dependency routing: only the changed contract and the reverse-indexed composite `{kind, id}` aggregate identities are evaluated.
+- Identity: trigger identity binds generation, group/config/state versions, all conflict position versions, aggregate version, first qualifying receive sequence, purpose, layer, and conflict scope. Multi-leg aggregate candidates share that trigger and retain distinct candidate IDs. Restarting from the same snapshot and quote sequence reproduces the same IDs.
+- Cross-symbol behavior: persisted `selection_seed` is passed as the exact sorted index without modulo; current executable BBO recomputes the maximum floating-loss layer, share, source fixed-fill notional, target raw/rounded quantity, combined PnL, active allocation batch IDs, and complete calculation evidence. A same-contract selection falls back to normal same-symbol/cross-direction handling and creates no cross-symbol evidence.
+
+## Approved BBO-only adapter decision
+
+Gate `futures.book_ticker` supplies bid/ask but no trustworthy `last` for this engine. The adapter therefore uses the operation-specific executable reference and does not invent a last price:
+
+- long open buy: ask
+- short open sell: bid
+- long close sell: bid
+- short close buy: ask
+
+All four paths are explicit in `engine_sequence`. Python mode was not changed.
+
+## Assumptions and handoff notes
+
+- Task 4 builder output remains the source of truth for complete run/cycle trackers, positions, pending locks, aggregate records, and target selections. Rust validates the installed representation before mutation.
+- A fill update carrying full position/cycle/tracker/batch state can immediately release its candidate fence after atomic installation. A version-only terminal update retains a durable scope lock, requiring a later authoritative full snapshot before that scope can generate again.
+- Aggregate state machines are evaluated only when their persisted composite dependency contains the changed contract. Cross-symbol plans also require both source and target BBOs before evaluation.
+- The server was used only as an ephemeral Rust 1.89 builder under `/tmp/rust-market-engine-task7-red.kD5zpf`; no live paths or production containers were mounted or modified. The verified 593 MiB temporary tree was removed afterward.
+
+## Files changed
+
+- `market-engine/src/engine.rs`
+- `market-engine/src/state.rs`
+- `market-engine/src/protocol.rs`
+- `market-engine/src/lib.rs`
+- `market-engine/tests/engine_sequence.rs`
+- `market-engine/tests/engine_versions.rs`
+- `.superpowers/sdd/2026-08-28-rust-live-strategy-engine/task-7-report.md`
+
+## Review fix round 1 (2026-08-29)
+
+### Outcome
+
+- Same-symbol aggregate quantities now use only unapplied allocation inventory. Direct exits, same-symbol aggregates, cross-symbol aggregates, pending reduce orders, and durable quantity locks share bidirectional cycle/batch conflict scopes, so overlapping inventory cannot be submitted twice while unrelated work remains eligible.
+- Any aggregate-leg fill or terminal dispatch failure now freezes the complete trigger scope and latches `resnapshot_required`. Only an authoritative full snapshot advancing the aggregate, legs, allocations, locks, and involved positions can recover the engine.
+- Active aggregate dependencies must be complete and exact: one matching `{kind, id}` record with the current aggregate version and the precise source/target contract set. Missing, extra, duplicate, or stale dependencies reject atomically.
+- Cross-symbol target selection now reevaluates Task 6 selection against fresh local BBO receipts, retains the exact persisted seed for an unchanged tie, deterministically derives and retains an in-range seed for a new tie, and restarts PnL tracking on retarget. A same-contract target falls through to normal same-symbol handling without cross-symbol evidence.
+- Configuration replacement removes quotes and trackers for removed contracts; re-adding a contract requires a newly received BBO. Every cross-symbol quote consumed must have local receive age at most 200 ms; exchange timestamps are never used as a local freshness clock.
+- Dispatch transitions now require exact candidate/intent identity after preparation. Rejection is accepted only before POST; submitted/unknown work and all aggregate terminal outcomes remain frozen for reconciliation.
+- Opening, replenishment, and rolling-base refill require normal running controls and respect `max_layers`; pause, `stop_adds`, and critical risk controls block new exposure while reduce-only exits continue.
+- Direct fill replacement validates every nested run/cycle/tracker/position version as exact unchanged or contiguous `+1`, validates purpose-specific batch transitions, and recomputes the authoritative position quantity and weighted average from the active batch ledger before committing atomically.
+- Internal `Fixed18` serde accepts only canonical exactly-18-decimal strings. The external Gate BBO adapter keeps a separate permissive decimal parser. `state_snapshot` payload generation/group identity must match its frame headers.
+- Batch processing is transactional across quotes, trackers, sequences, selections, pending candidates, fences, and recovery latches.
+
+### RED
+
+Focused regression tests first demonstrated that the previous engine:
+
+- accepted noncanonical `Fixed18` wire strings and mismatched snapshot frame identities;
+- installed a snapshot with an omitted active aggregate dependency;
+- emitted replenishment under stopped controls and beyond `max_layers`, but emitted no rolling-base refill;
+- released a submitted candidate after a delayed rejection;
+- retained partial batch mutations when a later event in the same batch failed;
+- could reuse applied same-symbol inventory and could release one aggregate leg independently;
+- retained stale quotes across remove/re-add and did not enforce local peer-quote age;
+- accepted incomplete nested fill transitions and ledger-inconsistent positions.
+
+### GREEN
+
+Final verification ran in an isolated `/tmp/rust-task7-fix1-final2` copy using the official Rust 1.89 container:
+
+```text
+rustup component add rustfmt clippy
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets --all-features --no-fail-fast
+git diff --check
+```
+
+All commands exited `0`. The full run passed 71 tests:
+
+- 9 cross-symbol/dependency tests
+- 2 Python/Rust domain golden tests
+- 15 engine sequence/control/aggregate tests
+- 13 engine version/lifecycle tests
+- 6 Fixed18 tests
+- 12 Gate tests
+- 9 micro-batch tests
+- 5 protocol tests
+
+### Assumptions and handoff notes
+
+- Task 4 `VirtualBatchSnapshot` has no independent version field. Fill validation therefore enforces immutable batch identity/purpose, purpose-specific quantity and price transitions, contiguous owning-state versions, and exact reconstructed position ledger equality rather than inventing a batch version.
+- The approved BBO-only operation prices remain unchanged: buy uses ask and sell uses bid. No synthetic last price was added.
+- Ordinary direct fills require complete validated nested replacement before their fence can release. Ordinary aggregate leg fills cannot safely express aggregate allocation/lock reconciliation and therefore always require a later full snapshot.
+- No Python production code, live service, live configuration, or production data was changed.
+
+### Files changed in review fix round 1
+
+- `market-engine/src/engine.rs`
+- `market-engine/src/state.rs`
+- `market-engine/src/fixed.rs`
+- `market-engine/src/gate.rs`
+- `market-engine/src/protocol.rs`
+- `market-engine/tests/domain_golden.rs`
+- `market-engine/tests/engine_sequence.rs`
+- `market-engine/tests/engine_versions.rs`
+- `market-engine/tests/protocol.rs`
+- `.superpowers/sdd/2026-08-28-rust-live-strategy-engine/task-7-report.md`
