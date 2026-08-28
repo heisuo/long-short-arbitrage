@@ -27,9 +27,10 @@ use crate::{
     },
     market::BboEvent,
     protocol::{
-        AggregateFillTransitionProof, AggregateRootExpectation, CalculationEvidence,
-        CrossSymbolTransitionRequest, OrderCandidate, PositionVersionExpectation,
-        ResnapshotRequest, TransitionSourceIdentity, TransitionTargetIdentity,
+        AggregateBatchPostStateProof, AggregateFillTransitionProof, AggregateRootExpectation,
+        CalculationEvidence, CrossSymbolTransitionRequest, OrderCandidate,
+        PositionVersionExpectation, ResnapshotRequest, TransitionSourceIdentity,
+        TransitionTargetIdentity,
     },
     state::{
         AggregateDependencySnapshot, CrossSymbolAggregateSnapshot, CrossSymbolAllocationSnapshot,
@@ -1657,9 +1658,49 @@ impl StrategyEngine {
                 .remaining_quantity
                 .checked_sub(*quantity)
                 .map_err(|_| EngineFault::CandidateConflict)?;
+            let allocation_baseline_matches = match id.kind {
+                AggregateKind::SameSymbol => {
+                    let Some(expected_id) = expected.allocation_id else {
+                        return Err(EngineFault::CandidateConflict);
+                    };
+                    state.snapshot.same_symbol_allocations.iter().any(|old| {
+                        old.id == expected_id
+                            && old.aggregate_group_id == id.id
+                            && old.leg == binding.role
+                            && old.batch_id == expected.batch_id
+                            && old.planned_quantity == expected.planned_quantity
+                            && old.applied_quantity == expected.applied_quantity
+                    })
+                }
+                AggregateKind::CrossSymbol => match expected.allocation_id {
+                    Some(expected_id) => {
+                        state.snapshot.cross_symbol_allocations.iter().any(|old| {
+                            old.id == expected_id
+                                && old.aggregate_group_id == id.id
+                                && Some(old.leg_id) == binding.leg_id
+                                && old.batch_id == expected.batch_id
+                                && old.applied_quantity == expected.applied_quantity
+                        })
+                    }
+                    None => state
+                        .snapshot
+                        .cross_symbol_allocations
+                        .iter()
+                        .all(|old| old.id != allocation.allocation_id),
+                },
+            };
+            let batch_after_matches = match &batch.after {
+                AggregateBatchPostStateProof::Active {
+                    average_price_after,
+                } => *average_price_after == old_batch.average_price,
+                AggregateBatchPostStateProof::Consumed {
+                    average_price_after: (),
+                } => transition.outcome == "terminal" && expected_remaining == fixed("0")?,
+            };
             if expected
                 .allocation_id
                 .is_some_and(|id| allocation.allocation_id != id)
+                || !allocation_baseline_matches
                 || allocation.leg_id != binding.leg_id
                 || allocation.batch_id != expected.batch_id
                 || allocation.applied_quantity_before != expected.applied_quantity
@@ -1670,13 +1711,13 @@ impl StrategyEngine {
                 || batch.remaining_quantity_before != old_batch.remaining_quantity
                 || batch.remaining_quantity_after != expected_remaining
                 || batch.average_price_before != old_batch.average_price
-                || batch
-                    .average_price_after
-                    .is_some_and(|average| average != old_batch.average_price)
+                || !batch_after_matches
             {
                 return Err(EngineFault::CandidateConflict);
             }
         }
+
+        validate_transition_authoritative_rows(&state.snapshot, id, binding, transition)?;
 
         let mut working = self.clone();
         working.install_fill_state(update, &pending.purpose)?;
@@ -3920,6 +3961,89 @@ fn recovery_leg(
     })
 }
 
+fn validate_transition_authoritative_rows(
+    before: &StateSnapshot,
+    aggregate: AggregateId,
+    binding: &AggregateCandidateBinding,
+    transition: &AggregateFillTransitionProof,
+) -> Result<(), EngineFault> {
+    if aggregate.kind == AggregateKind::SameSymbol {
+        return Ok(());
+    }
+    let leg_proof = transition
+        .leg_fill
+        .as_ref()
+        .ok_or(EngineFault::CandidateConflict)?;
+    let authoritative_leg_id = binding.leg_id.ok_or(EngineFault::CandidateConflict)?;
+    let leg = before
+        .cross_symbol_legs
+        .iter()
+        .find(|leg| leg.id == authoritative_leg_id)
+        .ok_or(EngineFault::CandidateConflict)?;
+    let expected_leg_filled_after = leg
+        .filled_quantity
+        .checked_add(transition.actual_fill_quantity)
+        .map_err(|_| EngineFault::CandidateConflict)?;
+    if leg_proof.leg_id != leg.id
+        || leg.aggregate_group_id != aggregate.id
+        || leg.role != binding.role
+        || leg.cycle_id != binding.cycle_id
+        || side(&leg.side).map_err(|_| EngineFault::CandidateConflict)? != binding.side
+        || leg_proof.version_before != leg.version
+        || leg_proof.version_after != leg.version.checked_add(1).unwrap_or(0)
+        || leg_proof.planned_quantity != leg.planned_quantity
+        || leg_proof.filled_quantity_before != leg.filled_quantity
+        || leg_proof.filled_quantity_after != expected_leg_filled_after
+    {
+        return Err(EngineFault::CandidateConflict);
+    }
+
+    let lock_proof = transition
+        .quantity_lock_fill
+        .as_ref()
+        .ok_or(EngineFault::CandidateConflict)?;
+    let installed_lock = before
+        .quantity_locks
+        .iter()
+        .find(|lock| lock.aggregate_group_id == aggregate.id && lock.role == binding.role);
+    let Some(lock) = installed_lock else {
+        if transition.outcome == "terminal"
+            || lock_proof.version_before != 0
+            || lock_proof.version_after != 1
+            || lock_proof.quantity != leg.planned_quantity
+            || lock_proof.consumed_quantity_before != Fixed18::from_scaled(0)
+            || lock_proof.consumed_quantity_after != transition.actual_fill_quantity
+            || before
+                .quantity_locks
+                .iter()
+                .any(|lock| lock.id == lock_proof.lock_id)
+        {
+            return Err(EngineFault::CandidateConflict);
+        }
+        return Ok(());
+    };
+    let expected_consumed_after = lock
+        .consumed_quantity
+        .checked_add(transition.actual_fill_quantity)
+        .map_err(|_| EngineFault::CandidateConflict)?;
+    if lock_proof.lock_id != lock.id
+        || lock.aggregate_group_id != aggregate.id
+        || lock.role != binding.role
+        || lock.cycle_id != binding.cycle_id
+        || side(&lock.side).map_err(|_| EngineFault::CandidateConflict)? != binding.side
+        || lock.quantity != leg.planned_quantity
+        || lock.consumed_quantity != leg.filled_quantity
+        || lock_proof.version_before != lock.version
+        || lock_proof.version_after != lock.version.checked_add(1).unwrap_or(0)
+        || lock_proof.quantity != lock.quantity
+        || lock_proof.consumed_quantity_before != lock.consumed_quantity
+        || lock_proof.consumed_quantity_after != expected_consumed_after
+    {
+        return Err(EngineFault::CandidateConflict);
+    }
+    Ok(())
+}
+
 fn validate_transition_post_state(
     before: &StateSnapshot,
     post: &StateSnapshot,
@@ -3953,14 +4077,25 @@ fn validate_transition_post_state(
         let batch = post
             .virtual_batches
             .iter()
-            .find(|batch| batch.id == proof.batch_id)
-            .ok_or(EngineFault::CandidateConflict)?;
-        if batch.cycle_id != proof.cycle_id
-            || batch.sequence_no != proof.sequence_no
-            || batch.remaining_quantity != proof.remaining_quantity_after
-            || batch.average_price != proof.average_price_before
-        {
-            return Err(EngineFault::CandidateConflict);
+            .find(|batch| batch.id == proof.batch_id);
+        match (&proof.after, batch) {
+            (
+                AggregateBatchPostStateProof::Active {
+                    average_price_after,
+                },
+                Some(batch),
+            ) if batch.cycle_id == proof.cycle_id
+                && batch.sequence_no == proof.sequence_no
+                && batch.remaining_quantity == proof.remaining_quantity_after
+                && batch.average_price == *average_price_after => {}
+            (
+                AggregateBatchPostStateProof::Consumed {
+                    average_price_after: (),
+                },
+                None,
+            ) if transition.outcome == "terminal"
+                && proof.remaining_quantity_after == Fixed18::from_scaled(0) => {}
+            _ => return Err(EngineFault::CandidateConflict),
         }
     }
     for old in before

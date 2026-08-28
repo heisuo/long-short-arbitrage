@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 import pytest
 import json
 
 from app.services.market_engine_protocol import (
     AggregateAllocationFillProof,
+    AggregateBatchActivePostProof,
     AggregateBatchFillProof,
+    AggregateBatchConsumedPostProof,
     AggregateFillTransitionProof,
     AggregateLegFillProof,
     AggregateQuantityLockFillProof,
@@ -372,6 +374,11 @@ def test_cross_symbol_transition_request_round_trips_without_recomputation() -> 
 
 
 def test_aggregate_fill_transition_proof_is_strict_and_rust_symmetric() -> None:
+    with pytest.raises(TypeError):
+        AggregateBatchActivePostProof(outcome="active")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        AggregateBatchConsumedPostProof(outcome="consumed")  # type: ignore[call-arg]
+
     proof = AggregateFillTransitionProof(
         kind="cross_symbol",
         aggregate_group_id=7,
@@ -422,15 +429,60 @@ def test_aggregate_fill_transition_proof_is_strict_and_rust_symmetric() -> None:
                 remaining_quantity_before="1.000000000000000000",
                 remaining_quantity_after="0.000000000000000000",
                 average_price_before="100.000000000000000000",
-                average_price_after="100.000000000000000000",
+                after=AggregateBatchConsumedPostProof(
+                    outcome="consumed",
+                    average_price_after=None,
+                ),
             ),
         ),
     )
     validate_aggregate_fill_transition_proof(proof)
+    assert json.dumps(
+        asdict(proof.batch_fills[0]), separators=(",", ":")
+    ).encode() == (
+        b'{"batch_id":401,"cycle_id":201,"sequence_no":1,'
+        b'"remaining_quantity_before":"1.000000000000000000",'
+        b'"remaining_quantity_after":"0.000000000000000000",'
+        b'"average_price_before":"100.000000000000000000",'
+        b'"after":{"outcome":"consumed","average_price_after":null}}'
+    )
 
     with pytest.raises(ValueError, match="incomplete"):
         validate_aggregate_fill_transition_proof(replace(proof, quantity_lock_fill=None))
     with pytest.raises(ValueError):
         validate_aggregate_fill_transition_proof(
             replace(proof, actual_fill_quantity="1")
+        )
+    with pytest.raises(ValueError, match="batch"):
+        validate_aggregate_fill_transition_proof(
+            replace(
+                proof,
+                batch_fills=(
+                    replace(
+                        proof.batch_fills[0],
+                        remaining_quantity_after="0.500000000000000000",
+                        after=AggregateBatchActivePostProof(
+                            outcome="active",
+                            average_price_after="101.000000000000000000",
+                        ),
+                    ),
+                ),
+                actual_fill_quantity="0.500000000000000000",
+                position_size_after="0.500000000000000000",
+                position_average_price_after="100.000000000000000000",
+                leg_fill=replace(
+                    proof.leg_fill,
+                    filled_quantity_after="0.500000000000000000",
+                ),
+                quantity_lock_fill=replace(
+                    proof.quantity_lock_fill,
+                    consumed_quantity_after="0.500000000000000000",
+                ),
+                allocation_fills=(
+                    replace(
+                        proof.allocation_fills[0],
+                        applied_quantity_after="0.500000000000000000",
+                    ),
+                ),
+            )
         )

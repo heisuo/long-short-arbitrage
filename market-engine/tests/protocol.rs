@@ -1,8 +1,9 @@
 use market_engine::{
     Fixed18,
     protocol::{
-        CalculationEvidence, EngineFrame, EngineMessage, FrameHeader, FrameTracker, OrderCandidate,
-        ResnapshotRequest, decode_frame, encode_frame,
+        AggregateBatchFillProof, AggregateBatchPostStateProof, CalculationEvidence, EngineFrame,
+        EngineMessage, FrameHeader, FrameTracker, OrderCandidate, ResnapshotRequest, decode_frame,
+        encode_frame,
     },
 };
 
@@ -155,4 +156,64 @@ fn resnapshot_required_payload_is_typed_strict_and_header_bound() {
         1,
     );
     assert!(decode_frame::<EngineFrame>(mismatch.as_bytes()).is_err());
+}
+
+#[test]
+fn aggregate_batch_post_state_requires_an_exact_active_average_or_consumed_tombstone() {
+    let active = br#"{"outcome":"active","average_price_after":"100.000000000000000000"}"#;
+    assert_eq!(
+        serde_json::from_slice::<AggregateBatchPostStateProof>(active).unwrap(),
+        AggregateBatchPostStateProof::Active {
+            average_price_after: Fixed18::parse("100").unwrap(),
+        }
+    );
+    assert!(
+        serde_json::from_slice::<AggregateBatchPostStateProof>(br#"{"outcome":"active"}"#).is_err()
+    );
+    assert!(
+        serde_json::from_slice::<AggregateBatchPostStateProof>(
+            br#"{"outcome":"active","average_price_after":"100.000000000000000000","extra":1}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_slice::<AggregateBatchPostStateProof>(
+            br#"{"outcome":"active","average_price_after":null}"#
+        )
+        .is_err()
+    );
+    assert_eq!(
+        serde_json::from_slice::<AggregateBatchPostStateProof>(
+            br#"{"outcome":"consumed","average_price_after":null}"#
+        )
+        .unwrap(),
+        AggregateBatchPostStateProof::Consumed {
+            average_price_after: (),
+        }
+    );
+    assert!(
+        serde_json::from_slice::<AggregateBatchPostStateProof>(br#"{"outcome":"consumed"}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_slice::<AggregateBatchPostStateProof>(
+            br#"{"outcome":"consumed","average_price_after":"100.000000000000000000"}"#
+        )
+        .is_err()
+    );
+    let proof = AggregateBatchFillProof {
+        batch_id: 401,
+        cycle_id: 201,
+        sequence_no: 1,
+        remaining_quantity_before: Fixed18::parse("1").unwrap(),
+        remaining_quantity_after: Fixed18::parse("0").unwrap(),
+        average_price_before: Fixed18::parse("100").unwrap(),
+        after: AggregateBatchPostStateProof::Consumed {
+            average_price_after: (),
+        },
+    };
+    assert_eq!(
+        serde_json::to_vec(&proof).unwrap(),
+        br#"{"batch_id":401,"cycle_id":201,"sequence_no":1,"remaining_quantity_before":"1.000000000000000000","remaining_quantity_after":"0.000000000000000000","average_price_before":"100.000000000000000000","after":{"outcome":"consumed","average_price_after":null}}"#
+    );
 }

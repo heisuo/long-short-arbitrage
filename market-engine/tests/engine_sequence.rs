@@ -5,8 +5,8 @@ use market_engine::{
     gate::Contract,
     market::BboEvent,
     protocol::{
-        AggregateAllocationFillProof, AggregateBatchFillProof, AggregateFillTransitionProof,
-        AggregateLegFillProof, AggregateQuantityLockFillProof,
+        AggregateAllocationFillProof, AggregateBatchFillProof, AggregateBatchPostStateProof,
+        AggregateFillTransitionProof, AggregateLegFillProof, AggregateQuantityLockFillProof,
     },
     state::{
         AggregateDependencySnapshot, AggregateOrderOwnerSnapshot, ContractMetadataSnapshot,
@@ -412,6 +412,286 @@ fn same_symbol_aggregate_snapshot(generation: &str) -> StateSnapshot {
             version: 1,
         });
     snapshot
+}
+
+fn terminal_cross_symbol_snapshot() -> StateSnapshot {
+    let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
+    add_btc_short(&mut snapshot);
+    snapshot.symbols[1].direction = "long".to_owned();
+    snapshot.contracts[1].multiplier = fixed("0.01");
+    snapshot.cycles[1].side = "long".to_owned();
+    snapshot.cycles[1].next_layer = 3;
+    snapshot.cycle_trackers[1].rolling_base_reference_quantity = Some(fixed("50"));
+    snapshot.positions[1].local_long_size = fixed("75");
+    snapshot.positions[1].local_long_average_price = Some(fixed("93.333333333333333333"));
+    snapshot.positions[1].local_short_size = fixed("0");
+    snapshot.positions[1].local_short_average_price = None;
+    snapshot.positions[1].gate_long_size = Some(fixed("75"));
+    snapshot.positions[1].gate_long_entry_price = Some(fixed("93.333333333333333333"));
+    snapshot.positions[1].gate_short_size = Some(fixed("0"));
+    snapshot.positions[1].gate_short_entry_price = None;
+    snapshot.virtual_batches[1].original_quantity = fixed("50");
+    snapshot.virtual_batches[1].remaining_quantity = fixed("25");
+    snapshot.virtual_batches.push(VirtualBatchSnapshot {
+        id: 403,
+        cycle_id: 202,
+        sequence_no: 2,
+        layer_no: 1,
+        source_order_id: 603,
+        original_quantity: fixed("50"),
+        remaining_quantity: fixed("50"),
+        average_price: fixed("90"),
+    });
+    snapshot.cross_symbol_aggregate_enabled = true;
+    snapshot.target_selections.push(TargetSelectionSnapshot {
+        id: 701,
+        symbol_id: 2,
+        contract: "BTC_USDT".to_owned(),
+        side: "long".to_owned(),
+        max_loss_layers: 2,
+        target_active_layers: 2,
+        candidate_digest: "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9"
+            .to_owned(),
+        selection_seed: 0,
+        candidate_material: "BTC_USDT:long".to_owned(),
+        target_reference_version: 1,
+        version: 1,
+    });
+    snapshot
+        .cross_symbol_aggregate_groups
+        .push(CrossSymbolAggregateSnapshot {
+            id: 7,
+            owner_symbol_id: 1,
+            source_symbol_id: 1,
+            target_symbol_id: 2,
+            source_run_id: 101,
+            source_cycle_id: 201,
+            source_batch_id: 401,
+            target_cycle_id: 202,
+            source_contract: "SOXL_USDT".to_owned(),
+            source_side: "long".to_owned(),
+            target_contract: "BTC_USDT".to_owned(),
+            target_side: "long".to_owned(),
+            target_loss_layers: 2,
+            target_active_layers: 2,
+            target_reference_version: 1,
+            config_version: 1,
+            selection_version: 1,
+            selection_share: fixed("0.25"),
+            source_quantity: fixed("1"),
+            target_reference_quantity: fixed("50"),
+            source_entry_price: fixed("100"),
+            target_reference_price: fixed("100"),
+            source_contract_multiplier: fixed("1"),
+            target_contract_multiplier: fixed("0.01"),
+            raw_target_quantity: fixed("25"),
+            target_quantity: fixed("25"),
+            source_notional_usdt: fixed("100"),
+            source_projected_pnl_usdt: fixed("0"),
+            target_projected_pnl_usdt: fixed("0"),
+            combined_projected_pnl_usdt: fixed("0"),
+            current_profit_rate: fixed("0"),
+            status: "draining".to_owned(),
+            active_tier: None,
+            peak_profit_rate: fixed("0"),
+            trigger_profit_rate: None,
+            version: 1,
+        });
+    snapshot.cross_symbol_legs.extend([
+        CrossSymbolLegSnapshot {
+            id: 801,
+            aggregate_group_id: 7,
+            role: "source".to_owned(),
+            contract: "SOXL_USDT".to_owned(),
+            side: "long".to_owned(),
+            cycle_id: 201,
+            planned_quantity: fixed("1"),
+            filled_quantity: fixed("0"),
+            average_fill_price: None,
+            client_tag: "cross-source".to_owned(),
+            status: "pending".to_owned(),
+            version: 5,
+        },
+        CrossSymbolLegSnapshot {
+            id: 802,
+            aggregate_group_id: 7,
+            role: "target".to_owned(),
+            contract: "BTC_USDT".to_owned(),
+            side: "long".to_owned(),
+            cycle_id: 202,
+            planned_quantity: fixed("25"),
+            filled_quantity: fixed("25"),
+            average_fill_price: Some(fixed("100")),
+            client_tag: "cross-target".to_owned(),
+            status: "filled".to_owned(),
+            version: 4,
+        },
+    ]);
+    snapshot
+        .cross_symbol_allocations
+        .push(CrossSymbolAllocationSnapshot {
+            id: 1_002,
+            aggregate_group_id: 7,
+            leg_id: 802,
+            batch_id: 402,
+            applied_quantity: fixed("25"),
+        });
+    snapshot.quantity_locks.extend([
+        QuantityLockSnapshot {
+            id: 901,
+            aggregate_group_id: 7,
+            cycle_id: 201,
+            role: "source".to_owned(),
+            contract: "SOXL_USDT".to_owned(),
+            side: "long".to_owned(),
+            quantity: fixed("1"),
+            consumed_quantity: fixed("0"),
+            status: "active".to_owned(),
+            version: 3,
+        },
+        QuantityLockSnapshot {
+            id: 902,
+            aggregate_group_id: 7,
+            cycle_id: 202,
+            role: "target".to_owned(),
+            contract: "BTC_USDT".to_owned(),
+            side: "long".to_owned(),
+            quantity: fixed("25"),
+            consumed_quantity: fixed("25"),
+            status: "active".to_owned(),
+            version: 4,
+        },
+    ]);
+    snapshot
+        .aggregate_dependencies
+        .push(AggregateDependencySnapshot {
+            id: 7,
+            kind: "cross_symbol".to_owned(),
+            contracts: vec!["BTC_USDT".to_owned(), "SOXL_USDT".to_owned()],
+            version: 1,
+        });
+    assert_eq!(snapshot.validate(), Ok(()));
+    snapshot
+}
+
+fn terminal_cross_fill_case() -> (StrategyEngine, FillUpdate) {
+    let initial = terminal_cross_symbol_snapshot();
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(initial.clone()).unwrap();
+    let mut candidates = Vec::new();
+    for event in [
+        bbo(1, "SOXL_USDT", "100", "100"),
+        bbo(2, "BTC_USDT", "100", "100"),
+        bbo(3, "SOXL_USDT", "120", "120"),
+        bbo(4, "BTC_USDT", "85", "85"),
+        bbo(5, "SOXL_USDT", "116", "116"),
+    ] {
+        candidates.extend(engine.process_batch(vec![event]).unwrap());
+    }
+    let candidate = candidates
+        .into_iter()
+        .find(|candidate| candidate.contract == "SOXL_USDT")
+        .expect("source terminal candidate");
+    engine
+        .apply_dispatch_result(DispatchUpdate {
+            engine_generation: "gen-a".to_owned(),
+            candidate_id: candidate.candidate_id.clone(),
+            intent_id: Some("terminal-source-intent".to_owned()),
+            outcome: DispatchOutcome::Prepared,
+        })
+        .unwrap();
+
+    let mut post = initial;
+    post.state_version = 2;
+    post.positions[0].position_version = 2;
+    post.positions[0].local_long_size = fixed("0");
+    post.positions[0].local_long_average_price = None;
+    post.positions[0].gate_long_size = Some(fixed("0"));
+    post.positions[0].gate_long_entry_price = None;
+    post.runs[0].position_version = 2;
+    post.virtual_batches[0].remaining_quantity = fixed("0");
+    post.cycles[0].version = 2;
+    post.cycle_trackers[0].version = 2;
+    post.cross_symbol_aggregate_groups.clear();
+    post.cross_symbol_legs.clear();
+    post.cross_symbol_allocations.clear();
+    post.quantity_locks.clear();
+    post.aggregate_dependencies.clear();
+    assert_eq!(post.validate(), Ok(()));
+
+    let update = FillUpdate {
+        engine_generation: "gen-a".to_owned(),
+        candidate_id: candidate.candidate_id,
+        intent_id: "terminal-source-intent".to_owned(),
+        position_id: 101,
+        position_version: 2,
+        state_version: 2,
+        terminal: true,
+        aggregate_transition: Some(AggregateFillTransitionProof {
+            kind: "cross_symbol".to_owned(),
+            aggregate_group_id: 7,
+            expected_root_version: 1,
+            outcome: "terminal".to_owned(),
+            leg: "source".to_owned(),
+            cycle_id: 201,
+            cycle_version_before: 1,
+            cycle_version: 2,
+            position_id: 101,
+            position_version_before: 1,
+            position_version: 2,
+            position_size_before: fixed("1"),
+            position_size_after: fixed("0"),
+            position_average_price_before: Some(fixed("100")),
+            position_average_price_after: None,
+            actual_fill_quantity: fixed("1"),
+            leg_fill: Some(AggregateLegFillProof {
+                leg_id: 801,
+                version_before: 5,
+                version_after: 6,
+                planned_quantity: fixed("1"),
+                filled_quantity_before: fixed("0"),
+                filled_quantity_after: fixed("1"),
+            }),
+            allocation_fills: vec![AggregateAllocationFillProof {
+                allocation_id: 1_001,
+                leg_id: Some(801),
+                batch_id: 401,
+                applied_quantity_before: fixed("0"),
+                applied_quantity_after: fixed("1"),
+            }],
+            quantity_lock_fill: Some(AggregateQuantityLockFillProof {
+                lock_id: 901,
+                version_before: 3,
+                version_after: 4,
+                quantity: fixed("1"),
+                consumed_quantity_before: fixed("0"),
+                consumed_quantity_after: fixed("1"),
+            }),
+            batch_fills: vec![AggregateBatchFillProof {
+                batch_id: 401,
+                cycle_id: 201,
+                sequence_no: 1,
+                remaining_quantity_before: fixed("1"),
+                remaining_quantity_after: fixed("0"),
+                average_price_before: fixed("100"),
+                after: AggregateBatchPostStateProof::Active {
+                    average_price_after: fixed("100"),
+                },
+            }],
+        }),
+        position: Some(post.positions[0].clone()),
+        cycles: vec![post.cycles[0].clone()],
+        cycle_trackers: vec![post.cycle_trackers[0].clone()],
+        virtual_batches: vec![post.virtual_batches[0].clone()],
+        same_symbol_aggregate_groups: vec![],
+        same_symbol_allocations: vec![],
+        cross_symbol_aggregate_groups: vec![],
+        cross_symbol_legs: vec![],
+        cross_symbol_allocations: vec![],
+        quantity_locks: vec![],
+        aggregate_dependencies: vec![],
+    };
+    (engine, update)
 }
 
 fn add_sol_long_three_layers(snapshot: &mut StateSnapshot) {
@@ -1350,7 +1630,9 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
                     remaining_quantity_before: fixed("1"),
                     remaining_quantity_after: fixed("0"),
                     average_price_before: fixed("100"),
-                    average_price_after: Some(fixed("100")),
+                    after: AggregateBatchPostStateProof::Active {
+                        average_price_after: fixed("100"),
+                    },
                 }],
             }),
             position: Some(partial_recovery.positions[0].clone()),
@@ -1724,7 +2006,9 @@ fn same_symbol_fill_rejects_the_right_total_from_the_wrong_batch() {
                     remaining_quantity_before: fixed("1"),
                     remaining_quantity_after: fixed("0"),
                     average_price_before: fixed("100"),
-                    average_price_after: Some(fixed("100")),
+                    after: AggregateBatchPostStateProof::Active {
+                        average_price_after: fixed("100"),
+                    },
                 }],
             }),
             position: Some(wrong.positions[0].clone()),
@@ -1823,7 +2107,9 @@ fn terminal_tombstone_rejects_an_incomplete_peer_leg() {
                     remaining_quantity_before: fixed("2"),
                     remaining_quantity_after: fixed("1"),
                     average_price_before: fixed("100"),
-                    average_price_after: Some(fixed("100")),
+                    after: AggregateBatchPostStateProof::Active {
+                        average_price_after: fixed("100"),
+                    },
                 }],
             }),
             position: Some(forged_terminal.positions[0].clone()),
@@ -1892,7 +2178,9 @@ fn cross_terminal_transition_rejects_missing_leg_lock_or_allocation_proof() {
             remaining_quantity_before: fixed("1"),
             remaining_quantity_after: fixed("0"),
             average_price_before: fixed("100"),
-            average_price_after: Some(fixed("100")),
+            after: AggregateBatchPostStateProof::Active {
+                average_price_after: fixed("100"),
+            },
         }],
     };
     assert_eq!(valid.validate(), Ok(()));
@@ -1906,6 +2194,90 @@ fn cross_terminal_transition_rejects_missing_leg_lock_or_allocation_proof() {
     let mut missing_allocation = valid;
     missing_allocation.allocation_fills.clear();
     assert!(missing_allocation.validate().is_err());
+}
+
+#[test]
+fn terminal_cross_fill_rejects_forged_authoritative_leg_and_lock_rows() {
+    let (mut forged_leg_engine, mut forged_leg) = terminal_cross_fill_case();
+    forged_leg.aggregate_transition.as_mut().unwrap().leg_fill = Some(AggregateLegFillProof {
+        leg_id: 801,
+        version_before: 1,
+        version_after: 2,
+        planned_quantity: fixed("2"),
+        filled_quantity_before: fixed("1"),
+        filled_quantity_after: fixed("2"),
+    });
+    forged_leg
+        .aggregate_transition
+        .as_mut()
+        .unwrap()
+        .quantity_lock_fill = Some(AggregateQuantityLockFillProof {
+        lock_id: 901,
+        version_before: 1,
+        version_after: 2,
+        quantity: fixed("2"),
+        consumed_quantity_before: fixed("1"),
+        consumed_quantity_after: fixed("2"),
+    });
+    assert_eq!(
+        forged_leg_engine.apply_fill(forged_leg),
+        Err(EngineFault::CandidateConflict),
+        "an internally consistent proof cannot replace the installed version-5 planned-1 leg"
+    );
+
+    let (mut forged_lock_engine, mut forged_lock) = terminal_cross_fill_case();
+    forged_lock
+        .aggregate_transition
+        .as_mut()
+        .unwrap()
+        .quantity_lock_fill = Some(AggregateQuantityLockFillProof {
+        lock_id: 999,
+        version_before: 1,
+        version_after: 2,
+        quantity: fixed("2"),
+        consumed_quantity_before: fixed("1"),
+        consumed_quantity_after: fixed("2"),
+    });
+    forged_lock.aggregate_transition.as_mut().unwrap().leg_fill = Some(AggregateLegFillProof {
+        leg_id: 801,
+        version_before: 5,
+        version_after: 6,
+        planned_quantity: fixed("2"),
+        filled_quantity_before: fixed("1"),
+        filled_quantity_after: fixed("2"),
+    });
+    assert_eq!(
+        forged_lock_engine.apply_fill(forged_lock),
+        Err(EngineFault::CandidateConflict),
+        "a forged lock id and quantity cannot stand in for the installed lock"
+    );
+
+    let (mut exact_engine, exact) = terminal_cross_fill_case();
+    exact_engine.apply_fill(exact).unwrap();
+    assert!(exact_engine.requires_resnapshot());
+
+    let (mut ambiguous_engine, mut ambiguous) = terminal_cross_fill_case();
+    ambiguous.aggregate_transition.as_mut().unwrap().batch_fills[0].after =
+        AggregateBatchPostStateProof::Consumed {
+            average_price_after: (),
+        };
+    assert_eq!(
+        ambiguous_engine.apply_fill(ambiguous),
+        Err(EngineFault::CandidateConflict),
+        "a consumed tombstone cannot stand in for a still-present post-fill batch"
+    );
+
+    let (mut consumed_engine, mut consumed) = terminal_cross_fill_case();
+    consumed.virtual_batches.clear();
+    consumed.cycle_trackers[0].rolling_base_batch_id = None;
+    consumed.cycle_trackers[0].rolling_base_reference_quantity = None;
+    consumed.cycle_trackers[0].rolling_base_reference_average_price = None;
+    consumed.aggregate_transition.as_mut().unwrap().batch_fills[0].after =
+        AggregateBatchPostStateProof::Consumed {
+            average_price_after: (),
+        };
+    consumed_engine.apply_fill(consumed).unwrap();
+    assert!(consumed_engine.requires_resnapshot());
 }
 
 #[test]
@@ -2362,7 +2734,9 @@ fn aggregate_terminal_fill_tombstone_requires_exact_position_and_root_removal() 
                     remaining_quantity_before: fixed("2"),
                     remaining_quantity_after: fixed("1"),
                     average_price_before: fixed("100"),
-                    average_price_after: Some(fixed("100")),
+                    after: AggregateBatchPostStateProof::Active {
+                        average_price_after: fixed("100"),
+                    },
                 }],
             }),
             position: Some(post.positions[0].clone()),
@@ -2474,7 +2848,9 @@ fn same_symbol_fill_rejects_an_opposite_leg_delta_for_the_bound_candidate() {
                     remaining_quantity_before: fixed("2"),
                     remaining_quantity_after: fixed("1"),
                     average_price_before: fixed("100"),
-                    average_price_after: Some(fixed("100")),
+                    after: AggregateBatchPostStateProof::Active {
+                        average_price_after: fixed("100"),
+                    },
                 }],
             }),
             position: Some(wrong.positions[0].clone()),

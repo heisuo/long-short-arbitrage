@@ -139,6 +139,15 @@ pub struct AggregateQuantityLockFillProof {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", deny_unknown_fields)]
+pub enum AggregateBatchPostStateProof {
+    #[serde(rename = "active")]
+    Active { average_price_after: Fixed18 },
+    #[serde(rename = "consumed")]
+    Consumed { average_price_after: () },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AggregateBatchFillProof {
     pub batch_id: u64,
@@ -147,7 +156,7 @@ pub struct AggregateBatchFillProof {
     pub remaining_quantity_before: Fixed18,
     pub remaining_quantity_after: Fixed18,
     pub average_price_before: Fixed18,
-    pub average_price_after: Option<Fixed18>,
+    pub after: AggregateBatchPostStateProof,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -245,14 +254,23 @@ impl AggregateFillTransitionProof {
                 .remaining_quantity_before
                 .checked_sub(batch.remaining_quantity_after)
                 .map_err(|_| ProtocolError::InvalidHeader)?;
+            let valid_after = match &batch.after {
+                AggregateBatchPostStateProof::Active {
+                    average_price_after,
+                } => {
+                    *average_price_after > zero
+                        && *average_price_after == batch.average_price_before
+                }
+                AggregateBatchPostStateProof::Consumed {
+                    average_price_after: (),
+                } => self.outcome == "terminal" && batch.remaining_quantity_after == zero,
+            };
             if batch.batch_id == 0
                 || batch.cycle_id != self.cycle_id
                 || batch.sequence_no == 0
                 || batch.remaining_quantity_after < zero
                 || batch.average_price_before <= zero
-                || batch
-                    .average_price_after
-                    .is_some_and(|value| value != batch.average_price_before)
+                || !valid_after
                 || delta <= zero
                 || !batch_ids.insert(batch.batch_id)
             {

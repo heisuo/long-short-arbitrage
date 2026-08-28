@@ -140,6 +140,23 @@ class AggregateQuantityLockFillProof:
 
 
 @dataclass(frozen=True, slots=True)
+class AggregateBatchActivePostProof:
+    outcome: Literal["active"]
+    average_price_after: str
+
+
+@dataclass(frozen=True, slots=True)
+class AggregateBatchConsumedPostProof:
+    outcome: Literal["consumed"]
+    average_price_after: Literal[None]
+
+
+AggregateBatchPostStateProof = (
+    AggregateBatchActivePostProof | AggregateBatchConsumedPostProof
+)
+
+
+@dataclass(frozen=True, slots=True)
 class AggregateBatchFillProof:
     batch_id: int
     cycle_id: int
@@ -147,7 +164,7 @@ class AggregateBatchFillProof:
     remaining_quantity_before: str
     remaining_quantity_after: str
     average_price_before: str
-    average_price_after: str | None
+    after: AggregateBatchPostStateProof
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +259,16 @@ def validate_aggregate_fill_transition_proof(
         delta = Decimal(item.remaining_quantity_before) - Decimal(
             item.remaining_quantity_after
         )
+        valid_after = (
+            isinstance(item.after, AggregateBatchActivePostProof)
+            and Decimal(item.after.average_price_after) > zero
+            and item.after.average_price_after == item.average_price_before
+        ) or (
+            isinstance(item.after, AggregateBatchConsumedPostProof)
+            and proof.outcome == "terminal"
+            and Decimal(item.remaining_quantity_after) == zero
+            and item.after.average_price_after is None
+        )
         if (
             item.batch_id <= 0
             or item.cycle_id != proof.cycle_id
@@ -250,10 +277,7 @@ def validate_aggregate_fill_transition_proof(
             or Decimal(item.average_price_before) <= zero
             or delta <= zero
             or item.batch_id in batches
-            or (
-                item.average_price_after is not None
-                and item.average_price_after != item.average_price_before
-            )
+            or not valid_after
         ):
             raise ValueError("aggregate batch fill proof is invalid")
         batches[item.batch_id] = delta
@@ -1537,6 +1561,8 @@ _SNAPSHOT_ENUM_FIELDS: dict[tuple[type[object], str], frozenset[str]] = {
     (AggregateFillTransitionProof, "leg"): frozenset(
         {"initiator", "opposite", "source", "target"}
     ),
+    (AggregateBatchActivePostProof, "outcome"): frozenset({"active"}),
+    (AggregateBatchConsumedPostProof, "outcome"): frozenset({"consumed"}),
     (PendingOrderLockSnapshot, "side"): frozenset({"long", "short"}),
     (PendingOrderLockSnapshot, "purpose"): frozenset(
         {
