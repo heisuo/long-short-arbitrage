@@ -457,6 +457,29 @@ git add market-engine/src/engine.rs market-engine/src/state.rs market-engine/tes
 git commit -m "feat: generate versioned rust order candidates"
 ```
 
+### Task 7R: Redesign terminal aggregate proof against authoritative rows
+
+**Reason:** The five bounded Task 7 review rounds exposed a terminal-only early-return path that validated proof arithmetic but skipped exact comparison with the authoritative aggregate leg and quantity-lock rows. Task 8 remains blocked until this replacement proof path is independently clean.
+
+**Files:**
+- Modify: `market-engine/src/engine.rs`
+- Modify: `market-engine/src/protocol.rs`
+- Modify: `market-engine/tests/engine_sequence.rs`
+- Modify: `backend/app/services/market_engine_protocol.py`
+- Modify: `backend/tests/test_market_engine_protocol.py`
+
+**Acceptance:**
+- Terminal cross-symbol proof leg ID/version/planned/filled fields must equal the installed authoritative leg before applying the committed delta.
+- Terminal quantity-lock ID/version/quantity/consumed fields must equal the installed authoritative lock before applying the committed delta.
+- `average_price_after` is required and must equal the mandatory post-fill batch average; no ignored proof field remains.
+- Forged but internally consistent leg or lock evidence fails closed; exact authoritative evidence recovers active-to-terminal state.
+- Rust/Python proof schemas remain strict and symmetric.
+
+- [ ] **Step 1:** Add failing forged-leg, forged-lock, and missing/mismatched post-average tests.
+- [ ] **Step 2:** Replace the terminal early return with shared authoritative pre/post row validation.
+- [ ] **Step 3:** Run focused Python protocol tests plus Rust fmt, Clippy, and the full test suite.
+- [ ] **Step 4:** Commit and obtain a fresh independent clean review before Task 8.
+
 ### Task 8: Run the Rust daemon and expose health over the socket
 
 **Files:**
