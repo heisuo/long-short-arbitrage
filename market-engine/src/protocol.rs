@@ -7,7 +7,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use crate::Fixed18;
+use crate::{Fixed18, state::StateSnapshot};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_CONTROL_FRAME_BYTES: usize = 1_048_576;
@@ -87,7 +87,7 @@ pub struct OrderCandidate {
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ClientMessage {
     Hello(Value),
-    StateSnapshot(Value),
+    StateSnapshot(Box<StateSnapshot>),
     ReplaceConfig(Value),
     ApplyFill(Value),
     CandidatePrepared(Value),
@@ -213,6 +213,17 @@ fn validate_type_and_candidate(value: &Value) -> Result<(), ProtocolError> {
     }
     if typ == "order_candidate" {
         validate_candidate(object.get("payload").ok_or(ProtocolError::InvalidHeader)?)?;
+    } else if typ == "state_snapshot" {
+        let snapshot: StateSnapshot = serde_json::from_value(
+            object
+                .get("payload")
+                .ok_or(ProtocolError::InvalidHeader)?
+                .clone(),
+        )
+        .map_err(json_error)?;
+        snapshot
+            .validate()
+            .map_err(|_| ProtocolError::InvalidHeader)?;
     }
     Ok(())
 }
