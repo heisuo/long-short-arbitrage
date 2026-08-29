@@ -14,7 +14,7 @@ use market_engine::{
     engine::FillUpdate,
     protocol::{
         CandidatePrepared, ClientFrame, ClientMessage, EngineFrame, EngineMessage, FrameHeader,
-        decode_frame, encode_frame,
+        ResnapshotRequest, decode_frame, encode_frame,
     },
     server::{
         GateConnection, GateConnector, GateTransportMessage, ServerConfig, ServerFault,
@@ -559,6 +559,54 @@ async fn next_message(stream: &mut UnixStream, wanted: &str) -> EngineFrame {
     .expect("wanted engine frame was not emitted")
 }
 
+async fn typed_resnapshot_before_reason_health(
+    stream: &mut UnixStream,
+    expected_reason: &str,
+) -> ResnapshotRequest {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match read_frame(stream).await.message {
+                EngineMessage::ResnapshotRequired(request) => {
+                    assert_eq!(request.reason, expected_reason);
+                    return *request;
+                }
+                EngineMessage::EngineHealth(payload)
+                    if payload["resnapshot_reason"].as_str() == Some(expected_reason) =>
+                {
+                    panic!("health exposed {expected_reason} before its typed resnapshot request");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("typed resnapshot request was not emitted")
+}
+
+async fn reason_health_after_typed_without_duplicate(
+    stream: &mut UnixStream,
+    expected_reason: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match read_frame(stream).await.message {
+                EngineMessage::ResnapshotRequired(request) => panic!(
+                    "duplicate typed resnapshot request {} for {expected_reason}",
+                    request.request_id
+                ),
+                EngineMessage::EngineHealth(payload)
+                    if payload["resnapshot_reason"].as_str() == Some(expected_reason) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("health did not expose the published resnapshot reason");
+}
+
 async fn trigger_fill_version_gap(
     control: &mut UnixStream,
     gate: &mut FakeGate,
@@ -603,12 +651,9 @@ async fn trigger_fill_version_gap(
         },
     )
     .await;
-    let frame = next_message(control, "resnapshot_required").await;
-    let EngineMessage::ResnapshotRequired(request) = frame.message else {
-        unreachable!();
-    };
+    let request = typed_resnapshot_before_reason_health(control, "version_gap").await;
     assert_eq!(request.reason, "version_gap");
-    *request
+    request
 }
 
 async fn assert_no_candidate_for(stream: &mut UnixStream, duration: Duration) {
@@ -661,6 +706,58 @@ async fn full_handshake_requires_ack_and_fresh_bbo_then_disconnect_stops_server(
     drop(control);
     assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
     assert!(!path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_resnapshot_is_typed_before_short_interval_health_exposes_reason() {
+    let path = socket_path("control-resnapshot-publication");
+    let mut gate = fake_gate();
+    let mut server_config = config(&path);
+    server_config.health_interval = Duration::from_millis(1);
+    let task = tokio::spawn(run_with_connector(
+        server_config,
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", false)).await;
+    acknowledge_and_quote(&mut gate, "99", "100").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let request = trigger_fill_version_gap(&mut control, &mut gate).await;
+    assert_eq!(request.reason, "version_gap");
+    reason_health_after_typed_without_duplicate(&mut control, "version_gap").await;
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_resnapshot_is_typed_before_short_interval_health_exposes_reason() {
+    let path = socket_path("batch-resnapshot-publication");
+    let mut gate = fake_gate();
+    let mut server_config = config(&path);
+    server_config.health_interval = Duration::from_millis(1);
+    let task = tokio::spawn(run_with_connector(
+        server_config,
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", false)).await;
+    acknowledge_and_quote(&mut gate, "10000", "10001").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("10001", "10002", 2)))
+        .await
+        .unwrap();
+    let request = typed_resnapshot_before_reason_health(&mut control, "domain_fault").await;
+    assert_eq!(request.reason, "domain_fault");
+    reason_health_after_typed_without_duplicate(&mut control, "domain_fault").await;
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
 }
 
 #[tokio::test]
@@ -1263,6 +1360,7 @@ async fn ping_timeout_reconnects_with_new_ws_generation_and_requires_resnapshot(
     let mut server_config = config(&path);
     server_config.ping_interval = Duration::from_millis(10);
     server_config.ping_timeout = Duration::from_millis(25);
+    server_config.health_interval = Duration::from_millis(1);
     let task = tokio::spawn(run_with_connector(server_config, Arc::new(connector)));
     let mut control = connect(&path).await;
     send_handshake(&mut control, snapshot("gen-1", true)).await;
@@ -1280,11 +1378,9 @@ async fn ping_timeout_reconnects_with_new_ws_generation_and_requires_resnapshot(
         .unwrap();
     let _ = next_message(&mut control, "engine_ready").await;
 
-    let resnapshot = next_message(&mut control, "resnapshot_required").await;
-    let EngineMessage::ResnapshotRequired(request) = resnapshot.message else {
-        unreachable!();
-    };
+    let request = typed_resnapshot_before_reason_health(&mut control, "public_ws_reconnect").await;
     assert_eq!(request.reason, "public_ws_reconnect");
+    reason_health_after_typed_without_duplicate(&mut control, "public_ws_reconnect").await;
 
     write_frame(
         &mut control,

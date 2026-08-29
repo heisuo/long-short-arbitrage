@@ -565,15 +565,30 @@ impl Runtime {
     }
 
     fn resnapshot_frame(
-        &mut self,
+        &self,
         request: ResnapshotRequest,
     ) -> Result<Option<EngineFrame>, ServerFault> {
         if self.emitted_resnapshot_id.as_deref() == Some(request.request_id.as_str()) {
             return Ok(None);
         }
-        self.emitted_resnapshot_id = Some(request.request_id.clone());
         self.outbound(EngineMessage::ResnapshotRequired(Box::new(request)))
             .map(Some)
+    }
+
+    fn publish_resnapshot(
+        &mut self,
+        outbound: &mpsc::Sender<EngineFrame>,
+    ) -> Result<bool, ServerFault> {
+        let Some(request) = self.resnapshot.clone() else {
+            return Ok(false);
+        };
+        let request_id = request.request_id.clone();
+        let Some(frame) = self.resnapshot_frame(request)? else {
+            return Ok(false);
+        };
+        emit(outbound, frame)?;
+        self.emitted_resnapshot_id = Some(request_id);
+        Ok(true)
     }
 
     fn health_frame(&self, buffer: &MicroBatchBuffer) -> Result<EngineFrame, ServerFault> {
@@ -595,7 +610,9 @@ impl Runtime {
             "buffer_high_water": buffer.high_water_mark(),
             "candidate_count": self.candidate_count,
             "ready": self.ready,
-            "resnapshot_reason": self.resnapshot.as_ref().map(|value| value.reason.as_str()),
+            "resnapshot_reason": self.resnapshot.as_ref()
+                .filter(|value| self.emitted_resnapshot_id.as_deref() == Some(value.request_id.as_str()))
+                .map(|value| value.reason.as_str()),
             "faults": self.faults,
         })))
     }
@@ -914,7 +931,6 @@ async fn control_handler(
         strict_top_level_client_frame(&body)?;
         let frame: ClientFrame = decode_frame(&body).map_err(protocol_fault)?;
         let mut next_plan = None;
-        let mut frames = Vec::new();
         {
             let mut state = runtime.lock().await;
             let mut next_frame_tracker = state.frame_tracker.clone();
@@ -980,12 +996,7 @@ async fn control_handler(
                         match state.replace_config(snapshot) {
                             Ok(plan) => next_plan = Some(plan),
                             Err(error) => {
-                                if let Some(request) = state.resnapshot.clone()
-                                    && let Some(frame) = state.resnapshot_frame(request)?
-                                {
-                                    frames.push(frame);
-                                }
-                                if frames.is_empty() {
+                                if !state.publish_resnapshot(&outbound)? {
                                     return Err(error);
                                 }
                                 commit_frame_tracker = false;
@@ -1001,7 +1012,7 @@ async fn control_handler(
                     let update = strict_payload::<FillPayload>(payload)?
                         .into_update(frame.header.engine_generation.clone());
                     apply_engine_update(&mut state, |engine| engine.apply_fill(update))?;
-                    capture_resnapshot_frame(&mut state, &mut frames)?;
+                    capture_and_publish_resnapshot(&mut state, &outbound)?;
                     commit_frame_tracker = state.resnapshot.is_none();
                 }
                 ClientMessage::CandidatePrepared(prepared) => {
@@ -1009,7 +1020,7 @@ async fn control_handler(
                     apply_engine_update(&mut state, |engine| {
                         engine.apply_candidate_prepared(&frame.header.engine_generation, prepared)
                     })?;
-                    capture_resnapshot_frame(&mut state, &mut frames)?;
+                    capture_and_publish_resnapshot(&mut state, &outbound)?;
                     commit_frame_tracker = state.resnapshot.is_none();
                 }
                 ClientMessage::CandidateRejected(payload) => {
@@ -1022,7 +1033,7 @@ async fn control_handler(
                         outcome: DispatchOutcome::Rejected,
                     };
                     apply_engine_update(&mut state, |engine| engine.apply_dispatch_result(update))?;
-                    capture_resnapshot_frame(&mut state, &mut frames)?;
+                    capture_and_publish_resnapshot(&mut state, &outbound)?;
                     commit_frame_tracker = state.resnapshot.is_none();
                 }
                 ClientMessage::OrderDispatchResult(payload) => {
@@ -1039,7 +1050,7 @@ async fn control_handler(
                         outcome: result.outcome,
                     };
                     apply_engine_update(&mut state, |engine| engine.apply_dispatch_result(update))?;
-                    capture_resnapshot_frame(&mut state, &mut frames)?;
+                    capture_and_publish_resnapshot(&mut state, &outbound)?;
                     commit_frame_tracker = state.resnapshot.is_none();
                 }
             }
@@ -1049,9 +1060,6 @@ async fn control_handler(
         }
         if let Some(plan) = next_plan {
             plan_tx.send_replace(plan);
-        }
-        for frame in frames {
-            emit(&outbound, frame)?;
         }
     }
 }
@@ -1093,16 +1101,12 @@ fn apply_engine_update(
     }
 }
 
-fn capture_resnapshot_frame(
+fn capture_and_publish_resnapshot(
     state: &mut Runtime,
-    frames: &mut Vec<EngineFrame>,
+    outbound: &mpsc::Sender<EngineFrame>,
 ) -> Result<(), ServerFault> {
     state.capture_engine_resnapshot()?;
-    if let Some(request) = state.resnapshot.clone()
-        && let Some(frame) = state.resnapshot_frame(request)?
-    {
-        frames.push(frame);
-    }
+    state.publish_resnapshot(outbound)?;
     Ok(())
 }
 
@@ -1291,21 +1295,13 @@ async fn gate_loop(
             }
         };
         if reconnect {
-            let (request, next_epoch) = {
+            let next_epoch = {
                 let mut state = runtime.lock().await;
                 state.record_fault("PUBLIC_WS_RECONNECT".to_owned());
-                let request = state.latch_public_resnapshot()?;
-                (request, state.plan_epoch.saturating_add(1))
+                state.latch_public_resnapshot()?;
+                state.publish_resnapshot(&outbound)?;
+                state.plan_epoch.saturating_add(1)
             };
-            if let Some(request) = request {
-                let frame = {
-                    let mut state = runtime.lock().await;
-                    state.resnapshot_frame(request)?
-                };
-                if let Some(frame) = frame {
-                    emit(&outbound, frame)?;
-                }
-            }
             required_plan_epoch = next_epoch;
         }
     }
@@ -1402,7 +1398,6 @@ async fn batch_loop(
             _ = cancellation.cancelled() => return Ok(()),
             _ = interval.tick() => {
                 let started = Instant::now();
-                let mut frames = Vec::new();
                 {
                     let mut state = runtime.lock().await;
                     if !latch.is_open() || !state.active() {
@@ -1416,8 +1411,7 @@ async fn batch_loop(
                     let candidates = match state.engine.process_batch(batch) {
                         Ok(produced) => produced,
                         Err(_) if state.engine.requires_resnapshot() => {
-                            state.capture_engine_resnapshot()?;
-                            capture_resnapshot_frame(&mut state, &mut frames)?;
+                            capture_and_publish_resnapshot(&mut state, &outbound)?;
                             Vec::new()
                         }
                         Err(_) => {
@@ -1433,9 +1427,6 @@ async fn batch_loop(
                         event_count,
                         started.elapsed(),
                     )?;
-                }
-                for frame in frames {
-                    emit(&outbound, frame)?;
                 }
             }
         }
@@ -1841,7 +1832,7 @@ mod socket_publication_tests {
     use super::*;
     use crate::{
         Fixed18,
-        protocol::{CalculationEvidence, OrderCandidate},
+        protocol::{CalculationEvidence, OrderCandidate, ResnapshotRequest},
     };
     use std::os::unix::fs::PermissionsExt;
 
@@ -1875,6 +1866,83 @@ mod socket_publication_tests {
                 batch_ids: vec![],
             },
         }
+    }
+
+    fn resnapshot_request(reason: &str) -> ResnapshotRequest {
+        ResnapshotRequest {
+            request_id: format!("rs:test:{reason}"),
+            reason: reason.to_owned(),
+            engine_generation: "gen-1".to_owned(),
+            strategy_group_id: 1,
+            expected_config_version: 1,
+            expected_state_version: 1,
+            aggregate: None,
+            transition: None,
+        }
+    }
+
+    fn runtime_with_unpublished_resnapshot(reason: &str) -> Runtime {
+        let mut runtime = Runtime::new();
+        runtime.phase = ControlPhase::Running;
+        runtime.engine_generation = Some("gen-1".to_owned());
+        runtime.strategy_group_id = Some(1);
+        runtime.config_version = Some(1);
+        runtime.state_version = Some(1);
+        runtime.resnapshot = Some(resnapshot_request(reason));
+        runtime
+    }
+
+    fn health_resnapshot_reason(runtime: &Runtime) -> serde_json::Value {
+        let EngineMessage::EngineHealth(payload) = runtime
+            .health_frame(&MicroBatchBuffer::new(1))
+            .unwrap()
+            .message
+        else {
+            unreachable!();
+        };
+        payload["resnapshot_reason"].clone()
+    }
+
+    #[test]
+    fn health_hides_unpublished_control_resnapshot() {
+        let runtime = runtime_with_unpublished_resnapshot("version_gap");
+
+        assert!(health_resnapshot_reason(&runtime).is_null());
+    }
+
+    #[test]
+    fn health_hides_unpublished_batch_resnapshot() {
+        let runtime = runtime_with_unpublished_resnapshot("domain_fault");
+
+        assert!(health_resnapshot_reason(&runtime).is_null());
+    }
+
+    #[test]
+    fn health_hides_unpublished_public_reconnect_resnapshot() {
+        let mut runtime = runtime_with_unpublished_resnapshot("placeholder");
+        runtime.resnapshot = None;
+        runtime.ws_generation = 1;
+        let request = runtime.latch_public_resnapshot().unwrap().unwrap();
+        assert_eq!(request.reason, "public_ws_reconnect");
+
+        assert!(health_resnapshot_reason(&runtime).is_null());
+    }
+
+    #[test]
+    fn failed_resnapshot_enqueue_does_not_leave_a_published_marker() {
+        let mut runtime = runtime_with_unpublished_resnapshot("version_gap");
+        let (outbound, _received) = mpsc::channel(1);
+        let filler = runtime
+            .outbound(EngineMessage::EngineHealth(serde_json::json!({})))
+            .unwrap();
+        outbound.try_send(filler).unwrap();
+
+        assert_eq!(
+            runtime.publish_resnapshot(&outbound),
+            Err(ServerFault::CandidateQueueOverflow)
+        );
+        assert_eq!(runtime.emitted_resnapshot_id, None);
+        assert!(health_resnapshot_reason(&runtime).is_null());
     }
 
     fn private_test_path(label: &str) -> PathBuf {
