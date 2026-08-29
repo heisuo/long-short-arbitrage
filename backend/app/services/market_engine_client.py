@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass
 import math
 import re
 import time
@@ -95,6 +96,14 @@ _EventItem = EngineFrame | MarketEngineClientFailure | _Closed
 _Connector = Callable[[str], Awaitable[tuple[Any, Any]]]
 
 
+@dataclass(slots=True)
+class _WriteRequest:
+    frame: ClientFrame
+    encoded: bytes
+    authorization_token: object | None
+    completion: asyncio.Future[None]
+
+
 async def _open_unix_connection(path: str) -> tuple[Any, Any]:
     opener = getattr(asyncio, "open_unix_connection", None)
     if opener is None:
@@ -120,6 +129,11 @@ def _nonnegative_int(value: object) -> bool:
     return type(value) is int and value >= 0
 
 
+def _consume_future_error(future: asyncio.Future[object]) -> None:
+    if not future.cancelled():
+        future.exception()
+
+
 class MarketEngineClient:
     """Own exactly one reader and serialized writes for one engine generation."""
 
@@ -136,6 +150,7 @@ class MarketEngineClient:
         connector: _Connector = _open_unix_connection,
         wall_clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
         event_queue_capacity: int = 1_024,
+        write_queue_capacity: int = 128,
     ) -> None:
         if type(strategy_group_id) is not int or strategy_group_id <= 0:
             raise ValueError("market engine strategy group identity is invalid")
@@ -163,6 +178,11 @@ class MarketEngineClient:
             or not 1 <= event_queue_capacity <= 100_000
         ):
             raise ValueError("market engine event queue capacity is invalid")
+        if (
+            type(write_queue_capacity) is not int
+            or not 1 <= write_queue_capacity <= 100_000
+        ):
+            raise ValueError("market engine write queue capacity is invalid")
         self.strategy_group_id = strategy_group_id
         self.engine_generation = engine_generation
         self._fence = execution_fence
@@ -188,15 +208,20 @@ class MarketEngineClient:
         self._events: asyncio.Queue[_EventItem] = asyncio.Queue(
             maxsize=event_queue_capacity
         )
-        self._write_lock = asyncio.Lock()
+        self._write_queue: asyncio.Queue[_WriteRequest] = asyncio.Queue(
+            maxsize=write_queue_capacity
+        )
+        self._active_write: _WriteRequest | None = None
         self._send_tracker = FrameTracker()
         self._receive_tracker = FrameTracker()
         self._fill_trackers: dict[str, FrameTracker] = {}
         self._reader: Any | None = None
         self._writer: Any | None = None
         self._reader_task: asyncio.Task[None] | None = None
+        self._writer_task: asyncio.Task[None] | None = None
         self._health_task: asyncio.Task[None] | None = None
         self._ready_waiter: asyncio.Future[None] | None = None
+        self._config_resnapshot_waiter: asyncio.Future[ResnapshotRequest] | None = None
         self._snapshot_expected: tuple[int, int] | None = None
         self._desired_contracts_expected: tuple[str, ...] | None = None
         self._pending_resnapshot: ResnapshotRequest | None = None
@@ -212,6 +237,10 @@ class MarketEngineClient:
         self._last_sent_at = 0
         self._last_health_at: float | None = None
         self._last_candidate_quote_sequence = 0
+        self._ready_ws_generation: int | None = None
+        self._last_ws_generation = 0
+        self._last_plan_epoch = 0
+        self._last_gate_plan_epoch = 0
 
     @property
     def ready(self) -> bool:
@@ -247,6 +276,7 @@ class MarketEngineClient:
         self._writer = writer
         self._connected = True
         self._reader_task = asyncio.create_task(self._reader_loop())
+        self._writer_task = asyncio.create_task(self._writer_loop())
         await self._send("hello", {})
 
     async def install_snapshot(self, snapshot: StateSnapshot) -> None:
@@ -267,7 +297,12 @@ class MarketEngineClient:
         self._desired_contracts_expected = snapshot.desired_contracts
         self._snapshot_sent = True
         self._ready = False
-        self._ready_waiter = asyncio.get_running_loop().create_future()
+        if (
+            request is None
+            or self._ready_waiter is None
+            or self._ready_waiter.done()
+        ):
+            self._ready_waiter = asyncio.get_running_loop().create_future()
         await self._send_frame(
             state_snapshot_frame(self._header(), snapshot)
         )
@@ -283,7 +318,9 @@ class MarketEngineClient:
             await self._fail(failure)
             raise failure from None
 
-    async def replace_config(self, snapshot: StateSnapshot) -> None:
+    async def replace_config(
+        self, snapshot: StateSnapshot
+    ) -> ResnapshotRequest | None:
         self._require_ready()
         self._validate_snapshot_identity(snapshot)
         self._availability_token = self._fence.suspend(
@@ -292,19 +329,31 @@ class MarketEngineClient:
         self._snapshot_expected = (snapshot.config_version, snapshot.state_version)
         self._desired_contracts_expected = snapshot.desired_contracts
         self._ready = False
-        self._ready_waiter = asyncio.get_running_loop().create_future()
+        ready_waiter = asyncio.get_running_loop().create_future()
+        config_resnapshot_waiter = asyncio.get_running_loop().create_future()
+        self._ready_waiter = ready_waiter
+        self._config_resnapshot_waiter = config_resnapshot_waiter
         await self._send("replace_config", snapshot.to_payload())
-        try:
-            await asyncio.wait_for(
-                asyncio.shield(self._ready_waiter),
-                timeout=self._handshake_timeout,
-            )
-        except asyncio.TimeoutError:
+        done, _pending = await asyncio.wait(
+            (ready_waiter, config_resnapshot_waiter),
+            timeout=self._handshake_timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
             failure = MarketEngineClientFailure("MARKET_ENGINE_HANDSHAKE_TIMEOUT")
             if self._ready_waiter is not None:
                 self._ready_waiter.cancel()
+            if self._config_resnapshot_waiter is not None:
+                self._config_resnapshot_waiter.cancel()
             await self._fail(failure)
             raise failure from None
+        if ready_waiter in done and not ready_waiter.cancelled():
+            await ready_waiter
+            return None
+        if config_resnapshot_waiter in done:
+            return config_resnapshot_waiter.result()
+        await ready_waiter
+        return None
 
     async def apply_fill(self, payload: Mapping[str, object]) -> None:
         self._require_ready()
@@ -335,8 +384,11 @@ class MarketEngineClient:
         self._fence.poison("MARKET_ENGINE_CLIENT_CLOSED")
         tasks = tuple(
             task
-            for task in (self._reader_task, self._health_task)
+            for task in (self._reader_task, self._writer_task, self._health_task)
             if task is not None and task is not asyncio.current_task()
+        )
+        self._fail_pending_writes(
+            MarketEngineClientFailure("MARKET_ENGINE_CLIENT_CLOSED")
         )
         for task in tasks:
             task.cancel()
@@ -396,32 +448,40 @@ class MarketEngineClient:
         self._require_connected()
         try:
             encoded = encode_frame(frame)
-            async with self._write_lock:
-                self._assert_write_authorized(frame)
-                if frame.message_type == "replace_config":
-                    self._send_tracker.observe_payload(
-                        {"type": "state_snapshot", "payload": dict(frame.payload)}
-                    )
-                elif frame.message_type == "apply_fill":
-                    candidate_id = frame.payload.get("candidate_id")
-                    if not isinstance(candidate_id, str):
-                        raise ValueError("market engine fill candidate is invalid")
-                    self._fill_trackers.setdefault(
-                        candidate_id, FrameTracker()
-                    ).observe(frame)
-                else:
-                    self._send_tracker.observe(frame)
-                self._writer.write(encoded)
-                try:
-                    await asyncio.wait_for(
-                        self._writer.drain(), timeout=self._handshake_timeout
-                    )
-                except asyncio.TimeoutError:
-                    failure = MarketEngineClientFailure(
-                        "MARKET_ENGINE_WRITE_TIMEOUT"
-                    )
-                    await self._fail(failure)
-                    raise failure from None
+            authorization_token = (
+                self._availability_token
+                if frame.message_type in {"state_snapshot", "replace_config"}
+                else None
+            )
+            completion = asyncio.get_running_loop().create_future()
+            completion.add_done_callback(_consume_future_error)
+            request = _WriteRequest(
+                frame=frame,
+                encoded=encoded,
+                authorization_token=authorization_token,
+                completion=completion,
+            )
+            try:
+                self._write_queue.put_nowait(request)
+            except asyncio.QueueFull:
+                failure = MarketEngineClientFailure(
+                    "MARKET_ENGINE_WRITE_BACKPRESSURE"
+                )
+                await self._fail(failure)
+                raise failure from None
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(completion), timeout=self._handshake_timeout
+                )
+            except asyncio.TimeoutError:
+                failure = MarketEngineClientFailure("MARKET_ENGINE_WRITE_TIMEOUT")
+                await self._fail(failure)
+                raise failure from None
+            except asyncio.CancelledError:
+                await self._fail(
+                    MarketEngineClientFailure("MARKET_ENGINE_WRITE_CANCELLED")
+                )
+                raise
         except asyncio.CancelledError:
             raise
         except MarketEngineClientFailure:
@@ -431,22 +491,90 @@ class MarketEngineClient:
             await self._fail(failure)
             raise failure from None
 
-    def _assert_write_authorized(self, frame: ClientFrame) -> None:
+    async def _writer_loop(self) -> None:
+        try:
+            while True:
+                request = await self._write_queue.get()
+                self._active_write = request
+                try:
+                    self._assert_write_authorized(request)
+                    self._track_sent_frame(request.frame)
+                    writer = self._writer
+                    if writer is None:
+                        raise MarketEngineClientFailure(
+                            "MARKET_ENGINE_NOT_CONNECTED"
+                        )
+                    writer.write(request.encoded)
+                    try:
+                        await asyncio.wait_for(
+                            writer.drain(), timeout=self._handshake_timeout
+                        )
+                    except asyncio.TimeoutError:
+                        raise MarketEngineClientFailure(
+                            "MARKET_ENGINE_WRITE_TIMEOUT"
+                        ) from None
+                    if not request.completion.done():
+                        request.completion.set_result(None)
+                except asyncio.CancelledError:
+                    failure = self._terminal_error or MarketEngineClientFailure(
+                        "MARKET_ENGINE_CLIENT_CLOSED"
+                    )
+                    self._fail_write(request, failure)
+                    raise
+                except MarketEngineClientFailure as failure:
+                    self._fail_write(request, failure)
+                    await self._fail(failure)
+                    return
+                except Exception:
+                    failure = MarketEngineClientFailure(
+                        "MARKET_ENGINE_WRITE_FAILED"
+                    )
+                    self._fail_write(request, failure)
+                    await self._fail(failure)
+                    return
+                finally:
+                    self._active_write = None
+                    self._write_queue.task_done()
+        except asyncio.CancelledError:
+            return
+
+    def _track_sent_frame(self, frame: ClientFrame) -> None:
+        if frame.message_type == "replace_config":
+            self._send_tracker.observe_payload(
+                {"type": "state_snapshot", "payload": dict(frame.payload)}
+            )
+        elif frame.message_type == "apply_fill":
+            candidate_id = frame.payload.get("candidate_id")
+            if not isinstance(candidate_id, str):
+                raise ValueError("market engine fill candidate is invalid")
+            self._fill_trackers.setdefault(candidate_id, FrameTracker()).observe(
+                frame
+            )
+        else:
+            self._send_tracker.observe(frame)
+
+    def _assert_write_authorized(self, request: _WriteRequest) -> None:
+        frame = request.frame
+        token = request.authorization_token
         if (
             frame.message_type == "state_snapshot"
             and self._pending_resnapshot is not None
         ):
-            token = self._availability_token
-            if token is None:
+            if token is None or token is not self._availability_token:
                 raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
             self._fence.assert_suspended_by(token)
             return
         if frame.message_type == "replace_config":
-            token = self._availability_token
-            if token is None or self._pending_resnapshot is not None:
+            if (
+                token is None
+                or token is not self._availability_token
+                or self._pending_resnapshot is not None
+            ):
                 raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
             self._fence.assert_suspended_by(token)
             return
+        if token is not None:
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
         self._fence.assert_open()
 
     async def _reader_loop(self) -> None:
@@ -462,8 +590,8 @@ class MarketEngineClient:
                     self._put_event(frame)
                     continue
                 if frame.message_type == "resnapshot_required":
-                    self._accept_resnapshot(frame)
-                    self._put_event(frame)
+                    if self._accept_resnapshot(frame):
+                        self._put_event(frame)
                     continue
                 if frame.message_type == "order_candidate":
                     self._accept_candidate(frame)
@@ -518,6 +646,7 @@ class MarketEngineClient:
         payload = frame.payload
         expected = self._snapshot_expected
         desired = payload.get("desired_contracts")
+        ws_generation = payload.get("ws_generation")
         waiter = self._ready_waiter
         if (
             not self._snapshot_sent
@@ -527,7 +656,7 @@ class MarketEngineClient:
             or set(payload) != _READY_FIELDS
             or payload.get("config_version") != expected[0]
             or payload.get("state_version") != expected[1]
-            or not _positive_int(payload.get("ws_generation"))
+            or not _positive_int(ws_generation)
             or not isinstance(desired, list)
             or desired != sorted(set(desired))
             or tuple(desired) != self._desired_contracts_expected
@@ -538,16 +667,43 @@ class MarketEngineClient:
             )
         ):
             raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        if ws_generation < self._last_ws_generation:
+            raise MarketEngineClientFailure("MARKET_ENGINE_RUST_FAULT")
+        self._ready_ws_generation = ws_generation
+        self._last_ws_generation = ws_generation
         self._ready = True
         self._last_health_at = asyncio.get_running_loop().time()
         if self._health_task is None:
             self._health_task = asyncio.create_task(self._health_watchdog())
         waiter.set_result(None)
+        config_resnapshot_waiter = self._config_resnapshot_waiter
+        if (
+            config_resnapshot_waiter is not None
+            and not config_resnapshot_waiter.done()
+        ):
+            config_resnapshot_waiter.cancel()
+        self._config_resnapshot_waiter = None
         self._pending_resnapshot = None
         self._resume_availability()
 
-    def _accept_resnapshot(self, frame: EngineFrame) -> None:
+    def _accept_resnapshot(self, frame: EngineFrame) -> bool:
         request = frame.resnapshot_request
+        config_waiter = self._config_resnapshot_waiter
+        ready_waiter = self._ready_waiter
+        if (
+            not self._ready
+            and request is not None
+            and self._pending_resnapshot is None
+            and self._availability_token is not None
+            and config_waiter is not None
+            and not config_waiter.done()
+            and ready_waiter is not None
+            and not ready_waiter.done()
+        ):
+            self._pending_resnapshot = request
+            ready_waiter.add_done_callback(_consume_future_error)
+            config_waiter.set_result(request)
+            return False
         if (
             not self.ready
             or request is None
@@ -560,6 +716,7 @@ class MarketEngineClient:
         self._availability_token = self._fence.suspend(
             "MARKET_ENGINE_RESNAPSHOT_REQUIRED"
         )
+        return True
 
     def _resume_availability(self) -> None:
         token = self._availability_token
@@ -572,6 +729,9 @@ class MarketEngineClient:
         payload = frame.payload
         subscriptions = payload.get("subscriptions")
         faults = payload.get("faults")
+        ws_generation = payload.get("ws_generation")
+        plan_epoch = payload.get("plan_epoch")
+        gate_plan_epoch = payload.get("gate_plan_epoch")
         timestamps = (
             payload.get("last_control_frame_at"),
             payload.get("last_public_frame_at"),
@@ -613,6 +773,12 @@ class MarketEngineClient:
         ):
             raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
         resnapshot_reason = payload.get("resnapshot_reason")
+        if (
+            ws_generation < self._last_ws_generation
+            or plan_epoch < self._last_plan_epoch
+            or gate_plan_epoch < self._last_gate_plan_epoch
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_RUST_FAULT")
         if self._pending_resnapshot is not None:
             if (
                 resnapshot_reason != self._pending_resnapshot.reason
@@ -624,10 +790,15 @@ class MarketEngineClient:
         if self._ready and payload.get("ready") is not True:
             raise MarketEngineClientFailure("MARKET_ENGINE_RUST_FAULT")
         if self._ready and (
-            tuple(subscriptions) != self._desired_contracts_expected
-            or payload.get("plan_epoch") != payload.get("gate_plan_epoch")
+            not _positive_int(ws_generation)
+            or ws_generation != self._ready_ws_generation
+            or tuple(subscriptions) != self._desired_contracts_expected
+            or plan_epoch != gate_plan_epoch
         ):
             raise MarketEngineClientFailure("MARKET_ENGINE_RUST_FAULT")
+        self._last_ws_generation = ws_generation
+        self._last_plan_epoch = plan_epoch
+        self._last_gate_plan_epoch = gate_plan_epoch
         self._last_health_at = asyncio.get_running_loop().time()
 
     def _accept_candidate(self, frame: EngineFrame) -> None:
@@ -675,12 +846,38 @@ class MarketEngineClient:
         waiter = self._ready_waiter
         if waiter is not None and not waiter.done():
             waiter.set_exception(failure)
-        self._put_event(failure)
+        self._fail_pending_writes(failure)
         current = asyncio.current_task()
-        for task in (self._reader_task, self._health_task):
-            if task is not None and task is not current and not task.done():
-                task.cancel()
+        tasks = tuple(
+            task
+            for task in (self._reader_task, self._writer_task, self._health_task)
+            if task is not None and task is not current and not task.done()
+        )
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         await self._close_writer()
+        self._put_event(failure)
+
+    @staticmethod
+    def _fail_write(
+        request: _WriteRequest, failure: MarketEngineClientFailure
+    ) -> None:
+        if not request.completion.done():
+            request.completion.set_exception(failure)
+
+    def _fail_pending_writes(self, failure: MarketEngineClientFailure) -> None:
+        active = self._active_write
+        if active is not None:
+            self._fail_write(active, failure)
+        while True:
+            try:
+                request = self._write_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            self._fail_write(request, failure)
+            self._write_queue.task_done()
 
     def _put_event(self, item: _EventItem) -> None:
         try:

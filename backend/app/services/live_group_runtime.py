@@ -29,13 +29,14 @@ from app.services.connections import (
 from app.services.cross_symbol_executor import CrossSymbolExecutor
 from app.services.cross_symbol_price_index import CrossSymbolPriceIndex
 from app.services.execution_authority import ExecutionAuthority
-from app.services.execution_fence import ExecutionFence
+from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
 from app.services.execution_repository import ExecutionRepository
 from app.services.gate_client import GateReadOnlyClient
 from app.services.gate_stream_client import (
     LIVE_WS_URL,
     GateStreamClient,
     GateStreamFailure,
+    exception_diagnostic_code,
     reconnect_delay,
 )
 from app.services.gate_stream_protocol import MarketSnapshotStore
@@ -275,6 +276,9 @@ class LiveGroupExecutionWorker:
             health_timeout_seconds=(
                 self._settings.market_engine_health_timeout_seconds
             ),
+            write_queue_capacity=(
+                self._settings.market_engine_write_queue_capacity
+            ),
         )
         try:
             await client.connect()
@@ -303,25 +307,49 @@ class LiveGroupExecutionWorker:
         local_stop: asyncio.Event,
         execution_fence: ExecutionFence,
         resnapshot_guard: Callable[[Callable[[], object]], object] | None = None,
+        candidate_guard: Callable[[Callable[[], object]], object] | None = None,
+        private_execution_ready: asyncio.Event | None = None,
+        stop_events: tuple[asyncio.Event, ...] = (),
     ) -> None:
+        stops = (local_stop, *tuple(item for item in stop_events if item is not local_stop))
+
+        def stopping() -> bool:
+            return any(item.is_set() for item in stops)
+
+        async def wait_private_ready() -> bool:
+            if private_execution_ready is None:
+                return not stopping()
+            if private_execution_ready.is_set():
+                return not stopping()
+            ready_task = asyncio.create_task(private_execution_ready.wait())
+            stop_tasks = tuple(asyncio.create_task(item.wait()) for item in stops)
+            done, pending = await asyncio.wait(
+                (ready_task, *stop_tasks),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            return ready_task in done and private_execution_ready.is_set() and not stopping()
+
         iterator = client.events().__aiter__()
         try:
-            while not local_stop.is_set():
+            while not stopping():
                 event_task = asyncio.create_task(iterator.__anext__())
-                stop_task = asyncio.create_task(local_stop.wait())
+                stop_tasks = tuple(asyncio.create_task(item.wait()) for item in stops)
                 done, pending = await asyncio.wait(
-                    (event_task, stop_task),
+                    (event_task, *stop_tasks),
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 for task in pending:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
-                if event_task not in done:
+                if stopping() or event_task not in done:
                     return
                 try:
                     event = await event_task
                 except StopAsyncIteration:
-                    if local_stop.is_set():
+                    if stopping():
                         return
                     raise MarketEngineClientFailure(
                         "MARKET_ENGINE_EVENT_STREAM_STOPPED"
@@ -355,14 +383,42 @@ class LiveGroupExecutionWorker:
                     mode == "rust"
                     and getattr(event, "message_type", None) == "order_candidate"
                 ):
-                    execution_fence.assert_open()
-                    if self._market_engine_candidate_handler is None:
-                        raise MarketEngineClientFailure(
-                            "MARKET_ENGINE_DISPATCH_UNAVAILABLE"
+                    if not await wait_private_ready() or stopping():
+                        return
+
+                    async def dispatch_candidate() -> None:
+                        if stopping() or (
+                            private_execution_ready is not None
+                            and not private_execution_ready.is_set()
+                        ):
+                            return
+                        try:
+                            execution_fence.assert_open()
+                        except ExecutionFenceClosed:
+                            return
+                        if stopping() or (
+                            private_execution_ready is not None
+                            and not private_execution_ready.is_set()
+                        ):
+                            return
+                        if self._market_engine_candidate_handler is None:
+                            raise MarketEngineClientFailure(
+                                "MARKET_ENGINE_DISPATCH_UNAVAILABLE"
+                            )
+                        await self._invoke_market_engine_callback(
+                            self._market_engine_candidate_handler, event
                         )
-                    await self._invoke_market_engine_callback(
-                        self._market_engine_candidate_handler, event
-                    )
+
+                    if candidate_guard is None:
+                        await dispatch_candidate()
+                    else:
+                        guarded = candidate_guard(dispatch_candidate)
+                        if inspect.isawaitable(guarded):
+                            guarded = await guarded
+                        if guarded is not None:
+                            raise RuntimeError(
+                                "market engine candidate guard returned a value"
+                            )
         except asyncio.CancelledError:
             raise
         except MarketEngineClientFailure as error:
@@ -404,6 +460,8 @@ class LiveGroupExecutionWorker:
         mode: str,
         local_stop: asyncio.Event,
         execution_fence: ExecutionFence,
+        private_execution_ready: asyncio.Event,
+        stop_events: tuple[asyncio.Event, ...],
     ) -> None:
         group_task = asyncio.create_task(worker.run(local_stop))
         engine_task = asyncio.create_task(
@@ -413,6 +471,9 @@ class LiveGroupExecutionWorker:
                 local_stop=local_stop,
                 execution_fence=execution_fence,
                 resnapshot_guard=worker.synchronize_market_engine,
+                candidate_guard=worker.synchronize_market_engine,
+                private_execution_ready=private_execution_ready,
+                stop_events=stop_events,
             )
         )
         try:
@@ -790,15 +851,149 @@ class LiveGroupExecutionWorker:
         if flush_error is not None:
             raise flush_error
 
+    @staticmethod
+    def _classify_market_engine_change(
+        previous: tuple[tuple[object, ...], ...],
+        current: tuple[tuple[object, ...], ...],
+    ) -> str:
+        """Classify the deliberately narrow same-generation config delta."""
+
+        if not previous or not current or len(previous) != len(current):
+            return "restart"
+        old_group, new_group = previous[0], current[0]
+        if (
+            len(old_group) != 4
+            or len(new_group) != 4
+            or old_group[:2] != new_group[:2]
+            or previous[1:] != current[1:]
+        ):
+            return "restart"
+        old_config, old_state = old_group[2:]
+        new_config, new_state = new_group[2:]
+        if any(
+            type(item) is not int
+            for item in (old_config, old_state, new_config, new_state)
+        ):
+            return "restart"
+        if new_config <= old_config or new_state <= old_state:
+            return "restart"
+        return "replace_config"
+
+    async def _reload_market_engine_config(
+        self,
+        *,
+        worker: LiveGroupWorker,
+        client,
+        generation: str,
+    ) -> None:
+        async def reload() -> None:
+            snapshot = self._market_engine_snapshot_builder.build(
+                self._group_id, generation
+            )
+            request = await client.replace_config(snapshot)
+            if request is not None:
+                authoritative = await self._authoritative_resnapshot(request)
+                await client.install_snapshot(authoritative)
+
+        await worker.synchronize_market_engine(reload)
+
+    async def _handle_market_engine_signature_change(
+        self,
+        previous: tuple[tuple[object, ...], ...],
+        current: tuple[tuple[object, ...], ...],
+        *,
+        worker: LiveGroupWorker,
+        client,
+        generation: str,
+    ) -> bool:
+        if self._classify_market_engine_change(previous, current) != "replace_config":
+            return False
+        await self._reload_market_engine_config(
+            worker=worker,
+            client=client,
+            generation=generation,
+        )
+        return True
+
     async def _watch_control(
         self,
         initial: tuple[tuple[object, ...], ...],
         local_stop: asyncio.Event,
         global_stop: asyncio.Event,
         lease_lost: asyncio.Event,
+        *,
+        execution_fence: ExecutionFence,
+        on_signature_change: Callable[[object, object], object] | None = None,
+        poll_interval_seconds: float = 1.0,
     ) -> None:
         while not local_stop.is_set():
             if global_stop.is_set() or lease_lost.is_set():
+                execution_fence.poison(
+                    "GROUP_GLOBAL_STOP" if global_stop.is_set() else "GROUP_LEASE_LOST"
+                )
+                local_stop.set()
+                return
+            try:
+                current = self._signature()
+            except Exception:
+                current = ()
+            if current != initial:
+                handled = False
+                if on_signature_change is not None:
+                    try:
+                        handled = on_signature_change(initial, current)
+                        if inspect.isawaitable(handled):
+                            change_task = asyncio.ensure_future(handled)
+                            stop_tasks = (
+                                asyncio.create_task(local_stop.wait()),
+                                asyncio.create_task(global_stop.wait()),
+                                asyncio.create_task(lease_lost.wait()),
+                            )
+                            _done, pending = await asyncio.wait(
+                                (change_task, *stop_tasks),
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if global_stop.is_set() or lease_lost.is_set():
+                                execution_fence.poison(
+                                    "GROUP_GLOBAL_STOP"
+                                    if global_stop.is_set()
+                                    else "GROUP_LEASE_LOST"
+                                )
+                                local_stop.set()
+                                if not change_task.done():
+                                    change_task.cancel()
+                                for task in stop_tasks:
+                                    if not task.done():
+                                        task.cancel()
+                                await asyncio.gather(
+                                    change_task,
+                                    *stop_tasks,
+                                    return_exceptions=True,
+                                )
+                                return
+                            if local_stop.is_set() and not change_task.done():
+                                change_task.cancel()
+                                for task in stop_tasks:
+                                    if not task.done():
+                                        task.cancel()
+                                await asyncio.gather(
+                                    change_task,
+                                    *stop_tasks,
+                                    return_exceptions=True,
+                                )
+                                return
+                            for task in pending:
+                                task.cancel()
+                            await asyncio.gather(*pending, return_exceptions=True)
+                            handled = await change_task
+                    except Exception:
+                        execution_fence.poison("GROUP_CONFIG_RELOAD_FAILED")
+                        local_stop.set()
+                        return
+                if handled is True:
+                    initial = current
+                    continue
+                execution_fence.poison("GROUP_CONFIG_RESTART_REQUIRED")
                 local_stop.set()
                 return
             waits = (
@@ -807,17 +1002,16 @@ class LiveGroupExecutionWorker:
             )
             _done, pending = await asyncio.wait(
                 waits,
-                timeout=1.0,
+                timeout=poll_interval_seconds,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            try:
-                changed = self._signature() != initial
-            except Exception:
-                changed = True
-            if global_stop.is_set() or lease_lost.is_set() or changed:
+            if global_stop.is_set() or lease_lost.is_set():
+                execution_fence.poison(
+                    "GROUP_GLOBAL_STOP" if global_stop.is_set() else "GROUP_LEASE_LOST"
+                )
                 local_stop.set()
                 return
 
@@ -830,7 +1024,9 @@ class LiveGroupExecutionWorker:
         on_event,
         local_stop: asyncio.Event,
         ready: asyncio.Event | None = None,
+        acknowledged: asyncio.Event | None = None,
         include_public_channels: bool = True,
+        execution_fence: ExecutionFence | None = None,
     ) -> None:
         user_id, api_key, api_secret = account
         client = self._stream_factory()
@@ -846,6 +1042,8 @@ class LiveGroupExecutionWorker:
             )
             if ready is not None:
                 ready.set()
+            if acknowledged is not None:
+                acknowledged.set()
 
         def on_message(_at) -> None:
             # Runtime health is about local receipt freshness. Gate channel
@@ -857,19 +1055,25 @@ class LiveGroupExecutionWorker:
                 last_ws_message_at=datetime.now(timezone.utc),
             )
 
-        await client.observe(
-            user_id=user_id,
-            api_key=api_key,
-            api_secret=api_secret,
-            contracts=contracts,
-            store=store,
-            on_ready=on_ready,
-            on_message=on_message,
-            on_event=on_event,
-            endpoint=LIVE_WS_URL,
-            include_public_channels=include_public_channels,
-            stop=local_stop,
-        )
+        try:
+            await client.observe(
+                user_id=user_id,
+                api_key=api_key,
+                api_secret=api_secret,
+                contracts=contracts,
+                store=store,
+                on_ready=on_ready,
+                on_message=on_message,
+                on_event=on_event,
+                endpoint=LIVE_WS_URL,
+                include_public_channels=include_public_channels,
+                stop=local_stop,
+            )
+        finally:
+            if ready is not None:
+                ready.clear()
+            if execution_fence is not None:
+                execution_fence.poison("PRIVATE_STREAM_STOPPED")
 
     async def _renew(self, stop: asyncio.Event, lost: asyncio.Event) -> None:
         while not stop.is_set() and not lost.is_set():
@@ -901,6 +1105,8 @@ class LiveGroupExecutionWorker:
         lanes: tuple[_Lane, ...],
         local_stop: asyncio.Event,
         failed: asyncio.Event,
+        *,
+        execution_fence: ExecutionFence,
     ) -> None:
         while not local_stop.is_set() and not failed.is_set():
             try:
@@ -918,6 +1124,7 @@ class LiveGroupExecutionWorker:
                 for lane in lanes:
                     lane.worker.renew_group_lane(lane.run)
             except Exception:
+                execution_fence.poison("GROUP_LANE_LEASE_LOST")
                 failed.set()
                 local_stop.set()
                 return
@@ -978,14 +1185,46 @@ class LiveGroupExecutionWorker:
                 )
                 lanes: tuple[_Lane, ...] = ()
                 local_stop = asyncio.Event()
+                execution_fence = ExecutionFence()
                 signature = self._signature()
+                market_engine_control: dict[str, object | None] = {
+                    "worker": None,
+                    "client": None,
+                    "generation": None,
+                }
+
+                async def handle_signature_change(previous, current):
+                    controlled_worker = market_engine_control["worker"]
+                    controlled_client = market_engine_control["client"]
+                    controlled_generation = market_engine_control["generation"]
+                    if (
+                        not isinstance(controlled_worker, LiveGroupWorker)
+                        or controlled_client is None
+                        or not isinstance(controlled_generation, str)
+                    ):
+                        return False
+                    return await self._handle_market_engine_signature_change(
+                        previous,
+                        current,
+                        worker=controlled_worker,
+                        client=controlled_client,
+                        generation=controlled_generation,
+                    )
+
                 watcher = asyncio.create_task(
-                    self._watch_control(signature, local_stop, stop, lost)
+                    self._watch_control(
+                        signature,
+                        local_stop,
+                        stop,
+                        lost,
+                        execution_fence=execution_fence,
+                        on_signature_change=handle_signature_change,
+                    )
                 )
                 lane_renewal: asyncio.Task[None] | None = None
                 lane_lease_failed = asyncio.Event()
-                execution_fence = ExecutionFence()
                 stream_ready = asyncio.Event()
+                stream_acknowledged = asyncio.Event()
                 market_engine_client = None
                 try:
                     if self._settings.execution_runtime_mode == "group_shadow":
@@ -1010,6 +1249,7 @@ class LiveGroupExecutionWorker:
                             on_event=shadow_event,
                             local_stop=local_stop,
                             ready=stream_ready,
+                            acknowledged=stream_acknowledged,
                         )
                     else:
                         lanes = await self._build_lanes(
@@ -1022,7 +1262,10 @@ class LiveGroupExecutionWorker:
                             continue
                         lane_renewal = asyncio.create_task(
                             self._renew_lane_leases(
-                                lanes, local_stop, lane_lease_failed
+                                lanes,
+                                local_stop,
+                                lane_lease_failed,
+                                execution_fence=execution_fence,
                             )
                         )
 
@@ -1034,8 +1277,14 @@ class LiveGroupExecutionWorker:
                                 on_event=handler,
                                 local_stop=observed_stop,
                                 ready=stream_ready,
+                                acknowledged=stream_acknowledged,
                                 include_public_channels=(
                                     self._settings.market_engine_mode != "rust"
+                                ),
+                                execution_fence=(
+                                    execution_fence
+                                    if self._settings.market_engine_mode == "rust"
+                                    else None
                                 ),
                             )
 
@@ -1050,26 +1299,31 @@ class LiveGroupExecutionWorker:
                                 self._settings.market_engine_mode != "rust"
                             ),
                         )
+                        market_engine_control["worker"] = worker
                         if self._settings.market_engine_mode == "python":
                             await worker.run(local_stop)
                         else:
                             generation = f"engine-{uuid4().hex}"
+                            market_engine_control["generation"] = generation
                             market_engine_client = await self._connect_market_engine(
                                 execution_fence=execution_fence,
                                 generation=generation,
                             )
+                            market_engine_control["client"] = market_engine_client
                             await self._run_group_with_market_engine(
                                 worker=worker,
                                 client=market_engine_client,
                                 mode=self._settings.market_engine_mode,
                                 local_stop=local_stop,
                                 execution_fence=execution_fence,
+                                private_execution_ready=stream_ready,
+                                stop_events=(stop, lost, lane_lease_failed),
                             )
                         if lane_lease_failed.is_set():
                             raise LiveExecutionError("execution_lease_lost")
                     attempt = 0
                 except GateStreamFailure as error:
-                    if stream_ready.is_set():
+                    if stream_acknowledged.is_set():
                         attempt = 0
                     self._runtime.transition(
                         self._holder,

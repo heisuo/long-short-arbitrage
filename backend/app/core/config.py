@@ -93,6 +93,10 @@ class Settings(BaseSettings):
         default=3.0,
         validation_alias="MARKET_ENGINE_HEALTH_TIMEOUT_SECONDS",
     )
+    market_engine_write_queue_capacity: int = Field(
+        default=128,
+        validation_alias="MARKET_ENGINE_WRITE_QUEUE_CAPACITY",
+    )
     live_trading_ack: str = Field(default="", validation_alias="LIVE_TRADING_ACK")
     live_allowed_contracts: str = Field(
         default="", validation_alias="LIVE_ALLOWED_CONTRACTS"
@@ -185,6 +189,11 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Rust market engine requires the group websocket runtime"
             )
+        if (
+            type(self.market_engine_write_queue_capacity) is not int
+            or not 1 <= self.market_engine_write_queue_capacity <= 100_000
+        ):
+            raise ValueError("market engine write queue capacity is outside bounds")
         return self
 
     @model_validator(mode="after")

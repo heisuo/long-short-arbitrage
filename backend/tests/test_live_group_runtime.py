@@ -289,6 +289,43 @@ async def test_group_stream_persists_local_receipt_time_when_gate_clock_is_ahead
     assert datetime.now(timezone.utc) - persisted < timedelta(seconds=2)
 
 
+@pytest.mark.asyncio
+async def test_private_stream_exit_clears_readiness_and_poison_fence() -> None:
+    private_ready = asyncio.Event()
+    fence = ExecutionFence()
+
+    class Runtime:
+        def transition(self, *_args, **_kwargs):
+            return None
+
+        def heartbeat(self, *_args, **_kwargs):
+            return None
+
+    class AckThenStopStream:
+        async def observe(self, *, on_ready, **_kwargs):
+            on_ready()
+            assert private_ready.is_set()
+
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._stream_factory = AckThenStopStream
+    worker._runtime = Runtime()
+    worker._holder = "private-ready-test"
+
+    await worker._observe(
+        contracts=("BTC_USDT",),
+        account=("1", "key", "secret"),
+        hub=object(),
+        on_event=lambda _event: None,
+        local_stop=asyncio.Event(),
+        ready=private_ready,
+        execution_fence=fence,
+    )
+
+    assert private_ready.is_set() is False
+    with pytest.raises(ExecutionFenceClosed, match="PRIVATE_STREAM_STOPPED"):
+        fence.assert_open()
+
+
 class _Dispatcher:
     async def submit(self, *_args, **_kwargs):
         raise AssertionError("tracking must not submit during wiring test")
@@ -429,6 +466,17 @@ class _EngineClient:
 
     async def aclose(self):
         self.closed = True
+
+
+class _CandidateThenWaitClient:
+    def __init__(self, before_candidate=None):
+        self.before_candidate = before_candidate
+
+    async def events(self):
+        if self.before_candidate is not None:
+            self.before_candidate()
+        yield SimpleNamespace(message_type="order_candidate")
+        await asyncio.Event().wait()
 
 
 class _ResnapshotClient:
@@ -574,9 +622,135 @@ async def test_rust_candidate_without_dispatcher_fails_closed() -> None:
 
 
 @pytest.mark.asyncio
+async def test_rust_candidate_waits_for_current_private_stream_ready() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    handled: list[object] = []
+    worker._market_engine_shadow_observer = None
+    worker._market_engine_candidate_handler = handled.append
+    private_ready = asyncio.Event()
+    local_stop = asyncio.Event()
+    fence = ExecutionFence()
+
+    task = asyncio.create_task(
+        worker._consume_market_engine(
+            client=_CandidateThenWaitClient(),
+            mode="rust",
+            local_stop=local_stop,
+            execution_fence=fence,
+            private_execution_ready=private_ready,
+            stop_events=(local_stop,),
+        )
+    )
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert handled == []
+
+    local_stop.set()
+    await asyncio.wait_for(task, timeout=0.1)
+    assert handled == []
+
+
+@pytest.mark.asyncio
+async def test_stop_set_by_same_candidate_frame_wins_dispatch_tie() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    handled: list[object] = []
+    worker._market_engine_shadow_observer = None
+    worker._market_engine_candidate_handler = handled.append
+    private_ready = asyncio.Event()
+    private_ready.set()
+    local_stop = asyncio.Event()
+
+    await asyncio.wait_for(
+        worker._consume_market_engine(
+            client=_CandidateThenWaitClient(before_candidate=local_stop.set),
+            mode="rust",
+            local_stop=local_stop,
+            execution_fence=ExecutionFence(),
+            private_execution_ready=private_ready,
+            stop_events=(local_stop,),
+        ),
+        timeout=0.1,
+    )
+
+    assert handled == []
+
+
+@pytest.mark.asyncio
+async def test_rust_candidate_dispatches_after_current_private_stream_ready() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    handled: list[object] = []
+    local_stop = asyncio.Event()
+
+    def handle(event: object) -> None:
+        handled.append(event)
+        local_stop.set()
+
+    worker._market_engine_shadow_observer = None
+    worker._market_engine_candidate_handler = handle
+    private_ready = asyncio.Event()
+    private_ready.set()
+
+    await asyncio.wait_for(
+        worker._consume_market_engine(
+            client=_CandidateThenWaitClient(),
+            mode="rust",
+            local_stop=local_stop,
+            execution_fence=ExecutionFence(),
+            private_execution_ready=private_ready,
+            stop_events=(local_stop,),
+        ),
+        timeout=0.1,
+    )
+
+    assert len(handled) == 1
+
+
+@pytest.mark.asyncio
+async def test_candidate_waiting_on_worker_barrier_is_discarded_after_reload_suspend() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    handled: list[object] = []
+    worker._market_engine_shadow_observer = None
+    worker._market_engine_candidate_handler = handled.append
+    private_ready = asyncio.Event()
+    private_ready.set()
+    local_stop = asyncio.Event()
+    fence = ExecutionFence()
+    barrier = asyncio.Lock()
+    await barrier.acquire()
+    candidate_waiting = asyncio.Event()
+    candidate_checked = asyncio.Event()
+
+    async def candidate_guard(callback):
+        candidate_waiting.set()
+        async with barrier:
+            await callback()
+        candidate_checked.set()
+
+    consume = asyncio.create_task(
+        worker._consume_market_engine(
+            client=_CandidateThenWaitClient(),
+            mode="rust",
+            local_stop=local_stop,
+            execution_fence=fence,
+            private_execution_ready=private_ready,
+            stop_events=(local_stop,),
+            candidate_guard=candidate_guard,
+        )
+    )
+    await candidate_waiting.wait()
+    fence.suspend("MARKET_ENGINE_CONFIG_RELOAD")
+    barrier.release()
+    await candidate_checked.wait()
+    local_stop.set()
+
+    await consume
+    assert handled == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("engine_mode", "python_steps", "shadow_candidates", "rust_candidates"),
-    (("shadow", True, 1, 0), ("rust", False, 0, 1)),
+    (("shadow", True, 0, 0), ("rust", False, 0, 0)),
 )
 async def test_market_engine_modes_keep_one_decision_owner_and_private_runtime(
     tmp_path,
@@ -1189,9 +1363,14 @@ async def test_control_watcher_stops_stream_immediately_when_global_lease_is_los
     local_stop = asyncio.Event()
     global_stop = asyncio.Event()
     lost = asyncio.Event()
+    fence = ExecutionFence()
     task = asyncio.create_task(
         worker._watch_control(
-            ((1, "running", 1),), local_stop, global_stop, lost
+            ((1, "running", 1),),
+            local_stop,
+            global_stop,
+            lost,
+            execution_fence=fence,
         )
     )
 
@@ -1199,6 +1378,200 @@ async def test_control_watcher_stops_stream_immediately_when_global_lease_is_los
     await asyncio.wait_for(task, timeout=0.2)
 
     assert local_stop.is_set()
+    with pytest.raises(ExecutionFenceClosed, match="GROUP_LEASE_LOST"):
+        fence.assert_open()
+
+
+def test_market_engine_config_change_classifier_allows_only_group_version_advance() -> None:
+    previous = (
+        (-7, "running", 4, 9),
+        (1, "running", 3),
+        (2, "exit_only", 8),
+    )
+
+    assert LiveGroupExecutionWorker._classify_market_engine_change(
+        previous,
+        (
+            (-7, "running", 5, 10),
+            (1, "running", 3),
+            (2, "exit_only", 8),
+        ),
+    ) == "replace_config"
+    for restart_required in (
+        ((-7, "paused", 5, 10), *previous[1:]),
+        ((-7, "running", 4, 10), *previous[1:]),
+        ((-7, "running", 5, 9), *previous[1:]),
+        ((-7, "running", 5, 10), (1, "exit_only", 4), previous[2]),
+        ((-7, "running", 5, 10), *previous[1:], (3, "running", 1)),
+    ):
+        assert LiveGroupExecutionWorker._classify_market_engine_change(
+            previous, restart_required
+        ) == "restart"
+
+
+@pytest.mark.asyncio
+async def test_control_watcher_routes_same_generation_config_change_before_poison() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    previous = ((-7, "running", 4, 9), (1, "running", 3))
+    current = ((-7, "running", 5, 10), (1, "running", 3))
+    worker._signature = lambda: current
+    local_stop = asyncio.Event()
+    handled: list[tuple[object, object]] = []
+    fence = ExecutionFence()
+
+    async def handle(old, new):
+        handled.append((old, new))
+        local_stop.set()
+        return True
+
+    await asyncio.wait_for(
+        worker._watch_control(
+            previous,
+            local_stop,
+            asyncio.Event(),
+            asyncio.Event(),
+            execution_fence=fence,
+            on_signature_change=handle,
+            poll_interval_seconds=0.01,
+        ),
+        timeout=0.1,
+    )
+
+    assert handled == [(previous, current)]
+    fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_control_watcher_poison_restart_required_change_before_stop() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    previous = ((-7, "running", 4, 9), (1, "running", 3))
+    current = ((-7, "running", 5, 10), (1, "exit_only", 4))
+    worker._signature = lambda: current
+    local_stop = asyncio.Event()
+    fence = ExecutionFence()
+
+    await asyncio.wait_for(
+        worker._watch_control(
+            previous,
+            local_stop,
+            asyncio.Event(),
+            asyncio.Event(),
+            execution_fence=fence,
+            on_signature_change=lambda _old, _new: False,
+            poll_interval_seconds=0.01,
+        ),
+        timeout=0.1,
+    )
+
+    assert local_stop.is_set()
+    with pytest.raises(ExecutionFenceClosed, match="GROUP_CONFIG_RESTART_REQUIRED"):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_global_stop_cancels_inflight_same_generation_reload() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    previous = ((-7, "running", 4, 9), (1, "running", 3))
+    current = ((-7, "running", 5, 10), (1, "running", 3))
+    worker._signature = lambda: current
+    local_stop = asyncio.Event()
+    global_stop = asyncio.Event()
+    fence = ExecutionFence()
+    reload_started = asyncio.Event()
+    reload_cancelled = asyncio.Event()
+
+    async def handle(_old, _new):
+        reload_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            reload_cancelled.set()
+
+    task = asyncio.create_task(
+        worker._watch_control(
+            previous,
+            local_stop,
+            global_stop,
+            asyncio.Event(),
+            execution_fence=fence,
+            on_signature_change=handle,
+            poll_interval_seconds=0.01,
+        )
+    )
+    await reload_started.wait()
+    global_stop.set()
+    await asyncio.wait_for(task, timeout=0.1)
+
+    assert reload_cancelled.is_set()
+    assert local_stop.is_set()
+    with pytest.raises(ExecutionFenceClosed, match="GROUP_GLOBAL_STOP"):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_same_generation_reload_uses_worker_barrier_and_full_resnapshot() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._group_id = 7
+    generation = "engine-config-reload"
+    snapshots: list[object] = []
+
+    class Builder:
+        def build(self, group_id, engine_generation):
+            snapshot = SimpleNamespace(
+                strategy_group_id=group_id,
+                engine_generation=engine_generation,
+                sequence=len(snapshots) + 1,
+            )
+            snapshots.append(snapshot)
+            return snapshot
+
+    class Client:
+        def __init__(self):
+            self.replaced = []
+            self.installed = []
+
+        async def replace_config(self, snapshot):
+            self.replaced.append(snapshot)
+            return SimpleNamespace(
+                reason="version_gap",
+                engine_generation=generation,
+                transition=None,
+            )
+
+        async def install_snapshot(self, snapshot):
+            self.installed.append(snapshot)
+
+    class GroupWorker:
+        def __init__(self):
+            self.inside_barrier = False
+            self.calls = 0
+
+        async def synchronize_market_engine(self, recovery):
+            self.calls += 1
+            self.inside_barrier = True
+            try:
+                await recovery()
+            finally:
+                self.inside_barrier = False
+
+    group_worker = GroupWorker()
+    client = Client()
+    worker._market_engine_snapshot_builder = Builder()
+    worker._market_engine_resnapshot_provider = None
+
+    result = await worker._handle_market_engine_signature_change(
+        ((-7, "running", 4, 9), (1, "running", 3)),
+        ((-7, "running", 5, 10), (1, "running", 3)),
+        worker=group_worker,
+        client=client,
+        generation=generation,
+    )
+
+    assert result is True
+    assert group_worker.calls == 1
+    assert [item.sequence for item in client.replaced] == [1]
+    assert [item.sequence for item in client.installed] == [2]
+    assert all(item.engine_generation == generation for item in snapshots)
 
 
 @pytest.mark.asyncio
@@ -1247,14 +1620,20 @@ async def test_lane_lease_failure_stops_the_shared_stream() -> None:
     )()
     local_stop = asyncio.Event()
     failed = asyncio.Event()
+    fence = ExecutionFence()
     lane = type("Lane", (), {"worker": FailedWorker(), "run": object()})()
 
     await asyncio.wait_for(
-        worker._renew_lane_leases((lane,), local_stop, failed), timeout=0.2
+        worker._renew_lane_leases(
+            (lane,), local_stop, failed, execution_fence=fence
+        ),
+        timeout=0.2,
     )
 
     assert failed.is_set()
     assert local_stop.is_set()
+    with pytest.raises(ExecutionFenceClosed, match="GROUP_LANE_LEASE_LOST"):
+        fence.assert_open()
 
 
 @pytest.mark.asyncio
