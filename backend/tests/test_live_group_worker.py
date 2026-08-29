@@ -371,6 +371,80 @@ async def test_account_wide_two_aggregate_fills_finish_each_resnapshot_before_ne
 
 
 @pytest.mark.asyncio
+async def test_account_private_recovery_stages_every_lane_then_audits_then_recovers_once() -> None:
+    events: list[str] = []
+    completed = asyncio.Event()
+
+    async def apply_btc(_event):
+        events.append("stage:BTC")
+        return "BTC-stage"
+
+    async def apply_eth(_event):
+        events.append("stage:ETH")
+        return "ETH-stage"
+
+    async def audit(stages):
+        assert stages == ("BTC-stage", "ETH-stage")
+        events.extend(("audit:BTC", "audit:ETH"))
+
+    async def finalize(event, stages):
+        assert event.identifier == "account-recovery-two-leg"
+        assert stages == ("BTC-stage", "ETH-stage")
+        events.append("recovery:ready")
+        completed.set()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=lambda _quote: (),
+        submit_market=lambda _signal: None,
+        apply_private=apply_btc,
+    )
+    eth = LiveSymbolExecutor(
+        contract="ETH_USDT",
+        decide=lambda _quote: (),
+        submit_market=lambda _signal: None,
+        apply_private=apply_eth,
+    )
+    await btc.start()
+    await eth.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT", "ETH_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc, eth),
+        private_stage_audit=audit,
+        private_stage_finalize=finalize,
+    )
+    await hub.publish(
+        GateStreamEvent(
+            kind="private",
+            channel="futures.usertrades",
+            event="update",
+            occurred_at=NOW,
+            contract=None,
+            identifier="account-recovery-two-leg",
+        )
+    )
+    task = asyncio.create_task(worker._dispatch_private())
+    await asyncio.wait_for(completed.wait(), timeout=0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert events == [
+        "stage:BTC",
+        "stage:ETH",
+        "audit:BTC",
+        "audit:ETH",
+        "recovery:ready",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_startup_reconciliation_finishes_before_stream_subscription() -> None:
     order: list[str] = []
     stop = asyncio.Event()

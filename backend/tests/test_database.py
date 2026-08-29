@@ -28,6 +28,8 @@ def test_database_creates_all_approved_tables(tmp_path):
         "execution_quantity_locks",
         "fill_watermarks",
         "managed_orders",
+        "market_engine_recovery_batches",
+        "market_engine_recovery_items",
         "group_target_selections",
         "notification_outbox",
         "notification_settings",

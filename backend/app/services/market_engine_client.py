@@ -21,11 +21,13 @@ from app.services.market_engine_protocol import (
     EngineFrame,
     FrameHeader,
     FrameTracker,
+    RecoveryRequired,
     ResnapshotRequest,
     StateSnapshot,
     candidate_prepared,
     decode_engine_frame,
     encode_frame,
+    recovery_required,
     state_snapshot_frame,
 )
 
@@ -128,6 +130,12 @@ class _PreparedAckWaiter:
 class _AggregateResnapshotWaiter:
     kind: str
     aggregate_group_id: int
+    completion: asyncio.Future[ResnapshotRequest]
+
+
+@dataclass(slots=True)
+class _PrivateRecoveryWaiter:
+    expected: RecoveryRequired
     completion: asyncio.Future[ResnapshotRequest]
 
 
@@ -271,6 +279,7 @@ class MarketEngineClient:
         self._prepared_ack_waiters: dict[str, _PreparedAckWaiter] = {}
         self._consumed_prepared_ack_ids: set[str] = set()
         self._aggregate_resnapshot_waiter: _AggregateResnapshotWaiter | None = None
+        self._private_recovery_waiter: _PrivateRecoveryWaiter | None = None
         self._ready_ws_generation: int | None = None
         self._last_ws_generation = 0
         self._last_plan_epoch = 0
@@ -279,6 +288,14 @@ class MarketEngineClient:
     @property
     def ready(self) -> bool:
         return self._ready and self._terminal_error is None and not self._closed
+
+    @property
+    def snapshot_floor(self) -> tuple[int, int]:
+        """Return the exact authoritative floor of the ready Rust generation."""
+
+        if not self.ready or self._snapshot_expected is None:
+            raise MarketEngineClientFailure("MARKET_ENGINE_NOT_READY")
+        return self._snapshot_expected
 
     async def connect(self) -> None:
         if self._terminal_error is not None:
@@ -573,6 +590,58 @@ class MarketEngineClient:
         finally:
             if self._aggregate_resnapshot_waiter is waiter:
                 self._aggregate_resnapshot_waiter = None
+
+    async def request_private_event_recovery(
+        self,
+        *,
+        request_id: str,
+        expected_config_version: int,
+        expected_state_version: int,
+    ) -> ResnapshotRequest:
+        """Request and await one exact Rust private-event recovery echo."""
+
+        self._require_ready()
+        expected_floor = self._snapshot_expected
+        if (
+            not isinstance(request_id, str)
+            or _IDENTIFIER_RE.fullmatch(request_id) is None
+            or not _positive_int(expected_config_version)
+            or not _positive_int(expected_state_version)
+            or expected_floor
+            != (expected_config_version, expected_state_version)
+            or self._aggregate_resnapshot_waiter is not None
+            or self._private_recovery_waiter is not None
+        ):
+            raise ValueError("market engine private recovery identity is invalid")
+        expected = RecoveryRequired(
+            request_id=request_id,
+            reason="private_event_recovery",
+            engine_generation=self.engine_generation,
+            strategy_group_id=self.strategy_group_id,
+            expected_config_version=expected_config_version,
+            expected_state_version=expected_state_version,
+        )
+        completion = asyncio.get_running_loop().create_future()
+        completion.add_done_callback(_consume_future_error)
+        waiter = _PrivateRecoveryWaiter(
+            expected=expected,
+            completion=completion,
+        )
+        self._private_recovery_waiter = waiter
+        try:
+            await self._send_frame(recovery_required(self._header(), expected))
+            return await asyncio.wait_for(
+                asyncio.shield(completion), timeout=self._handshake_timeout
+            )
+        except asyncio.TimeoutError:
+            failure = MarketEngineClientFailure(
+                "MARKET_ENGINE_PRIVATE_RECOVERY_TIMEOUT"
+            )
+            await self._fail(failure)
+            raise failure from None
+        finally:
+            if self._private_recovery_waiter is waiter:
+                self._private_recovery_waiter = None
 
     def consume_candidate_claim(self, frame: EngineFrame) -> bool:
         """Consume one exact, current candidate immediately before dispatch."""
@@ -949,6 +1018,37 @@ class MarketEngineClient:
             raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
         if request is not None:
             self._invalidate_candidate_claims()
+        private_waiter = self._private_recovery_waiter
+        if private_waiter is not None:
+            expected = private_waiter.expected
+            if (
+                not self.ready
+                or request is None
+                or self._pending_resnapshot is not None
+                or self._availability_token is not None
+                or private_waiter.completion.done()
+                or request.request_id != expected.request_id
+                or request.reason != expected.reason
+                or request.engine_generation != expected.engine_generation
+                or request.strategy_group_id != expected.strategy_group_id
+                or request.expected_config_version
+                != expected.expected_config_version
+                or request.expected_state_version != expected.expected_state_version
+                or request.aggregate is not None
+                or request.transition is not None
+            ):
+                raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+            self._ready = False
+            self._pending_resnapshot = request
+            self._pending_snapshot_floor = (
+                request.expected_config_version,
+                request.expected_state_version,
+            )
+            self._availability_token = self._fence.suspend(
+                "MARKET_ENGINE_RESNAPSHOT_REQUIRED"
+            )
+            private_waiter.completion.set_result(request)
+            return False
         config_waiter = self._config_resnapshot_waiter
         ready_waiter = self._ready_waiter
         if (
@@ -1207,6 +1307,12 @@ class MarketEngineClient:
             and not aggregate_waiter.completion.done()
         ):
             aggregate_waiter.completion.set_exception(failure)
+        private_waiter = self._private_recovery_waiter
+        if (
+            private_waiter is not None
+            and not private_waiter.completion.done()
+        ):
+            private_waiter.completion.set_exception(failure)
         active = self._active_write
         if active is not None:
             self._fail_write(active, failure)

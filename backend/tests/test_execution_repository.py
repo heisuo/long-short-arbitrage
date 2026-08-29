@@ -4237,6 +4237,121 @@ def test_allocate_batch_exit_supports_cumulative_partials_without_switching_tail
         assert payload["allocated_quantity"] == "3"
 
 
+def test_ordinary_lifecycle_snapshot_persists_partial_then_terminal_cumulative_cap(
+    repository: ExecutionRepository,
+    database: Database,
+    strategy_run: StrategyRun,
+    side_cycle: SideCycle,
+) -> None:
+    order = _order(
+        database,
+        strategy_run,
+        side_cycle,
+        client_tag="t-repo-real-ioc-lifecycle",
+        quantity="10",
+        purpose="take_profit",
+        reduce_only=True,
+        status="open",
+    )
+    order = repository.bind_managed_order_ids(
+        order.id,
+        gate_order_id="9901",
+        expected_version=order.version,
+    )
+    with database.session() as session:
+        session.add(
+            ExecutionIntent(
+                run_id=strategy_run.id,
+                managed_order_id=order.id,
+                side=order.side,
+                kind="create_ordinary",
+                idempotency_key="real-ioc-lifecycle-create",
+                payload_json=json.dumps(
+                    {
+                        "managed_order_id": order.id,
+                        "order_kind": "ordinary",
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ),
+                status="submitted",
+                gate_order_id="9901",
+                gate_order_id_format_version=1,
+            )
+        )
+        session.commit()
+
+    partial = repository.apply_ordinary_order_lifecycle_snapshot(
+        order.id,
+        expected_version=order.version,
+        gate_order_id="9901",
+        order_status="partially_filled",
+        cumulative_filled_quantity=Decimal("3"),
+    )
+    repository.record_fill(
+        side_cycle.id,
+        order.id,
+        "99001",
+        0,
+        Decimal("3"),
+        Decimal("103"),
+        Decimal("0"),
+        occurred_at=FILL_OCCURRED_AT,
+    )
+    with database.session() as session:
+        stored = session.get(ManagedOrder, order.id)
+        assert stored.status == "partially_filled"
+        assert stored.terminal_fill_quantity is None
+        assert stored.filled_quantity == Decimal("3")
+        assert stored.average_fill_price == Decimal("103")
+        partial_version = stored.version
+
+    terminal = repository.apply_ordinary_order_lifecycle_snapshot(
+        order.id,
+        expected_version=partial_version,
+        gate_order_id="9901",
+        order_status="canceled",
+        cumulative_filled_quantity=Decimal("5"),
+    )
+    repository.record_fill(
+        side_cycle.id,
+        order.id,
+        "99002",
+        0,
+        Decimal("2"),
+        Decimal("105.5"),
+        Decimal("0"),
+        occurred_at=FILL_OCCURRED_AT + timedelta(seconds=1),
+    )
+    with database.session() as session:
+        terminal_fill_version = session.get(ManagedOrder, order.id).version
+    replay = repository.apply_ordinary_order_lifecycle_snapshot(
+        order.id,
+        expected_version=terminal_fill_version,
+        gate_order_id="9901",
+        order_status="canceled",
+        cumulative_filled_quantity=Decimal("5"),
+    )
+
+    assert partial.status == "partially_filled"
+    assert terminal.status == "canceled"
+    assert terminal.terminal_fill_quantity == Decimal("5")
+    assert replay.version == terminal_fill_version
+    with database.session() as session:
+        stored = session.get(ManagedOrder, order.id)
+        intent = session.scalar(
+            select(ExecutionIntent).where(
+                ExecutionIntent.managed_order_id == order.id,
+                ExecutionIntent.kind == "create_ordinary",
+            )
+        )
+        assert stored.status == "canceled"
+        assert stored.terminal_fill_quantity == Decimal("5")
+        assert stored.filled_quantity == Decimal("5")
+        assert stored.average_fill_price == Decimal("104")
+        assert intent.status == "confirmed"
+
+
 def test_allocate_batch_exit_detects_external_slice_change_and_rolls_back_delta(
     repository: ExecutionRepository,
     database: Database,

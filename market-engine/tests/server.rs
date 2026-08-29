@@ -14,7 +14,7 @@ use market_engine::{
     engine::FillUpdate,
     protocol::{
         CandidatePrepared, ClientFrame, ClientMessage, EngineFrame, EngineMessage, FrameHeader,
-        ResnapshotRequest, decode_frame, encode_frame,
+        RecoveryRequired, ResnapshotRequest, decode_frame, encode_frame,
     },
     server::{
         GateConnection, GateConnector, GateTransportMessage, ServerConfig, ServerFault,
@@ -1189,6 +1189,102 @@ async fn skipped_config_version_emits_resnapshot_and_matching_full_snapshot_rest
 
     drop(control);
     assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn python_recovery_required_echoes_exact_floors_and_waits_for_engine_ready() {
+    let path = socket_path("python-recovery-required");
+    let mut gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", false)).await;
+    acknowledge_and_quote(&mut gate, "100", "101").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 2)))
+        .await
+        .unwrap();
+    let pending_candidate = next_message(&mut control, "order_candidate")
+        .await
+        .order_candidate()
+        .candidate_id
+        .clone();
+    let required = RecoveryRequired {
+        request_id: "recovery:batch-7".to_owned(),
+        reason: "private_event_recovery".to_owned(),
+        engine_generation: "gen-1".to_owned(),
+        strategy_group_id: 1,
+        expected_config_version: 1,
+        expected_state_version: 1,
+    };
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(3),
+            message: ClientMessage::RecoveryRequired(required.clone()),
+        },
+    )
+    .await;
+
+    let request =
+        typed_resnapshot_before_reason_health(&mut control, "private_event_recovery").await;
+    assert_eq!(
+        request,
+        ResnapshotRequest {
+            request_id: required.request_id,
+            reason: required.reason,
+            engine_generation: required.engine_generation,
+            strategy_group_id: required.strategy_group_id,
+            expected_config_version: required.expected_config_version,
+            expected_state_version: required.expected_state_version,
+            aggregate: None,
+            transition: None,
+        }
+    );
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(4),
+            message: ClientMessage::StateSnapshot(Box::new(snapshot("gen-1", false))),
+        },
+    )
+    .await;
+    loop {
+        match read_frame(&mut control).await.message {
+            EngineMessage::EngineReady(_) => {
+                panic!("pre-recovery BBO incorrectly restored engine readiness")
+            }
+            EngineMessage::EngineHealth(payload)
+                if payload["resnapshot_reason"].is_null()
+                    && payload["gate_plan_epoch"] == payload["plan_epoch"] =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("102", "103", 3)))
+        .await
+        .unwrap();
+    let ready = next_message(&mut control, "engine_ready").await;
+    assert!(matches!(ready.message, EngineMessage::EngineReady(_)));
+
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(5),
+            message: ClientMessage::CandidateRejected(serde_json::json!({
+                "candidate_id": pending_candidate,
+                "intent_id": null
+            })),
+        },
+    )
+    .await;
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlState));
 }
 
 #[tokio::test]

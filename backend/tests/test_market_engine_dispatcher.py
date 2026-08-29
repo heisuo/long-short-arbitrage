@@ -18,6 +18,8 @@ from app.models import (
     CrossSymbolBatchAllocation,
     ExecutionCycleRuntime,
     ExecutionIntent,
+    MarketEngineRecoveryBatch,
+    MarketEngineRecoveryItem,
     ManagedOrder,
     PositionAuditSnapshot,
     SideCycle,
@@ -28,6 +30,7 @@ from app.models import (
 from app.services.execution_repository import (
     ExecutionRepository,
     FrozenSameSymbolAllocation,
+    MarketEngineRecoveryOutcome,
     StateConflict,
 )
 from app.services.group_aggregation_repository import (
@@ -654,6 +657,136 @@ def test_repository_direct_preparation_is_idempotent_and_version_rejection_is_em
             session.scalar(select(func.count()).select_from(ExecutionIntent)),
             session.scalar(select(func.count()).select_from(ManagedOrder)),
         ) == counts
+
+
+def test_repository_recovery_batch_is_durable_exact_and_absorbed_only_by_proven_snapshot(
+    tmp_path,
+) -> None:
+    database, ids, repository = repository_context(tmp_path)
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-recovery",
+        candidate(
+            candidate_id="cand-recovery-zero",
+            trigger_identity="trigger-recovery-zero",
+            contract="BTC_USDT",
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+        ),
+        holder_id="order-worker",
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.gate_order_id = "880001"
+        order.gate_order_id_format_version = 1
+        order.status = "canceled"
+        order.terminal_fill_quantity = Decimal("0")
+        order.version += 1
+        intent.gate_order_id = "880001"
+        intent.gate_order_id_format_version = 1
+        intent.status = "confirmed"
+        intent.version += 1
+        session.commit()
+
+    collected = repository.collect_market_engine_recovery_outcomes(
+        ids["group"],
+        "gen-recovery",
+        (ids["BTC_USDT:run"],),
+    )
+    assert collected == (
+        MarketEngineRecoveryOutcome(
+            run_id=ids["BTC_USDT:run"],
+            candidate_intent_id=prepared_value.intent_id,
+            managed_order_id=prepared_value.managed_order_id,
+            outcome_kind="no_fill",
+            outcome_identity=(
+                f"order:{prepared_value.managed_order_id}:cumulative:0"
+            ),
+            cumulative_quantity=Decimal("0"),
+            terminal=True,
+            aggregate_kind=None,
+            aggregate_group_id=None,
+        ),
+    )
+    outcome = collected[0]
+    first = repository.prepare_market_engine_recovery_batch(
+        ids["group"],
+        "gen-recovery",
+        "event:private-order-880001",
+        expected_config_version=1,
+        expected_state_version=1,
+        outcomes=(outcome,),
+    )
+    replay = repository.prepare_market_engine_recovery_batch(
+        ids["group"],
+        "gen-recovery",
+        "event:private-order-880001",
+        expected_config_version=1,
+        expected_state_version=1,
+        outcomes=(outcome,),
+    )
+
+    assert replay == first
+    assert first.request_id.startswith("recovery:")
+    assert repository.pending_market_engine_recovery_batches(
+        ids["group"], "gen-recovery"
+    ) == (first,)
+    assert repository.pending_market_engine_recovery_batches(
+        ids["group"], None
+    ) == (first,)
+    assert repository.collect_market_engine_recovery_outcomes(
+        ids["group"], "gen-recovery", (ids["BTC_USDT:run"],)
+    ) == ()
+    with pytest.raises(StateConflict, match="recovery batch replay"):
+        repository.prepare_market_engine_recovery_batch(
+            ids["group"],
+            "gen-recovery",
+            "event:private-order-880001",
+            expected_config_version=1,
+            expected_state_version=1,
+            outcomes=(
+                replace(
+                    outcome,
+                    outcome_identity=(
+                        f"order:{prepared_value.managed_order_id}:cumulative:changed"
+                    ),
+                ),
+            ),
+        )
+    with pytest.raises(StateConflict, match="recovery snapshot floor"):
+        repository.mark_market_engine_recovery_absorbed(
+            first.id,
+            engine_generation="gen-recovery",
+            snapshot_config_version=1,
+            snapshot_state_version=0,
+        )
+    absorbed = repository.mark_market_engine_recovery_absorbed(
+        first.id,
+        engine_generation="gen-recovery",
+        snapshot_engine_generation="gen-next",
+        snapshot_config_version=1,
+        snapshot_state_version=1,
+    )
+    assert absorbed.status == "absorbed"
+    assert absorbed.snapshot_engine_generation == "gen-next"
+    assert repository.pending_market_engine_recovery_batches(
+        ids["group"], "gen-recovery"
+    ) == ()
+    with database.session() as session:
+        stored = session.get(MarketEngineRecoveryBatch, first.id)
+        item = session.scalar(
+            select(MarketEngineRecoveryItem).where(
+                MarketEngineRecoveryItem.recovery_batch_id == first.id
+            )
+        )
+        assert stored.status == item.status == "absorbed"
+        assert (
+            stored.snapshot_engine_generation,
+            stored.snapshot_config_version,
+            stored.snapshot_state_version,
+        ) == ("gen-next", 1, 1)
 
 
 def test_repository_aggregate_preparation_freezes_rows_and_duplicate_ids(

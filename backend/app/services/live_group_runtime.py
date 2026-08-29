@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import inspect
+import json
 import re
 from typing import Callable, Protocol
 from uuid import uuid4
@@ -39,11 +41,16 @@ from app.services.gate_stream_client import (
     exception_diagnostic_code,
     reconnect_delay,
 )
+from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.gate_stream_protocol import MarketSnapshotStore
 from app.services.group_aggregation_repository import GroupAggregationRepository
 from app.services.group_cross_symbol_coordinator import GroupCrossSymbolCoordinator
 from app.services.group_market_frame import GroupMarketFrameCache
-from app.services.live_execution_worker import LiveExecutionError, LiveStrategyWorker
+from app.services.live_execution_worker import (
+    LiveExecutionError,
+    LiveStrategyWorker,
+    MarketEnginePrivateLaneStage,
+)
 from app.services.live_group_worker import LiveGroupWorker
 from app.services.live_market_hub import LiveMarketHub
 from app.services.live_symbol_executor import LiveSymbolExecutor
@@ -293,6 +300,24 @@ class LiveGroupExecutionWorker:
                 self._group_id, generation
             )
             await client.install_snapshot(snapshot)
+            stale_batches = self._repository.pending_market_engine_recovery_batches(
+                self._group_id, None
+            )
+            for batch in stale_batches:
+                if (
+                    snapshot.config_version < batch.expected_config_version
+                    or snapshot.state_version < batch.expected_state_version
+                ):
+                    raise MarketEngineClientFailure(
+                        "MARKET_ENGINE_PRIVATE_RECOVERY_SNAPSHOT"
+                    )
+                self._repository.mark_market_engine_recovery_absorbed(
+                    batch.id,
+                    engine_generation=batch.engine_generation,
+                    snapshot_engine_generation=generation,
+                    snapshot_config_version=snapshot.config_version,
+                    snapshot_state_version=snapshot.state_version,
+                )
             return client
         except asyncio.CancelledError:
             execution_fence.poison("MARKET_ENGINE_START_CANCELLED")
@@ -469,6 +494,131 @@ class LiveGroupExecutionWorker:
         return self._market_engine_snapshot_builder.build(
             self._group_id, generation
         )
+
+    @staticmethod
+    def _market_engine_private_stages(
+        stages: tuple[object, ...],
+    ) -> tuple[MarketEnginePrivateLaneStage, ...]:
+        if (
+            not isinstance(stages, tuple)
+            or not stages
+            or any(
+                not isinstance(item, MarketEnginePrivateLaneStage)
+                for item in stages
+            )
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_PRIVATE_STAGE")
+        typed = tuple(stages)
+        if (
+            len({item.run_id for item in typed}) != len(typed)
+            or len({item.contract for item in typed}) != len(typed)
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_PRIVATE_STAGE")
+        return typed
+
+    async def _audit_market_engine_private_stages(
+        self, stages: tuple[object, ...]
+    ) -> None:
+        """Audit only after every lane committed its private-event stage."""
+
+        for stage in self._market_engine_private_stages(stages):
+            await stage.worker.audit_group_private_stage(stage)
+
+    async def _finalize_market_engine_private_stages(
+        self,
+        event: GateStreamEvent,
+        stages: tuple[object, ...],
+        *,
+        client: MarketEngineClient,
+        generation: str,
+    ) -> None:
+        """Recover all committed lane facts through one authoritative snapshot."""
+
+        typed = self._market_engine_private_stages(stages)
+        if (
+            not isinstance(event, GateStreamEvent)
+            or event.kind != "private"
+            or not isinstance(generation, str)
+            or not generation
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_PRIVATE_STAGE")
+        run_ids = tuple(sorted(item.run_id for item in typed))
+        outcomes = self._repository.collect_market_engine_recovery_outcomes(
+            self._group_id,
+            generation,
+            run_ids,
+        )
+        if outcomes:
+            floor = client.snapshot_floor
+            event_material = json.dumps(
+                {
+                    "channel": event.channel,
+                    "contract": event.contract,
+                    "event": event.event,
+                    "identifier": event.identifier,
+                    "occurred_at": event.occurred_at.isoformat(),
+                    "outcomes": [item.outcome_identity for item in outcomes],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            event_identity = (
+                "event:"
+                + hashlib.sha256(event_material.encode("utf-8")).hexdigest()
+            )
+            self._repository.prepare_market_engine_recovery_batch(
+                self._group_id,
+                generation,
+                event_identity,
+                expected_config_version=floor[0],
+                expected_state_version=floor[1],
+                outcomes=outcomes,
+            )
+        pending = self._repository.pending_market_engine_recovery_batches(
+            self._group_id,
+            generation,
+        )
+        if pending:
+            selected = pending[0]
+            request = await client.request_private_event_recovery(
+                request_id=selected.request_id,
+                expected_config_version=selected.expected_config_version,
+                expected_state_version=selected.expected_state_version,
+            )
+            snapshot = await self._authoritative_resnapshot(request)
+            if (
+                snapshot.strategy_group_id != self._group_id
+                or snapshot.engine_generation != generation
+                or any(
+                    snapshot.config_version < item.expected_config_version
+                    or snapshot.state_version < item.expected_state_version
+                    for item in pending
+                )
+            ):
+                raise MarketEngineClientFailure(
+                    "MARKET_ENGINE_PRIVATE_RECOVERY_SNAPSHOT"
+                )
+            await client.install_snapshot(snapshot)
+            for item in pending:
+                self._repository.mark_market_engine_recovery_absorbed(
+                    item.id,
+                    engine_generation=generation,
+                    snapshot_config_version=snapshot.config_version,
+                    snapshot_state_version=snapshot.state_version,
+                )
+        elif outcomes:
+            raise MarketEngineClientFailure("MARKET_ENGINE_PRIVATE_RECOVERY_LOST")
+        for stage in typed:
+            receipts = getattr(
+                stage.worker, "_market_engine_cross_fill_receipts", None
+            )
+            if receipts:
+                if not pending:
+                    raise MarketEngineClientFailure(
+                        "MARKET_ENGINE_PRIVATE_RECOVERY_LOST"
+                    )
+                receipts.clear()
+            stage.worker.invalidate_group_market_state()
 
     def _build_market_engine_candidate_handler(
         self,
@@ -884,6 +1034,10 @@ class LiveGroupExecutionWorker:
                 return ()
 
             async def private(event, *, worker=lane, active_run=run):
+                if self._settings.market_engine_mode == "rust":
+                    return await worker.stage_group_private_event(
+                        active_run, event
+                    )
                 await worker.apply_group_private_event(active_run, event)
                 frame_cache.invalidate()
 
@@ -1393,6 +1547,39 @@ class LiveGroupExecutionWorker:
                                 ),
                             )
 
+                        private_stage_audit = None
+                        private_stage_finalize = None
+                        if self._settings.market_engine_mode == "rust":
+                            private_stage_audit = (
+                                self._audit_market_engine_private_stages
+                            )
+
+                            async def finalize_private_stages(event, stages):
+                                controlled_client = market_engine_control[
+                                    "client"
+                                ]
+                                controlled_generation = market_engine_control[
+                                    "generation"
+                                ]
+                                if (
+                                    controlled_client is None
+                                    or not isinstance(
+                                        controlled_generation, str
+                                    )
+                                    or not controlled_generation
+                                ):
+                                    raise MarketEngineClientFailure(
+                                        "MARKET_ENGINE_PRIVATE_STAGE"
+                                    )
+                                await self._finalize_market_engine_private_stages(
+                                    event,
+                                    stages,
+                                    client=controlled_client,
+                                    generation=controlled_generation,
+                                )
+
+                            private_stage_finalize = finalize_private_stages
+
                         worker = LiveGroupWorker(
                             group_id=group.id,
                             hub=hub,
@@ -1403,6 +1590,8 @@ class LiveGroupExecutionWorker:
                             public_decisions_enabled=(
                                 self._settings.market_engine_mode != "rust"
                             ),
+                            private_stage_audit=private_stage_audit,
+                            private_stage_finalize=private_stage_finalize,
                         )
                         market_engine_control["worker"] = worker
                         if self._settings.market_engine_mode == "python":

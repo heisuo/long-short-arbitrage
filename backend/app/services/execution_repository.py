@@ -54,6 +54,7 @@ from app.models import (
     CrossSymbolAggregateGroup,
     CrossSymbolAggregateLeg,
     CrossSymbolBatchAllocation,
+    CrossSymbolLegFill,
     ExecutionFill,
     ExecutionQuantityLock,
     ExecutionCycleRuntime,
@@ -61,6 +62,8 @@ from app.models import (
     ExecutionRunRuntime,
     FillWatermark,
     ManagedOrder,
+    MarketEngineRecoveryBatch,
+    MarketEngineRecoveryItem,
     PositionAuditSnapshot,
     SideCycle,
     StrategyConfig,
@@ -110,6 +113,9 @@ _IDENTITY_HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
 _CONTRACT_RE = re.compile(r"[A-Z0-9]{2,20}_[A-Z0-9]{2,20}\Z")
 _CLIENT_TAG_RE = re.compile(r"t-[A-Za-z0-9_.-]{1,28}\Z")
 _MARKET_ENGINE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+_MARKET_ENGINE_EVENT_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z"
+)
 _PROTECTED_RUN_STATUSES = frozenset(
     {"starting", "running", "paused", "reconciling", "error"}
 )
@@ -286,6 +292,36 @@ class CommittedSameSymbolFill:
     position_average_price_after: Decimal | None
     allocation_fills: tuple[CommittedSameSymbolAllocationFill, ...]
     batch_fills: tuple[CommittedSameSymbolBatchFill, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MarketEngineRecoveryOutcome:
+    run_id: int
+    candidate_intent_id: int
+    managed_order_id: int
+    outcome_kind: str
+    outcome_identity: str
+    cumulative_quantity: Decimal
+    terminal: bool
+    aggregate_kind: str | None
+    aggregate_group_id: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class MarketEngineRecoveryBatchReceipt:
+    id: int
+    strategy_group_id: int
+    engine_generation: str
+    event_identity: str
+    request_id: str
+    expected_config_version: int
+    expected_state_version: int
+    snapshot_engine_generation: str | None
+    snapshot_config_version: int | None
+    snapshot_state_version: int | None
+    status: str
+    version: int
+    outcomes: tuple[MarketEngineRecoveryOutcome, ...]
 
 
 # These capabilities prevent accidental or module-API-level authority bypasses in a
@@ -5722,6 +5758,671 @@ class ExecutionRepository:
                 aggregate_allocations=protocol_bindings,
             )
 
+    def collect_market_engine_recovery_outcomes(
+        self,
+        strategy_group_id: int,
+        engine_generation: str,
+        run_ids: tuple[int, ...],
+    ) -> tuple[MarketEngineRecoveryOutcome, ...]:
+        """Discover committed candidate outcomes not yet owned by a recovery batch."""
+
+        strategy_group_id = _positive_int(
+            "strategy_group_id", strategy_group_id
+        )
+        if (
+            not isinstance(engine_generation, str)
+            or _MARKET_ENGINE_ID_RE.fullmatch(engine_generation) is None
+            or not isinstance(run_ids, tuple)
+            or not run_ids
+            or any(type(item) is not int or item < 1 for item in run_ids)
+            or run_ids != tuple(sorted(set(run_ids)))
+        ):
+            raise RepositoryValidationError(
+                "market engine recovery scan is invalid"
+            )
+        outcomes: list[MarketEngineRecoveryOutcome] = []
+        with self._transaction(immediate=False) as session:
+            group = session.get(StrategyGroup, strategy_group_id)
+            if group is None:
+                raise RepositoryNotFound("strategy group was not found")
+            for run_id in run_ids:
+                run = session.get(StrategyRun, run_id)
+                symbol = (
+                    None
+                    if run is None
+                    else session.scalar(
+                        select(StrategyGroupSymbol).where(
+                            StrategyGroupSymbol.group_id == group.id,
+                            StrategyGroupSymbol.strategy_id == run.strategy_id,
+                            StrategyGroupSymbol.contract == run.contract,
+                        )
+                    )
+                )
+                if run is None or symbol is None:
+                    raise StateConflict(
+                        "market engine recovery scan ownership conflicts"
+                    )
+            intents = tuple(
+                session.scalars(
+                    select(ExecutionIntent)
+                    .where(
+                        ExecutionIntent.run_id.in_(run_ids),
+                        ExecutionIntent.kind == "create_ordinary",
+                        ExecutionIntent.managed_order_id.is_not(None),
+                    )
+                    .order_by(ExecutionIntent.id)
+                )
+            )
+            for intent in intents:
+                try:
+                    binding = _market_engine_binding(
+                        json.loads(intent.payload_json).get(
+                            "market_engine_binding"
+                        )
+                    )
+                except (
+                    AttributeError,
+                    RepositoryValidationError,
+                    TypeError,
+                    ValueError,
+                ):
+                    continue
+                if (
+                    binding["strategy_group_id"] != group.id
+                    or binding["engine_generation"] != engine_generation
+                ):
+                    continue
+                order = session.get(ManagedOrder, intent.managed_order_id)
+                if order is None or order.run_id != intent.run_id:
+                    raise StateConflict(
+                        "market engine recovery scan order conflicts"
+                    )
+                plan = binding["aggregate_plan"]
+                aggregate_kind = None if plan is None else plan["kind"]
+                aggregate_group_id = (
+                    None if plan is None else plan["aggregate_group_id"]
+                )
+                terminal = order.status in {"filled", "canceled"}
+                if (
+                    terminal
+                    and order.status == "canceled"
+                    and order.filled_quantity == ZERO
+                    and order.terminal_fill_quantity == ZERO
+                    and intent.status == "confirmed"
+                ):
+                    outcome_kind = "no_fill"
+                    cumulative = ZERO
+                    committed = True
+                elif (
+                    order.status
+                    in {"partially_filled", "filled", "canceled"}
+                    and order.filled_quantity > ZERO
+                    and (
+                        (
+                            terminal
+                            and order.terminal_fill_quantity
+                            == order.filled_quantity
+                            and intent.status == "confirmed"
+                        )
+                        or (
+                            not terminal
+                            and order.terminal_fill_quantity is None
+                            and intent.status == "submitted"
+                        )
+                    )
+                ):
+                    outcome_kind = "fill"
+                    cumulative = order.filled_quantity
+                    if plan is None and not order.reduce_only:
+                        batch = session.scalar(
+                            select(VirtualBatch).where(
+                                VirtualBatch.source_order_id == order.id
+                            )
+                        )
+                        committed = (
+                            batch is not None
+                            and batch.original_quantity == cumulative
+                        )
+                    elif plan is None:
+                        committed = False
+                        for receipt in session.scalars(
+                            select(ExecutionIntent).where(
+                                ExecutionIntent.run_id == order.run_id,
+                                ExecutionIntent.kind.in_(
+                                    (
+                                        "allocate_executable_batch_exit",
+                                        "allocate_emergency_close",
+                                    )
+                                ),
+                                ExecutionIntent.status == "confirmed",
+                            )
+                        ):
+                            try:
+                                payload = json.loads(receipt.payload_json)
+                                receipt_quantity = Decimal(
+                                    str(payload.get("filled_quantity"))
+                                )
+                            except (TypeError, ValueError):
+                                continue
+                            if (
+                                payload.get("managed_order_id") == order.id
+                                and receipt_quantity == cumulative
+                            ):
+                                committed = True
+                                break
+                    elif aggregate_kind == "same_symbol":
+                        committed = (
+                            _confirmed_special_fill_quantity(
+                                session,
+                                order,
+                                intent_kind="apply_cross_aggregate_fill",
+                            )
+                            == cumulative
+                        )
+                    else:
+                        namespace = "me:" + hashlib.sha256(
+                            (
+                                f"{engine_generation}:"
+                                f"{aggregate_group_id}:"
+                                f"{binding['aggregate_group_version']}"
+                            ).encode("ascii")
+                        ).hexdigest()
+                        committed = (
+                            sum(
+                                (
+                                    row.quantity
+                                    for row in session.scalars(
+                                        select(CrossSymbolLegFill).where(
+                                            CrossSymbolLegFill.leg_id
+                                            == plan["leg_id"],
+                                            CrossSymbolLegFill.source_namespace
+                                            == namespace,
+                                        )
+                                    )
+                                ),
+                                ZERO,
+                            )
+                            == cumulative
+                        )
+                else:
+                    continue
+                if not committed:
+                    continue
+                outcome_identity = (
+                    f"order:{order.id}:cumulative:{_decimal_text(cumulative)}"
+                )
+                if session.scalar(
+                    select(MarketEngineRecoveryItem.id).where(
+                        MarketEngineRecoveryItem.candidate_intent_id
+                        == intent.id,
+                        MarketEngineRecoveryItem.managed_order_id == order.id,
+                        MarketEngineRecoveryItem.outcome_identity
+                        == outcome_identity,
+                    )
+                ) is not None:
+                    continue
+                outcomes.append(
+                    MarketEngineRecoveryOutcome(
+                        run_id=intent.run_id,
+                        candidate_intent_id=intent.id,
+                        managed_order_id=order.id,
+                        outcome_kind=outcome_kind,
+                        outcome_identity=outcome_identity,
+                        cumulative_quantity=cumulative,
+                        terminal=terminal,
+                        aggregate_kind=aggregate_kind,
+                        aggregate_group_id=aggregate_group_id,
+                    )
+                )
+        return tuple(sorted(outcomes, key=lambda item: item.outcome_identity))
+
+    @staticmethod
+    def _market_engine_recovery_receipt(
+        session: Session,
+        batch: MarketEngineRecoveryBatch,
+    ) -> MarketEngineRecoveryBatchReceipt:
+        rows = tuple(
+            session.scalars(
+                select(MarketEngineRecoveryItem)
+                .where(MarketEngineRecoveryItem.recovery_batch_id == batch.id)
+                .order_by(MarketEngineRecoveryItem.outcome_identity)
+            )
+        )
+        if any(item.status != batch.status for item in rows):
+            raise StateConflict("market engine recovery item status conflicts")
+        return MarketEngineRecoveryBatchReceipt(
+            id=batch.id,
+            strategy_group_id=batch.strategy_group_id,
+            engine_generation=batch.engine_generation,
+            event_identity=batch.event_identity,
+            request_id=batch.request_id,
+            expected_config_version=batch.expected_config_version,
+            expected_state_version=batch.expected_state_version,
+            snapshot_engine_generation=batch.snapshot_engine_generation,
+            snapshot_config_version=batch.snapshot_config_version,
+            snapshot_state_version=batch.snapshot_state_version,
+            status=batch.status,
+            version=batch.version,
+            outcomes=tuple(
+                MarketEngineRecoveryOutcome(
+                    run_id=item.run_id,
+                    candidate_intent_id=item.candidate_intent_id,
+                    managed_order_id=item.managed_order_id,
+                    outcome_kind=item.outcome_kind,
+                    outcome_identity=item.outcome_identity,
+                    cumulative_quantity=item.cumulative_quantity,
+                    terminal=item.terminal,
+                    aggregate_kind=item.aggregate_kind,
+                    aggregate_group_id=item.aggregate_group_id,
+                )
+                for item in rows
+            ),
+        )
+
+    def prepare_market_engine_recovery_batch(
+        self,
+        strategy_group_id: int,
+        engine_generation: str,
+        event_identity: str,
+        *,
+        expected_config_version: int,
+        expected_state_version: int,
+        outcomes: tuple[MarketEngineRecoveryOutcome, ...],
+    ) -> MarketEngineRecoveryBatchReceipt:
+        """Freeze one exact set of committed private outcomes before recovery."""
+
+        strategy_group_id = _positive_int(
+            "strategy_group_id", strategy_group_id
+        )
+        expected_config_version = _positive_int(
+            "expected_config_version", expected_config_version
+        )
+        expected_state_version = _positive_int(
+            "expected_state_version", expected_state_version
+        )
+        if (
+            not isinstance(engine_generation, str)
+            or _MARKET_ENGINE_ID_RE.fullmatch(engine_generation) is None
+            or not isinstance(event_identity, str)
+            or _MARKET_ENGINE_EVENT_RE.fullmatch(event_identity) is None
+            or not isinstance(outcomes, tuple)
+            or not outcomes
+            or any(
+                not isinstance(item, MarketEngineRecoveryOutcome)
+                for item in outcomes
+            )
+        ):
+            raise RepositoryValidationError(
+                "market engine recovery batch is invalid"
+            )
+        normalized: list[MarketEngineRecoveryOutcome] = []
+        for item in outcomes:
+            run_id = _positive_int("run_id", item.run_id)
+            candidate_intent_id = _positive_int(
+                "candidate_intent_id", item.candidate_intent_id
+            )
+            managed_order_id = _positive_int(
+                "managed_order_id", item.managed_order_id
+            )
+            if (
+                item.outcome_kind not in {"fill", "no_fill"}
+                or not isinstance(item.outcome_identity, str)
+                or _MARKET_ENGINE_EVENT_RE.fullmatch(item.outcome_identity)
+                is None
+                or type(item.terminal) is not bool
+                or (item.aggregate_kind is None)
+                != (item.aggregate_group_id is None)
+                or (
+                    item.aggregate_kind is not None
+                    and (
+                        item.aggregate_kind
+                        not in {"same_symbol", "cross_symbol"}
+                        or type(item.aggregate_group_id) is not int
+                        or item.aggregate_group_id < 1
+                    )
+                )
+            ):
+                raise RepositoryValidationError(
+                    "market engine recovery outcome is invalid"
+                )
+            quantity = _canonical_nonnegative_decimal(
+                "cumulative_quantity", item.cumulative_quantity
+            )
+            if (item.outcome_kind == "fill") != (quantity > ZERO):
+                raise RepositoryValidationError(
+                    "market engine recovery outcome quantity conflicts"
+                )
+            normalized.append(
+                MarketEngineRecoveryOutcome(
+                    run_id=run_id,
+                    candidate_intent_id=candidate_intent_id,
+                    managed_order_id=managed_order_id,
+                    outcome_kind=item.outcome_kind,
+                    outcome_identity=item.outcome_identity,
+                    cumulative_quantity=quantity,
+                    terminal=item.terminal,
+                    aggregate_kind=item.aggregate_kind,
+                    aggregate_group_id=item.aggregate_group_id,
+                )
+            )
+        ordered = tuple(sorted(normalized, key=lambda item: item.outcome_identity))
+        if (
+            tuple(item.outcome_identity for item in ordered)
+            != tuple(item.outcome_identity for item in normalized)
+            or len({item.outcome_identity for item in ordered}) != len(ordered)
+        ):
+            raise RepositoryValidationError(
+                "market engine recovery outcomes are not ordered and unique"
+            )
+        material = _canonical_json_object(
+            "market engine recovery request material",
+            {
+                "engine_generation": engine_generation,
+                "event_identity": event_identity,
+                "expected_config_version": expected_config_version,
+                "expected_state_version": expected_state_version,
+                "outcomes": [
+                    {
+                        "aggregate_group_id": item.aggregate_group_id,
+                        "aggregate_kind": item.aggregate_kind,
+                        "candidate_intent_id": item.candidate_intent_id,
+                        "cumulative_quantity": str(item.cumulative_quantity),
+                        "managed_order_id": item.managed_order_id,
+                        "outcome_identity": item.outcome_identity,
+                        "outcome_kind": item.outcome_kind,
+                        "run_id": item.run_id,
+                        "terminal": item.terminal,
+                    }
+                    for item in ordered
+                ],
+                "strategy_group_id": strategy_group_id,
+            },
+        )
+        request_id = (
+            "recovery:"
+            + hashlib.sha256(material.encode("utf-8")).hexdigest()
+        )
+        now = self._now()
+        with self._transaction() as session:
+            existing = session.scalar(
+                select(MarketEngineRecoveryBatch).where(
+                    MarketEngineRecoveryBatch.strategy_group_id
+                    == strategy_group_id,
+                    MarketEngineRecoveryBatch.engine_generation
+                    == engine_generation,
+                    MarketEngineRecoveryBatch.event_identity == event_identity,
+                )
+            )
+            if existing is not None:
+                receipt = self._market_engine_recovery_receipt(
+                    session, existing
+                )
+                if (
+                    receipt.request_id != request_id
+                    or receipt.expected_config_version
+                    != expected_config_version
+                    or receipt.expected_state_version != expected_state_version
+                    or receipt.outcomes != ordered
+                ):
+                    raise StateConflict(
+                        "market engine recovery batch replay conflicts"
+                    )
+                return receipt
+            group = session.get(StrategyGroup, strategy_group_id)
+            if (
+                group is None
+                or group.config_version < expected_config_version
+                or group.version < expected_state_version
+            ):
+                raise StateConflict(
+                    "market engine recovery batch floor conflicts"
+                )
+            for item in ordered:
+                run = session.get(StrategyRun, item.run_id)
+                intent = session.get(
+                    ExecutionIntent, item.candidate_intent_id
+                )
+                order = session.get(ManagedOrder, item.managed_order_id)
+                symbol = (
+                    None
+                    if run is None
+                    else session.scalar(
+                        select(StrategyGroupSymbol).where(
+                            StrategyGroupSymbol.group_id == group.id,
+                            StrategyGroupSymbol.strategy_id == run.strategy_id,
+                            StrategyGroupSymbol.contract == run.contract,
+                        )
+                    )
+                )
+                if (
+                    run is None
+                    or symbol is None
+                    or intent is None
+                    or order is None
+                    or intent.run_id != run.id
+                    or intent.managed_order_id != order.id
+                    or order.run_id != run.id
+                    or intent.kind != "create_ordinary"
+                ):
+                    raise StateConflict(
+                        "market engine recovery outcome ownership conflicts"
+                    )
+                try:
+                    binding = _market_engine_binding(
+                        json.loads(intent.payload_json).get(
+                            "market_engine_binding"
+                        )
+                    )
+                except (
+                    AttributeError,
+                    RepositoryValidationError,
+                    TypeError,
+                    ValueError,
+                ):
+                    raise StateConflict(
+                        "market engine recovery outcome binding conflicts"
+                    ) from None
+                plan = binding["aggregate_plan"]
+                if (
+                    binding["strategy_group_id"] != group.id
+                    or binding["engine_generation"] != engine_generation
+                    or (None if plan is None else plan["kind"])
+                    != item.aggregate_kind
+                    or (
+                        None
+                        if plan is None
+                        else plan["aggregate_group_id"]
+                    )
+                    != item.aggregate_group_id
+                ):
+                    raise StateConflict(
+                        "market engine recovery outcome binding conflicts"
+                    )
+                if item.outcome_kind == "no_fill":
+                    proven = (
+                        item.terminal
+                        and order.status == "canceled"
+                        and order.filled_quantity == ZERO
+                        and order.terminal_fill_quantity == ZERO
+                        and intent.status == "confirmed"
+                    )
+                else:
+                    terminal_status = order.status in {"filled", "canceled"}
+                    proven = (
+                        order.status
+                        in {"partially_filled", "filled", "canceled"}
+                        and order.filled_quantity == item.cumulative_quantity
+                        and item.terminal == terminal_status
+                        and (
+                            (
+                                item.terminal
+                                and order.terminal_fill_quantity
+                                == item.cumulative_quantity
+                                and intent.status == "confirmed"
+                            )
+                            or (
+                                not item.terminal
+                                and order.terminal_fill_quantity is None
+                                and intent.status == "submitted"
+                            )
+                        )
+                    )
+                if not proven:
+                    raise StateConflict(
+                        "market engine recovery outcome fact conflicts"
+                    )
+            batch = MarketEngineRecoveryBatch(
+                strategy_group_id=group.id,
+                engine_generation=engine_generation,
+                event_identity=event_identity,
+                request_id=request_id,
+                expected_config_version=expected_config_version,
+                expected_state_version=expected_state_version,
+                status="pending",
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(batch)
+            session.flush()
+            session.add_all(
+                MarketEngineRecoveryItem(
+                    recovery_batch_id=batch.id,
+                    run_id=item.run_id,
+                    candidate_intent_id=item.candidate_intent_id,
+                    managed_order_id=item.managed_order_id,
+                    outcome_kind=item.outcome_kind,
+                    outcome_identity=item.outcome_identity,
+                    cumulative_quantity=item.cumulative_quantity,
+                    terminal=item.terminal,
+                    aggregate_kind=item.aggregate_kind,
+                    aggregate_group_id=item.aggregate_group_id,
+                    status="pending",
+                    created_at=now,
+                    updated_at=now,
+                )
+                for item in ordered
+            )
+            session.flush()
+            return self._market_engine_recovery_receipt(session, batch)
+
+    def pending_market_engine_recovery_batches(
+        self,
+        strategy_group_id: int,
+        engine_generation: str | None,
+    ) -> tuple[MarketEngineRecoveryBatchReceipt, ...]:
+        strategy_group_id = _positive_int(
+            "strategy_group_id", strategy_group_id
+        )
+        if engine_generation is not None and (
+            not isinstance(engine_generation, str)
+            or _MARKET_ENGINE_ID_RE.fullmatch(engine_generation) is None
+        ):
+            raise RepositoryValidationError(
+                "market engine generation is invalid"
+            )
+        with self._transaction(immediate=False) as session:
+            query = select(MarketEngineRecoveryBatch).where(
+                MarketEngineRecoveryBatch.strategy_group_id
+                == strategy_group_id,
+                MarketEngineRecoveryBatch.status == "pending",
+            )
+            if engine_generation is not None:
+                query = query.where(
+                    MarketEngineRecoveryBatch.engine_generation
+                    == engine_generation
+                )
+            batches = tuple(
+                session.scalars(query.order_by(MarketEngineRecoveryBatch.id))
+            )
+            return tuple(
+                self._market_engine_recovery_receipt(session, batch)
+                for batch in batches
+            )
+
+    def mark_market_engine_recovery_absorbed(
+        self,
+        recovery_batch_id: int,
+        *,
+        engine_generation: str,
+        snapshot_engine_generation: str | None = None,
+        snapshot_config_version: int,
+        snapshot_state_version: int,
+    ) -> MarketEngineRecoveryBatchReceipt:
+        recovery_batch_id = _positive_int(
+            "recovery_batch_id", recovery_batch_id
+        )
+        if snapshot_engine_generation is None:
+            snapshot_engine_generation = engine_generation
+        if (
+            not isinstance(engine_generation, str)
+            or _MARKET_ENGINE_ID_RE.fullmatch(engine_generation) is None
+            or not isinstance(snapshot_engine_generation, str)
+            or _MARKET_ENGINE_ID_RE.fullmatch(snapshot_engine_generation)
+            is None
+            or type(snapshot_config_version) is not int
+            or snapshot_config_version < 0
+            or type(snapshot_state_version) is not int
+            or snapshot_state_version < 0
+        ):
+            raise RepositoryValidationError(
+                "market engine recovery snapshot is invalid"
+            )
+        now = self._now()
+        with self._transaction() as session:
+            batch = session.get(
+                MarketEngineRecoveryBatch, recovery_batch_id
+            )
+            if batch is None:
+                raise RepositoryNotFound(
+                    "market engine recovery batch was not found"
+                )
+            if (
+                batch.engine_generation != engine_generation
+                or snapshot_config_version
+                < batch.expected_config_version
+                or snapshot_state_version < batch.expected_state_version
+            ):
+                raise StateConflict(
+                    "market engine recovery snapshot floor conflicts"
+                )
+            if batch.status == "absorbed":
+                if (
+                    batch.snapshot_engine_generation
+                    != snapshot_engine_generation
+                    or batch.snapshot_config_version != snapshot_config_version
+                    or batch.snapshot_state_version != snapshot_state_version
+                ):
+                    raise StateConflict(
+                        "market engine recovery absorption replay conflicts"
+                    )
+                return self._market_engine_recovery_receipt(session, batch)
+            if batch.status != "pending":
+                raise StateConflict(
+                    "market engine recovery batch status conflicts"
+                )
+            items = tuple(
+                session.scalars(
+                    select(MarketEngineRecoveryItem).where(
+                        MarketEngineRecoveryItem.recovery_batch_id == batch.id
+                    )
+                )
+            )
+            if not items or any(item.status != "pending" for item in items):
+                raise StateConflict(
+                    "market engine recovery item status conflicts"
+                )
+            batch.snapshot_engine_generation = snapshot_engine_generation
+            batch.snapshot_config_version = snapshot_config_version
+            batch.snapshot_state_version = snapshot_state_version
+            batch.status = "absorbed"
+            batch.version += 1
+            batch.updated_at = now
+            for item in items:
+                item.status = "absorbed"
+                item.updated_at = now
+            session.flush()
+            return self._market_engine_recovery_receipt(session, batch)
+
     def committed_market_engine_no_fills(
         self,
         strategy_group_id: int,
@@ -7948,7 +8649,111 @@ class ExecutionRepository:
             session.flush()
             session.expunge(order)
             session.expunge(intent)
-            return PreparedOrdinaryOrder(order=order, intent=intent)
+        return PreparedOrdinaryOrder(order=order, intent=intent)
+
+    def apply_ordinary_order_lifecycle_snapshot(
+        self,
+        managed_order_id: int,
+        *,
+        expected_version: int,
+        gate_order_id: str,
+        order_status: str,
+        cumulative_filled_quantity: Decimal,
+    ) -> ManagedOrder:
+        """Persist one exact Gate IOC lifecycle without inventing fill rows."""
+
+        managed_order_id = _positive_int("managed_order_id", managed_order_id)
+        expected_version = _expected_version(expected_version)
+        gate_order_id = _gate_order_id("gate_order_id", gate_order_id)
+        if order_status not in {
+            "open",
+            "partially_filled",
+            "filled",
+            "canceled",
+        }:
+            raise RepositoryValidationError(
+                "ordinary order lifecycle status is unsupported"
+            )
+        cumulative = _canonical_nonnegative_decimal(
+            "cumulative_filled_quantity", cumulative_filled_quantity
+        )
+        if cumulative != cumulative.to_integral_value() or cumulative > Decimal(
+            MAX_INT64
+        ):
+            raise RepositoryValidationError(
+                "cumulative_filled_quantity must be an integral int64 Decimal"
+            )
+        now = self._now()
+        with self._transaction() as session:
+            order = session.get(ManagedOrder, managed_order_id)
+            if order is None:
+                raise RepositoryNotFound("managed order was not found")
+            intent = _specialized_create_intent_for_order(
+                session, order, required=True
+            )
+            if (
+                order.version != expected_version
+                or order.kind != "ordinary"
+                or order.gate_price_order_id is not None
+                or order.gate_order_id != gate_order_id
+                or intent is None
+                or intent.gate_order_id != gate_order_id
+                or intent.gate_order_id_format_version != 1
+                or intent.status not in {"submitted", "confirmed"}
+                or cumulative < order.filled_quantity
+                or cumulative > order.requested_quantity
+            ):
+                raise StateConflict("ordinary order lifecycle binding conflicts")
+
+            if order_status == "open":
+                valid_quantity = cumulative == ZERO
+            elif order_status == "partially_filled":
+                valid_quantity = ZERO < cumulative < order.requested_quantity
+            elif order_status == "filled":
+                valid_quantity = cumulative == order.requested_quantity
+            else:
+                valid_quantity = cumulative < order.requested_quantity
+            if not valid_quantity:
+                raise StateConflict("ordinary order lifecycle quantity conflicts")
+
+            terminal = (
+                cumulative if order_status in {"filled", "canceled"} else None
+            )
+            if order.status in {"filled", "canceled"}:
+                if (
+                    order.status != order_status
+                    or order.terminal_fill_quantity != terminal
+                    or intent.status != "confirmed"
+                ):
+                    raise StateConflict("terminal ordinary lifecycle conflicts")
+                return self._detach(session, order)
+            if (
+                order.status != order_status
+                and order_status not in _ORDER_TRANSITIONS[order.status]
+                and not (
+                    order_status == "canceled"
+                    and order.status
+                    in {"submitted", "open", "partially_filled"}
+                )
+            ):
+                raise StateConflict("ordinary order lifecycle transition is forbidden")
+
+            if (
+                order.status != order_status
+                or order.terminal_fill_quantity != terminal
+            ):
+                order.status = order_status
+                order.terminal_fill_quantity = terminal
+                order.version += 1
+                order.updated_at = now
+            if order_status in {"filled", "canceled"} and intent.status != "confirmed":
+                if "confirmed" not in _INTENT_TRANSITIONS[intent.status]:
+                    raise StateConflict("ordinary create intent cannot be confirmed")
+                intent.status = "confirmed"
+                intent.error_code = None
+                intent.version += 1
+                intent.updated_at = now
+            return self._detach(session, order)
 
     def prepare_ordinary_order_cancel(
         self,
@@ -10248,6 +11053,7 @@ class ExecutionRepository:
         filled_quantity: Decimal,
         *,
         size_step: Decimal,
+        allow_partial_market_engine: bool = False,
     ) -> ExecutableExitAllocation:
         """Allocate one proven standalone or aggregate take-profit fill once."""
 
@@ -10257,6 +11063,10 @@ class ExecutionRepository:
             "filled_quantity", filled_quantity
         )
         size_step = _canonical_positive_decimal("size_step", size_step)
+        if type(allow_partial_market_engine) is not bool:
+            raise RepositoryValidationError(
+                "allow_partial_market_engine must be a bool"
+            )
         now = self._now()
         with self._transaction() as session:
             cycle = session.get(SideCycle, side_cycle_id)
@@ -10301,13 +11111,19 @@ class ExecutionRepository:
                     )
                 )
             )
+            positive_partial_fill = (
+                allow_partial_market_engine
+                and order.status == "partially_filled"
+                and order.terminal_fill_quantity is None
+                and ZERO < order.filled_quantity < order.requested_quantity
+            )
             common_conflict = (
                 order.side_cycle_id != cycle.id
                 or order.run_id != cycle.run_id
                 or order.side != cycle.side
                 or order.purpose != "take_profit"
                 or not order.reduce_only
-                or not positive_terminal_fill
+                or not (positive_terminal_fill or positive_partial_fill)
                 or order.gate_order_id is None
                 or filled_quantity != order.filled_quantity
                 or len(create_intents) != 1
@@ -10326,7 +11142,8 @@ class ExecutionRepository:
                 and order.kind == "ordinary"
                 and order.gate_price_order_id is None
                 and intent.kind == "create_ordinary"
-                and intent.status == "confirmed"
+                and intent.status
+                == ("submitted" if positive_partial_fill else "confirmed")
                 and intent.gate_order_id == order.gate_order_id
             )
             if common_conflict or not (price_evidence or ordinary_evidence):
@@ -10339,6 +11156,24 @@ class ExecutionRepository:
                 raise AllocationConflict(
                     "take-profit allocation metadata is invalid"
                 ) from None
+            if allow_partial_market_engine:
+                try:
+                    binding = _market_engine_binding(
+                        create_payload.get("market_engine_binding")
+                    )
+                except (
+                    AttributeError,
+                    RepositoryValidationError,
+                    TypeError,
+                    ValueError,
+                ):
+                    raise AllocationConflict(
+                        "market-engine take-profit binding is invalid"
+                    ) from None
+                if binding["aggregate_plan"] is not None:
+                    raise AllocationConflict(
+                        "direct market-engine take-profit binding conflicts"
+                    )
             allocation_mode = create_payload.get("allocation_mode")
             explicit_allocation_mode = allocation_mode is not None
             if allocation_mode is None:

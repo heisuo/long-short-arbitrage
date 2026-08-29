@@ -2745,7 +2745,36 @@ def cross_symbol_allocation_plan_schema_mismatch(
     )
 
 
-trading_connection_schema_mismatch = cross_symbol_allocation_plan_schema_mismatch
+def market_engine_recovery_schema_mismatch(
+    connection: Connection,
+) -> str | None:
+    metadata = _cross_symbol_aggregate_metadata(
+        include_selection_seed=True,
+        include_candidate_material=True,
+        include_allocation_plans=True,
+    )
+    from app.core.sql_types import CanonicalDecimal
+    from app.models import Base
+
+    for table_name in (
+        "market_engine_recovery_batches",
+        "market_engine_recovery_items",
+    ):
+        Base.metadata.tables[table_name].to_metadata(metadata)
+    for column in metadata.tables[
+        "market_engine_recovery_items"
+    ].columns:
+        if isinstance(column.type, CanonicalDecimal):
+            column.type = String(38)
+    return _frozen_schema_mismatch(
+        connection,
+        metadata,
+        versioned=True,
+        sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
+    )
+
+
+trading_connection_schema_mismatch = market_engine_recovery_schema_mismatch
 
 
 SchemaValidator = Callable[[Connection], str | None]
@@ -2774,4 +2803,5 @@ REVISION_SCHEMA_VALIDATORS: dict[str, SchemaValidator] = {
     "20260828_20": target_selection_seed_schema_mismatch,
     "20260829_21": target_selection_material_schema_mismatch,
     "20260829_22": cross_symbol_allocation_plan_schema_mismatch,
+    "20260829_23": market_engine_recovery_schema_mismatch,
 }

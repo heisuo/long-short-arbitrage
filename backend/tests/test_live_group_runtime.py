@@ -27,6 +27,7 @@ from app.services.execution_authority import build_execution_authority
 from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
 from app.services.gate_stream_client import GateStreamFailure
 from app.services.gate_stream_protocol import GateStreamEvent
+from app.services.live_execution_worker import MarketEnginePrivateLaneStage
 from app.services.live_group_runtime import LiveGroupExecutionWorker
 from app.services.market_engine_client import MarketEngineClientFailure
 from app.services.live_market_hub import LiveMarketHub
@@ -99,6 +100,269 @@ def _prepare_live_group(tmp_path, runtime_mode: str):
         session.commit()
     settings = _settings(str(database.engine.url), ids["group"], runtime_mode)
     return database, ids, settings
+
+
+@pytest.mark.asyncio
+async def test_market_engine_private_barrier_audits_all_lanes_then_recovers_and_absorbs_once(
+    tmp_path,
+) -> None:
+    database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    events = []
+
+    class LaneWorker:
+        def __init__(self, contract):
+            self.contract = contract
+            self._market_engine_cross_fill_receipts = [object()]
+
+        async def audit_group_private_stage(self, stage):
+            events.append(("audit", stage.contract))
+
+        def invalidate_group_market_state(self):
+            events.append(("invalidate", self.contract))
+
+    btc = LaneWorker("BTC_USDT")
+    eth = LaneWorker("ETH_USDT")
+    stages = (
+        MarketEnginePrivateLaneStage(btc, ids["BTC_USDT:run"], "BTC_USDT"),
+        MarketEnginePrivateLaneStage(eth, ids["ETH_USDT:run"], "ETH_USDT"),
+    )
+    outcomes = (
+        SimpleNamespace(outcome_identity="order:11:cumulative:3"),
+        SimpleNamespace(outcome_identity="order:22:cumulative:0"),
+    )
+    batch = SimpleNamespace(
+        id=71,
+        request_id="recovery:batch-71",
+        expected_config_version=4,
+        expected_state_version=9,
+    )
+
+    class Repository:
+        def collect_market_engine_recovery_outcomes(self, group, generation, runs):
+            events.append(("collect", group, generation, runs))
+            return outcomes
+
+        def prepare_market_engine_recovery_batch(self, *args, **kwargs):
+            events.append(("prepare", args, kwargs))
+            return batch
+
+        def pending_market_engine_recovery_batches(self, group, generation):
+            events.append(("pending", group, generation))
+            return (batch,)
+
+        def mark_market_engine_recovery_absorbed(self, batch_id, **kwargs):
+            events.append(("absorbed", batch_id, kwargs))
+
+    class Client:
+        snapshot_floor = (4, 9)
+
+        async def request_private_event_recovery(self, **kwargs):
+            events.append(("request", kwargs))
+            return SimpleNamespace(
+                request_id=kwargs["request_id"],
+                reason="private_event_recovery",
+                engine_generation="gen-private",
+                strategy_group_id=ids["group"],
+                expected_config_version=kwargs["expected_config_version"],
+                expected_state_version=kwargs["expected_state_version"],
+            )
+
+        async def install_snapshot(self, snapshot):
+            events.append(("install", snapshot.state_version))
+
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+    )
+    worker._repository = Repository()
+    snapshot = SimpleNamespace(
+        strategy_group_id=ids["group"],
+        engine_generation="gen-private",
+        config_version=4,
+        state_version=11,
+    )
+
+    async def resnapshot(request):
+        events.append(("snapshot", request.request_id))
+        return snapshot
+
+    worker._authoritative_resnapshot = resnapshot
+    event = GateStreamEvent(
+        kind="private",
+        channel="futures.orders",
+        event="update",
+        occurred_at=datetime(2026, 8, 29, 1, 2, 3, tzinfo=timezone.utc),
+        identifier="99101",
+    )
+
+    await worker._audit_market_engine_private_stages(stages)
+    await worker._finalize_market_engine_private_stages(
+        event,
+        stages,
+        client=Client(),
+        generation="gen-private",
+    )
+
+    assert [item for item in events if item[0] == "audit"] == [
+        ("audit", "BTC_USDT"),
+        ("audit", "ETH_USDT"),
+    ]
+    ordered_kinds = [item[0] for item in events]
+    assert ordered_kinds.index("audit") < ordered_kinds.index("collect")
+    assert ordered_kinds.index("collect") < ordered_kinds.index("request")
+    assert ordered_kinds.index("request") < ordered_kinds.index("snapshot")
+    assert ordered_kinds.index("snapshot") < ordered_kinds.index("install")
+    assert ordered_kinds.index("install") < ordered_kinds.index("absorbed")
+    assert ordered_kinds[-2:] == ["invalidate", "invalidate"]
+    assert btc._market_engine_cross_fill_receipts == []
+    assert eth._market_engine_cross_fill_receipts == []
+
+
+@pytest.mark.asyncio
+async def test_market_engine_private_recovery_failure_keeps_durable_and_memory_receipts() -> None:
+    events = []
+
+    class LaneWorker:
+        _market_engine_cross_fill_receipts = ["receipt"]
+
+        def invalidate_group_market_state(self):
+            events.append("invalidated")
+
+    stage = MarketEnginePrivateLaneStage(LaneWorker(), 11, "BTC_USDT")
+    outcome = SimpleNamespace(outcome_identity="order:11:cumulative:3")
+    batch = SimpleNamespace(
+        id=71,
+        request_id="recovery:batch-71",
+        expected_config_version=4,
+        expected_state_version=9,
+    )
+
+    class Repository:
+        def collect_market_engine_recovery_outcomes(self, *_args):
+            return (outcome,)
+
+        def prepare_market_engine_recovery_batch(self, *_args, **_kwargs):
+            return batch
+
+        def pending_market_engine_recovery_batches(self, *_args):
+            return (batch,)
+
+        def mark_market_engine_recovery_absorbed(self, *_args, **_kwargs):
+            events.append("absorbed")
+
+    class Client:
+        snapshot_floor = (4, 9)
+
+        async def request_private_event_recovery(self, **kwargs):
+            return SimpleNamespace(request_id=kwargs["request_id"])
+
+        async def install_snapshot(self, _snapshot):
+            raise MarketEngineClientFailure("MARKET_ENGINE_HANDSHAKE_TIMEOUT")
+
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._group_id = 7
+    worker._repository = Repository()
+    worker._authoritative_resnapshot = lambda _request: asyncio.sleep(
+        0,
+        result=SimpleNamespace(
+            strategy_group_id=7,
+            engine_generation="gen-private",
+            config_version=4,
+            state_version=9,
+        ),
+    )
+    event = GateStreamEvent(
+        kind="private",
+        channel="futures.orders",
+        event="update",
+        occurred_at=datetime(2026, 8, 29, tzinfo=timezone.utc),
+        identifier="99101",
+    )
+
+    with pytest.raises(
+        MarketEngineClientFailure, match="MARKET_ENGINE_HANDSHAKE_TIMEOUT"
+    ):
+        await worker._finalize_market_engine_private_stages(
+            event,
+            (stage,),
+            client=Client(),
+            generation="gen-private",
+        )
+
+    assert events == []
+    assert stage.worker._market_engine_cross_fill_receipts == ["receipt"]
+
+
+@pytest.mark.asyncio
+async def test_new_generation_ready_snapshot_absorbs_prior_pending_recovery(
+    tmp_path,
+) -> None:
+    database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    events = []
+    pending = SimpleNamespace(
+        id=91,
+        engine_generation="gen-old",
+        expected_config_version=1,
+        expected_state_version=1,
+    )
+    snapshot = SimpleNamespace(
+        strategy_group_id=ids["group"],
+        engine_generation="gen-new",
+        config_version=4,
+        state_version=8,
+    )
+
+    class Client:
+        async def connect(self):
+            events.append("connect")
+
+        async def install_snapshot(self, value):
+            assert value is snapshot
+            events.append("ready")
+
+        async def aclose(self):
+            events.append("close")
+
+    class Repository:
+        def pending_market_engine_recovery_batches(self, group, generation):
+            events.append(("pending", group, generation))
+            return (pending,)
+
+        def mark_market_engine_recovery_absorbed(self, batch_id, **kwargs):
+            events.append(("absorbed", batch_id, kwargs))
+
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        market_engine_client_factory=lambda **_kwargs: Client(),
+        market_engine_snapshot_builder=SimpleNamespace(
+            build=lambda group, generation: snapshot
+        ),
+    )
+    worker._repository = Repository()
+
+    connected = await worker._connect_market_engine(
+        execution_fence=ExecutionFence(), generation="gen-new"
+    )
+
+    assert isinstance(connected, Client)
+    assert events[0:3] == [
+        "connect",
+        "ready",
+        ("pending", ids["group"], None),
+    ]
+    assert events[3] == (
+        "absorbed",
+        91,
+        {
+            "engine_generation": "gen-old",
+            "snapshot_engine_generation": "gen-new",
+            "snapshot_config_version": 4,
+            "snapshot_state_version": 8,
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -1269,6 +1533,54 @@ async def test_private_fill_invalidates_shared_group_market_frame(
     )
 
     assert TrackingFrameCache.instances[0].invalidations == 1
+
+
+@pytest.mark.asyncio
+async def test_rust_private_lane_returns_stage_without_individual_audit_or_invalidation(
+    tmp_path,
+) -> None:
+    database, _ids, base_settings = _prepare_live_group(
+        tmp_path, "group_websocket"
+    )
+    settings = base_settings.model_copy(update={"market_engine_mode": "rust"})
+
+    class StagingLane(_Lane):
+        staged = []
+
+        async def stage_group_private_event(self, run, event):
+            type(self).staged.append((run.contract, event.identifier))
+            return MarketEnginePrivateLaneStage(self, run.id, run.contract)
+
+        async def apply_group_private_event(self, _run, _event):
+            pytest.fail("Rust group mode must defer audit/finalize to the group barrier")
+
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        lane_factory=lambda **kwargs: StagingLane(**kwargs),
+    )
+    _group, _connection, symbols = worker._records()
+    hub = LiveMarketHub(
+        {"BTC_USDT", "ETH_USDT"},
+        stale_after=timedelta(seconds=3),
+    )
+    lanes = await worker._build_lanes(symbols, hub)
+    eth = next(item for item in lanes if item.contract == "ETH_USDT")
+    result = await eth.executor.on_private_event(
+        GateStreamEvent(
+            kind="private",
+            channel="futures.positions",
+            event="update",
+            occurred_at=datetime.now(timezone.utc),
+            contract="ETH_USDT",
+            identifier="private-stage-eth",
+        )
+    )
+
+    assert isinstance(result, MarketEnginePrivateLaneStage)
+    assert result.contract == "ETH_USDT"
+    assert StagingLane.staged == [("ETH_USDT", "private-stage-eth")]
 
 
 @pytest.mark.asyncio

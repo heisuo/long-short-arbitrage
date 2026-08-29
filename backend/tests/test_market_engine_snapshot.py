@@ -638,6 +638,62 @@ def test_snapshot_contains_every_symbol_required_for_execution(snapshot_context)
     assert all("e" not in value.lower() for value in snapshot.decimal_values())
 
 
+def test_partial_market_engine_order_remains_a_durable_lock_until_terminal(
+    snapshot_context,
+) -> None:
+    database, ids, _secrets = snapshot_context
+    with database.session() as session:
+        order = session.scalar(
+            select(ManagedOrder).where(
+                ManagedOrder.client_tag == "t-eth-snapshot-unknown"
+            )
+        )
+        intent = session.scalar(
+            select(ExecutionIntent).where(
+                ExecutionIntent.managed_order_id == order.id
+            )
+        )
+        order.status = "partially_filled"
+        order.gate_order_id = "10002"
+        order.requested_quantity = Decimal("10")
+        order.filled_quantity = Decimal("3")
+        order.average_fill_price = Decimal("103")
+        order.terminal_fill_quantity = None
+        intent.status = "submitted"
+        intent.gate_order_id = "10002"
+        intent.gate_order_id_format_version = 1
+        session.commit()
+        order_id = order.id
+
+    partial = MarketEngineSnapshotBuilder(database).build(
+        ids["group"], "gen-partial"
+    )
+    lock = next(item for item in partial.pending_order_locks if item.id == order_id)
+    assert lock.status == "partially_filled"
+    assert lock.requested_quantity == "10.000000000000000000"
+    assert lock.filled_quantity == "3.000000000000000000"
+    assert lock.intents[0].status == "submitted"
+
+    with database.session() as session:
+        order = session.get(ManagedOrder, order_id)
+        intent = session.scalar(
+            select(ExecutionIntent).where(
+                ExecutionIntent.managed_order_id == order_id
+            )
+        )
+        order.status = "canceled"
+        order.filled_quantity = Decimal("5")
+        order.average_fill_price = Decimal("104")
+        order.terminal_fill_quantity = Decimal("5")
+        intent.status = "confirmed"
+        session.commit()
+
+    terminal = MarketEngineSnapshotBuilder(database).build(
+        ids["group"], "gen-terminal"
+    )
+    assert order_id not in {item.id for item in terminal.pending_order_locks}
+
+
 def test_snapshot_resolves_cross_symbol_pending_order_owner_by_exact_leg_tag(
     snapshot_context,
 ):

@@ -88,6 +88,8 @@ EXECUTION_TABLE_NAMES = {
     "execution_quantity_locks",
     "cross_symbol_batch_allocations",
     "cross_symbol_leg_fills",
+    "market_engine_recovery_batches",
+    "market_engine_recovery_items",
 }
 
 STRATEGY_RUN_IDENTITY_TRIGGER = "trg_strategy_runs_execution_identity_immutable"
@@ -236,7 +238,7 @@ def test_execution_head_migrates_empty_database_with_frozen_schema_and_metadata_
         BASELINE_TABLE_NAMES | EXECUTION_TABLE_NAMES | {"alembic_version"}
     )
     with database.engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "20260829_22"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "20260829_23"
         assert connection.exec_driver_sql(
             "SELECT count(*) FROM strategy_configs "
             "WHERE cross_first_order_aggregate_enabled <> 0"
@@ -630,7 +632,7 @@ def test_terminal_fill_guard_upgrade_accepts_revision_03_without_terminal_histor
         command.upgrade(config, "head")
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-            ).scalar_one() == "20260829_22"
+            ).scalar_one() == "20260829_23"
         assert "terminal_fill_guard" in {
             row[1]
             for row in connection.exec_driver_sql("PRAGMA table_info(managed_orders)")
@@ -2177,6 +2179,7 @@ def test_sqlite_migration_failure_rolls_back_all_ddl_and_retries(tmp_path):
         "20260828_20_target_selection_seed.py",
         "20260829_21_target_selection_material.py",
         "20260829_22_cross_symbol_allocation_plans.py",
+        "20260829_23_market_engine_recovery_batches.py",
     ],
 )
 def test_execution_revision_is_self_contained_and_does_not_import_application_schema(revision_name):
@@ -2255,7 +2258,7 @@ def test_cross_symbol_allocation_plan_downgrade_refuses_unapplied_plan(tmp_path)
 
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-        ).scalar_one() == "20260829_22"
+        ).scalar_one() == "20260829_23"
         assert "planned_quantity" in {
             item["name"]
             for item in inspect(connection).get_columns(
@@ -2266,6 +2269,71 @@ def test_cross_symbol_allocation_plan_downgrade_refuses_unapplied_plan(tmp_path)
             "SELECT planned_quantity, applied_quantity "
             "FROM cross_symbol_batch_allocations WHERE id=1"
         ).one() == (planned, applied)
+
+
+def test_market_engine_recovery_revision_creates_durable_batch_items_and_round_trips(
+    tmp_path,
+):
+    database = Database(f"sqlite:///{tmp_path / 'market-engine-recovery.db'}")
+    config = _alembic_config(str(database.engine.url))
+    with database.engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "20260829_22")
+        assert not {
+            "market_engine_recovery_batches",
+            "market_engine_recovery_items",
+        } & set(inspect(connection).get_table_names())
+
+        command.upgrade(config, "20260829_23")
+        assert connection.exec_driver_sql(
+            "SELECT version_num FROM alembic_version"
+        ).scalar_one() == "20260829_23"
+        assert {
+            "market_engine_recovery_batches",
+            "market_engine_recovery_items",
+        } <= set(inspect(connection).get_table_names())
+        assert {
+            "strategy_group_id",
+            "engine_generation",
+            "event_identity",
+            "request_id",
+            "expected_config_version",
+            "expected_state_version",
+            "snapshot_engine_generation",
+            "snapshot_config_version",
+            "snapshot_state_version",
+            "status",
+            "version",
+        } <= {
+            item["name"]
+            for item in inspect(connection).get_columns(
+                "market_engine_recovery_batches"
+            )
+        }
+        assert {
+            "recovery_batch_id",
+            "run_id",
+            "candidate_intent_id",
+            "managed_order_id",
+            "outcome_kind",
+            "outcome_identity",
+            "cumulative_quantity",
+            "terminal",
+            "aggregate_kind",
+            "aggregate_group_id",
+            "status",
+        } <= {
+            item["name"]
+            for item in inspect(connection).get_columns(
+                "market_engine_recovery_items"
+            )
+        }
+
+        command.downgrade(config, "20260829_22")
+        assert not {
+            "market_engine_recovery_batches",
+            "market_engine_recovery_items",
+        } & set(inspect(connection).get_table_names())
 
 
 def test_migrate_stamps_complete_legacy_database_and_preserves_data(tmp_path):
@@ -2338,7 +2406,7 @@ def test_documented_settings_migration_command_upgrades_unversioned_legacy_datab
     with database.engine.connect() as connection:
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-        ).scalar_one() == "20260829_22"
+        ).scalar_one() == "20260829_23"
 
 
 def test_sqlite_online_backup_captures_committed_uncheckpointed_wal(tmp_path):
@@ -2476,7 +2544,7 @@ def test_migrate_is_idempotent(tmp_path):
 
     with database.engine.connect() as connection:
         revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-    assert revision == "20260829_22"
+    assert revision == "20260829_23"
 
 
 def test_migrate_rejects_versioned_database_with_a_missing_baseline_table(tmp_path):
@@ -2686,7 +2754,7 @@ def test_alembic_cli_uses_database_url_from_an_arbitrary_working_directory(tmp_p
     )
 
     assert upgrade.returncode == 0
-    assert "20260829_22" in current.stdout
+    assert "20260829_23" in current.stdout
     assert "No new upgrade operations detected." in check.stdout
 
 

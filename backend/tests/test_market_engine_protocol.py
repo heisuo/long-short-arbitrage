@@ -23,6 +23,7 @@ from app.services.market_engine_protocol import (
     OrderCandidate,
     PositionVersionExpectation,
     PreparedAggregateAllocationBinding,
+    RecoveryRequired,
     ResnapshotRequest,
     TransitionSourceIdentity,
     TransitionTargetIdentity,
@@ -32,6 +33,7 @@ from app.services.market_engine_protocol import (
     decode_client_frame,
     encode_frame,
     order_candidate,
+    recovery_required,
     resnapshot_required,
     validate_aggregate_fill_transition_proof,
     FrameTracker,
@@ -51,6 +53,15 @@ PYTHON_ORDER_CANDIDATE_BODY = (
     b'"calculation_evidence":{"trigger_price":"101.000000000000000000",'
     b'"bid":"100.000000000000000000","ask":"101.000000000000000000",'
     b'"batch_ids":["batch-1"]}}}'
+)
+
+PYTHON_RECOVERY_REQUIRED_BODY = (
+    b'{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,'
+    b'"message_id":"123e4567-e89b-12d3-a456-426614174002",'
+    b'"sent_at":1786330923125,"type":"recovery_required","payload":'
+    b'{"request_id":"recovery:batch-7","reason":"private_event_recovery",'
+    b'"engine_generation":"gen-1","strategy_group_id":7,'
+    b'"expected_config_version":4,"expected_state_version":9}}'
 )
 
 
@@ -93,6 +104,40 @@ def test_order_candidate_golden_frame_is_length_prefixed_and_decimal_safe() -> N
     assert b'"quantity":"1.250000000000000000"' in encoded
     assert encoded[4:] == PYTHON_ORDER_CANDIDATE_BODY
     assert decode_engine_frame(encoded[4:]).candidate_id == "cand-7"
+
+
+def test_recovery_required_matches_rust_and_binds_exact_recovery_floors() -> None:
+    header = FrameHeader(
+        protocol_version=1,
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        message_id="123e4567-e89b-12d3-a456-426614174002",
+        sent_at=1_786_330_923_125,
+    )
+    required = RecoveryRequired(
+        request_id="recovery:batch-7",
+        reason="private_event_recovery",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+    )
+
+    encoded = encode_frame(recovery_required(header, required))
+
+    assert encoded[4:] == PYTHON_RECOVERY_REQUIRED_BODY
+    assert decode_client_frame(encoded[4:]).payload == json.loads(
+        PYTHON_RECOVERY_REQUIRED_BODY
+    )["payload"]
+    with pytest.raises(ValueError):
+        recovery_required(header, replace(required, reason="version_gap"))
+    with pytest.raises(ValueError):
+        recovery_required(header, replace(required, expected_state_version=0))
+    with pytest.raises(ValueError):
+        recovery_required(
+            replace(header, engine_generation="gen-2"),
+            required,
+        )
 
 
 def test_candidate_prepared_binds_persisted_allocation_and_matches_rust() -> None:

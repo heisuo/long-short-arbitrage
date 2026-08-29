@@ -24,6 +24,7 @@ from app.services.market_engine_protocol import (
     EngineFrame,
     FrameHeader,
     OrderCandidate,
+    RecoveryRequired,
     ResnapshotRequest,
     StateSnapshot,
     encode_frame,
@@ -376,9 +377,11 @@ async def test_hello_write_timeout_fails_generation_without_reconnect() -> None:
 async def test_post_ready_write_timeout_fails_closed() -> None:
     writer = _HangingWriter(block_on_drain=3)
     client, _reader, _writer, fence = await _connected_client(
-        handshake_timeout=0.02,
+        handshake_timeout=0.2,
         writer=writer,
     )
+    assert writer._drain_count == 2
+    client._handshake_timeout = 0.02
     try:
         with pytest.raises(
             MarketEngineClientFailure, match="MARKET_ENGINE_WRITE_TIMEOUT"
@@ -1521,6 +1524,120 @@ async def test_aggregate_apply_fill_waits_for_and_claims_exact_recovery_request(
     assert await asyncio.wait_for(apply_task, timeout=0.1) == request
     assert client._events.empty()
     with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_RESNAPSHOT_REQUIRED"):
+        fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_private_recovery_waiter_is_registered_before_send_and_claims_exact_echo() -> None:
+    client, reader, writer, fence = await _connected_client()
+    assert client.snapshot_floor == (4, 9)
+    request = ResnapshotRequest(
+        request_id="recovery:batch-7",
+        reason="private_event_recovery",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=None,
+        transition=None,
+    )
+
+    task = asyncio.create_task(
+        client.request_private_event_recovery(
+            request_id=request.request_id,
+            expected_config_version=4,
+            expected_state_version=9,
+        )
+    )
+    recovery_frames = []
+    for _ in range(20):
+        await asyncio.sleep(0)
+        recovery_frames = [
+            item
+            for item in _frames(bytes(writer.data))
+            if item["type"] == "recovery_required"
+        ]
+        if recovery_frames:
+            break
+    assert recovery_frames == [
+        {
+            "protocol_version": 1,
+            "engine_generation": "gen-1",
+            "strategy_group_id": 7,
+            "message_id": recovery_frames[0]["message_id"],
+            "sent_at": recovery_frames[0]["sent_at"],
+            "type": "recovery_required",
+            "payload": {
+                "request_id": "recovery:batch-7",
+                "reason": "private_event_recovery",
+                "engine_generation": "gen-1",
+                "strategy_group_id": 7,
+                "expected_config_version": 4,
+                "expected_state_version": 9,
+            },
+        }
+    ]
+    assert client._private_recovery_waiter is not None
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174085",
+                    sent_at=1_786_330_923_185,
+                ),
+                request,
+            )
+        )
+    )
+
+    assert await asyncio.wait_for(task, timeout=0.1) == request
+    assert client._events.empty()
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_RESNAPSHOT_REQUIRED"):
+        fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mismatch", ("request_id", "reason", "floor"))
+async def test_private_recovery_rejects_nonexact_echo_and_poison_fence(mismatch) -> None:
+    client, reader, _writer, fence = await _connected_client()
+    task = asyncio.create_task(
+        client.request_private_event_recovery(
+            request_id="recovery:batch-8",
+            expected_config_version=4,
+            expected_state_version=9,
+        )
+    )
+    await asyncio.sleep(0)
+    request = ResnapshotRequest(
+        request_id=(
+            "recovery:other" if mismatch == "request_id" else "recovery:batch-8"
+        ),
+        reason=("version_gap" if mismatch == "reason" else "private_event_recovery"),
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=(10 if mismatch == "floor" else 9),
+        aggregate=None,
+        transition=None,
+    )
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    f"123e4567-e89b-12d3-a456-42661417408{6 + ('request_id', 'reason', 'floor').index(mismatch)}",
+                    sent_at=1_786_330_923_186
+                    + ("request_id", "reason", "floor").index(mismatch),
+                ),
+                request,
+            )
+        )
+    )
+
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_PROTOCOL"):
+        await asyncio.wait_for(task, timeout=0.1)
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_PROTOCOL"):
         fence.assert_open()
     await client.aclose()
 

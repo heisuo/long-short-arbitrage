@@ -176,7 +176,7 @@ class LiveSymbolExecutor:
             self._last_quote_sequence = quote.sequence
             self._quote_sequences.append(quote.sequence)
 
-    async def on_private_event(self, event: GateStreamEvent) -> None:
+    async def on_private_event(self, event: GateStreamEvent) -> object:
         if (
             not isinstance(event, GateStreamEvent)
             or event.kind != "private"
@@ -185,9 +185,10 @@ class LiveSymbolExecutor:
             raise ValueError("private event does not match executor")
         async with self._lock:
             if self._settled():
-                return
+                return None
             if self._apply_private is not None:
-                await _await_result(self._apply_private(event))
+                return await _await_result(self._apply_private(event))
+            return None
 
     async def on_cross_quote(self, quote: ExecutableQuote) -> None:
         if not isinstance(quote, ExecutableQuote):

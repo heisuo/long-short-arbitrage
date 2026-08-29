@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
@@ -88,6 +89,30 @@ _PROTECTED = ("starting", "running", "paused", "reconciling", "error")
 
 class LiveExecutionError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class MarketEnginePrivateLaneStage:
+    worker: "LiveStrategyWorker"
+    run_id: int
+    contract: str
+    position_events: tuple["_DeferredPositionEvent", ...] = ()
+    notifications: tuple["_DeferredPositionNotification", ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _DeferredPositionEvent:
+    run_id: int
+    reason: str
+    event_key: str
+
+
+@dataclass(frozen=True, slots=True)
+class _DeferredPositionNotification:
+    managed_order_id: int
+    event_code: str | None
+    fill_quantity: Decimal | None
+    fill_price: Decimal | None
 
 
 class _GateQueryDeferred(RuntimeError):
@@ -187,6 +212,20 @@ def _positive_terminal_fill(order: ManagedOrder) -> bool:
     return (
         _positive_terminal_cap(order)
         and order.filled_quantity == order.terminal_fill_quantity
+    )
+
+
+def _positive_market_engine_fill(order: ManagedOrder) -> bool:
+    """Prove a positive cumulative Rust IOC fill, terminal or still partial."""
+
+    if _positive_terminal_fill(order):
+        return True
+    return (
+        order.status == "partially_filled"
+        and order.terminal_fill_quantity is None
+        and isinstance(order.filled_quantity, Decimal)
+        and isinstance(order.requested_quantity, Decimal)
+        and Decimal("0") < order.filled_quantity < order.requested_quantity
     )
 
 
@@ -1068,6 +1107,13 @@ class LiveStrategyWorker:
     ) -> bool:
         if self._audit.event_exists(run_id, reason=reason, event_key=event_key):
             return False
+        deferred = getattr(self, "_private_stage_position_events", None)
+        if deferred is not None:
+            event = _DeferredPositionEvent(run_id, reason, event_key)
+            if event in deferred:
+                return False
+            deferred.append(event)
+            return True
         gate_sides = await self._audited_gate_sides(run_id)
         self._audit.record_event(
             run_id,
@@ -1085,6 +1131,17 @@ class LiveStrategyWorker:
         fill_quantity: Decimal | None = None,
         fill_price: Decimal | None = None,
     ) -> None:
+        deferred = getattr(self, "_private_stage_notifications", None)
+        if deferred is not None:
+            deferred.append(
+                _DeferredPositionNotification(
+                    managed_order_id,
+                    event_code,
+                    fill_quantity,
+                    fill_price,
+                )
+            )
+            return
         with self._database.session() as session:
             order = session.get(ManagedOrder, managed_order_id)
             if order is None:
@@ -1562,6 +1619,93 @@ class LiveStrategyWorker:
     async def apply_group_private_event(
         self, run: StrategyRun, event: GateStreamEvent
     ) -> None:
+        stage = await self.stage_group_private_event(run, event)
+        await self.audit_group_private_stage(stage)
+        await self.finalize_group_private_stage(stage)
+        self.invalidate_group_market_state()
+
+    def _apply_group_ordinary_lifecycle_event(
+        self, run: StrategyRun, event: GateStreamEvent
+    ) -> None:
+        if event.channel != "futures.orders":
+            return
+        payload = event.payload
+        size = payload.get("size")
+        left = payload.get("left")
+        exchange_status = payload.get("status")
+        finish_as = payload.get("finish_as")
+        if not (
+            isinstance(size, Decimal)
+            and isinstance(left, Decimal)
+            and isinstance(exchange_status, str)
+        ):
+            return
+        if (
+            size == 0
+            or size != size.to_integral_value()
+            or left != left.to_integral_value()
+            or abs(left) > abs(size)
+            or (left != 0 and (left > 0) != (size > 0))
+        ):
+            raise LiveExecutionError("private_order_lifecycle_conflicts")
+        gate_order_id = payload.get("order_id", event.identifier)
+        client_tag = payload.get("text")
+        with self._database.session() as session:
+            by_gate = (
+                None
+                if not isinstance(gate_order_id, str)
+                else session.scalar(
+                    select(ManagedOrder).where(
+                        ManagedOrder.run_id == run.id,
+                        ManagedOrder.gate_order_id == gate_order_id,
+                    )
+                )
+            )
+            by_tag = (
+                None
+                if not isinstance(client_tag, str)
+                else session.scalar(
+                    select(ManagedOrder).where(
+                        ManagedOrder.run_id == run.id,
+                        ManagedOrder.client_tag == client_tag,
+                    )
+                )
+            )
+            if by_gate is not None and by_tag is not None and by_gate.id != by_tag.id:
+                raise LiveExecutionError("private_order_lifecycle_conflicts")
+            order = by_gate or by_tag
+            if order is None:
+                raise LiveExecutionError("private_order_lifecycle_conflicts")
+            session.expunge(order)
+        if (
+            order.kind != "ordinary"
+            or abs(size) != order.requested_quantity
+            or (
+                payload.get("reduce_only") is not None
+                and payload.get("reduce_only") is not order.reduce_only
+            )
+        ):
+            raise LiveExecutionError("private_order_lifecycle_conflicts")
+        cumulative = abs(size) - abs(left)
+        if exchange_status == "open" and finish_as in {None, ""}:
+            lifecycle = "open" if cumulative == 0 else "partially_filled"
+        elif exchange_status == "finished" and finish_as == "filled" and left == 0:
+            lifecycle = "filled"
+        elif exchange_status == "finished" and finish_as in {"cancelled", "ioc"}:
+            lifecycle = "filled" if left == 0 else "canceled"
+        else:
+            raise LiveExecutionError("private_order_lifecycle_unknown")
+        self._repository.apply_ordinary_order_lifecycle_snapshot(
+            order.id,
+            expected_version=order.version,
+            gate_order_id=order.gate_order_id,
+            order_status=lifecycle,
+            cumulative_filled_quantity=cumulative,
+        )
+
+    async def stage_group_private_event(
+        self, run: StrategyRun, event: GateStreamEvent
+    ) -> MarketEnginePrivateLaneStage:
         if (
             self._runtime_mode != "group_websocket"
             or not isinstance(event, GateStreamEvent)
@@ -1583,15 +1727,61 @@ class LiveStrategyWorker:
         if event.channel == "futures.autoorders":
             raise LiveExecutionError("private_autoorder_conflict")
         self._assert_group_private_order_identity(run.id, event)
-        recovery = await self._reconciler.recover_fills(
-            FillRecoveryRequest("usdt", run.contract)
-        )
-        if recovery.status != "completed":
-            raise LiveExecutionError(
-                f"private_fill_recovery_{recovery.status}"
+        self._apply_group_ordinary_lifecycle_event(run, event)
+        if (
+            getattr(self, "_private_stage_position_events", None) is not None
+            or getattr(self, "_private_stage_notifications", None) is not None
+        ):
+            raise LiveExecutionError("market_engine_private_stage_reentered")
+        position_events: list[_DeferredPositionEvent] = []
+        notifications: list[_DeferredPositionNotification] = []
+        self._private_stage_position_events = position_events
+        self._private_stage_notifications = notifications
+        try:
+            recovery = await self._reconciler.recover_fills(
+                FillRecoveryRequest("usdt", run.contract)
             )
-        await self._process_completed_orders(run.id)
-        await self._assert_position_ledger_match(run.id)
+            if recovery.status != "completed":
+                raise LiveExecutionError(
+                    f"private_fill_recovery_{recovery.status}"
+                )
+            await self._process_completed_orders(run.id)
+        finally:
+            self._private_stage_position_events = None
+            self._private_stage_notifications = None
+        return MarketEnginePrivateLaneStage(
+            worker=self,
+            run_id=run.id,
+            contract=run.contract,
+            position_events=tuple(position_events),
+            notifications=tuple(notifications),
+        )
+
+    async def audit_group_private_stage(
+        self, stage: MarketEnginePrivateLaneStage
+    ) -> None:
+        if not isinstance(stage, MarketEnginePrivateLaneStage) or stage.worker is not self:
+            raise LiveExecutionError("market_engine_private_stage_conflicts")
+        for event in stage.position_events:
+            await self._record_position_event(
+                event.run_id,
+                reason=event.reason,
+                event_key=event.event_key,
+            )
+        await self._assert_position_ledger_match(stage.run_id)
+        for notification in stage.notifications:
+            self._notify_position_change(
+                notification.managed_order_id,
+                event_code=notification.event_code,
+                fill_quantity=notification.fill_quantity,
+                fill_price=notification.fill_price,
+            )
+
+    async def finalize_group_private_stage(
+        self, stage: MarketEnginePrivateLaneStage
+    ) -> None:
+        if not isinstance(stage, MarketEnginePrivateLaneStage) or stage.worker is not self:
+            raise LiveExecutionError("market_engine_private_stage_conflicts")
         dispatcher = getattr(self, "_market_engine_dispatcher", None)
         if dispatcher is not None:
             if (
@@ -1603,7 +1793,7 @@ class LiveStrategyWorker:
             no_fills = self._repository.committed_market_engine_no_fills(
                 self._market_engine_group_id,
                 self._market_engine_generation,
-                run.id,
+                stage.run_id,
             )
             for payload in no_fills:
                 await dispatcher.reconcile_committed_no_fill(
@@ -1612,7 +1802,7 @@ class LiveStrategyWorker:
             committed = self._repository.committed_market_engine_fills(
                 self._market_engine_group_id,
                 self._market_engine_generation,
-                run.id,
+                stage.run_id,
                 aggregate_receipts=aggregate_receipts,
             )
             for payload in committed:
@@ -1620,7 +1810,6 @@ class LiveStrategyWorker:
                     CommittedMarketEngineFill(payload=payload)
                 )
             self._market_engine_cross_fill_receipts.clear()
-        self.invalidate_group_market_state()
 
     async def _step(self, run: StrategyRun) -> None:
         await self._resume_prepared_orders(run.id)
@@ -2209,9 +2398,10 @@ class LiveStrategyWorker:
         if (
             order.purpose != "take_profit"
             or not order.reduce_only
-            or not _positive_terminal_fill(order)
+            or not _positive_market_engine_fill(order)
             or order.average_fill_price is None
-            or intent.status != "confirmed"
+            or intent.status
+            != ("submitted" if order.status == "partially_filled" else "confirmed")
             or intent.managed_order_id != order.id
         ):
             raise LiveExecutionError("market_engine_cross_fill_evidence_conflicts")
@@ -2450,9 +2640,7 @@ class LiveStrategyWorker:
                 else None
             )
             if isinstance(plan, dict) and plan.get("kind") == "same_symbol":
-                if (
-                    not _positive_terminal_fill(order)
-                ):
+                if not _positive_market_engine_fill(order):
                     continue
                 raw_demands = plan.get("allocations")
                 resolved = binding.get("resolved_allocations")
@@ -2570,11 +2758,25 @@ class LiveStrategyWorker:
                     select(ManagedOrder)
                     .where(
                         ManagedOrder.run_id == run_id,
-                        ManagedOrder.status.in_(("filled", "canceled")),
-                        ManagedOrder.terminal_fill_quantity.is_not(None),
-                        ManagedOrder.terminal_fill_quantity > 0,
-                        ManagedOrder.filled_quantity
-                        <= ManagedOrder.terminal_fill_quantity,
+                        ManagedOrder.status.in_(
+                            ("partially_filled", "filled", "canceled")
+                        ),
+                        or_(
+                            and_(
+                                ManagedOrder.status == "partially_filled",
+                                ManagedOrder.terminal_fill_quantity.is_(None),
+                                ManagedOrder.filled_quantity > 0,
+                                ManagedOrder.filled_quantity
+                                < ManagedOrder.requested_quantity,
+                            ),
+                            and_(
+                                ManagedOrder.status.in_(("filled", "canceled")),
+                                ManagedOrder.terminal_fill_quantity.is_not(None),
+                                ManagedOrder.terminal_fill_quantity > 0,
+                                ManagedOrder.filled_quantity
+                                <= ManagedOrder.terminal_fill_quantity,
+                            ),
+                        ),
                     )
                     .order_by(ManagedOrder.id)
                 ).all()
@@ -2648,6 +2850,11 @@ class LiveStrategyWorker:
             if order.purpose in {"base_refill", "cross_take_profit"}:
                 continue
             market_engine_intent = market_engine_intents.get(order.id)
+            if (
+                order.status == "partially_filled"
+                and market_engine_intent is None
+            ):
+                continue
             if market_engine_intent is not None and await self._apply_market_engine_cross_symbol_order(
                 run_id,
                 order,
@@ -2655,14 +2862,22 @@ class LiveStrategyWorker:
                 market_engine_bindings[order.id],
             ):
                 continue
-            event_key = f"order:{order.id}:ledger:{order.purpose}"
+            event_key = (
+                f"order:{order.id}:cumulative:"
+                f"{_compact_decimal(order.filled_quantity)}:ledger:{order.purpose}"
+                if market_engine_intent is not None
+                else f"order:{order.id}:ledger:{order.purpose}"
+            )
             if self._audit.event_exists(
                 run_id,
                 reason=reason,
                 event_key=event_key,
             ):
                 continue
-            if order.filled_quantity != order.terminal_fill_quantity:
+            if (
+                order.status != "partially_filled"
+                and order.filled_quantity != order.terminal_fill_quantity
+            ):
                 await self._recover_completed_order_fill(order.id)
                 with self._database.session() as session:
                     refreshed = session.get(ManagedOrder, order.id)
@@ -2671,15 +2886,17 @@ class LiveStrategyWorker:
                     session.expunge(refreshed)
                 order = refreshed
             if order.purpose in {"initial", "replenishment"}:
-                self._repository.apply_entry_order_completion(
-                    order.side_cycle_id, order.id
-                )
+                if order.status != "partially_filled":
+                    self._repository.apply_entry_order_completion(
+                        order.side_cycle_id, order.id
+                    )
             elif order.purpose == "take_profit":
                 self._repository.allocate_executable_batch_exit(
                     order.side_cycle_id,
                     order.id,
                     order.filled_quantity,
                     size_step=Decimal("1"),
+                    allow_partial_market_engine=(market_engine_intent is not None),
                 )
                 await self._cancel_active_price_orders(
                     run_id, side=order.side, purpose="replenishment"

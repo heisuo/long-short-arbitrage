@@ -49,6 +49,11 @@ class LiveGroupWorker:
         private_drain_timeout_seconds: float = 5.0,
         execution_fence: ExecutionFence | None = None,
         public_decisions_enabled: bool = True,
+        private_stage_audit: Callable[[tuple[object, ...]], object] | None = None,
+        private_stage_finalize: Callable[
+            [GateStreamEvent, tuple[object, ...]], object
+        ]
+        | None = None,
     ) -> None:
         if type(group_id) is not int or group_id <= 0:
             raise ValueError("live group identity is invalid")
@@ -85,6 +90,14 @@ class LiveGroupWorker:
             raise ValueError("live group execution fence is invalid")
         if type(public_decisions_enabled) is not bool:
             raise ValueError("live group public decision mode is invalid")
+        if (private_stage_audit is None) != (private_stage_finalize is None) or (
+            private_stage_audit is not None
+            and (
+                not callable(private_stage_audit)
+                or not callable(private_stage_finalize)
+            )
+        ):
+            raise ValueError("live group private stage coordination is invalid")
         self.group_id = group_id
         self._hub = hub
         self._executors = {item.contract: item for item in rows}
@@ -105,6 +118,8 @@ class LiveGroupWorker:
         self._poison_reason: str | None = None
         self._execution_fence = execution_fence or ExecutionFence()
         self._public_decisions_enabled = public_decisions_enabled
+        self._private_stage_audit = private_stage_audit
+        self._private_stage_finalize = private_stage_finalize
         self._shutdown_pending_tasks: set[asyncio.Task[object]] = set()
 
     @property
@@ -177,8 +192,23 @@ class LiveGroupWorker:
                         else:
                             executor = self._executors.get(event.contract)
                             targets = () if executor is None else (executor,)
-                        for target in targets:
-                            await target.on_private_event(event)
+                        stages = tuple(
+                            [
+                                await target.on_private_event(event)
+                                for target in targets
+                            ]
+                        )
+                        if self._private_stage_audit is not None:
+                            if not stages or any(stage is None for stage in stages):
+                                raise RuntimeError(
+                                    "private event stage result is incomplete"
+                                )
+                            await _await_result(
+                                self._private_stage_audit(stages)
+                            )
+                            await _await_result(
+                                self._private_stage_finalize(event, stages)
+                            )
                     except asyncio.CancelledError:
                         raise
                     except GateStreamFailure as error:

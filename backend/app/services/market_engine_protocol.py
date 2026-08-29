@@ -39,6 +39,7 @@ _CLIENT_TYPES = frozenset(
         "candidate_prepared",
         "candidate_rejected",
         "order_dispatch_result",
+        "recovery_required",
     }
 )
 
@@ -439,6 +440,16 @@ class ResnapshotRequest:
     expected_state_version: int
     aggregate: AggregateRootExpectation | None
     transition: CrossSymbolTransitionRequest | None
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryRequired:
+    request_id: str
+    reason: Literal["private_event_recovery"]
+    engine_generation: str
+    strategy_group_id: int
+    expected_config_version: int
+    expected_state_version: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -892,6 +903,23 @@ def resnapshot_required(
     )
 
 
+def recovery_required(
+    header: FrameHeader, required: RecoveryRequired
+) -> ClientFrame:
+    payload = _mapping(_snapshot_to_wire(required))
+    validated = _decode_recovery_required(payload)
+    if (
+        header.engine_generation != validated.engine_generation
+        or header.strategy_group_id != validated.strategy_group_id
+    ):
+        raise ValueError("recovery required frame identity conflicts")
+    return ClientFrame(
+        header=header,
+        message_type="recovery_required",
+        payload=payload,
+    )
+
+
 def state_snapshot_frame(header: FrameHeader, snapshot: StateSnapshot) -> ClientFrame:
     if not isinstance(snapshot, StateSnapshot):
         raise ValueError("state snapshot is invalid")
@@ -1228,6 +1256,13 @@ def _validate_wire(wire: Mapping[str, object], allowed_types: frozenset[str]) ->
         _validate_candidate_prepared_payload(_mapping(wire.get("payload")))
     elif message_type == "candidate_prepared_accepted":
         _decode_candidate_prepared_accepted(_mapping(wire.get("payload")))
+    elif message_type == "recovery_required":
+        required = _decode_recovery_required(_mapping(wire.get("payload")))
+        if (
+            required.engine_generation != wire.get("engine_generation")
+            or required.strategy_group_id != wire.get("strategy_group_id")
+        ):
+            raise ValueError("recovery required frame identity conflicts")
     _validate_versions(wire)
 
 
@@ -1415,6 +1450,7 @@ def _decode_resnapshot_request(payload: Mapping[str, object]) -> ResnapshotReque
         "invalid_snapshot",
         "version_gap",
         "candidate_conflict",
+        "private_event_recovery",
         "aggregate_recovery",
         "cross_symbol_transition",
     }:
@@ -1457,6 +1493,27 @@ def _decode_resnapshot_request(payload: Mapping[str, object]) -> ResnapshotReque
         expected_state_version=_positive_int(payload.get("expected_state_version")),
         aggregate=aggregate,
         transition=transition,
+    )
+
+
+def _decode_recovery_required(payload: Mapping[str, object]) -> RecoveryRequired:
+    expected = {item.name for item in fields(RecoveryRequired)}
+    if set(payload) != expected:
+        raise ValueError("recovery required schema is invalid")
+    reason = _text(payload.get("reason"))
+    if reason != "private_event_recovery":
+        raise ValueError("recovery required reason is invalid")
+    return RecoveryRequired(
+        request_id=_identifier(payload.get("request_id")),
+        reason=reason,
+        engine_generation=_identifier(payload.get("engine_generation")),
+        strategy_group_id=_positive_int(payload.get("strategy_group_id")),
+        expected_config_version=_positive_int(
+            payload.get("expected_config_version")
+        ),
+        expected_state_version=_positive_int(
+            payload.get("expected_state_version")
+        ),
     )
 
 

@@ -547,6 +547,32 @@ pub struct ResnapshotRequest {
     pub transition: Option<CrossSymbolTransitionRequest>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryRequired {
+    pub request_id: String,
+    pub reason: String,
+    pub engine_generation: String,
+    pub strategy_group_id: u64,
+    pub expected_config_version: u64,
+    pub expected_state_version: u64,
+}
+
+impl RecoveryRequired {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if !valid_identifier(&self.request_id)
+            || self.reason != "private_event_recovery"
+            || !valid_identifier(&self.engine_generation)
+            || self.strategy_group_id == 0
+            || self.expected_config_version == 0
+            || self.expected_state_version == 0
+        {
+            return Err(ProtocolError::InvalidHeader);
+        }
+        Ok(())
+    }
+}
+
 impl ResnapshotRequest {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         if !valid_identifier(&self.request_id)
@@ -564,6 +590,7 @@ impl ResnapshotRequest {
                     | "invalid_snapshot"
                     | "version_gap"
                     | "candidate_conflict"
+                    | "private_event_recovery"
                     | "aggregate_recovery"
                     | "cross_symbol_transition"
             )
@@ -605,6 +632,7 @@ pub enum ClientMessage {
     CandidatePrepared(CandidatePrepared),
     CandidateRejected(Value),
     OrderDispatchResult(Value),
+    RecoveryRequired(RecoveryRequired),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -717,6 +745,7 @@ fn validate_type_and_candidate(value: &Value) -> Result<(), ProtocolError> {
             | "candidate_prepared"
             | "candidate_rejected"
             | "order_dispatch_result"
+            | "recovery_required"
             | "engine_ready"
             | "order_candidate"
             | "engine_health"
@@ -758,6 +787,22 @@ fn validate_type_and_candidate(value: &Value) -> Result<(), ProtocolError> {
             != Some(request.engine_generation.as_str())
             || object.get("strategy_group_id").and_then(Value::as_u64)
                 != Some(request.strategy_group_id)
+        {
+            return Err(ProtocolError::InvalidHeader);
+        }
+    } else if typ == "recovery_required" {
+        let required: RecoveryRequired = serde_json::from_value(
+            object
+                .get("payload")
+                .ok_or(ProtocolError::InvalidHeader)?
+                .clone(),
+        )
+        .map_err(json_error)?;
+        required.validate()?;
+        if object.get("engine_generation").and_then(Value::as_str)
+            != Some(required.engine_generation.as_str())
+            || object.get("strategy_group_id").and_then(Value::as_u64)
+                != Some(required.strategy_group_id)
         {
             return Err(ProtocolError::InvalidHeader);
         }

@@ -46,7 +46,7 @@ use crate::{
     protocol::{
         CandidatePreparedAccepted, ClientFrame, ClientMessage, EngineFrame, EngineMessage,
         FrameHeader, FrameTracker, MAX_CONTROL_FRAME_BYTES, OrderCandidate, PROTOCOL_VERSION,
-        ProtocolError, ResnapshotRequest, decode_frame, encode_frame,
+        ProtocolError, RecoveryRequired, ResnapshotRequest, decode_frame, encode_frame,
     },
     state::{
         AggregateDependencySnapshot, CrossSymbolAggregateSnapshot, CrossSymbolAllocationSnapshot,
@@ -554,6 +554,39 @@ impl Runtime {
         self.seed_quotes.clear();
         self.resnapshot = Some(request.clone());
         Ok(Some(request))
+    }
+
+    fn latch_private_recovery(
+        &mut self,
+        required: RecoveryRequired,
+    ) -> Result<ResnapshotRequest, ServerFault> {
+        required.validate().map_err(protocol_fault)?;
+        if self.phase != ControlPhase::Running
+            || self.resnapshot.is_some()
+            || self.engine_generation.as_deref() != Some(required.engine_generation.as_str())
+            || self.strategy_group_id != Some(required.strategy_group_id)
+            || self.config_version != Some(required.expected_config_version)
+            || self.state_version != Some(required.expected_state_version)
+        {
+            return Err(ServerFault::ControlState);
+        }
+        let request = ResnapshotRequest {
+            request_id: required.request_id,
+            reason: required.reason,
+            engine_generation: required.engine_generation,
+            strategy_group_id: required.strategy_group_id,
+            expected_config_version: required.expected_config_version,
+            expected_state_version: required.expected_state_version,
+            aggregate: None,
+            transition: None,
+        };
+        request.validate().map_err(protocol_fault)?;
+        self.ready = false;
+        self.ready_announced = false;
+        self.fresh.clear();
+        self.seed_quotes.clear();
+        self.resnapshot = Some(request.clone());
+        Ok(request)
     }
 
     fn outbound(&self, message: EngineMessage) -> Result<EngineFrame, ServerFault> {
@@ -1080,6 +1113,12 @@ async fn control_handler(
                     apply_engine_update(&mut state, |engine| engine.apply_dispatch_result(update))?;
                     capture_and_publish_resnapshot(&mut state, &outbound)?;
                     commit_frame_tracker = state.resnapshot.is_none();
+                }
+                ClientMessage::RecoveryRequired(required) => {
+                    require_running_identity(&mut state, &frame.header)?;
+                    state.latch_private_recovery(required)?;
+                    state.publish_resnapshot(&outbound)?;
+                    commit_frame_tracker = false;
                 }
             }
             if commit_frame_tracker {
