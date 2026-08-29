@@ -1,8 +1,15 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import json
+
+from sqlalchemy import select
+
+from app.api.position_audit import _market_engine_audit
+from app.schemas.position_audit import CrossSymbolAggregateAuditResponse
 
 from app.models import (
     ApiConnection,
+    AuditLog,
     CrossAggregateAllocation,
     CrossAggregateGroup,
     ExecutionCycleRuntime,
@@ -11,6 +18,8 @@ from app.models import (
     PositionAuditSnapshot,
     SideCycle,
     StrategyConfig,
+    StrategyGroup,
+    StrategyGroupSymbol,
     StrategyRun,
     VirtualBatch,
 )
@@ -18,6 +27,174 @@ from app.models import (
 
 PASSWORD = "local-admin-password-2026"
 NOW = datetime(2026, 8, 11, 5, 0, tzinfo=timezone.utc)
+
+
+def _seed_market_engine_checkpoint(
+    database,
+    run_id: int,
+    *,
+    mode: str = "shadow",
+    observed_at: datetime | None = None,
+    ready: bool = True,
+    faults: list[str] | None = None,
+    shadow_mismatched: int = 0,
+):
+    at = observed_at or datetime.now(timezone.utc)
+    with database.session() as session:
+        run = session.get(StrategyRun, run_id)
+        strategy = session.get(StrategyConfig, run.strategy_id)
+        group = StrategyGroup(
+            name="audit-engine-group",
+            api_connection_id=run.api_connection_id,
+            cross_symbol_aggregate_enabled=True,
+            status="running",
+        )
+        session.add(group)
+        session.flush()
+        session.add(
+            StrategyGroupSymbol(
+                group_id=group.id,
+                strategy_id=strategy.id,
+                contract=run.contract,
+                leverage=Decimal("20"),
+                base_margin_usdt=Decimal("30"),
+                lifecycle_state="running",
+            )
+        )
+        detail = {
+            "schema_version": 1,
+            "mode": mode,
+            "engine_generation": "gen-audit-1",
+            "observed_at": at.isoformat(),
+            "health_observed_at": at.isoformat(),
+            "health": {
+                "ws_generation": 4,
+                "plan_epoch": 7,
+                "gate_plan_epoch": 7,
+                "subscription_count": 1,
+                "subscriptions": [run.contract],
+                "last_control_frame_at": int(at.timestamp() * 1000) - 20,
+                "last_public_frame_at": int(at.timestamp() * 1000) - 10,
+                "last_public_receipt_at": int(at.timestamp() * 1000) - 9,
+                "batch_count": 31,
+                "batch_events": 8,
+                "last_batch_at": int(at.timestamp() * 1000) - 8,
+                "last_batch_events": 2,
+                "last_batch_duration_us": 39,
+                "batch_duration_us_p50": 42,
+                "batch_duration_us_p99": 91,
+                "batch_duration_us_max": 110,
+                "buffer_depth": 0,
+                "buffer_high_water": 12,
+                "candidate_count": 5,
+                "ready": ready,
+                "resnapshot_reason": None,
+                "faults": faults or [],
+                "symbol_quotes": [
+                    {
+                        "contract": run.contract,
+                        "bid": "114.380000000000000000",
+                        "ask": "114.400000000000000000",
+                        "received_at": int(at.timestamp() * 1000) - 9,
+                    }
+                ],
+                "strategy_audits": [
+                    {
+                        "contract": run.contract,
+                        "side": "long",
+                        "dynamic_layer": 7,
+                        "replenishment_armed": True,
+                        "replenishment_peak": "113.000000000000000000",
+                        "replenishment_callback_price": "114.130000000000000000",
+                        "take_profit_tier": None,
+                        "take_profit_peak_rate": "0.000000000000000000",
+                        "take_profit_callback_price": None,
+                    }
+                ],
+                "aggregate_audits": [],
+            },
+            "candidates": {
+                run.contract: {
+                    "candidate_id": "candidate-audit-1",
+                    "trigger_identity": "cross:SOXL_USDT:long:7",
+                    "purpose": "cross_take_profit",
+                    "contract": run.contract,
+                    "side": "sell",
+                    "quantity": "1.000000000000000000",
+                    "reduce_only": True,
+                    "layer_no": 7,
+                    "quote_sequence": 88,
+                    "quote_received_at": int(at.timestamp() * 1000) - 9,
+                    "config_version": 7,
+                    "position_version": 12,
+                    "aggregate_group_version": 3,
+                    "calculation_evidence": {
+                        "trigger_price": "114.390000000000000000",
+                        "bid": "114.380000000000000000",
+                        "ask": "114.400000000000000000",
+                        "interval_peak": "0.012500000000000000",
+                        "callback_price": "114.390000000000000000",
+                        "actual_layer": 7,
+                        "share": "0.050000000000000000",
+                        "source_value": "30.000000000000000000",
+                        "target_reference_price": "101.250000000000000000",
+                        "quantity_before_rounding": "1.481481481481481481",
+                        "quantity_after_rounding": "1.000000000000000000",
+                        "batch_ids": ["SOXL_USDT:long", "BTC_USDT:short"],
+                    },
+                    "aggregate_plan": {
+                        "kind": "cross_symbol",
+                        "aggregate_group_id": 3,
+                        "role": "source",
+                        "cycle_id": 11,
+                        "side": "long",
+                        "leg_id": 17,
+                        "allocations": [],
+                    },
+                }
+            },
+        }
+        session.add(
+            AuditLog(
+                event_type="market_engine.health_checkpoint",
+                result="healthy" if ready and not faults else "failed",
+                actor_user_id=None,
+                resource_type="strategy_group",
+                resource_id=str(group.id),
+                redacted_detail=json.dumps(detail, sort_keys=True),
+                created_at=at,
+            )
+        )
+        if mode == "shadow":
+            eligible = shadow_mismatched == 0
+            session.add(
+                AuditLog(
+                    event_type="market_engine.shadow_summary",
+                    result="success" if eligible else "ineligible",
+                    actor_user_id=None,
+                    resource_type="strategy_group",
+                    resource_id=str(group.id),
+                    redacted_detail=json.dumps(
+                        {
+                            "engine_generation": "gen-audit-1",
+                            "observed_at_ms": int(at.timestamp() * 1000),
+                            "event_count": 80,
+                            "candidate_count": 5,
+                            "matched": 5 - min(shadow_mismatched, 5),
+                            "mismatched": shadow_mismatched,
+                            "pending_python": 0,
+                            "pending_rust": 0,
+                            "buffer_high_water": 12,
+                            "promotion_eligible": eligible,
+                            "persistence_errors": 0,
+                        },
+                        sort_keys=True,
+                    ),
+                    created_at=at,
+                )
+            )
+        session.commit()
+        return group.id
 
 
 def _seed(database):
@@ -674,3 +851,294 @@ def test_history_rejects_invalid_filters_and_cursor(test_context):
     assert client.get(
         "/api/position-audit/history", params={"limit": 101}
     ).status_code == 422
+
+
+def test_layers_expose_fresh_shadow_engine_health_and_decimal_evidence(test_context):
+    client, database, settings = test_context
+    settings.market_engine_mode = "shadow"
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    active_id, _stopped_id = _seed(database)
+    _seed_market_engine_checkpoint(database, active_id)
+
+    response = client.get("/api/position-audit/layers")
+
+    assert response.status_code == 200
+    engine = response.json()[0]["engine"]
+    assert engine["mode"] == "shadow"
+    assert engine["status"] == "healthy"
+    assert engine["healthy"] is True
+    assert engine["promotion_eligible"] is True
+    assert engine["engine_generation"] == "gen-audit-1"
+    assert engine["observed_at"].endswith(("Z", "+00:00"))
+    assert engine["ws_generation"] == 4
+    assert engine["subscriptions"] == ["SOXL_USDT"]
+    assert engine["batch_events"] == 8
+    assert engine["last_batch_events"] == 2
+    assert engine["last_batch_duration_us"] == 39
+    assert engine["last_batch_at"].endswith(("Z", "+00:00"))
+    assert engine["batch_duration_us_p50"] == 42
+    assert engine["buffer_high_water"] == 12
+    assert engine["bid"] == "114.380000000000000000"
+    assert engine["ask"] == "114.400000000000000000"
+    assert engine["dynamic_layer"] == 7
+    assert engine["trigger_zone"] == "replenishment"
+    assert engine["peak"] == "113.000000000000000000"
+    assert engine["pullback_price"] == "114.130000000000000000"
+    assert engine["side_audits"][0]["side"] == "long"
+    assert engine["side_audits"][0]["replenishment_armed"] is True
+    assert engine["cross_target_contract"] is None
+    assert engine["cross_selection_share"] is None
+    assert engine["cross_current_pnl_rate"] is None
+    candidate = engine["latest_candidate"]
+    assert candidate["quantity"] == "1.000000000000000000"
+    assert candidate["quantity_before_rounding"] == "1.481481481481481481"
+    assert candidate["quantity_after_rounding"] == "1.000000000000000000"
+    assert candidate["aggregate_kind"] == "cross_symbol"
+    assert candidate["aggregate_role"] == "source"
+    assert candidate["quote_received_at"].endswith(("Z", "+00:00"))
+
+
+def test_layers_expose_python_mode_without_rust_checkpoint(test_context):
+    client, database, _settings = test_context
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    active_id, _stopped_id = _seed(database)
+    _seed_market_engine_checkpoint(database, active_id, mode="rust")
+
+    run = client.get("/api/position-audit/layers").json()[0]
+
+    assert run["engine_mode"] == "python"
+    assert run["engine"] is None
+
+
+def test_same_symbol_candidate_cannot_override_current_cross_symbol_share(test_context):
+    _client, database, settings = test_context
+    settings.market_engine_mode = "shadow"
+    active_id, _stopped_id = _seed(database)
+    group_id = _seed_market_engine_checkpoint(database, active_id)
+    with database.session() as session:
+        checkpoint = session.scalar(
+            select(AuditLog).where(
+                AuditLog.event_type == "market_engine.health_checkpoint"
+            )
+        )
+        detail = json.loads(checkpoint.redacted_detail)
+        candidate = detail["candidates"]["SOXL_USDT"]
+        candidate["calculation_evidence"]["share"] = "0.500000000000000000"
+        candidate["aggregate_plan"]["kind"] = "same_symbol"
+        candidate["aggregate_plan"]["role"] = "initiator"
+        detail["health"]["aggregate_audits"] = [
+            {
+                "kind": "cross_symbol",
+                "aggregate_group_id": 9,
+                "source_contract": "SOXL_USDT",
+                "source_side": "long",
+                "target_contract": "BTC_USDT",
+                "target_side": "short",
+                "current_rate": "1.750000000000000000",
+                "dynamic_layer": 7,
+                "selection_share": "0.050000000000000000",
+                "active_tier": 1,
+                "peak_rate": "2.000000000000000000",
+                "trigger_rate": "1.700000000000000000",
+                "callback_price": None,
+            }
+        ]
+        detail["health"]["subscriptions"] = ["BTC_USDT", "SOXL_USDT"]
+        detail["health"]["subscription_count"] = 2
+        detail["health"]["symbol_quotes"].insert(
+            0,
+            {
+                "contract": "BTC_USDT",
+                "bid": "60000.000000000000000000",
+                "ask": "60001.000000000000000000",
+                "received_at": int(datetime.now(timezone.utc).timestamp() * 1000),
+            },
+        )
+        checkpoint.redacted_detail = json.dumps(detail, sort_keys=True)
+        session.commit()
+
+        cross = CrossSymbolAggregateAuditResponse(
+            group_id=9,
+            owner_contract="SOXL_USDT",
+            source_contract="SOXL_USDT",
+            source_side="long",
+            target_contract="BTC_USDT",
+            target_side="short",
+            target_loss_layers=7,
+            target_layer_count=7,
+            selection_share="0.050000000000000000",
+            target_quantity="1.000000000000000000",
+            projected_source_pnl_usdt="1.000000000000000000",
+            projected_target_pnl_usdt="-0.500000000000000000",
+            projected_combined_pnl_usdt="0.500000000000000000",
+            current_profit_rate="1.250000000000000000",
+            peak_profit_rate="1.500000000000000000",
+            trigger_profit_rate="1.350000000000000000",
+            active_tier=1,
+            realized_combined_pnl_usdt=None,
+            realized_profit_rate=None,
+            status="tracking",
+            version=3,
+        )
+        audit = _market_engine_audit(
+            session,
+            group_id=group_id,
+            contract="SOXL_USDT",
+            configured_mode="shadow",
+            timeout_seconds=settings.market_engine_health_timeout_seconds,
+            cross_aggregates=[cross],
+        )
+        completed = _market_engine_audit(
+            session,
+            group_id=group_id,
+            contract="SOXL_USDT",
+            configured_mode="shadow",
+            timeout_seconds=settings.market_engine_health_timeout_seconds,
+            cross_aggregates=[cross.model_copy(update={"status": "completed"})],
+        )
+
+    assert audit is not None
+    assert audit.cross_target_contract == "BTC_USDT"
+    assert audit.cross_selection_share == "0.050000000000000000"
+    assert audit.cross_current_pnl_rate == "1.750000000000000000"
+    assert completed is not None
+    assert completed.cross_target_contract is None
+    assert completed.cross_selection_share is None
+
+
+def test_layers_marks_shadow_mismatch_unhealthy(test_context):
+    client, database, settings = test_context
+    settings.market_engine_mode = "shadow"
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    active_id, _stopped_id = _seed(database)
+    _seed_market_engine_checkpoint(database, active_id, shadow_mismatched=1)
+
+    engine = client.get("/api/position-audit/layers").json()[0]["engine"]
+
+    assert engine["mode"] == "shadow"
+    assert engine["status"] == "shadow_mismatch"
+    assert engine["healthy"] is False
+    assert engine["promotion_eligible"] is False
+
+
+def test_layers_does_not_inherit_shadow_mismatch_from_old_engine_generation(
+    test_context,
+):
+    client, database, settings = test_context
+    settings.market_engine_mode = "shadow"
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    active_id, _stopped_id = _seed(database)
+    _seed_market_engine_checkpoint(database, active_id, shadow_mismatched=1)
+    with database.session() as session:
+        checkpoint = session.scalar(
+            select(AuditLog).where(
+                AuditLog.event_type == "market_engine.health_checkpoint"
+            )
+        )
+        detail = json.loads(checkpoint.redacted_detail)
+        detail["engine_generation"] = "gen-audit-2"
+        checkpoint.redacted_detail = json.dumps(detail, sort_keys=True)
+        session.commit()
+
+    engine = client.get("/api/position-audit/layers").json()[0]["engine"]
+
+    assert engine["engine_generation"] == "gen-audit-2"
+    assert engine["status"] == "healthy"
+    assert engine["healthy"] is True
+    assert engine["promotion_eligible"] is None
+
+
+def test_layers_marks_rust_fault_failed_without_inventing_unavailable_fields(
+    test_context,
+):
+    client, database, settings = test_context
+    settings.market_engine_mode = "rust"
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    active_id, _stopped_id = _seed(database)
+    _seed_market_engine_checkpoint(
+        database,
+        active_id,
+        mode="rust",
+        ready=False,
+        faults=["public_ws_reconnect"],
+    )
+    with database.session() as session:
+        checkpoint = session.scalar(
+            select(AuditLog).where(
+                AuditLog.event_type == "market_engine.health_checkpoint"
+            )
+        )
+        detail = json.loads(checkpoint.redacted_detail)
+        detail["health"]["symbol_quotes"] = []
+        detail["health"]["strategy_audits"] = []
+        detail["health"]["aggregate_audits"] = []
+        detail["candidates"] = {}
+        checkpoint.redacted_detail = json.dumps(detail, sort_keys=True)
+        session.commit()
+
+    engine = client.get("/api/position-audit/layers").json()[0]["engine"]
+
+    assert engine["mode"] == "rust"
+    assert engine["status"] == "failed"
+    assert engine["healthy"] is False
+    assert engine["promotion_eligible"] is None
+    assert engine["bid"] is None
+    assert engine["ask"] is None
+    assert engine["dynamic_layer"] is None
+    assert engine["latest_candidate"] is None
+    assert engine["faults"] == ["public_ws_reconnect"]
+
+
+def test_layers_marks_stale_engine_health_unhealthy(test_context):
+    client, database, settings = test_context
+    settings.market_engine_mode = "rust"
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    active_id, _stopped_id = _seed(database)
+    _seed_market_engine_checkpoint(
+        database,
+        active_id,
+        mode="rust",
+        observed_at=(
+            datetime.now(timezone.utc)
+            - timedelta(seconds=settings.market_engine_health_timeout_seconds + 2)
+        ),
+    )
+    with database.session() as session:
+        checkpoint = session.scalar(
+            select(AuditLog).where(
+                AuditLog.event_type == "market_engine.health_checkpoint"
+            )
+        )
+        detail = json.loads(checkpoint.redacted_detail)
+        detail["observed_at"] = datetime.now(timezone.utc).isoformat()
+        detail["candidates"]["SOXL_USDT"]["quote_received_at"] = int(
+            datetime.now(timezone.utc).timestamp() * 1000
+        )
+        checkpoint.redacted_detail = json.dumps(detail, sort_keys=True)
+        session.commit()
+
+    engine = client.get("/api/position-audit/layers").json()[0]["engine"]
+
+    assert engine["status"] == "stale"
+    assert engine["healthy"] is False
+
+
+def test_layers_marks_future_engine_health_stale(test_context):
+    client, database, settings = test_context
+    settings.market_engine_mode = "rust"
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    active_id, _stopped_id = _seed(database)
+    _seed_market_engine_checkpoint(
+        database,
+        active_id,
+        mode="rust",
+        observed_at=(
+            datetime.now(timezone.utc)
+            + timedelta(seconds=settings.market_engine_health_timeout_seconds + 2)
+        ),
+    )
+
+    engine = client.get("/api/position-audit/layers").json()[0]["engine"]
+
+    assert engine["status"] == "stale"
+    assert engine["healthy"] is False

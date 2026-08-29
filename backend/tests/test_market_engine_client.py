@@ -13,6 +13,9 @@ from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
 from app.services.market_engine_client import (
     MarketEngineClient,
     MarketEngineClientFailure,
+    _valid_aggregate_audit,
+    _valid_strategy_audit,
+    _valid_symbol_quote,
 )
 from app.services.live_group_runtime import LiveGroupExecutionWorker
 from app.services.market_engine_protocol import (
@@ -43,6 +46,99 @@ def _settings(**overrides: object) -> Settings:
     }
     values.update(overrides)
     return Settings(**values)
+
+
+@pytest.mark.parametrize(
+    ("bid", "ask"),
+    (
+        ("0.000000000000000000", "1.000000000000000000"),
+        ("-1.000000000000000000", "1.000000000000000000"),
+        ("2.000000000000000000", "1.000000000000000000"),
+    ),
+)
+def test_symbol_quote_audit_requires_positive_ordered_bbo(bid: str, ask: str) -> None:
+    assert not _valid_symbol_quote(
+        {
+            "contract": "SOXL_USDT",
+            "bid": bid,
+            "ask": ask,
+            "received_at": 1_786_330_923_100,
+        },
+        ["SOXL_USDT"],
+    )
+
+
+def test_symbol_quote_audit_accepts_exact_subscribed_bbo() -> None:
+    assert _valid_symbol_quote(
+        {
+            "contract": "SOXL_USDT",
+            "bid": "100.000000000000000000",
+            "ask": "101.000000000000000000",
+            "received_at": 1_786_330_923_100,
+        },
+        ["SOXL_USDT"],
+    )
+
+
+def test_strategy_audit_validation_requires_consistent_live_trackers() -> None:
+    audit = {
+        "contract": "SOXL_USDT",
+        "side": "long",
+        "dynamic_layer": 1,
+        "replenishment_armed": True,
+        "replenishment_peak": "94.000000000000000000",
+        "replenishment_callback_price": "94.940000000000000000",
+        "take_profit_tier": None,
+        "take_profit_peak_rate": "0.000000000000000000",
+        "take_profit_callback_price": None,
+    }
+    assert _valid_strategy_audit(audit, ["SOXL_USDT"])
+    assert not _valid_strategy_audit(
+        {**audit, "replenishment_armed": False}, ["SOXL_USDT"]
+    )
+    assert not _valid_strategy_audit(
+        {
+            **audit,
+            "replenishment_armed": False,
+            "replenishment_peak": None,
+            "replenishment_callback_price": None,
+            "take_profit_tier": 4,
+            "take_profit_peak_rate": "5.000000000000000000",
+            "take_profit_callback_price": None,
+        },
+        ["SOXL_USDT"],
+    )
+
+
+def test_aggregate_audit_validation_distinguishes_price_and_rate_callbacks() -> None:
+    cross = {
+        "kind": "cross_symbol",
+        "aggregate_group_id": 9,
+        "source_contract": "SOXL_USDT",
+        "source_side": "long",
+        "target_contract": "BTC_USDT",
+        "target_side": "short",
+        "current_rate": "-1.250000000000000000",
+        "dynamic_layer": 7,
+        "selection_share": "0.050000000000000000",
+        "active_tier": 1,
+        "peak_rate": "2.000000000000000000",
+        "trigger_rate": "1.700000000000000000",
+        "callback_price": None,
+    }
+    subscriptions = ["BTC_USDT", "SOXL_USDT"]
+    assert _valid_aggregate_audit(cross, subscriptions)
+    assert not _valid_aggregate_audit(
+        {**cross, "callback_price": "100.000000000000000000"}, subscriptions
+    )
+    same = {
+        **cross,
+        "kind": "same_symbol",
+        "target_contract": "SOXL_USDT",
+        "target_side": "short",
+        "callback_price": "104.500000000000000000",
+    }
+    assert _valid_aggregate_audit(same, ["SOXL_USDT"])
 
 
 def test_market_engine_settings_are_strict_and_python_is_the_default() -> None:
@@ -192,6 +288,9 @@ def _health(
     ws_generation: int = 1,
     plan_epoch: int = 1,
     gate_plan_epoch: int = 1,
+    symbol_quotes: list[dict[str, object]] | None = None,
+    strategy_audits: list[dict[str, object]] | None = None,
+    aggregate_audits: list[dict[str, object]] | None = None,
 ) -> bytes:
     return encode_frame(
         EngineFrame(
@@ -208,6 +307,9 @@ def _health(
                 "last_public_receipt_at": None,
                 "batch_count": 0,
                 "batch_events": 0,
+                "last_batch_at": None,
+                "last_batch_events": 0,
+                "last_batch_duration_us": 0,
                 "batch_duration_us_p50": 0,
                 "batch_duration_us_p99": 0,
                 "batch_duration_us_max": 0,
@@ -217,6 +319,13 @@ def _health(
                 "ready": ready,
                 "resnapshot_reason": resnapshot_reason,
                 "faults": [] if faults is None else faults,
+                "symbol_quotes": [] if symbol_quotes is None else symbol_quotes,
+                "strategy_audits": (
+                    [] if strategy_audits is None else strategy_audits
+                ),
+                "aggregate_audits": (
+                    [] if aggregate_audits is None else aggregate_audits
+                ),
             },
         )
     )
@@ -1290,6 +1399,30 @@ async def test_ready_health_requires_positive_plan_epochs() -> None:
     with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_RUST_FAULT"):
         await anext(client.events())
     with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_RUST_FAULT"):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_health_rejects_symbol_quote_outside_subscription_plan() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    reader.feed_data(
+        _health(
+            symbol_quotes=[
+                {
+                    "contract": "SOXL_USDT",
+                    "bid": "100.000000000000000000",
+                    "ask": "101.000000000000000000",
+                    "received_at": 1_786_330_923_165,
+                }
+            ],
+            message_id="123e4567-e89b-12d3-a456-426614174059",
+            sent_at=1_786_330_923_166,
+        )
+    )
+
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_PROTOCOL"):
+        await anext(client.events())
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_PROTOCOL"):
         fence.assert_open()
 
 

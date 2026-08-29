@@ -1,8 +1,9 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 
 import App from '../App'
+import { PositionAuditPage } from './PositionAuditPage'
 
 
 const json = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body), {
@@ -76,6 +77,7 @@ const layers = [{
 }]
 
 afterEach(() => {
+  vi.useRealTimers()
   window.history.pushState({}, '', '/')
   vi.restoreAllMocks()
 })
@@ -295,4 +297,225 @@ test('position audit shows cross-symbol profit without a virtual cross-symbol pr
   expect(await screen.findByText('目标 BTC_USDT 多仓 · 参考10层 · 比例5.00% · 聚合1张')).toBeInTheDocument()
   expect(screen.getByText('跨币种聚合盈亏 1.25%')).toBeInTheDocument()
   expect(screen.queryByText(/虚拟聚合价/)).not.toBeInTheDocument()
+})
+
+
+test('position audit renders Rust shadow and active engine evidence on each layer card', async () => {
+  const candidate = {
+    candidate_id: 'cand-1',
+    trigger_identity: 'trigger-1',
+    purpose: 'take_profit',
+    side: 'sell',
+    quantity: '3',
+    reduce_only: true,
+    layer_no: 4,
+    quote_sequence: 81,
+    quote_received_at: '2026-08-29T05:00:00Z',
+    trigger_price: '103',
+    bid: '101.1',
+    ask: '101.2',
+    interval_peak: '104',
+    callback_price: '103',
+    actual_layer: 4,
+    share: '0.05',
+    source_value: '300',
+    target_reference_price: '60000',
+    quantity_before_rounding: '3.4',
+    quantity_after_rounding: '3',
+    batch_ids: ['10', '11'],
+    aggregate_kind: 'cross_symbol',
+    aggregate_role: 'source',
+  }
+  const engineBase = {
+    healthy: false,
+    promotion_eligible: false,
+    engine_generation: 'gen-7',
+    observed_at: '2026-08-29T05:00:01Z',
+    ws_generation: 9,
+    subscriptions: ['SHADOW_USDT'],
+    last_batch_at: '2026-08-29T05:00:00Z',
+    last_batch_events: 3,
+    last_batch_duration_us: 19,
+    batch_events: 12,
+    batch_duration_us_p50: 21,
+    batch_duration_us_p99: 77,
+    batch_duration_us_max: 88,
+    buffer_depth: 2,
+    buffer_high_water: 7,
+    bid: '101.1',
+    ask: '101.2',
+    quote_received_at: '2026-08-29T05:00:00Z',
+    dynamic_layer: null,
+    trigger_zone: null,
+    peak: null,
+    pullback_price: null,
+    side_audits: [{
+      side: 'long' as const,
+      dynamic_layer: 7,
+      replenishment_armed: true,
+      replenishment_peak: '94',
+      replenishment_callback_price: '94.94',
+      take_profit_tier: null,
+      take_profit_peak_rate: '0',
+      take_profit_callback_price: null,
+    }],
+    aggregate_audits: [{
+      kind: 'cross_symbol' as const,
+      aggregate_group_id: 9,
+      source_contract: 'SHADOW_USDT',
+      source_side: 'long' as const,
+      target_contract: 'BTC_USDT',
+      target_side: 'short' as const,
+      current_rate: '1.25',
+      dynamic_layer: 7,
+      selection_share: '0.05',
+      active_tier: 1,
+      peak_rate: '2',
+      trigger_rate: '1.7',
+      callback_price: null,
+    }],
+    cross_target_contract: 'BTC_USDT',
+    cross_selection_share: '0.05',
+    cross_current_pnl_rate: '1.25',
+    faults: ['shadow candidate differs'],
+    latest_candidate: candidate,
+  }
+  const engineRuns = [{
+    strategy_id: 1,
+    strategy_name: 'Shadow strategy',
+    run_id: 71,
+    contract: 'SHADOW_USDT',
+    run_status: 'running',
+    updated_at: '2026-08-29T05:00:01Z',
+    engine: { ...engineBase, mode: 'shadow', status: 'shadow_mismatch' },
+    sides: [],
+  }, {
+    strategy_id: 2,
+    strategy_name: 'Rust strategy',
+    run_id: 72,
+    contract: 'RUST_USDT',
+    run_status: 'running',
+    updated_at: '2026-08-29T05:00:01Z',
+    engine: {
+      ...engineBase,
+      mode: 'rust',
+      status: 'stale',
+      promotion_eligible: null,
+      engine_generation: 'gen-8',
+      subscriptions: ['RUST_USDT'],
+      latest_candidate: null,
+      faults: ['quote stale'],
+    },
+    sides: [],
+  }, {
+    strategy_id: 3,
+    strategy_name: 'Failed strategy',
+    run_id: 73,
+    contract: 'FAILED_USDT',
+    run_status: 'running',
+    updated_at: '2026-08-29T05:00:01Z',
+    engine: {
+      ...engineBase,
+      mode: 'rust',
+      status: 'failed',
+      engine_generation: 'gen-9',
+      subscriptions: ['FAILED_USDT'],
+      latest_candidate: null,
+      faults: ['public websocket failed'],
+    },
+    sides: [],
+  }, {
+    strategy_id: 4,
+    strategy_name: 'Python strategy',
+    run_id: 74,
+    contract: 'PYTHON_USDT',
+    run_status: 'running',
+    updated_at: '2026-08-29T05:00:01Z',
+    engine: null,
+    engine_mode: 'python' as const,
+    sides: [],
+  }]
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+    const path = String(input)
+    if (path.endsWith('/api/position-audit/latest')) return json([])
+    if (path.endsWith('/api/position-audit/layers')) return json(engineRuns)
+    if (path.includes('/api/position-audit/history')) return json({ items: [], next_cursor: null })
+    return json({})
+  }))
+
+  render(<PositionAuditPage />)
+
+  const shadowCard = (await screen.findByRole('heading', { name: 'SHADOW_USDT' })).closest('article')
+  expect(shadowCard).not.toBeNull()
+  expect(within(shadowCard as HTMLElement).getByText('Rust Shadow')).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText('影子不匹配')).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/代次 gen-7.*健康标记 否.*不可推广/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/最后 100ms 批次.*本批 3 事件 \/ 19.*累计 12 事件.*P50 21.*P99 77.*Max 88/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/买一 101.1.*卖一 101.2.*WS #9.*订阅 SHADOW_USDT/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/缓冲 2.*高水位 7/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/动态第 — 层.*触发区 —.*峰值 —.*回调下单 —/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/多仓.*动态浮亏第 7 层.*补仓追踪 已进入.*补仓峰值 94.*补仓回调价 94.94.*止盈档位 未进入/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/跨币聚合 #9.*SHADOW_USDT 多.*BTC_USDT 空.*当前盈亏 1.25%.*动态第 7 层.*比例 5%.*止盈档位 第 1 档.*峰值 2%.*触发收益 1.7%/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/跨币种目标 BTC_USDT.*比例 5%.*盈亏 1.25%/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/最近候选（历史证据）.*cand-1.*trigger-1.*take_profit.*sell 3 张.*Reduce-only/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/报价 #81.*触发 103.*Bid 101.1.*Ask 101.2.*区间峰值 104.*回调 103/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/实际层级 4.*比例 5%.*源价值 300.*目标参考价 60000/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/舍入前 3.4.*舍入后 3.*批次 10, 11.*cross_symbol.*source/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/故障 shadow candidate differs/)).toBeInTheDocument()
+
+  const rustCard = screen.getByRole('heading', { name: 'RUST_USDT' }).closest('article')
+  expect(rustCard).not.toBeNull()
+  expect(within(rustCard as HTMLElement).getByText('Rust Active')).toBeInTheDocument()
+  expect(within(rustCard as HTMLElement).getByText('数据过期')).toBeInTheDocument()
+  expect(within(rustCard as HTMLElement).getByText(/代次 gen-8.*推广待定/)).toBeInTheDocument()
+  expect(within(rustCard as HTMLElement).getByText('暂无候选')).toBeInTheDocument()
+
+  const failedCard = screen.getByRole('heading', { name: 'FAILED_USDT' }).closest('article')
+  expect(failedCard).not.toBeNull()
+  expect(within(failedCard as HTMLElement).getByText('失败')).toBeInTheDocument()
+
+  const pythonCard = screen.getByRole('heading', { name: 'PYTHON_USDT' }).closest('article')
+  expect(pythonCard).not.toBeNull()
+  expect(within(pythonCard as HTMLElement).getByText('Python')).toBeInTheDocument()
+  expect(within(pythonCard as HTMLElement).getByText('当前由 Python 策略引擎计算')).toBeInTheDocument()
+})
+
+
+test('position audit keeps engine polling at exactly 2000ms', async () => {
+  vi.useFakeTimers()
+  let layerRequests = 0
+  let latestRequests = 0
+  let historyRequests = 0
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+    const path = String(input)
+    if (path.endsWith('/api/position-audit/layers')) {
+      layerRequests += 1
+      return json([])
+    }
+    if (path.endsWith('/api/position-audit/latest')) {
+      latestRequests += 1
+      return json([])
+    }
+    if (path.includes('/api/position-audit/history')) {
+      historyRequests += 1
+      return json({ items: [], next_cursor: null })
+    }
+    return json({})
+  }))
+
+  render(<PositionAuditPage />)
+  await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+  expect(layerRequests).toBe(1)
+  expect(latestRequests).toBe(1)
+  expect(historyRequests).toBe(1)
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_999) })
+  expect(layerRequests).toBe(1)
+  expect(latestRequests).toBe(1)
+  expect(historyRequests).toBe(1)
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+  expect(layerRequests).toBe(2)
+  expect(latestRequests).toBe(2)
+  expect(historyRequests).toBe(1)
 })

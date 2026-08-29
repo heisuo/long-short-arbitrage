@@ -1582,6 +1582,18 @@ async fn health_reports_batch_and_buffer_counters_without_tick_level_socket_writ
             assert_eq!(payload["ws_generation"], 1);
             assert_eq!(payload["subscription_count"], 1);
             assert_eq!(payload["subscriptions"], serde_json::json!(["SOXL_USDT"]));
+            assert_eq!(payload["symbol_quotes"][0]["contract"], "SOXL_USDT");
+            assert_eq!(payload["symbol_quotes"][0]["bid"], "101.000000000000000000");
+            assert_eq!(payload["symbol_quotes"][0]["ask"], "102.000000000000000000");
+            assert!(payload["symbol_quotes"][0]["received_at"].as_u64().unwrap() > 0);
+            assert_eq!(payload["strategy_audits"][0]["contract"], "SOXL_USDT");
+            assert_eq!(payload["strategy_audits"][0]["side"], "long");
+            assert_eq!(payload["strategy_audits"][0]["dynamic_layer"], 0);
+            assert_eq!(payload["strategy_audits"][0]["replenishment_armed"], false);
+            assert_eq!(
+                payload["strategy_audits"][0]["take_profit_peak_rate"],
+                "1.000000000000000000"
+            );
             assert!(payload["buffer_high_water"].as_u64().unwrap() >= 1);
             assert!(payload["last_control_frame_at"].as_u64().unwrap() > 0);
             assert!(payload["last_public_receipt_at"].as_u64().unwrap() > 0);

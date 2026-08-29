@@ -678,23 +678,23 @@ git commit -m "test: gate rust activation on shadow parity"
 **Interfaces:**
 - Produces API fields for engine mode/status, WS generation, subscriptions, last batch, batch events/duration, buffer high-water mark, bid/ask, dynamic layer, trigger zone, peak, pullback price, cross target/share/PnL, and latest candidate evidence.
 
-- [ ] **Step 1: Write API schema tests for healthy, shadow mismatch, and failed engine states**
+- [x] **Step 1: Write API schema tests for healthy, shadow mismatch, and failed engine states**
 
 Assert unavailable fields are `null`, decimal fields remain strings, timestamps are UTC, and stale engine health is explicitly marked unhealthy rather than presented as current.
 
-- [ ] **Step 2: Write frontend rendering tests**
+- [x] **Step 2: Write frontend rendering tests**
 
 Assert the audit page renders `Rust Shadow`, `Rust Active`, last 100 ms batch, current bid/ask, buffer high-water mark, and candidate calculation evidence without polling faster than the existing audit interval.
 
-- [ ] **Step 3: Implement a coalesced health checkpoint**
+- [x] **Step 3: Implement a coalesced health checkpoint**
 
 Keep per-second Rust health in Python memory and persist/rebuildable audit snapshots every 2 to 5 seconds. State transitions and mismatches remain immediate durable audit events.
 
-- [ ] **Step 4: Update the page without adding a high-frequency browser stream**
+- [x] **Step 4: Update the page without adding a high-frequency browser stream**
 
 Reuse the current fixed-frequency audit request. Keep engine details compact and separate from actual order/fill records.
 
-- [ ] **Step 5: Run API and frontend tests, then commit**
+- [x] **Step 5: Run API and frontend tests, then commit**
 
 Run: `backend/.venv/Scripts/python.exe -m pytest backend/tests/test_position_audit_api.py backend/tests/test_position_audit_service.py -q`
 

@@ -3,12 +3,14 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timezone
 from decimal import Decimal
+import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_current_session, get_db_session
+from app.api.dependencies import get_app_settings, get_current_session, get_db_session
+from app.core.config import Settings
 from app.domain.execution.ledger import plan_rounded_aggregate_exit
 from app.domain.execution.cross_aggregate import plan_cross_aggregate
 from app.domain.execution.types import Side, VirtualBatchView
@@ -21,6 +23,7 @@ from app.models import (
     ExecutionCycleRuntime,
     ExecutionRunRuntime,
     PositionAuditSnapshot,
+    AuditLog,
     SideCycle,
     StrategyConfig,
     StrategyGroup,
@@ -38,6 +41,10 @@ from app.schemas.position_audit import (
     PositionLayerResponse,
     CrossFirstOrderAggregateAuditResponse,
     CrossSymbolAggregateAuditResponse,
+    MarketEngineAuditResponse,
+    MarketEngineAggregateAuditResponse,
+    MarketEngineCandidateAuditResponse,
+    MarketEngineSideAuditResponse,
     PositionLayerRunResponse,
     PositionLayerSideResponse,
     PositionAuditSnapshotResponse,
@@ -46,6 +53,7 @@ from app.schemas.position_audit import (
 
 router = APIRouter(prefix="/position-audit", tags=["position audit"])
 _ACTIVE_RUN_STATUSES = ("starting", "running", "paused", "reconciling", "error")
+_ENGINE_FUTURE_TOLERANCE_SECONDS = 1.0
 
 
 def _plain(value: Decimal | None) -> str | None:
@@ -53,6 +61,332 @@ def _plain(value: Decimal | None) -> str | None:
         return None
     rendered = format(value, "f")
     return rendered.rstrip("0").rstrip(".") if "." in rendered else rendered
+
+
+def _utc_datetime(value: object) -> datetime | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        try:
+            return datetime.fromtimestamp(value / 1_000, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _audit_candidate(value: object) -> MarketEngineCandidateAuditResponse | None:
+    if not isinstance(value, dict):
+        return None
+    evidence = value.get("calculation_evidence")
+    aggregate = value.get("aggregate_plan")
+    if not isinstance(evidence, dict) or aggregate is not None and not isinstance(
+        aggregate, dict
+    ):
+        return None
+    quote_received_at = _utc_datetime(value.get("quote_received_at"))
+    if quote_received_at is None:
+        return None
+    required_strings = (
+        "candidate_id",
+        "trigger_identity",
+        "purpose",
+        "quantity",
+    )
+    required_evidence = ("trigger_price", "bid", "ask")
+    if any(not isinstance(value.get(field), str) for field in required_strings) or any(
+        not isinstance(evidence.get(field), str) for field in required_evidence
+    ):
+        return None
+    batch_ids = evidence.get("batch_ids", [])
+    if not isinstance(batch_ids, list) or any(
+        not isinstance(item, str) for item in batch_ids
+    ):
+        return None
+    try:
+        return MarketEngineCandidateAuditResponse(
+            candidate_id=value["candidate_id"],
+            trigger_identity=value["trigger_identity"],
+            purpose=value["purpose"],
+            side=value.get("side"),
+            quantity=value["quantity"],
+            reduce_only=value.get("reduce_only"),
+            layer_no=value.get("layer_no"),
+            quote_sequence=value.get("quote_sequence"),
+            quote_received_at=quote_received_at,
+            trigger_price=evidence["trigger_price"],
+            bid=evidence["bid"],
+            ask=evidence["ask"],
+            interval_peak=evidence.get("interval_peak"),
+            callback_price=evidence.get("callback_price"),
+            actual_layer=evidence.get("actual_layer"),
+            share=evidence.get("share"),
+            source_value=evidence.get("source_value"),
+            target_reference_price=evidence.get("target_reference_price"),
+            quantity_before_rounding=evidence.get("quantity_before_rounding"),
+            quantity_after_rounding=evidence.get("quantity_after_rounding"),
+            batch_ids=batch_ids,
+            aggregate_kind=(None if aggregate is None else aggregate.get("kind")),
+            aggregate_role=(None if aggregate is None else aggregate.get("role")),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _market_engine_audit(
+    db: Session,
+    *,
+    group_id: int | None,
+    contract: str,
+    configured_mode: str,
+    timeout_seconds: float,
+    cross_aggregates: list[CrossSymbolAggregateAuditResponse],
+) -> MarketEngineAuditResponse | None:
+    if group_id is None or configured_mode not in {"shadow", "rust"}:
+        return None
+    checkpoint = db.scalar(
+        select(AuditLog)
+        .where(
+            AuditLog.event_type == "market_engine.health_checkpoint",
+            AuditLog.resource_type == "strategy_group",
+            AuditLog.resource_id == str(group_id),
+        )
+        .order_by(AuditLog.id.desc())
+        .limit(1)
+    )
+    if checkpoint is None:
+        return None
+    try:
+        detail = json.loads(checkpoint.redacted_detail or "")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(detail, dict) or detail.get("schema_version") != 1:
+        return None
+    mode = detail.get("mode")
+    generation = detail.get("engine_generation")
+    health = detail.get("health")
+    observed_at = _utc_datetime(detail.get("health_observed_at"))
+    if (
+        mode != configured_mode
+        or not isinstance(generation, str)
+        or not generation
+        or not isinstance(health, dict)
+        or observed_at is None
+    ):
+        return None
+    subscriptions = health.get("subscriptions")
+    faults = health.get("faults")
+    quotes = health.get("symbol_quotes")
+    strategy_audits = health.get("strategy_audits")
+    aggregate_audits = health.get("aggregate_audits")
+    if (
+        not isinstance(subscriptions, list)
+        or any(not isinstance(item, str) for item in subscriptions)
+        or not isinstance(faults, list)
+        or any(not isinstance(item, str) for item in faults)
+        or not isinstance(quotes, list)
+        or not isinstance(strategy_audits, list)
+        or not isinstance(aggregate_audits, list)
+    ):
+        return None
+    quote = next(
+        (
+            item
+            for item in quotes
+            if isinstance(item, dict) and item.get("contract") == contract
+        ),
+        None,
+    )
+    bid = quote.get("bid") if isinstance(quote, dict) else None
+    ask = quote.get("ask") if isinstance(quote, dict) else None
+    quote_received_at = (
+        _utc_datetime(quote.get("received_at")) if isinstance(quote, dict) else None
+    )
+    candidates = detail.get("candidates")
+    candidate = _audit_candidate(
+        candidates.get(contract) if isinstance(candidates, dict) else None
+    )
+    side_audits: list[MarketEngineSideAuditResponse] = []
+    try:
+        side_audits = [
+            MarketEngineSideAuditResponse(
+                side=item.get("side"),
+                dynamic_layer=item.get("dynamic_layer"),
+                replenishment_armed=item.get("replenishment_armed"),
+                replenishment_peak=item.get("replenishment_peak"),
+                replenishment_callback_price=item.get(
+                    "replenishment_callback_price"
+                ),
+                take_profit_tier=item.get("take_profit_tier"),
+                take_profit_peak_rate=item.get("take_profit_peak_rate"),
+                take_profit_callback_price=item.get(
+                    "take_profit_callback_price"
+                ),
+            )
+            for item in strategy_audits
+            if isinstance(item, dict) and item.get("contract") == contract
+        ]
+    except (TypeError, ValueError):
+        return None
+    current_aggregate_audits: list[MarketEngineAggregateAuditResponse] = []
+    try:
+        current_aggregate_audits = [
+            MarketEngineAggregateAuditResponse(**item)
+            for item in aggregate_audits
+            if isinstance(item, dict)
+            and contract in {item.get("source_contract"), item.get("target_contract")}
+        ]
+    except (TypeError, ValueError):
+        return None
+    promotion_eligible = None
+    shadow_mismatch = False
+    if mode == "shadow":
+        summaries = db.scalars(
+            select(AuditLog)
+            .where(
+                AuditLog.event_type == "market_engine.shadow_summary",
+                AuditLog.resource_type == "strategy_group",
+                AuditLog.resource_id == str(group_id),
+            )
+            .order_by(AuditLog.id.desc())
+            .limit(100)
+        ).all()
+        for summary in summaries:
+            try:
+                summary_detail = json.loads(summary.redacted_detail or "")
+            except (TypeError, ValueError):
+                continue
+            if (
+                not isinstance(summary_detail, dict)
+                or summary_detail.get("engine_generation") != generation
+            ):
+                continue
+            eligible = summary_detail.get("promotion_eligible")
+            if type(eligible) is bool:
+                promotion_eligible = eligible
+            shadow_mismatch = (
+                isinstance(summary_detail.get("mismatched"), int)
+                and summary_detail["mismatched"] > 0
+            ) or promotion_eligible is False
+            break
+    health_age = (datetime.now(timezone.utc) - observed_at).total_seconds()
+    stale = (
+        health_age > timeout_seconds
+        or health_age < -_ENGINE_FUTURE_TOLERANCE_SECONDS
+    )
+    ready = health.get("ready") is True
+    if stale:
+        status = "stale"
+    elif faults and not ready:
+        status = "failed"
+    elif shadow_mismatch:
+        status = "shadow_mismatch"
+    elif not ready:
+        status = "not_ready"
+    else:
+        status = "healthy"
+    healthy = status == "healthy"
+    if status != "healthy" and mode == "shadow" and status != "not_ready":
+        promotion_eligible = False
+    active_cross_ids = {
+        item.group_id
+        for item in cross_aggregates
+        if item.status in {"tracking", "prepared", "submitting", "draining"}
+    }
+    active_cross = next(
+        (
+            item
+            for item in current_aggregate_audits
+            if item.kind == "cross_symbol"
+            and item.aggregate_group_id in active_cross_ids
+        ),
+        None,
+    )
+    current_cross_pnl = (
+        None if active_cross is None else active_cross.current_rate
+    )
+    cross_target_contract = (
+        None if active_cross is None else active_cross.target_contract
+    )
+    cross_selection_share = (
+        None if active_cross is None else active_cross.selection_share
+    )
+    primary_side = next(
+        (item for item in side_audits if item.replenishment_armed),
+        next(
+            (item for item in side_audits if item.take_profit_tier is not None),
+            max(
+                side_audits,
+                key=lambda item: (
+                    -1 if item.dynamic_layer is None else item.dynamic_layer
+                ),
+                default=None,
+            ),
+        ),
+    )
+    if primary_side is None:
+        trigger_zone = None
+        peak = None
+        pullback_price = None
+        dynamic_layer = None
+    elif primary_side.replenishment_armed:
+        trigger_zone = "replenishment"
+        peak = primary_side.replenishment_peak
+        pullback_price = primary_side.replenishment_callback_price
+        dynamic_layer = primary_side.dynamic_layer
+    elif primary_side.take_profit_tier is not None:
+        trigger_zone = "take_profit"
+        peak = primary_side.take_profit_peak_rate
+        pullback_price = primary_side.take_profit_callback_price
+        dynamic_layer = primary_side.dynamic_layer
+    else:
+        trigger_zone = "waiting"
+        peak = None
+        pullback_price = None
+        dynamic_layer = primary_side.dynamic_layer
+    try:
+        return MarketEngineAuditResponse(
+            mode=mode,
+            status=status,
+            healthy=healthy,
+            promotion_eligible=promotion_eligible,
+            engine_generation=generation,
+            observed_at=observed_at,
+            ws_generation=health.get("ws_generation"),
+            subscriptions=subscriptions,
+            last_batch_at=(
+                _utc_datetime(health.get("last_batch_at"))
+            ),
+            last_batch_events=health.get("last_batch_events"),
+            last_batch_duration_us=health.get("last_batch_duration_us"),
+            batch_events=health.get("batch_events"),
+            batch_duration_us_p50=health.get("batch_duration_us_p50"),
+            batch_duration_us_p99=health.get("batch_duration_us_p99"),
+            batch_duration_us_max=health.get("batch_duration_us_max"),
+            buffer_depth=health.get("buffer_depth"),
+            buffer_high_water=health.get("buffer_high_water"),
+            bid=bid if isinstance(bid, str) else None,
+            ask=ask if isinstance(ask, str) else None,
+            quote_received_at=quote_received_at,
+            dynamic_layer=dynamic_layer,
+            trigger_zone=trigger_zone,
+            peak=peak,
+            pullback_price=pullback_price,
+            side_audits=side_audits,
+            aggregate_audits=current_aggregate_audits,
+            cross_target_contract=cross_target_contract,
+            cross_selection_share=cross_selection_share,
+            cross_current_pnl_rate=current_cross_pnl,
+            faults=faults,
+            latest_candidate=candidate,
+        )
+    except (TypeError, ValueError):
+        return None
 
 
 def _cross_symbol_aggregate_audit(
@@ -593,6 +927,7 @@ def latest_position_audits(
 @router.get("/layers", response_model=list[PositionLayerRunResponse])
 def current_position_layers(
     _current: UserSession = Depends(get_current_session),
+    settings: Settings = Depends(get_app_settings),
     db: Session = Depends(get_db_session),
 ) -> list[PositionLayerRunResponse]:
     runs = list(
@@ -753,6 +1088,9 @@ def current_position_layers(
                     layers=layers,
                 )
             )
+        cross_symbol_aggregates = _cross_symbol_aggregate_audit(
+            db, run=run, group_symbol=group_symbol
+        )
         result.append(
             PositionLayerRunResponse(
                 strategy_id=strategy.id,
@@ -770,9 +1108,16 @@ def current_position_layers(
                 strategy_group_name=(
                     None if strategy_group is None else strategy_group.name
                 ),
-                cross_symbol_aggregates=_cross_symbol_aggregate_audit(
-                    db, run=run, group_symbol=group_symbol
+                cross_symbol_aggregates=cross_symbol_aggregates,
+                engine=_market_engine_audit(
+                    db,
+                    group_id=(None if strategy_group is None else strategy_group.id),
+                    contract=run.contract,
+                    configured_mode=settings.market_engine_mode,
+                    timeout_seconds=settings.market_engine_health_timeout_seconds,
+                    cross_aggregates=cross_symbol_aggregates,
                 ),
+                engine_mode=settings.market_engine_mode,
             )
         )
     return result

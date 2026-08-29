@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import math
 import re
 import time
@@ -34,6 +35,7 @@ from app.services.market_engine_protocol import (
 
 
 _CONTRACT_RE = re.compile(r"[A-Z0-9]{2,20}_[A-Z0-9]{2,20}\Z")
+_FIXED18_RE = re.compile(r"-?(?:0|[1-9][0-9]*)\.[0-9]{18}\Z")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
@@ -54,6 +56,9 @@ _HEALTH_FIELDS = frozenset(
         "last_public_receipt_at",
         "batch_count",
         "batch_events",
+        "last_batch_at",
+        "last_batch_events",
+        "last_batch_duration_us",
         "batch_duration_us_p50",
         "batch_duration_us_p99",
         "batch_duration_us_max",
@@ -63,6 +68,9 @@ _HEALTH_FIELDS = frozenset(
         "ready",
         "resnapshot_reason",
         "faults",
+        "symbol_quotes",
+        "strategy_audits",
+        "aggregate_audits",
     }
 )
 _READY_FIELDS = frozenset(
@@ -174,6 +182,196 @@ def _positive_int(value: object) -> bool:
 
 def _nonnegative_int(value: object) -> bool:
     return type(value) is int and value >= 0
+
+
+def _valid_symbol_quote(value: object, subscriptions: list[str]) -> bool:
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"contract", "bid", "ask", "received_at"}
+        or not isinstance(value.get("contract"), str)
+        or _CONTRACT_RE.fullmatch(value["contract"]) is None
+        or value["contract"] not in subscriptions
+        or not isinstance(value.get("bid"), str)
+        or _FIXED18_RE.fullmatch(value["bid"]) is None
+        or not isinstance(value.get("ask"), str)
+        or _FIXED18_RE.fullmatch(value["ask"]) is None
+        or not _positive_int(value.get("received_at"))
+    ):
+        return False
+    try:
+        bid = Decimal(value["bid"])
+        ask = Decimal(value["ask"])
+    except (InvalidOperation, ValueError):
+        return False
+    return bid.is_finite() and ask.is_finite() and bid > 0 and ask > 0 and bid <= ask
+
+
+def _valid_strategy_audit(value: object, subscriptions: list[str]) -> bool:
+    fields = {
+        "contract",
+        "side",
+        "dynamic_layer",
+        "replenishment_armed",
+        "replenishment_peak",
+        "replenishment_callback_price",
+        "take_profit_tier",
+        "take_profit_peak_rate",
+        "take_profit_callback_price",
+    }
+    if (
+        not isinstance(value, dict)
+        or set(value) != fields
+        or not isinstance(value.get("contract"), str)
+        or value["contract"] not in subscriptions
+        or value.get("side") not in {"long", "short"}
+        or (
+            value.get("dynamic_layer") is not None
+            and (
+                type(value["dynamic_layer"]) is not int
+                or not 0 <= value["dynamic_layer"] <= 31
+            )
+        )
+        or type(value.get("replenishment_armed")) is not bool
+        or (
+            value.get("take_profit_tier") is not None
+            and (
+                type(value["take_profit_tier"]) is not int
+                or not 1 <= value["take_profit_tier"] <= 4
+            )
+        )
+    ):
+        return False
+    decimals: dict[str, Decimal | None] = {}
+    for field in (
+        "replenishment_peak",
+        "replenishment_callback_price",
+        "take_profit_peak_rate",
+        "take_profit_callback_price",
+    ):
+        raw = value.get(field)
+        if raw is None:
+            decimals[field] = None
+            continue
+        if not isinstance(raw, str) or _FIXED18_RE.fullmatch(raw) is None:
+            return False
+        try:
+            parsed = Decimal(raw)
+        except (InvalidOperation, ValueError):
+            return False
+        if not parsed.is_finite() or parsed < 0:
+            return False
+        decimals[field] = parsed
+    if decimals["take_profit_peak_rate"] is None:
+        return False
+    if value["replenishment_armed"]:
+        if any(
+            decimals[field] is None or decimals[field] <= 0
+            for field in ("replenishment_peak", "replenishment_callback_price")
+        ):
+            return False
+    elif any(
+        decimals[field] is not None
+        for field in ("replenishment_peak", "replenishment_callback_price")
+    ):
+        return False
+    if value["take_profit_tier"] is None:
+        return decimals["take_profit_callback_price"] is None
+    return (
+        decimals["take_profit_peak_rate"] > 0
+        and decimals["take_profit_callback_price"] is not None
+        and decimals["take_profit_callback_price"] > 0
+    )
+
+
+def _valid_aggregate_audit(value: object, subscriptions: list[str]) -> bool:
+    fields = {
+        "kind",
+        "aggregate_group_id",
+        "source_contract",
+        "source_side",
+        "target_contract",
+        "target_side",
+        "current_rate",
+        "dynamic_layer",
+        "selection_share",
+        "active_tier",
+        "peak_rate",
+        "trigger_rate",
+        "callback_price",
+    }
+    if (
+        not isinstance(value, dict)
+        or set(value) != fields
+        or value.get("kind") not in {"same_symbol", "cross_symbol"}
+        or not _positive_int(value.get("aggregate_group_id"))
+        or value.get("source_contract") not in subscriptions
+        or value.get("target_contract") not in subscriptions
+        or value.get("source_side") not in {"long", "short"}
+        or value.get("target_side") not in {"long", "short"}
+        or not _positive_int(value.get("dynamic_layer"))
+        or value["dynamic_layer"] > 31
+        or (
+            value.get("active_tier") is not None
+            and (
+                type(value["active_tier"]) is not int
+                or not 1 <= value["active_tier"] <= 4
+            )
+        )
+        or (
+            value["kind"] == "same_symbol"
+            and value["source_contract"] != value["target_contract"]
+        )
+        or (
+            value["kind"] == "cross_symbol"
+            and value["source_contract"] == value["target_contract"]
+        )
+    ):
+        return False
+    decimals: dict[str, Decimal | None] = {}
+    for field in (
+        "current_rate",
+        "selection_share",
+        "peak_rate",
+        "trigger_rate",
+        "callback_price",
+    ):
+        raw = value.get(field)
+        if raw is None:
+            decimals[field] = None
+            continue
+        if not isinstance(raw, str) or _FIXED18_RE.fullmatch(raw) is None:
+            return False
+        try:
+            parsed = Decimal(raw)
+        except (InvalidOperation, ValueError):
+            return False
+        if not parsed.is_finite():
+            return False
+        decimals[field] = parsed
+    if (
+        decimals["selection_share"] is None
+        or decimals["selection_share"] <= 0
+        or decimals["peak_rate"] is None
+        or decimals["peak_rate"] < 0
+    ):
+        return False
+    if value["active_tier"] is None:
+        return (
+            decimals["trigger_rate"] is None
+            and decimals["callback_price"] is None
+        )
+    if (
+        decimals["peak_rate"] <= 0
+        or decimals["trigger_rate"] is None
+        or decimals["trigger_rate"] <= 0
+    ):
+        return False
+    if value["kind"] == "same_symbol":
+        return (
+            decimals["callback_price"] is not None
+            and decimals["callback_price"] > 0
+        )
+    return decimals["callback_price"] is None
 
 
 def _consume_future_error(future: asyncio.Future[object]) -> None:
@@ -1226,6 +1424,9 @@ class MarketEngineClient:
         payload = frame.payload
         subscriptions = payload.get("subscriptions")
         faults = payload.get("faults")
+        symbol_quotes = payload.get("symbol_quotes")
+        strategy_audits = payload.get("strategy_audits")
+        aggregate_audits = payload.get("aggregate_audits")
         ws_generation = payload.get("ws_generation")
         plan_epoch = payload.get("plan_epoch")
         gate_plan_epoch = payload.get("gate_plan_epoch")
@@ -1233,6 +1434,7 @@ class MarketEngineClient:
             payload.get("last_control_frame_at"),
             payload.get("last_public_frame_at"),
             payload.get("last_public_receipt_at"),
+            payload.get("last_batch_at"),
         )
         counters = (
             payload.get("plan_epoch"),
@@ -1240,6 +1442,8 @@ class MarketEngineClient:
             payload.get("subscription_count"),
             payload.get("batch_count"),
             payload.get("batch_events"),
+            payload.get("last_batch_events"),
+            payload.get("last_batch_duration_us"),
             payload.get("batch_duration_us_p50"),
             payload.get("batch_duration_us_p99"),
             payload.get("batch_duration_us_max"),
@@ -1260,6 +1464,21 @@ class MarketEngineClient:
                 for contract in subscriptions
             )
             or payload.get("subscription_count") != len(subscriptions)
+            or (
+                payload.get("batch_count") == 0
+                and (
+                    payload.get("last_batch_at") is not None
+                    or payload.get("last_batch_events") != 0
+                    or payload.get("last_batch_duration_us") != 0
+                )
+            )
+            or (
+                payload.get("batch_count") > 0
+                and (
+                    not _positive_int(payload.get("last_batch_at"))
+                    or not _positive_int(payload.get("last_batch_events"))
+                )
+            )
             or type(payload.get("ready")) is not bool
             or (
                 payload.get("resnapshot_reason") is not None
@@ -1267,6 +1486,44 @@ class MarketEngineClient:
             )
             or not isinstance(faults, list)
             or any(not isinstance(item, str) or not item for item in faults)
+            or not isinstance(symbol_quotes, list)
+            or any(not _valid_symbol_quote(item, subscriptions) for item in symbol_quotes)
+            or [item["contract"] for item in symbol_quotes]
+            != sorted({item["contract"] for item in symbol_quotes})
+            or (
+                payload.get("ready") is True
+                and [item["contract"] for item in symbol_quotes] != subscriptions
+            )
+            or not isinstance(strategy_audits, list)
+            or any(
+                not _valid_strategy_audit(item, subscriptions)
+                for item in strategy_audits
+            )
+            or [
+                (item["contract"], item["side"])
+                for item in strategy_audits
+            ]
+            != sorted(
+                {
+                    (item["contract"], item["side"])
+                    for item in strategy_audits
+                }
+            )
+            or not isinstance(aggregate_audits, list)
+            or any(
+                not _valid_aggregate_audit(item, subscriptions)
+                for item in aggregate_audits
+            )
+            or [
+                (item["kind"], item["aggregate_group_id"])
+                for item in aggregate_audits
+            ]
+            != sorted(
+                {
+                    (item["kind"], item["aggregate_group_id"])
+                    for item in aggregate_audits
+                }
+            )
         ):
             raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
         resnapshot_reason = payload.get("resnapshot_reason")

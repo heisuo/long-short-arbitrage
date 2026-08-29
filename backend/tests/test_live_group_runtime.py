@@ -1841,6 +1841,45 @@ async def test_rust_candidate_dispatches_after_current_private_stream_ready() ->
 
 
 @pytest.mark.asyncio
+async def test_rust_candidate_audit_failure_never_delays_or_blocks_dispatch() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    handled: list[object] = []
+    local_stop = asyncio.Event()
+
+    class FailedAudit:
+        def observe_frame(self, _event):
+            raise RuntimeError("audit unavailable")
+
+    def handle(event: object) -> None:
+        handled.append(event)
+        local_stop.set()
+
+    worker._settings = SimpleNamespace(market_engine_mode="rust")
+    worker._market_engine_audit = FailedAudit()
+    worker._market_engine_shadow_runtime = None
+    worker._market_engine_shadow_observer = None
+    worker._market_engine_candidate_handler = handle
+    private_ready = asyncio.Event()
+    private_ready.set()
+    fence = ExecutionFence()
+
+    await asyncio.wait_for(
+        worker._consume_market_engine(
+            client=_CandidateThenWaitClient(),
+            mode="rust",
+            local_stop=local_stop,
+            execution_fence=fence,
+            private_execution_ready=private_ready,
+            stop_events=(local_stop,),
+        ),
+        timeout=0.1,
+    )
+
+    assert len(handled) == 1
+    fence.assert_open()
+
+
+@pytest.mark.asyncio
 async def test_candidate_waiting_on_worker_barrier_is_discarded_after_reload_suspend() -> None:
     worker = object.__new__(LiveGroupExecutionWorker)
     handled: list[object] = []

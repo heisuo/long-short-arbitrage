@@ -64,6 +64,10 @@ from app.services.market_engine_dispatcher import MarketEngineDispatcher
 from app.services.market_engine_snapshot import MarketEngineSnapshotBuilder
 from app.services.market_engine_shadow import MarketEngineShadowRuntime
 from app.services.notifications import NotificationEvent, enqueue_notification
+from app.services.position_audit import (
+    MarketEngineAuditCheckpointService,
+    QueuedMarketEngineAuditCheckpointService,
+)
 from app.services.strategy_groups import strategy_group_state_signature
 from app.services.trigger_candidate import (
     StaleTriggerCandidate,
@@ -425,9 +429,26 @@ class LiveGroupExecutionWorker:
         self._market_engine_cross_shadow_identities: dict[
             int, tuple[object, tuple[str, ...]]
         ] = {}
+        self._market_engine_audit = (
+            QueuedMarketEngineAuditCheckpointService(
+                MarketEngineAuditCheckpointService(
+                    database,
+                    strategy_group_id=self._group_id,
+                    mode=settings.market_engine_mode,
+                    interval_seconds=2.0,
+                ),
+                capacity=64,
+            )
+            if settings.market_engine_mode in {"shadow", "rust"}
+            else None
+        )
 
     async def aclose(self) -> None:
         """Lanes and stream clients are scoped and closed inside ``run``."""
+
+        audit = getattr(self, "_market_engine_audit", None)
+        if audit is not None:
+            await asyncio.to_thread(audit.close)
 
     async def _invoke_market_engine_callback(
         self, callback: Callable[[object], object], event: object
@@ -533,6 +554,30 @@ class LiveGroupExecutionWorker:
                     lifecycle.rust_candidate(identity)
         except Exception:
             self._disqualify_market_engine_shadow("rust_observer")
+
+    def _observe_market_engine_audit(self, event: object) -> None:
+        audit = getattr(self, "_market_engine_audit", None)
+        if audit is None or getattr(event, "message_type", None) not in {
+            "engine_health",
+            "order_candidate",
+        }:
+            return
+        try:
+            audit.observe_frame(event)
+        except Exception:
+            if self._settings.market_engine_mode == "shadow":
+                self._disqualify_market_engine_shadow("audit_checkpoint")
+
+    def _record_market_engine_audit_failure(self, code: str, client: object) -> None:
+        audit = getattr(self, "_market_engine_audit", None)
+        generation = getattr(client, "engine_generation", None)
+        if audit is None or not isinstance(generation, str) or not generation:
+            return
+        try:
+            audit.record_failure(code, engine_generation=generation)
+        except Exception:
+            if self._settings.market_engine_mode == "shadow":
+                self._disqualify_market_engine_shadow("audit_failure_checkpoint")
 
     async def _connect_market_engine(
         self,
@@ -708,6 +753,7 @@ class LiveGroupExecutionWorker:
                                 "market engine resnapshot guard returned a value"
                             )
                     continue
+                self._observe_market_engine_audit(event)
                 if mode == "shadow":
                     if (
                         getattr(event, "message_type", None) == "order_candidate"
@@ -772,9 +818,13 @@ class LiveGroupExecutionWorker:
         except asyncio.CancelledError:
             raise
         except MarketEngineClientFailure as error:
+            self._record_market_engine_audit_failure(error.code, client)
             execution_fence.poison(error.code)
             raise GateStreamFailure(error.code) from None
         except Exception as error:
+            self._record_market_engine_audit_failure(
+                "MARKET_ENGINE_EVENT_CONSUMER", client
+            )
             execution_fence.poison("MARKET_ENGINE_EVENT_CONSUMER")
             raise GateStreamFailure(
                 "MARKET_ENGINE_EVENT_CONSUMER",

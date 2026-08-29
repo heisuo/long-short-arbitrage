@@ -1036,6 +1036,7 @@ def test_live_shadow_runtime_pairs_real_rust_candidate_with_python_pre_execute_b
     )
     runtime.observe_python_batch(python_batch)
 
+    assert sink.summaries[-1].engine_generation == "gen-a"
     assert runtime.comparator.matched == 1
     assert runtime.comparator.mismatched == 0
     assert runtime.comparator.promotion_eligible is True

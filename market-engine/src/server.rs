@@ -639,18 +639,28 @@ enum ControlPhase {
 struct BatchMetrics {
     count: u64,
     events: u64,
+    last_events: u64,
+    last_duration_us: u64,
+    last_observed_at: Option<u64>,
     durations_us: VecDeque<u64>,
     maximum_us: u64,
     consecutive_overruns: u8,
 }
 
 impl BatchMetrics {
-    fn observe(&mut self, events: usize, elapsed: Duration) -> Result<(), ServerFault> {
+    fn observe(
+        &mut self,
+        events: usize,
+        elapsed: Duration,
+        observed_at: u64,
+    ) -> Result<(), ServerFault> {
         self.count = self.count.saturating_add(1);
-        self.events = self
-            .events
-            .saturating_add(u64::try_from(events).unwrap_or(u64::MAX));
+        let event_count = u64::try_from(events).unwrap_or(u64::MAX);
+        self.events = self.events.saturating_add(event_count);
         let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.last_events = event_count;
+        self.last_duration_us = micros;
+        self.last_observed_at = Some(observed_at);
         self.maximum_us = self.maximum_us.max(micros);
         if self.durations_us.len() == 1_024 {
             self.durations_us.pop_front();
@@ -1060,6 +1070,9 @@ impl Runtime {
             "last_public_receipt_at": self.last_public_receipt_at,
             "batch_count": self.batches.count,
             "batch_events": self.batches.events,
+            "last_batch_at": self.batches.last_observed_at,
+            "last_batch_events": self.batches.last_events,
+            "last_batch_duration_us": self.batches.last_duration_us,
             "batch_duration_us_p50": self.batches.percentile(50, 100),
             "batch_duration_us_p99": self.batches.percentile(99, 100),
             "batch_duration_us_max": self.batches.maximum_us,
@@ -1071,6 +1084,11 @@ impl Runtime {
                 .filter(|value| self.emitted_resnapshot_id.as_deref() == Some(value.request_id.as_str()))
                 .map(|value| value.reason.as_str()),
             "faults": self.faults,
+            "symbol_quotes": self.engine.quote_audits(),
+            "strategy_audits": self.engine.strategy_audits()
+                .map_err(|_| ServerFault::ControlState)?,
+            "aggregate_audits": self.engine.aggregate_audits()
+                .map_err(|_| ServerFault::ControlState)?,
         })))
     }
 }
@@ -1943,7 +1961,7 @@ fn finish_batch(
     event_count: usize,
     elapsed: Duration,
 ) -> Result<(), ServerFault> {
-    if let Err(error) = state.batches.observe(event_count, elapsed) {
+    if let Err(error) = state.batches.observe(event_count, elapsed, epoch_ms()?) {
         state.ready = false;
         state.ready_announced = false;
         state.record_fault("BATCH_OVERRUN".to_owned());

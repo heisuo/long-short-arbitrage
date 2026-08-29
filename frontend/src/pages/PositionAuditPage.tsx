@@ -87,7 +87,90 @@ type CrossSymbolAggregate = {
   status: string
   version: number
 }
-type LayerRun = { strategy_id: number; strategy_name: string; run_id: number; contract: string; run_status: string; updated_at: string; strategy_group_id?: number | null; strategy_group_name?: string | null; cross_symbol_aggregates?: CrossSymbolAggregate[]; sides: Array<{ side: 'long' | 'short'; total_remaining: string; layers: Layer[] }> }
+type EngineCandidateAudit = {
+  candidate_id: string
+  trigger_identity: string
+  purpose: string
+  side: string
+  quantity: string
+  reduce_only: boolean
+  layer_no: number
+  quote_sequence: number
+  quote_received_at: string
+  trigger_price: string | null
+  bid: string | null
+  ask: string | null
+  interval_peak: string | null
+  callback_price: string | null
+  actual_layer: number | null
+  share: string | null
+  source_value: string | null
+  target_reference_price: string | null
+  quantity_before_rounding: string | null
+  quantity_after_rounding: string | null
+  batch_ids: string[]
+  aggregate_kind: string | null
+  aggregate_role: string | null
+}
+type EngineSideAudit = {
+  side: 'long' | 'short'
+  dynamic_layer: number | null
+  replenishment_armed: boolean
+  replenishment_peak: string | null
+  replenishment_callback_price: string | null
+  take_profit_tier: number | null
+  take_profit_peak_rate: string
+  take_profit_callback_price: string | null
+}
+type EngineAggregateAudit = {
+  kind: 'same_symbol' | 'cross_symbol'
+  aggregate_group_id: number
+  source_contract: string
+  source_side: 'long' | 'short'
+  target_contract: string
+  target_side: 'long' | 'short'
+  current_rate: string | null
+  dynamic_layer: number
+  selection_share: string
+  active_tier: number | null
+  peak_rate: string
+  trigger_rate: string | null
+  callback_price: string | null
+}
+type EngineAudit = {
+  mode: 'shadow' | 'rust'
+  status: 'healthy' | 'shadow_mismatch' | 'failed' | 'stale' | 'not_ready'
+  healthy: boolean
+  promotion_eligible: boolean | null
+  engine_generation: string
+  observed_at: string
+  ws_generation: number
+  subscriptions: string[]
+  last_batch_at: string | null
+  last_batch_events: number
+  last_batch_duration_us: number
+  batch_events: number
+  batch_duration_us_p50: number
+  batch_duration_us_p99: number
+  batch_duration_us_max: number
+  buffer_depth: number
+  buffer_high_water: number
+  bid: string | null
+  ask: string | null
+  quote_received_at: string | null
+  dynamic_layer: number | null
+  trigger_zone: string | null
+  peak: string | null
+  pullback_price: string | null
+  side_audits: EngineSideAudit[]
+  aggregate_audits: EngineAggregateAudit[]
+  cross_target_contract: string | null
+  cross_selection_share: string | null
+  cross_current_pnl_rate: string | null
+  faults: string[]
+  latest_candidate: EngineCandidateAudit | null
+}
+type LayerRun = { strategy_id: number; strategy_name: string; run_id: number; contract: string; run_status: string; updated_at: string; strategy_group_id?: number | null; strategy_group_name?: string | null; cross_symbol_aggregates?: CrossSymbolAggregate[]; engine?: EngineAudit | null; engine_mode?: 'python' | 'shadow' | 'rust'; sides: Array<{ side: 'long' | 'short'; total_remaining: string; layers: Layer[] }> }
 
 function roundDecimalToTwo(value: string) {
   const match = /^(\d+)(?:\.(\d+))?$/.exec(value)
@@ -164,6 +247,63 @@ const reasonLabels: Record<string, string> = {
 }
 
 const displayTime = (value: string) => new Date(value).toLocaleString('zh-CN', { hour12: false })
+
+const engineStatusPresentation: Record<EngineAudit['status'], { label: string; tone: 'success' | 'warning' | 'danger' | 'neutral' }> = {
+  healthy: { label: '健康', tone: 'success' },
+  shadow_mismatch: { label: '影子不匹配', tone: 'warning' },
+  failed: { label: '失败', tone: 'danger' },
+  stale: { label: '数据过期', tone: 'warning' },
+  not_ready: { label: '未就绪', tone: 'neutral' },
+}
+
+const auditValue = (value: string | number | null) => value === null ? '—' : String(value)
+
+function EngineAuditBlock({ engine }: { engine: EngineAudit }) {
+  const status = engineStatusPresentation[engine.status]
+  const candidate = engine.latest_candidate
+  const modeLabel = engine.mode === 'shadow' ? 'Rust Shadow' : 'Rust Active'
+  const promotion = engine.promotion_eligible === null ? '推广待定' : engine.promotion_eligible ? '可推广' : '不可推广'
+  const subscriptions = engine.subscriptions.length > 0 ? engine.subscriptions.join(', ') : '—'
+  const lastBatch = engine.last_batch_at === null
+    ? '尚无 100ms 批次'
+    : `最后 100ms 批次 ${displayTime(engine.last_batch_at)} · 本批 ${engine.last_batch_events} 事件 / ${engine.last_batch_duration_us} μs · 累计 ${engine.batch_events} 事件 · P50 ${engine.batch_duration_us_p50} μs · P99 ${engine.batch_duration_us_p99} μs · Max ${engine.batch_duration_us_max} μs`
+  const crossShare = engine.cross_selection_share === null ? '—' : percentageText(engine.cross_selection_share) ?? '不可计算'
+  const crossPnl = engine.cross_current_pnl_rate === null ? '—' : rateText(engine.cross_current_pnl_rate)
+
+  return <div className="cross-symbol-audit" aria-label={`${modeLabel} 引擎审计`}>
+    <div>
+      <strong>{modeLabel}</strong>
+      <small>代次 {engine.engine_generation} · 观测 {displayTime(engine.observed_at)} · 健康标记 {engine.healthy ? '是' : '否'} · {promotion}</small>
+      <small>{lastBatch}</small>
+      <small>买一 {auditValue(engine.bid)} · 卖一 {auditValue(engine.ask)} · WS #{engine.ws_generation} · 订阅 {subscriptions}</small>
+      <small>报价时间 {engine.quote_received_at === null ? '—' : displayTime(engine.quote_received_at)} · 缓冲 {engine.buffer_depth} · 高水位 {engine.buffer_high_water}</small>
+      <small>动态第 {auditValue(engine.dynamic_layer)} 层 · 触发区 {auditValue(engine.trigger_zone)} · 峰值 {auditValue(engine.peak)} · 回调下单 {auditValue(engine.pullback_price)}</small>
+      {(engine.side_audits ?? []).map((side) => <small key={side.side}>
+        {side.side === 'long' ? '多仓' : '空仓'} · 动态浮亏第 {auditValue(side.dynamic_layer)} 层 · 补仓追踪 {side.replenishment_armed ? '已进入' : '未进入'} · 补仓峰值 {auditValue(side.replenishment_peak)} · 补仓回调价 {auditValue(side.replenishment_callback_price)} · 止盈档位 {side.take_profit_tier === null ? '未进入' : `第 ${side.take_profit_tier} 档`} · 止盈峰值 {rateText(side.take_profit_peak_rate)} · 止盈回调价 {auditValue(side.take_profit_callback_price)}
+      </small>)}
+      {(engine.aggregate_audits ?? []).map((aggregate) => <small key={`${aggregate.kind}-${aggregate.aggregate_group_id}`}>
+        {aggregate.kind === 'same_symbol' ? '同币聚合' : '跨币聚合'} #{aggregate.aggregate_group_id} · {aggregate.source_contract} {aggregate.source_side === 'long' ? '多' : '空'} → {aggregate.target_contract} {aggregate.target_side === 'long' ? '多' : '空'} · 当前盈亏 {aggregate.current_rate === null ? '—' : rateText(aggregate.current_rate)} · 动态第 {aggregate.dynamic_layer} 层 · 比例 {percentageText(aggregate.selection_share) ?? '不可计算'} · 止盈档位 {aggregate.active_tier === null ? '未进入' : `第 ${aggregate.active_tier} 档`} · 峰值 {rateText(aggregate.peak_rate)} · 触发收益 {aggregate.trigger_rate === null ? '—' : rateText(aggregate.trigger_rate)} · 回调价 {auditValue(aggregate.callback_price)}
+      </small>)}
+      <small>跨币种目标 {auditValue(engine.cross_target_contract)} · 比例 {crossShare} · 盈亏 {crossPnl}</small>
+      {engine.faults.length > 0 && <small>故障 {engine.faults.join('；')}</small>}
+    </div>
+    <div>
+      <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+      {!candidate && <small>暂无候选</small>}
+      {candidate && <>
+        <b>最近候选（历史证据） · {candidate.candidate_id} · {candidate.trigger_identity} · {candidate.purpose} · {candidate.side} {candidate.quantity} 张 · {candidate.reduce_only ? 'Reduce-only' : '可增仓'} · 第 {candidate.layer_no} 层</b>
+        <small>报价 #{candidate.quote_sequence} · 触发 {auditValue(candidate.trigger_price)} · Bid {auditValue(candidate.bid)} · Ask {auditValue(candidate.ask)} · 区间峰值 {auditValue(candidate.interval_peak)} · 回调 {auditValue(candidate.callback_price)}</small>
+        <small>报价时间 {displayTime(candidate.quote_received_at)} · 实际层级 {auditValue(candidate.actual_layer)} · 比例 {candidate.share === null ? '—' : percentageText(candidate.share) ?? '不可计算'} · 源价值 {auditValue(candidate.source_value)} · 目标参考价 {auditValue(candidate.target_reference_price)}</small>
+        <small>舍入前 {auditValue(candidate.quantity_before_rounding)} · 舍入后 {auditValue(candidate.quantity_after_rounding)} · 批次 {candidate.batch_ids.length > 0 ? candidate.batch_ids.join(', ') : '—'} · {auditValue(candidate.aggregate_kind)} · {auditValue(candidate.aggregate_role)}</small>
+      </>}
+    </div>
+  </div>
+}
+
+function EngineModeBlock({ mode }: { mode: 'python' | 'shadow' | 'rust' }) {
+  const label = mode === 'python' ? 'Python' : mode === 'shadow' ? 'Rust Shadow' : 'Rust Active'
+  return <div className="cross-symbol-audit" aria-label={`${label} 引擎模式`}><div><strong>{label}</strong><small>{mode === 'python' ? '当前由 Python 策略引擎计算' : 'Rust 审计数据尚未生成'}</small></div></div>
+}
 
 function GateRows({ item }: { item: PositionAudit }) {
   if (!item.gate) {
@@ -297,7 +437,7 @@ export function PositionAuditPage() {
     {error && <div className="form-error page-error" role="alert">{error}</div>}
 
     <section className="layer-audit-grid" aria-label="实时逐层仓位">
-      {layers.map((run) => <article className="panel layer-audit-card" key={run.run_id}><div className="panel__heading"><div><span className="eyebrow">{run.strategy_group_id ? `策略组 #${run.strategy_group_id}` : `运行 #${run.run_id}`}</span><h2>{run.contract}</h2><p>{run.strategy_group_name ?? run.strategy_name} · 运行 #{run.run_id}</p></div><StatusBadge tone="success">实时账本</StatusBadge></div>{(run.cross_symbol_aggregates ?? []).map((aggregate) => <div className="cross-symbol-audit" key={aggregate.group_id}><div><strong>{crossSymbolText(aggregate)}</strong><small>盈利源 {aggregate.source_contract} {aggregate.source_side === 'long' ? '多仓' : '空仓'} · 浮亏层 {aggregate.target_loss_layers} · 状态 {aggregate.status}</small></div><div><b>跨币种聚合盈亏 {rateText(aggregate.current_profit_rate)}</b><small>预计 {aggregate.projected_combined_pnl_usdt} U · 峰值 {rateText(aggregate.peak_profit_rate)}{aggregate.realized_profit_rate !== null ? ` · 实际 ${rateText(aggregate.realized_profit_rate)}` : ''}</small></div></div>)}{run.sides.map((side) => <section className="layer-side" key={side.side}><h3>{side.side === 'long' ? '多仓' : '空仓'} <small>剩余 {side.total_remaining} 张</small></h3><div className="data-table-wrap"><table className="data-table layer-table"><thead><tr><th>批次</th><th>层级</th><th>角色</th><th>原始</th><th>剩余</th><th>均价</th><th>虚拟聚合均价</th><th>跨方向首仓聚合</th></tr></thead><tbody>{side.layers.map((layer) => <tr key={layer.batch_id}><td>#{layer.sequence_no}</td><td>{layer.layer_no === 0 ? '首单' : `第 ${layer.layer_no} 层`}</td><td>{({ base: '滚动首单', tail: '当前尾单', base_tail: '首尾同仓', middle: '中间层' } as const)[layer.role]}</td><td>{layer.original_quantity}</td><td>{layer.remaining_quantity}</td><td>{layer.average_price}</td><td>{virtualAggregateText(layer)}</td><td>{crossAggregateText(layer, side.side)}</td></tr>)}</tbody></table></div></section>)}</article>)}
+      {layers.map((run) => <article className="panel layer-audit-card" key={run.run_id}><div className="panel__heading"><div><span className="eyebrow">{run.strategy_group_id ? `策略组 #${run.strategy_group_id}` : `运行 #${run.run_id}`}</span><h2>{run.contract}</h2><p>{run.strategy_group_name ?? run.strategy_name} · 运行 #{run.run_id}</p></div><StatusBadge tone="success">实时账本</StatusBadge></div>{run.engine ? <EngineAuditBlock engine={run.engine} /> : run.engine_mode ? <EngineModeBlock mode={run.engine_mode} /> : null}{(run.cross_symbol_aggregates ?? []).map((aggregate) => <div className="cross-symbol-audit" key={aggregate.group_id}><div><strong>{crossSymbolText(aggregate)}</strong><small>盈利源 {aggregate.source_contract} {aggregate.source_side === 'long' ? '多仓' : '空仓'} · 浮亏层 {aggregate.target_loss_layers} · 状态 {aggregate.status}</small></div><div><b>跨币种聚合盈亏 {rateText(aggregate.current_profit_rate)}</b><small>预计 {aggregate.projected_combined_pnl_usdt} U · 峰值 {rateText(aggregate.peak_profit_rate)}{aggregate.realized_profit_rate !== null ? ` · 实际 ${rateText(aggregate.realized_profit_rate)}` : ''}</small></div></div>)}{run.sides.map((side) => <section className="layer-side" key={side.side}><h3>{side.side === 'long' ? '多仓' : '空仓'} <small>剩余 {side.total_remaining} 张</small></h3><div className="data-table-wrap"><table className="data-table layer-table"><thead><tr><th>批次</th><th>层级</th><th>角色</th><th>原始</th><th>剩余</th><th>均价</th><th>虚拟聚合均价</th><th>跨方向首仓聚合</th></tr></thead><tbody>{side.layers.map((layer) => <tr key={layer.batch_id}><td>#{layer.sequence_no}</td><td>{layer.layer_no === 0 ? '首单' : `第 ${layer.layer_no} 层`}</td><td>{({ base: '滚动首单', tail: '当前尾单', base_tail: '首尾同仓', middle: '中间层' } as const)[layer.role]}</td><td>{layer.original_quantity}</td><td>{layer.remaining_quantity}</td><td>{layer.average_price}</td><td>{virtualAggregateText(layer)}</td><td>{crossAggregateText(layer, side.side)}</td></tr>)}</tbody></table></div></section>)}</article>)}
       {layers.length === 0 && <div className="empty-state panel"><div className="empty-state__icon"><Database /></div><h3>当前没有运行中的策略仓位</h3><p>策略启动并完成多空首单后，这里会实时展示每一层。</p></div>}
     </section>
 

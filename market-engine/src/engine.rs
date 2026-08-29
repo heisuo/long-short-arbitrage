@@ -643,6 +643,44 @@ struct QuoteState {
     received_at: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct EngineQuoteAudit {
+    pub contract: String,
+    pub bid: Fixed18,
+    pub ask: Fixed18,
+    pub received_at: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct EngineStrategyAudit {
+    pub contract: String,
+    pub side: String,
+    pub dynamic_layer: Option<u8>,
+    pub replenishment_armed: bool,
+    pub replenishment_peak: Option<Fixed18>,
+    pub replenishment_callback_price: Option<Fixed18>,
+    pub take_profit_tier: Option<u8>,
+    pub take_profit_peak_rate: Fixed18,
+    pub take_profit_callback_price: Option<Fixed18>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct EngineAggregateAudit {
+    pub kind: String,
+    pub aggregate_group_id: u64,
+    pub source_contract: String,
+    pub source_side: String,
+    pub target_contract: String,
+    pub target_side: String,
+    pub current_rate: Option<Fixed18>,
+    pub dynamic_layer: u8,
+    pub selection_share: Fixed18,
+    pub active_tier: Option<u8>,
+    pub peak_rate: Fixed18,
+    pub trigger_rate: Option<Fixed18>,
+    pub callback_price: Option<Fixed18>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CrossPlanFingerprint {
     target_contract: String,
@@ -1049,6 +1087,240 @@ impl StrategyEngine {
         working.last_affected.clear();
         *self = working;
         Ok(())
+    }
+
+    pub fn quote_audits(&self) -> Vec<EngineQuoteAudit> {
+        self.state
+            .as_ref()
+            .map(|state| {
+                state
+                    .quotes
+                    .iter()
+                    .map(|(contract, quote)| EngineQuoteAudit {
+                        contract: contract.clone(),
+                        bid: quote.bid,
+                        ask: quote.ask,
+                        received_at: quote.received_at,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns current, reconstructable trigger state for every installed side.
+    /// This is health telemetry only; strategy decisions continue to use the
+    /// same runtime trackers in the evaluation path above.
+    pub fn strategy_audits(&self) -> Result<Vec<EngineStrategyAudit>, EngineFault> {
+        let Some(state) = self.state.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut audits = Vec::new();
+        for cycle in &state.snapshot.cycles {
+            if cycle.status == "complete" {
+                continue;
+            }
+            let run = state
+                .snapshot
+                .runs
+                .iter()
+                .find(|run| run.id == cycle.run_id)
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            let runtime = state
+                .cycles
+                .get(&cycle.id)
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            let symbol_share = state
+                .snapshot
+                .symbols
+                .iter()
+                .find(|symbol| symbol.id == run.symbol_id)
+                .map(|symbol| symbol.first_order_share)
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            let cycle_side = side(&cycle.side)?;
+            let batches = self.active_batches(cycle.id)?;
+            let dynamic_layer = match state.quotes.get(&run.contract).copied() {
+                Some(quote) if !batches.is_empty() => {
+                    let close = operation_price(cycle_side, true, quote.bid, quote.ask);
+                    let batch_quotes = batches
+                        .iter()
+                        .map(|batch| BatchQuote {
+                            id: batch.id,
+                            remaining_quantity: batch.remaining_quantity,
+                            average_price: batch.average_price,
+                        })
+                        .collect::<Vec<_>>();
+                    Some(floating_loss_layers(&batch_quotes, cycle_side, close)?)
+                }
+                Some(_) => Some(0),
+                None => None,
+            };
+            let take_profit_callback_price = runtime.take_profit.trigger_rate.and_then(|trigger| {
+                let average = match batches.as_slice() {
+                    [] => return None,
+                    [batch] => batch.average_price,
+                    _ => {
+                        select_aggregate_slice(&batches, symbol_share)
+                            .ok()?
+                            .average_price
+                    }
+                };
+                trigger_price_for_rate(cycle_side, average, trigger).ok()
+            });
+            audits.push(EngineStrategyAudit {
+                contract: run.contract.clone(),
+                side: cycle.side.clone(),
+                dynamic_layer,
+                replenishment_armed: runtime.replenishment.armed,
+                replenishment_peak: runtime.replenishment.extremum_price,
+                replenishment_callback_price: runtime.replenishment.target_price,
+                take_profit_tier: runtime.take_profit.active_tier,
+                take_profit_peak_rate: runtime.take_profit.peak_rate,
+                take_profit_callback_price,
+            });
+        }
+        audits.sort_by(|left, right| {
+            (&left.contract, &left.side).cmp(&(&right.contract, &right.side))
+        });
+        Ok(audits)
+    }
+
+    /// Returns the current in-memory tracker and latest quote-derived metric
+    /// for same-symbol and cross-symbol aggregate exits.
+    pub fn aggregate_audits(&self) -> Result<Vec<EngineAggregateAudit>, EngineFault> {
+        let Some(state) = self.state.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut audits = Vec::new();
+        for group in &state.snapshot.same_symbol_aggregate_groups {
+            let id = AggregateId {
+                kind: AggregateKind::SameSymbol,
+                id: group.id,
+            };
+            let tracker = state
+                .aggregates
+                .get(&id)
+                .copied()
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            let run = state
+                .snapshot
+                .runs
+                .iter()
+                .find(|run| run.id == group.run_id)
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            let source_side = side(&group.initiator_side)?;
+            let current_rate = state
+                .quotes
+                .get(&run.contract)
+                .map(|quote| {
+                    profit_rate(
+                        source_side,
+                        group.virtual_price,
+                        operation_price(source_side, true, quote.bid, quote.ask),
+                    )
+                })
+                .transpose()?;
+            let callback_price = tracker
+                .trigger_rate
+                .map(|trigger| trigger_price_for_rate(source_side, group.virtual_price, trigger))
+                .transpose()?;
+            audits.push(EngineAggregateAudit {
+                kind: "same_symbol".to_owned(),
+                aggregate_group_id: group.id,
+                source_contract: run.contract.clone(),
+                source_side: group.initiator_side.clone(),
+                target_contract: run.contract.clone(),
+                target_side: match source_side {
+                    Side::Long => "short".to_owned(),
+                    Side::Short => "long".to_owned(),
+                },
+                current_rate,
+                dynamic_layer: group.opposite_layer_count,
+                selection_share: group.selection_share,
+                active_tier: tracker.active_tier,
+                peak_rate: tracker.peak_rate,
+                trigger_rate: tracker.trigger_rate,
+                callback_price,
+            });
+        }
+        for group in &state.snapshot.cross_symbol_aggregate_groups {
+            let id = AggregateId {
+                kind: AggregateKind::CrossSymbol,
+                id: group.id,
+            };
+            let tracker = state
+                .aggregates
+                .get(&id)
+                .copied()
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            let fingerprint = state
+                .cross_plan_fingerprints
+                .get(&group.id)
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            let size_step = state
+                .snapshot
+                .contracts
+                .iter()
+                .find(|metadata| metadata.contract == fingerprint.target_contract)
+                .map(|metadata| metadata.quantity_step)
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            let formula = CombinedPnlFormula::install(CrossSymbolPlanSnapshot {
+                source_side: side(&group.source_side)?,
+                source_quantity: fingerprint.source_quantity,
+                source_contract_multiplier: fingerprint.source_contract_multiplier,
+                source_tail_fill_price: fingerprint.source_entry_price,
+                target_contract: fingerprint.target_contract.clone(),
+                target_side: fingerprint.target_side,
+                target_contract_multiplier: fingerprint.target_contract_multiplier,
+                target_reference_price: fingerprint.target_reference_price,
+                real_target_layer: fingerprint.real_loss_layers,
+                size_step,
+                source_notional_usdt: fingerprint.source_notional_usdt,
+                selection_share: fingerprint.selection_share,
+                raw_target_quantity: fingerprint.raw_target_quantity,
+                target_quantity: fingerprint.target_quantity,
+                selection_seed: fingerprint.selection_seed,
+                candidate_digest: fingerprint.candidate_digest.clone(),
+                selection_candidates: parse_target_identity_material(
+                    &fingerprint.candidate_material,
+                )?,
+            })?;
+            let current_rate = match (
+                state.quotes.get(&group.source_contract),
+                state.quotes.get(&fingerprint.target_contract),
+            ) {
+                (Some(source), Some(target)) => Some(
+                    cross_calculation_evidence(
+                        &formula,
+                        executable_close(side(&group.source_side)?, source.bid, source.ask)?,
+                        executable_close(fingerprint.target_side, target.bid, target.ask)?,
+                    )?
+                    .rate,
+                ),
+                _ => None,
+            };
+            audits.push(EngineAggregateAudit {
+                kind: "cross_symbol".to_owned(),
+                aggregate_group_id: group.id,
+                source_contract: group.source_contract.clone(),
+                source_side: group.source_side.clone(),
+                target_contract: fingerprint.target_contract.clone(),
+                target_side: match fingerprint.target_side {
+                    Side::Long => "long".to_owned(),
+                    Side::Short => "short".to_owned(),
+                },
+                current_rate,
+                dynamic_layer: fingerprint.real_loss_layers,
+                selection_share: fingerprint.selection_share,
+                active_tier: tracker.active_tier,
+                peak_rate: tracker.peak_rate,
+                trigger_rate: tracker.trigger_rate,
+                callback_price: None,
+            });
+        }
+        audits.sort_by(|left, right| {
+            (&left.kind, left.aggregate_group_id).cmp(&(&right.kind, right.aggregate_group_id))
+        });
+        Ok(audits)
     }
 
     fn process_batch_inner(

@@ -236,6 +236,7 @@ class ShadowMismatch:
 
 @dataclass(frozen=True, slots=True)
 class ShadowSummary:
+    engine_generation: str | None
     observed_at_ms: int
     event_count: int
     candidate_count: int
@@ -467,6 +468,7 @@ class ShadowComparator:
             raise ValueError("shadow summary interval is invalid")
         self._sink = sink
         self._summary_interval_ms = summary_interval_ms
+        self._engine_generation: str | None = None
         self._pending: dict[tuple[object, ...], dict[str, DecisionTrace]] = {}
         self._last_summary_at_ms: int | None = None
         self._event_count = 0
@@ -478,6 +480,22 @@ class ShadowComparator:
         self.promotion_eligible = True
         self._persistence_failed = False
         self._persistence_lock = threading.Lock()
+
+    def start_generation(self, engine_generation: str) -> None:
+        generation = _identity(engine_generation)
+        if generation == self._engine_generation:
+            return
+        self._engine_generation = generation
+        self._pending.clear()
+        self._last_summary_at_ms = None
+        self._event_count = 0
+        self._candidate_count = 0
+        self._buffer_high_water = 0
+        self.matched = 0
+        self.mismatched = 0
+        if not self._persistence_failed:
+            self.persistence_errors = 0
+            self.promotion_eligible = True
 
     def mark_persistence_failure(self) -> None:
         with self._persistence_lock:
@@ -703,6 +721,7 @@ class ShadowComparator:
         pending_rust = sum("rust" in item for item in self._pending.values())
         self._safe_summary(
             ShadowSummary(
+                engine_generation=self._engine_generation,
                 observed_at_ms=observed_at_ms,
                 event_count=self._event_count,
                 candidate_count=self._candidate_count,
@@ -1440,8 +1459,10 @@ class MarketEngineShadowRuntime:
         try:
             if getattr(snapshot, "strategy_group_id", None) != self._strategy_group_id:
                 raise ValueError("shadow snapshot group is invalid")
+            engine_generation = getattr(snapshot, "engine_generation", None)
+            self.comparator.start_generation(engine_generation)
             self._context = PythonShadowContext(
-                engine_generation=getattr(snapshot, "engine_generation", None),
+                engine_generation=engine_generation,
                 strategy_group_id=self._strategy_group_id,
                 config_version=getattr(snapshot, "config_version", None),
                 state_version=getattr(snapshot, "state_version", None),

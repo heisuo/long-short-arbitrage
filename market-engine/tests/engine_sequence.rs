@@ -820,6 +820,12 @@ fn real_aggregate_candidates_encode_when_each_leg_plan_is_an_evidence_subset() {
             bbo(2, "SOXL_USDT", "102", "102"),
         ])
         .unwrap();
+    let same_audit = same.aggregate_audits().unwrap().remove(0);
+    assert_eq!(same_audit.kind, "same_symbol");
+    assert_eq!(same_audit.current_rate, Some(fixed("2")));
+    assert_eq!(same_audit.peak_rate, fixed("5"));
+    assert_eq!(same_audit.trigger_rate, Some(fixed("4.5")));
+    assert_eq!(same_audit.callback_price, Some(fixed("104.5")));
 
     let mut cross = StrategyEngine::new();
     cross
@@ -835,6 +841,16 @@ fn real_aggregate_candidates_encode_when_each_leg_plan_is_an_evidence_subset() {
     ] {
         cross_candidates.extend(cross.process_batch(vec![event]).unwrap());
     }
+    let cross_audit = cross.aggregate_audits().unwrap().remove(0);
+    assert_eq!(cross_audit.kind, "cross_symbol");
+    assert_eq!(cross_audit.source_contract, "SOXL_USDT");
+    assert_eq!(cross_audit.target_contract, "BTC_USDT");
+    assert_eq!(cross_audit.current_rate, Some(fixed("12.25")));
+    assert_eq!(cross_audit.dynamic_layer, 2);
+    assert_eq!(cross_audit.selection_share, fixed("0.25"));
+    assert_eq!(cross_audit.peak_rate, fixed("16.25"));
+    assert_eq!(cross_audit.trigger_rate, Some(fixed("14.625")));
+    assert_eq!(cross_audit.callback_price, None);
 
     let same_aggregate_candidates = same_candidates
         .into_iter()
@@ -1043,6 +1059,50 @@ fn peak_then_retrace_fires_but_retrace_then_peak_does_not() {
         Some(fixed("102"))
     );
     assert!(run(["100", "102", "105"]).is_empty());
+}
+
+#[test]
+fn strategy_audit_exposes_live_dynamic_layer_and_trigger_trackers() {
+    let mut replenishment = StrategyEngine::new();
+    replenishment
+        .install_snapshot(one_symbol_snapshot("gen-a", "running", true))
+        .unwrap();
+    assert_eq!(
+        replenishment.strategy_audits().unwrap()[0].dynamic_layer,
+        None
+    );
+    assert!(
+        replenishment
+            .process_batch(vec![bbo(1, "SOXL_USDT", "94", "94")])
+            .unwrap()
+            .is_empty()
+    );
+    let audit = replenishment.strategy_audits().unwrap().remove(0);
+    assert_eq!(audit.contract, "SOXL_USDT");
+    assert_eq!(audit.side, "long");
+    assert_eq!(audit.dynamic_layer, Some(1));
+    assert!(audit.replenishment_armed);
+    assert_eq!(audit.replenishment_peak, Some(fixed("94")));
+    assert_eq!(audit.replenishment_callback_price, Some(fixed("94.94")));
+    assert_eq!(audit.take_profit_tier, None);
+    assert_eq!(audit.take_profit_callback_price, None);
+
+    let mut take_profit = StrategyEngine::new();
+    take_profit
+        .install_snapshot(one_symbol_snapshot("gen-a", "running", true))
+        .unwrap();
+    assert!(
+        take_profit
+            .process_batch(vec![bbo(1, "SOXL_USDT", "105", "105")])
+            .unwrap()
+            .is_empty()
+    );
+    let audit = take_profit.strategy_audits().unwrap().remove(0);
+    assert_eq!(audit.dynamic_layer, Some(0));
+    assert!(!audit.replenishment_armed);
+    assert_eq!(audit.take_profit_tier, Some(4));
+    assert_eq!(audit.take_profit_peak_rate, fixed("5"));
+    assert_eq!(audit.take_profit_callback_price, Some(fixed("104.5")));
 }
 
 #[test]
