@@ -1,5 +1,6 @@
 from decimal import Decimal
 from functools import lru_cache
+import math
 import re
 from typing import Literal
 
@@ -73,6 +74,25 @@ class Settings(BaseSettings):
             "LIVE_RUNTIME_MODE", "EXECUTION_RUNTIME_MODE"
         ),
     )
+    market_engine_mode: Literal["python", "shadow", "rust"] = Field(
+        default="python", validation_alias="MARKET_ENGINE_MODE"
+    )
+    market_engine_socket_path: str = Field(
+        default="/run/gate-quant/market-engine.sock",
+        validation_alias="MARKET_ENGINE_SOCKET_PATH",
+    )
+    market_engine_handshake_timeout_seconds: float = Field(
+        default=10.0,
+        validation_alias="MARKET_ENGINE_HANDSHAKE_TIMEOUT_SECONDS",
+    )
+    market_engine_candidate_freshness_seconds: float = Field(
+        default=0.2,
+        validation_alias="MARKET_ENGINE_CANDIDATE_FRESHNESS_SECONDS",
+    )
+    market_engine_health_timeout_seconds: float = Field(
+        default=3.0,
+        validation_alias="MARKET_ENGINE_HEALTH_TIMEOUT_SECONDS",
+    )
     live_trading_ack: str = Field(default="", validation_alias="LIVE_TRADING_ACK")
     live_allowed_contracts: str = Field(
         default="", validation_alias="LIVE_ALLOWED_CONTRACTS"
@@ -121,6 +141,50 @@ class Settings(BaseSettings):
             or not 1 <= self.execution_worker_private_queue_size <= 100_000
         ):
             raise ValueError("execution worker private queue size is outside bounds")
+        return self
+
+    @model_validator(mode="after")
+    def validate_market_engine(self) -> "Settings":
+        path = self.market_engine_socket_path
+        if (
+            not path.startswith("/")
+            or "\x00" in path
+            or len(path.encode()) > 100
+        ):
+            raise ValueError("market engine socket path is invalid")
+        for name, value, minimum, maximum in (
+            (
+                "handshake timeout",
+                self.market_engine_handshake_timeout_seconds,
+                0.01,
+                60.0,
+            ),
+            (
+                "candidate freshness",
+                self.market_engine_candidate_freshness_seconds,
+                0.01,
+                5.0,
+            ),
+            (
+                "health timeout",
+                self.market_engine_health_timeout_seconds,
+                0.1,
+                60.0,
+            ),
+        ):
+            if (
+                type(value) not in {int, float}
+                or not math.isfinite(float(value))
+                or not minimum <= float(value) <= maximum
+            ):
+                raise ValueError(f"market engine {name} is outside bounds")
+        if (
+            self.market_engine_mode != "python"
+            and self.execution_runtime_mode != "group_websocket"
+        ):
+            raise ValueError(
+                "Rust market engine requires the group websocket runtime"
+            )
         return self
 
     @model_validator(mode="after")

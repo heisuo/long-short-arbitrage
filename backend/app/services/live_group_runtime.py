@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import inspect
 import re
 from typing import Callable, Protocol
 from uuid import uuid4
@@ -45,6 +46,11 @@ from app.services.live_execution_worker import LiveExecutionError, LiveStrategyW
 from app.services.live_group_worker import LiveGroupWorker
 from app.services.live_market_hub import LiveMarketHub
 from app.services.live_symbol_executor import LiveSymbolExecutor
+from app.services.market_engine_client import (
+    MarketEngineClient,
+    MarketEngineClientFailure,
+)
+from app.services.market_engine_snapshot import MarketEngineSnapshotBuilder
 from app.services.notifications import NotificationEvent, enqueue_notification
 from app.services.strategy_groups import strategy_group_state_signature
 from app.services.trigger_candidate import (
@@ -174,6 +180,11 @@ class LiveGroupExecutionWorker:
         stream_factory: Callable[[], GateStreamClient] | None = None,
         lane_factory: Callable[..., LiveStrategyWorker] | None = None,
         notification_sink: _NotificationSink | None = None,
+        market_engine_client_factory: Callable[..., MarketEngineClient] | None = None,
+        market_engine_snapshot_builder: MarketEngineSnapshotBuilder | None = None,
+        market_engine_shadow_observer: Callable[[object], object] | None = None,
+        market_engine_candidate_handler: Callable[[object], object] | None = None,
+        market_engine_resnapshot_provider: Callable[[object], object] | None = None,
     ) -> None:
         if (
             settings.execution_mode != "live"
@@ -210,9 +221,217 @@ class LiveGroupExecutionWorker:
             lambda **kwargs: LiveStrategyWorker(**kwargs)
         )
         self._notifications = notification_sink or LiveGroupNotificationSink(database)
+        self._market_engine_client_factory = (
+            market_engine_client_factory or MarketEngineClient
+        )
+        self._market_engine_snapshot_builder = (
+            market_engine_snapshot_builder or MarketEngineSnapshotBuilder(database)
+        )
+        if market_engine_shadow_observer is not None and not callable(
+            market_engine_shadow_observer
+        ):
+            raise ValueError("market engine shadow observer is invalid")
+        if market_engine_candidate_handler is not None and not callable(
+            market_engine_candidate_handler
+        ):
+            raise ValueError("market engine candidate handler is invalid")
+        if market_engine_resnapshot_provider is not None and not callable(
+            market_engine_resnapshot_provider
+        ):
+            raise ValueError("market engine resnapshot provider is invalid")
+        self._market_engine_shadow_observer = market_engine_shadow_observer
+        self._market_engine_candidate_handler = market_engine_candidate_handler
+        self._market_engine_resnapshot_provider = market_engine_resnapshot_provider
 
     async def aclose(self) -> None:
         """Lanes and stream clients are scoped and closed inside ``run``."""
+
+    async def _invoke_market_engine_callback(
+        self, callback: Callable[[object], object], event: object
+    ) -> None:
+        value = callback(event)
+        if inspect.isawaitable(value):
+            value = await value
+        if value is not None:
+            raise RuntimeError("market engine callback returned a value")
+
+    async def _connect_market_engine(
+        self,
+        *,
+        execution_fence: ExecutionFence,
+        generation: str,
+    ):
+        client = self._market_engine_client_factory(
+            strategy_group_id=self._group_id,
+            engine_generation=generation,
+            execution_fence=execution_fence,
+            socket_path=self._settings.market_engine_socket_path,
+            handshake_timeout_seconds=(
+                self._settings.market_engine_handshake_timeout_seconds
+            ),
+            candidate_freshness_seconds=(
+                self._settings.market_engine_candidate_freshness_seconds
+            ),
+            health_timeout_seconds=(
+                self._settings.market_engine_health_timeout_seconds
+            ),
+        )
+        try:
+            await client.connect()
+            snapshot = self._market_engine_snapshot_builder.build(
+                self._group_id, generation
+            )
+            await client.install_snapshot(snapshot)
+            return client
+        except asyncio.CancelledError:
+            execution_fence.poison("MARKET_ENGINE_START_CANCELLED")
+            await client.aclose()
+            raise
+        except MarketEngineClientFailure as error:
+            await client.aclose()
+            raise GateStreamFailure(error.code) from None
+        except Exception:
+            execution_fence.poison("MARKET_ENGINE_SNAPSHOT_FAILED")
+            await client.aclose()
+            raise GateStreamFailure("MARKET_ENGINE_SNAPSHOT_FAILED") from None
+
+    async def _consume_market_engine(
+        self,
+        *,
+        client,
+        mode: str,
+        local_stop: asyncio.Event,
+        execution_fence: ExecutionFence,
+        resnapshot_guard: Callable[[Callable[[], object]], object] | None = None,
+    ) -> None:
+        iterator = client.events().__aiter__()
+        try:
+            while not local_stop.is_set():
+                event_task = asyncio.create_task(iterator.__anext__())
+                stop_task = asyncio.create_task(local_stop.wait())
+                done, pending = await asyncio.wait(
+                    (event_task, stop_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                if event_task not in done:
+                    return
+                try:
+                    event = await event_task
+                except StopAsyncIteration:
+                    if local_stop.is_set():
+                        return
+                    raise MarketEngineClientFailure(
+                        "MARKET_ENGINE_EVENT_STREAM_STOPPED"
+                    ) from None
+                if getattr(event, "message_type", None) == "resnapshot_required":
+                    request = getattr(event, "resnapshot_request", None)
+                    if request is None:
+                        raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+
+                    async def recover() -> None:
+                        snapshot = await self._authoritative_resnapshot(request)
+                        await client.install_snapshot(snapshot)
+
+                    if resnapshot_guard is None:
+                        await recover()
+                    else:
+                        guarded = resnapshot_guard(recover)
+                        if inspect.isawaitable(guarded):
+                            guarded = await guarded
+                        if guarded is not None:
+                            raise RuntimeError(
+                                "market engine resnapshot guard returned a value"
+                            )
+                    continue
+                if mode == "shadow":
+                    if self._market_engine_shadow_observer is not None:
+                        await self._invoke_market_engine_callback(
+                            self._market_engine_shadow_observer, event
+                        )
+                elif (
+                    mode == "rust"
+                    and getattr(event, "message_type", None) == "order_candidate"
+                ):
+                    execution_fence.assert_open()
+                    if self._market_engine_candidate_handler is None:
+                        raise MarketEngineClientFailure(
+                            "MARKET_ENGINE_DISPATCH_UNAVAILABLE"
+                        )
+                    await self._invoke_market_engine_callback(
+                        self._market_engine_candidate_handler, event
+                    )
+        except asyncio.CancelledError:
+            raise
+        except MarketEngineClientFailure as error:
+            execution_fence.poison(error.code)
+            raise GateStreamFailure(error.code) from None
+        except Exception as error:
+            execution_fence.poison("MARKET_ENGINE_EVENT_CONSUMER")
+            raise GateStreamFailure(
+                "MARKET_ENGINE_EVENT_CONSUMER",
+                diagnostic_code=exception_diagnostic_code(error),
+            ) from None
+
+    async def _authoritative_resnapshot(self, request):
+        provider = self._market_engine_resnapshot_provider
+        transition = getattr(request, "transition", None)
+        if transition is not None and provider is None:
+            raise MarketEngineClientFailure(
+                "MARKET_ENGINE_RESNAPSHOT_COORDINATION_UNAVAILABLE"
+            )
+        supplied = None
+        if provider is not None:
+            supplied = provider(request)
+            if inspect.isawaitable(supplied):
+                supplied = await supplied
+        if supplied is not None:
+            return supplied
+        generation = getattr(request, "engine_generation", None)
+        if not isinstance(generation, str) or not generation:
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        return self._market_engine_snapshot_builder.build(
+            self._group_id, generation
+        )
+
+    async def _run_group_with_market_engine(
+        self,
+        *,
+        worker: LiveGroupWorker,
+        client,
+        mode: str,
+        local_stop: asyncio.Event,
+        execution_fence: ExecutionFence,
+    ) -> None:
+        group_task = asyncio.create_task(worker.run(local_stop))
+        engine_task = asyncio.create_task(
+            self._consume_market_engine(
+                client=client,
+                mode=mode,
+                local_stop=local_stop,
+                execution_fence=execution_fence,
+                resnapshot_guard=worker.synchronize_market_engine,
+            )
+        )
+        try:
+            done, _pending = await asyncio.wait(
+                (group_task, engine_task), return_when=asyncio.FIRST_COMPLETED
+            )
+            if engine_task in done:
+                await engine_task
+                if not local_stop.is_set():
+                    execution_fence.poison("MARKET_ENGINE_EVENT_STREAM_STOPPED")
+                    raise GateStreamFailure("MARKET_ENGINE_EVENT_STREAM_STOPPED")
+            if group_task in done:
+                await group_task
+        finally:
+            local_stop.set()
+            for task in (group_task, engine_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(group_task, engine_task, return_exceptions=True)
 
     def _records(self) -> tuple[StrategyGroup, ApiConnection, tuple[StrategyGroupSymbol, ...]]:
         with self._database.session() as session:
@@ -611,6 +830,7 @@ class LiveGroupExecutionWorker:
         on_event,
         local_stop: asyncio.Event,
         ready: asyncio.Event | None = None,
+        include_public_channels: bool = True,
     ) -> None:
         user_id, api_key, api_secret = account
         client = self._stream_factory()
@@ -647,6 +867,7 @@ class LiveGroupExecutionWorker:
             on_message=on_message,
             on_event=on_event,
             endpoint=LIVE_WS_URL,
+            include_public_channels=include_public_channels,
             stop=local_stop,
         )
 
@@ -765,6 +986,7 @@ class LiveGroupExecutionWorker:
                 lane_lease_failed = asyncio.Event()
                 execution_fence = ExecutionFence()
                 stream_ready = asyncio.Event()
+                market_engine_client = None
                 try:
                     if self._settings.execution_runtime_mode == "group_shadow":
                         coordinator = GroupCrossSymbolCoordinator(
@@ -812,6 +1034,9 @@ class LiveGroupExecutionWorker:
                                 on_event=handler,
                                 local_stop=observed_stop,
                                 ready=stream_ready,
+                                include_public_channels=(
+                                    self._settings.market_engine_mode != "rust"
+                                ),
                             )
 
                         worker = LiveGroupWorker(
@@ -821,8 +1046,25 @@ class LiveGroupExecutionWorker:
                             reconcile=lambda: None,
                             observe=observe,
                             execution_fence=execution_fence,
+                            public_decisions_enabled=(
+                                self._settings.market_engine_mode != "rust"
+                            ),
                         )
-                        await worker.run(local_stop)
+                        if self._settings.market_engine_mode == "python":
+                            await worker.run(local_stop)
+                        else:
+                            generation = f"engine-{uuid4().hex}"
+                            market_engine_client = await self._connect_market_engine(
+                                execution_fence=execution_fence,
+                                generation=generation,
+                            )
+                            await self._run_group_with_market_engine(
+                                worker=worker,
+                                client=market_engine_client,
+                                mode=self._settings.market_engine_mode,
+                                local_stop=local_stop,
+                                execution_fence=execution_fence,
+                            )
                         if lane_lease_failed.is_set():
                             raise LiveExecutionError("execution_lease_lost")
                     attempt = 0
@@ -845,6 +1087,8 @@ class LiveGroupExecutionWorker:
                     attempt += 1
                 finally:
                     local_stop.set()
+                    if market_engine_client is not None:
+                        await market_engine_client.aclose()
                     watcher.cancel()
                     if lane_renewal is not None:
                         lane_renewal.cancel()

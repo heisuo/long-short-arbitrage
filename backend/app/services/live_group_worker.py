@@ -48,6 +48,7 @@ class LiveGroupWorker:
         private_event_capacity: int = 4_096,
         private_drain_timeout_seconds: float = 5.0,
         execution_fence: ExecutionFence | None = None,
+        public_decisions_enabled: bool = True,
     ) -> None:
         if type(group_id) is not int or group_id <= 0:
             raise ValueError("live group identity is invalid")
@@ -82,6 +83,8 @@ class LiveGroupWorker:
             execution_fence, ExecutionFence
         ):
             raise ValueError("live group execution fence is invalid")
+        if type(public_decisions_enabled) is not bool:
+            raise ValueError("live group public decision mode is invalid")
         self.group_id = group_id
         self._hub = hub
         self._executors = {item.contract: item for item in rows}
@@ -101,6 +104,7 @@ class LiveGroupWorker:
         self._private_ingress_task: asyncio.Task[None] | None = None
         self._poison_reason: str | None = None
         self._execution_fence = execution_fence or ExecutionFence()
+        self._public_decisions_enabled = public_decisions_enabled
         self._shutdown_pending_tasks: set[asyncio.Task[object]] = set()
 
     @property
@@ -132,11 +136,19 @@ class LiveGroupWorker:
                 raise ValueError("live group symbol does not exist") from None
         await executor.start()
 
+    async def synchronize_market_engine(self, recovery: Callable[[], object]) -> None:
+        """Freeze public/private execution callbacks through a Rust resnapshot."""
+
+        if not callable(recovery):
+            raise ValueError("market engine recovery callback is invalid")
+        async with self._execution_barrier:
+            await _await_result(recovery())
+
     async def handle_event(self, event: GateStreamEvent) -> None:
         result = await self._hub.publish(event)
         if event.kind == "private":
             return
-        if result is None:
+        if result is None or not self._public_decisions_enabled:
             return
         try:
             self._hub.assert_fresh((result.contract,))

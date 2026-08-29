@@ -77,6 +77,53 @@ async def test_group_routes_eth_quote_only_to_eth_executor() -> None:
 
 
 @pytest.mark.asyncio
+async def test_rust_mode_disables_public_decisions_but_keeps_private_events() -> None:
+    private_events: list[str] = []
+    stop = asyncio.Event()
+
+    async def observe(on_event, observed_stop: asyncio.Event) -> None:
+        await on_event(trade("BTC_USDT"))
+        await on_event(book("BTC_USDT"))
+        await on_event(
+            GateStreamEvent(
+                kind="private",
+                channel="futures.positions",
+                event="update",
+                occurred_at=NOW,
+                contract="BTC_USDT",
+                identifier="position-1",
+            )
+        )
+        observed_stop.set()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=lambda _quote: (_ for _ in ()).throw(
+            AssertionError("Python public decision path must be disabled")
+        ),
+        submit_market=lambda _signal: None,
+        apply_private=lambda event: private_events.append(event.identifier),
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: NOW
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        reconcile=lambda: None,
+        observe=observe,
+        public_decisions_enabled=False,
+    )
+
+    await worker.run(stop)
+
+    assert btc.quote_sequences == []
+    assert private_events == ["position-1"]
+
+
+@pytest.mark.asyncio
 async def test_partial_stale_quote_is_skipped_without_dropping_stream() -> None:
     current = [NOW]
     btc = executor("BTC_USDT")

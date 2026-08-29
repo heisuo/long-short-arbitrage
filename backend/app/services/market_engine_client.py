@@ -1,0 +1,712 @@
+"""Fail-closed Python control client for one Rust market-engine generation."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+import math
+import re
+import time
+from typing import Any
+from uuid import uuid4
+
+from app.services.execution_fence import ExecutionFence
+from app.services.market_engine_protocol import (
+    MAX_CONTROL_FRAME_BYTES,
+    PROTOCOL_VERSION,
+    ClientFrame,
+    EngineFrame,
+    FrameHeader,
+    FrameTracker,
+    ResnapshotRequest,
+    StateSnapshot,
+    decode_engine_frame,
+    encode_frame,
+    state_snapshot_frame,
+)
+
+
+_CONTRACT_RE = re.compile(r"[A-Z0-9]{2,20}_[A-Z0-9]{2,20}\Z")
+_HEALTH_FIELDS = frozenset(
+    {
+        "ws_generation",
+        "plan_epoch",
+        "gate_plan_epoch",
+        "subscription_count",
+        "subscriptions",
+        "last_control_frame_at",
+        "last_public_frame_at",
+        "last_public_receipt_at",
+        "batch_count",
+        "batch_events",
+        "batch_duration_us_p50",
+        "batch_duration_us_p99",
+        "batch_duration_us_max",
+        "buffer_depth",
+        "buffer_high_water",
+        "candidate_count",
+        "ready",
+        "resnapshot_reason",
+        "faults",
+    }
+)
+_READY_FIELDS = frozenset(
+    {"config_version", "state_version", "ws_generation", "desired_contracts"}
+)
+_FILL_FIELDS = frozenset(
+    {
+        "candidate_id",
+        "intent_id",
+        "position_id",
+        "position_version",
+        "state_version",
+        "terminal",
+        "position",
+        "cycles",
+        "cycle_trackers",
+        "virtual_batches",
+        "same_symbol_aggregate_groups",
+        "same_symbol_allocations",
+        "cross_symbol_aggregate_groups",
+        "cross_symbol_legs",
+        "cross_symbol_allocations",
+        "quantity_locks",
+        "aggregate_dependencies",
+        "aggregate_transition",
+    }
+)
+
+
+class MarketEngineClientFailure(RuntimeError):
+    """One control generation is unusable and must not reconnect in place."""
+
+    def __init__(self, code: str, detail: str | None = None) -> None:
+        self.code = code
+        message = code if detail is None else f"{code}: {detail}"
+        super().__init__(message)
+
+
+class _Closed:
+    pass
+
+
+_CLOSED = _Closed()
+_EventItem = EngineFrame | MarketEngineClientFailure | _Closed
+_Connector = Callable[[str], Awaitable[tuple[Any, Any]]]
+
+
+async def _open_unix_connection(path: str) -> tuple[Any, Any]:
+    opener = getattr(asyncio, "open_unix_connection", None)
+    if opener is None:
+        raise OSError("Unix sockets are unavailable on this platform")
+    return await opener(path)
+
+
+def _seconds(name: str, value: object, *, maximum: float) -> float:
+    if (
+        type(value) not in {int, float}
+        or not math.isfinite(float(value))
+        or not 0.01 <= float(value) <= maximum
+    ):
+        raise ValueError(f"{name} is outside bounds")
+    return float(value)
+
+
+def _positive_int(value: object) -> bool:
+    return type(value) is int and value > 0
+
+
+def _nonnegative_int(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+class MarketEngineClient:
+    """Own exactly one reader and serialized writes for one engine generation."""
+
+    def __init__(
+        self,
+        *,
+        strategy_group_id: int,
+        engine_generation: str,
+        execution_fence: ExecutionFence,
+        socket_path: str,
+        handshake_timeout_seconds: float,
+        candidate_freshness_seconds: float,
+        health_timeout_seconds: float,
+        connector: _Connector = _open_unix_connection,
+        wall_clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
+        event_queue_capacity: int = 1_024,
+    ) -> None:
+        if type(strategy_group_id) is not int or strategy_group_id <= 0:
+            raise ValueError("market engine strategy group identity is invalid")
+        if (
+            not isinstance(engine_generation, str)
+            or not engine_generation
+            or len(engine_generation) > 128
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", engine_generation)
+            is None
+        ):
+            raise ValueError("market engine generation is invalid")
+        if not isinstance(execution_fence, ExecutionFence):
+            raise ValueError("market engine execution fence is invalid")
+        if (
+            not isinstance(socket_path, str)
+            or not socket_path.startswith("/")
+            or "\x00" in socket_path
+            or len(socket_path.encode()) > 100
+        ):
+            raise ValueError("market engine socket path is invalid")
+        if not callable(connector) or not callable(wall_clock_ms):
+            raise ValueError("market engine client dependencies are invalid")
+        if (
+            type(event_queue_capacity) is not int
+            or not 1 <= event_queue_capacity <= 100_000
+        ):
+            raise ValueError("market engine event queue capacity is invalid")
+        self.strategy_group_id = strategy_group_id
+        self.engine_generation = engine_generation
+        self._fence = execution_fence
+        self._socket_path = socket_path
+        self._handshake_timeout = _seconds(
+            "market engine handshake timeout",
+            handshake_timeout_seconds,
+            maximum=60.0,
+        )
+        self._candidate_freshness_ms = int(
+            _seconds(
+                "market engine candidate freshness",
+                candidate_freshness_seconds,
+                maximum=5.0,
+            )
+            * 1_000
+        )
+        self._health_timeout = _seconds(
+            "market engine health timeout", health_timeout_seconds, maximum=60.0
+        )
+        self._connector = connector
+        self._wall_clock_ms = wall_clock_ms
+        self._events: asyncio.Queue[_EventItem] = asyncio.Queue(
+            maxsize=event_queue_capacity
+        )
+        self._write_lock = asyncio.Lock()
+        self._send_tracker = FrameTracker()
+        self._receive_tracker = FrameTracker()
+        self._fill_trackers: dict[str, FrameTracker] = {}
+        self._reader: Any | None = None
+        self._writer: Any | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._health_task: asyncio.Task[None] | None = None
+        self._ready_waiter: asyncio.Future[None] | None = None
+        self._snapshot_expected: tuple[int, int] | None = None
+        self._desired_contracts_expected: tuple[str, ...] | None = None
+        self._pending_resnapshot: ResnapshotRequest | None = None
+        self._availability_token: object | None = None
+        self._connected = False
+        self._snapshot_sent = False
+        self._ready = False
+        self._closed = False
+        self._terminal_error: MarketEngineClientFailure | None = None
+        self._events_claimed = False
+        self._seen_message_ids: set[str] = set()
+        self._last_received_sent_at: int | None = None
+        self._last_sent_at = 0
+        self._last_health_at: float | None = None
+        self._last_candidate_quote_sequence = 0
+
+    @property
+    def ready(self) -> bool:
+        return self._ready and self._terminal_error is None and not self._closed
+
+    async def connect(self) -> None:
+        if self._terminal_error is not None:
+            raise MarketEngineClientFailure(
+                self._terminal_error.code,
+                "failed generation cannot reconnect; create a new client generation",
+            )
+        if self._connected:
+            raise MarketEngineClientFailure(
+                "MARKET_ENGINE_ALREADY_CONNECTED", "already connected"
+            )
+        if self._closed:
+            raise MarketEngineClientFailure(
+                "MARKET_ENGINE_CLOSED", "closed generation cannot reconnect"
+            )
+        try:
+            reader, writer = await asyncio.wait_for(
+                self._connector(self._socket_path), timeout=self._handshake_timeout
+            )
+        except asyncio.TimeoutError:
+            failure = MarketEngineClientFailure("MARKET_ENGINE_CONNECT_TIMEOUT")
+            await self._fail(failure)
+            raise failure from None
+        except Exception:
+            failure = MarketEngineClientFailure("MARKET_ENGINE_CONNECT_FAILED")
+            await self._fail(failure)
+            raise failure from None
+        self._reader = reader
+        self._writer = writer
+        self._connected = True
+        self._reader_task = asyncio.create_task(self._reader_loop())
+        await self._send("hello", {})
+
+    async def install_snapshot(self, snapshot: StateSnapshot) -> None:
+        self._require_connected()
+        self._validate_snapshot_identity(snapshot)
+        if self._snapshot_sent and self._pending_resnapshot is None:
+            raise MarketEngineClientFailure(
+                "MARKET_ENGINE_SNAPSHOT_ALREADY_SENT",
+                "a full snapshot requires a typed Rust resnapshot request",
+            )
+        request = self._pending_resnapshot
+        if request is not None and (
+            snapshot.config_version < request.expected_config_version
+            or snapshot.state_version < request.expected_state_version
+        ):
+            raise ValueError("market engine snapshot is behind requested versions")
+        self._snapshot_expected = (snapshot.config_version, snapshot.state_version)
+        self._desired_contracts_expected = snapshot.desired_contracts
+        self._snapshot_sent = True
+        self._ready = False
+        self._ready_waiter = asyncio.get_running_loop().create_future()
+        await self._send_frame(
+            state_snapshot_frame(self._header(), snapshot)
+        )
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(self._ready_waiter),
+                timeout=self._handshake_timeout,
+            )
+        except asyncio.TimeoutError:
+            failure = MarketEngineClientFailure("MARKET_ENGINE_HANDSHAKE_TIMEOUT")
+            if self._ready_waiter is not None:
+                self._ready_waiter.cancel()
+            await self._fail(failure)
+            raise failure from None
+
+    async def replace_config(self, snapshot: StateSnapshot) -> None:
+        self._require_ready()
+        self._validate_snapshot_identity(snapshot)
+        self._availability_token = self._fence.suspend(
+            "MARKET_ENGINE_CONFIG_RELOAD"
+        )
+        self._snapshot_expected = (snapshot.config_version, snapshot.state_version)
+        self._desired_contracts_expected = snapshot.desired_contracts
+        self._ready = False
+        self._ready_waiter = asyncio.get_running_loop().create_future()
+        await self._send("replace_config", snapshot.to_payload())
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(self._ready_waiter),
+                timeout=self._handshake_timeout,
+            )
+        except asyncio.TimeoutError:
+            failure = MarketEngineClientFailure("MARKET_ENGINE_HANDSHAKE_TIMEOUT")
+            if self._ready_waiter is not None:
+                self._ready_waiter.cancel()
+            await self._fail(failure)
+            raise failure from None
+
+    async def apply_fill(self, payload: Mapping[str, object]) -> None:
+        self._require_ready()
+        if not isinstance(payload, Mapping) or set(payload) != _FILL_FIELDS:
+            raise ValueError("market engine fill payload schema is invalid")
+        await self._send("apply_fill", dict(payload))
+
+    async def events(self) -> AsyncIterator[EngineFrame]:
+        if self._events_claimed:
+            raise MarketEngineClientFailure(
+                "MARKET_ENGINE_EVENT_READER_EXISTS",
+                "events may only be consumed once",
+            )
+        self._events_claimed = True
+        while True:
+            item = await self._events.get()
+            if isinstance(item, MarketEngineClientFailure):
+                raise item
+            if item is _CLOSED:
+                return
+            yield item
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._ready = False
+        self._fence.poison("MARKET_ENGINE_CLIENT_CLOSED")
+        tasks = tuple(
+            task
+            for task in (self._reader_task, self._health_task)
+            if task is not None and task is not asyncio.current_task()
+        )
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await self._close_writer()
+        self._put_event(_CLOSED)
+
+    def _validate_snapshot_identity(self, snapshot: StateSnapshot) -> None:
+        if not isinstance(snapshot, StateSnapshot):
+            raise ValueError("market engine state snapshot is invalid")
+        if (
+            snapshot.engine_generation != self.engine_generation
+            or snapshot.strategy_group_id != self.strategy_group_id
+        ):
+            raise ValueError("market engine state snapshot identity conflicts")
+
+    def _require_connected(self) -> None:
+        if self._terminal_error is not None:
+            raise self._terminal_error
+        if not self._connected or self._writer is None or self._closed:
+            raise MarketEngineClientFailure("MARKET_ENGINE_NOT_CONNECTED")
+
+    def _require_ready(self) -> None:
+        self._require_connected()
+        if not self.ready:
+            raise MarketEngineClientFailure("MARKET_ENGINE_NOT_READY")
+        self._fence.assert_open()
+
+    def _now_ms(self) -> int:
+        value = self._wall_clock_ms()
+        if type(value) is not int or value <= 0:
+            raise MarketEngineClientFailure("MARKET_ENGINE_CLOCK")
+        return value
+
+    def _header(self) -> FrameHeader:
+        sent_at = max(self._last_sent_at, self._now_ms())
+        self._last_sent_at = sent_at
+        return FrameHeader(
+            protocol_version=PROTOCOL_VERSION,
+            engine_generation=self.engine_generation,
+            strategy_group_id=self.strategy_group_id,
+            message_id=str(uuid4()),
+            sent_at=sent_at,
+        )
+
+    async def _send(self, message_type: str, payload: Mapping[str, object]) -> None:
+        await self._send_frame(
+            ClientFrame(
+                header=self._header(),
+                message_type=message_type,
+                payload=dict(payload),
+            )
+        )
+
+    async def _send_frame(self, frame: ClientFrame) -> None:
+        self._require_connected()
+        try:
+            encoded = encode_frame(frame)
+            async with self._write_lock:
+                self._assert_write_authorized(frame)
+                if frame.message_type == "replace_config":
+                    self._send_tracker.observe_payload(
+                        {"type": "state_snapshot", "payload": dict(frame.payload)}
+                    )
+                elif frame.message_type == "apply_fill":
+                    candidate_id = frame.payload.get("candidate_id")
+                    if not isinstance(candidate_id, str):
+                        raise ValueError("market engine fill candidate is invalid")
+                    self._fill_trackers.setdefault(
+                        candidate_id, FrameTracker()
+                    ).observe(frame)
+                else:
+                    self._send_tracker.observe(frame)
+                self._writer.write(encoded)
+                try:
+                    await asyncio.wait_for(
+                        self._writer.drain(), timeout=self._handshake_timeout
+                    )
+                except asyncio.TimeoutError:
+                    failure = MarketEngineClientFailure(
+                        "MARKET_ENGINE_WRITE_TIMEOUT"
+                    )
+                    await self._fail(failure)
+                    raise failure from None
+        except asyncio.CancelledError:
+            raise
+        except MarketEngineClientFailure:
+            raise
+        except Exception:
+            failure = MarketEngineClientFailure("MARKET_ENGINE_WRITE_FAILED")
+            await self._fail(failure)
+            raise failure from None
+
+    def _assert_write_authorized(self, frame: ClientFrame) -> None:
+        if (
+            frame.message_type == "state_snapshot"
+            and self._pending_resnapshot is not None
+        ):
+            token = self._availability_token
+            if token is None:
+                raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+            self._fence.assert_suspended_by(token)
+            return
+        if frame.message_type == "replace_config":
+            token = self._availability_token
+            if token is None or self._pending_resnapshot is not None:
+                raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+            self._fence.assert_suspended_by(token)
+            return
+        self._fence.assert_open()
+
+    async def _reader_loop(self) -> None:
+        try:
+            while True:
+                frame = await self._read_frame()
+                self._validate_received(frame)
+                if frame.message_type == "engine_ready":
+                    self._accept_ready(frame)
+                    continue
+                if frame.message_type == "engine_health":
+                    self._accept_health(frame)
+                    self._put_event(frame)
+                    continue
+                if frame.message_type == "resnapshot_required":
+                    self._accept_resnapshot(frame)
+                    self._put_event(frame)
+                    continue
+                if frame.message_type == "order_candidate":
+                    self._accept_candidate(frame)
+                    self._put_event(frame)
+                    continue
+                raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        except asyncio.CancelledError:
+            return
+        except MarketEngineClientFailure as error:
+            await self._fail(error)
+        except asyncio.IncompleteReadError as error:
+            code = (
+                "MARKET_ENGINE_EOF"
+                if not error.partial
+                else "MARKET_ENGINE_PROTOCOL"
+            )
+            await self._fail(MarketEngineClientFailure(code))
+        except (ValueError, UnicodeError):
+            await self._fail(MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL"))
+        except Exception:
+            await self._fail(MarketEngineClientFailure("MARKET_ENGINE_READ_FAILED"))
+
+    async def _read_frame(self) -> EngineFrame:
+        prefix = await self._reader.readexactly(4)
+        size = int.from_bytes(prefix, "big")
+        if size <= 0 or size > MAX_CONTROL_FRAME_BYTES:
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        return decode_engine_frame(await self._reader.readexactly(size))
+
+    def _validate_received(self, frame: EngineFrame) -> None:
+        header = frame.header
+        if (
+            header.engine_generation != self.engine_generation
+            or header.strategy_group_id != self.strategy_group_id
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_GENERATION")
+        if header.message_id in self._seen_message_ids:
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        if len(self._seen_message_ids) >= 1_000_000:
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        if (
+            self._last_received_sent_at is not None
+            and header.sent_at < self._last_received_sent_at
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        if frame.message_type != "order_candidate":
+            self._receive_tracker.observe(frame)
+        self._seen_message_ids.add(header.message_id)
+        self._last_received_sent_at = header.sent_at
+
+    def _accept_ready(self, frame: EngineFrame) -> None:
+        payload = frame.payload
+        expected = self._snapshot_expected
+        desired = payload.get("desired_contracts")
+        waiter = self._ready_waiter
+        if (
+            not self._snapshot_sent
+            or expected is None
+            or waiter is None
+            or waiter.done()
+            or set(payload) != _READY_FIELDS
+            or payload.get("config_version") != expected[0]
+            or payload.get("state_version") != expected[1]
+            or not _positive_int(payload.get("ws_generation"))
+            or not isinstance(desired, list)
+            or desired != sorted(set(desired))
+            or tuple(desired) != self._desired_contracts_expected
+            or any(
+                not isinstance(contract, str)
+                or _CONTRACT_RE.fullmatch(contract) is None
+                for contract in desired
+            )
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        self._ready = True
+        self._last_health_at = asyncio.get_running_loop().time()
+        if self._health_task is None:
+            self._health_task = asyncio.create_task(self._health_watchdog())
+        waiter.set_result(None)
+        self._pending_resnapshot = None
+        self._resume_availability()
+
+    def _accept_resnapshot(self, frame: EngineFrame) -> None:
+        request = frame.resnapshot_request
+        if (
+            not self.ready
+            or request is None
+            or self._pending_resnapshot is not None
+            or self._availability_token is not None
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        self._ready = False
+        self._pending_resnapshot = request
+        self._availability_token = self._fence.suspend(
+            "MARKET_ENGINE_RESNAPSHOT_REQUIRED"
+        )
+
+    def _resume_availability(self) -> None:
+        token = self._availability_token
+        if token is None:
+            return
+        self._fence.resume(token)
+        self._availability_token = None
+
+    def _accept_health(self, frame: EngineFrame) -> None:
+        payload = frame.payload
+        subscriptions = payload.get("subscriptions")
+        faults = payload.get("faults")
+        timestamps = (
+            payload.get("last_control_frame_at"),
+            payload.get("last_public_frame_at"),
+            payload.get("last_public_receipt_at"),
+        )
+        counters = (
+            payload.get("plan_epoch"),
+            payload.get("gate_plan_epoch"),
+            payload.get("subscription_count"),
+            payload.get("batch_count"),
+            payload.get("batch_events"),
+            payload.get("batch_duration_us_p50"),
+            payload.get("batch_duration_us_p99"),
+            payload.get("batch_duration_us_max"),
+            payload.get("buffer_depth"),
+            payload.get("buffer_high_water"),
+            payload.get("candidate_count"),
+        )
+        if (
+            set(payload) != _HEALTH_FIELDS
+            or not _nonnegative_int(payload.get("ws_generation"))
+            or any(not _nonnegative_int(value) for value in counters)
+            or any(value is not None and not _positive_int(value) for value in timestamps)
+            or not isinstance(subscriptions, list)
+            or subscriptions != sorted(set(subscriptions))
+            or any(
+                not isinstance(contract, str)
+                or _CONTRACT_RE.fullmatch(contract) is None
+                for contract in subscriptions
+            )
+            or payload.get("subscription_count") != len(subscriptions)
+            or type(payload.get("ready")) is not bool
+            or (
+                payload.get("resnapshot_reason") is not None
+                and not isinstance(payload.get("resnapshot_reason"), str)
+            )
+            or not isinstance(faults, list)
+            or any(not isinstance(item, str) or not item for item in faults)
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        resnapshot_reason = payload.get("resnapshot_reason")
+        if self._pending_resnapshot is not None:
+            if (
+                resnapshot_reason != self._pending_resnapshot.reason
+                or payload.get("ready") is not False
+            ):
+                raise MarketEngineClientFailure("MARKET_ENGINE_RUST_FAULT")
+        elif resnapshot_reason is not None:
+            raise MarketEngineClientFailure("MARKET_ENGINE_RUST_FAULT")
+        if self._ready and payload.get("ready") is not True:
+            raise MarketEngineClientFailure("MARKET_ENGINE_RUST_FAULT")
+        if self._ready and (
+            tuple(subscriptions) != self._desired_contracts_expected
+            or payload.get("plan_epoch") != payload.get("gate_plan_epoch")
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_RUST_FAULT")
+        self._last_health_at = asyncio.get_running_loop().time()
+
+    def _accept_candidate(self, frame: EngineFrame) -> None:
+        if not self.ready or frame.order_candidate is None:
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        candidate = frame.order_candidate
+        expected = self._snapshot_expected
+        if (
+            expected is None
+            or candidate.config_version != expected[0]
+            or candidate.quote_sequence < self._last_candidate_quote_sequence
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        self._last_candidate_quote_sequence = candidate.quote_sequence
+        age = self._now_ms() - candidate.quote_received_at
+        if age < 0 or age > self._candidate_freshness_ms:
+            raise MarketEngineClientFailure("MARKET_ENGINE_STALE_CANDIDATE")
+
+    async def _health_watchdog(self) -> None:
+        try:
+            while self._terminal_error is None and not self._closed:
+                await asyncio.sleep(self._health_timeout / 2)
+                last = self._last_health_at
+                if (
+                    last is None
+                    or asyncio.get_running_loop().time() - last
+                    > self._health_timeout
+                ):
+                    await self._fail(
+                        MarketEngineClientFailure(
+                            "MARKET_ENGINE_HEALTH_TIMEOUT"
+                        )
+                    )
+                    return
+        except asyncio.CancelledError:
+            return
+
+    async def _fail(self, failure: MarketEngineClientFailure) -> None:
+        if self._terminal_error is not None or self._closed:
+            return
+        # This synchronous poison is deliberately the first observable effect.
+        self._fence.poison(failure.code)
+        self._terminal_error = failure
+        self._ready = False
+        waiter = self._ready_waiter
+        if waiter is not None and not waiter.done():
+            waiter.set_exception(failure)
+        self._put_event(failure)
+        current = asyncio.current_task()
+        for task in (self._reader_task, self._health_task):
+            if task is not None and task is not current and not task.done():
+                task.cancel()
+        await self._close_writer()
+
+    def _put_event(self, item: _EventItem) -> None:
+        try:
+            self._events.put_nowait(item)
+        except asyncio.QueueFull:
+            if isinstance(item, MarketEngineClientFailure) or item is _CLOSED:
+                # Preserve the terminal signal by removing only an observational
+                # event; candidate execution is already fenced off synchronously.
+                try:
+                    self._events.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                self._events.put_nowait(item)
+                return
+            raise MarketEngineClientFailure("MARKET_ENGINE_EVENT_BACKPRESSURE")
+
+    async def _close_writer(self) -> None:
+        writer = self._writer
+        if writer is None:
+            return
+        self._writer = None
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
+__all__ = ["MarketEngineClient", "MarketEngineClientFailure"]

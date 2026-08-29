@@ -1,0 +1,779 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+import json
+
+import pytest
+from cryptography.fernet import Fernet
+from pydantic import ValidationError
+
+from app.core.config import Settings
+from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
+from app.services.market_engine_client import (
+    MarketEngineClient,
+    MarketEngineClientFailure,
+)
+from app.services.market_engine_protocol import (
+    CalculationEvidence,
+    ClientFrame,
+    EngineFrame,
+    FrameHeader,
+    OrderCandidate,
+    ResnapshotRequest,
+    StateSnapshot,
+    encode_frame,
+    order_candidate,
+    resnapshot_required,
+)
+
+
+def _settings(**overrides: object) -> Settings:
+    values = {
+        "app_master_key": Fernet.generate_key().decode(),
+        "execution_runtime_mode": "group_websocket",
+    }
+    values.update(overrides)
+    return Settings(**values)
+
+
+def test_market_engine_settings_are_strict_and_python_is_the_default() -> None:
+    settings = _settings()
+    assert settings.market_engine_mode == "python"
+    assert settings.market_engine_socket_path == "/run/gate-quant/market-engine.sock"
+    assert settings.market_engine_candidate_freshness_seconds == 0.2
+
+    for overrides in (
+        {"market_engine_mode": "fallback"},
+        {"market_engine_socket_path": "relative.sock"},
+        {"market_engine_handshake_timeout_seconds": 0},
+        {"market_engine_candidate_freshness_seconds": 5.1},
+        {"market_engine_health_timeout_seconds": float("nan")},
+        {
+            "market_engine_mode": "rust",
+            "execution_runtime_mode": "legacy_polling",
+        },
+    ):
+        with pytest.raises(ValidationError):
+            _settings(**overrides)
+
+
+class _Writer:
+    def __init__(self) -> None:
+        self.data = bytearray()
+        self.closed = False
+        self._writing = False
+        self.overlapped = False
+
+    def write(self, value: bytes) -> None:
+        if self._writing:
+            self.overlapped = True
+        self._writing = True
+        self.data.extend(value)
+
+    async def drain(self) -> None:
+        await asyncio.sleep(0)
+        self._writing = False
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+class _HangingWriter(_Writer):
+    def __init__(self, *, block_on_drain: int) -> None:
+        super().__init__()
+        self._block_on_drain = block_on_drain
+        self._drain_count = 0
+        self.drain_entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def drain(self) -> None:
+        self._drain_count += 1
+        if self._drain_count == self._block_on_drain:
+            self.drain_entered.set()
+            await self.release.wait()
+        await super().drain()
+
+
+def _snapshot(generation: str = "gen-1") -> StateSnapshot:
+    return StateSnapshot(
+        engine_generation=generation,
+        strategy_group_id=7,
+        config_version=4,
+        state_version=9,
+        group_status="running",
+        cross_symbol_aggregate_enabled=False,
+        desired_contracts=(),
+        replenishment_rules=(),
+        take_profit_tiers=(),
+        symbols=(),
+        contracts=(),
+        runs=(),
+        cycles=(),
+        run_trackers=(),
+        cycle_trackers=(),
+        positions=(),
+        virtual_batches=(),
+        pending_order_locks=(),
+        same_symbol_aggregate_groups=(),
+        same_symbol_allocations=(),
+        target_selections=(),
+        cross_symbol_aggregate_groups=(),
+        cross_symbol_legs=(),
+        cross_symbol_allocations=(),
+        quantity_locks=(),
+        aggregate_dependencies=(),
+    )
+
+
+def _header(
+    message_id: str,
+    *,
+    generation: str = "gen-1",
+    sent_at: int = 1_786_330_923_123,
+) -> FrameHeader:
+    return FrameHeader(
+        protocol_version=1,
+        engine_generation=generation,
+        strategy_group_id=7,
+        message_id=message_id,
+        sent_at=sent_at,
+    )
+
+
+def _ready(
+    *,
+    generation: str = "gen-1",
+    message_id: str = "123e4567-e89b-12d3-a456-426614174001",
+    sent_at: int = 1_786_330_923_123,
+    config_version: int = 4,
+    state_version: int = 9,
+) -> bytes:
+    return encode_frame(
+        EngineFrame(
+            header=_header(
+                message_id,
+                generation=generation,
+                sent_at=sent_at,
+            ),
+            message_type="engine_ready",
+            payload={
+                "config_version": config_version,
+                "state_version": state_version,
+                "ws_generation": 1,
+                "desired_contracts": [],
+            },
+        )
+    )
+
+
+def _health(
+    *,
+    ready: bool = True,
+    faults: list[str] | None = None,
+    message_id: str = "123e4567-e89b-12d3-a456-426614174002",
+    sent_at: int = 1_786_330_923_124,
+    resnapshot_reason: str | None = None,
+) -> bytes:
+    return encode_frame(
+        EngineFrame(
+            header=_header(message_id, sent_at=sent_at),
+            message_type="engine_health",
+            payload={
+                "ws_generation": 1,
+                "plan_epoch": 1,
+                "gate_plan_epoch": 1,
+                "subscription_count": 0,
+                "subscriptions": [],
+                "last_control_frame_at": 1_786_330_923_120,
+                "last_public_frame_at": None,
+                "last_public_receipt_at": None,
+                "batch_count": 0,
+                "batch_events": 0,
+                "batch_duration_us_p50": 0,
+                "batch_duration_us_p99": 0,
+                "batch_duration_us_max": 0,
+                "buffer_depth": 0,
+                "buffer_high_water": 0,
+                "candidate_count": 0,
+                "ready": ready,
+                "resnapshot_reason": resnapshot_reason,
+                "faults": [] if faults is None else faults,
+            },
+        )
+    )
+
+
+def _frames(value: bytes) -> list[dict[str, object]]:
+    result = []
+    offset = 0
+    while offset < len(value):
+        size = int.from_bytes(value[offset : offset + 4], "big")
+        offset += 4
+        result.append(json.loads(value[offset : offset + size]))
+        offset += size
+    return result
+
+
+def _fill() -> dict[str, object]:
+    return {
+        "candidate_id": "cand-7",
+        "intent_id": "intent-7",
+        "position_id": 1,
+        "position_version": 10,
+        "state_version": 11,
+        "terminal": False,
+        "position": None,
+        "cycles": [],
+        "cycle_trackers": [],
+        "virtual_batches": [],
+        "same_symbol_aggregate_groups": [],
+        "same_symbol_allocations": [],
+        "cross_symbol_aggregate_groups": [],
+        "cross_symbol_legs": [],
+        "cross_symbol_allocations": [],
+        "quantity_locks": [],
+        "aggregate_dependencies": [],
+        "aggregate_transition": None,
+    }
+
+
+async def _connected_client(
+    *,
+    health_timeout: float = 1.0,
+    handshake_timeout: float = 0.5,
+    now_ms=lambda: 1_786_330_923_150,
+    writer: _Writer | None = None,
+):
+    reader = asyncio.StreamReader()
+    writer = writer or _Writer()
+    fence = ExecutionFence()
+
+    async def connector(_path: str):
+        return reader, writer
+
+    client = MarketEngineClient(
+        strategy_group_id=7,
+        engine_generation="gen-1",
+        execution_fence=fence,
+        socket_path="/run/gate-quant/market-engine.sock",
+        handshake_timeout_seconds=handshake_timeout,
+        candidate_freshness_seconds=0.2,
+        health_timeout_seconds=health_timeout,
+        connector=connector,
+        wall_clock_ms=now_ms,
+    )
+    await client.connect()
+    install = asyncio.create_task(client.install_snapshot(_snapshot()))
+    await asyncio.sleep(0)
+    reader.feed_data(_ready())
+    await install
+    return client, reader, writer, fence
+
+
+@pytest.mark.asyncio
+async def test_connect_and_install_snapshot_write_strict_frames_and_one_reader() -> None:
+    client, _reader, writer, fence = await _connected_client()
+
+    frames = _frames(bytes(writer.data))
+    assert [item["type"] for item in frames] == ["hello", "state_snapshot"]
+    assert all(item["engine_generation"] == "gen-1" for item in frames)
+    assert all(item["strategy_group_id"] == 7 for item in frames)
+    assert client.ready is True
+    fence.assert_open()
+
+    with pytest.raises(MarketEngineClientFailure, match="already connected"):
+        await client.connect()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_hello_write_timeout_fails_generation_without_reconnect() -> None:
+    reader = asyncio.StreamReader()
+    writer = _HangingWriter(block_on_drain=1)
+    fence = ExecutionFence()
+    connect_count = 0
+
+    async def connector(_path: str):
+        nonlocal connect_count
+        connect_count += 1
+        return reader, writer
+
+    client = MarketEngineClient(
+        strategy_group_id=7,
+        engine_generation="gen-1",
+        execution_fence=fence,
+        socket_path="/run/gate-quant/market-engine.sock",
+        handshake_timeout_seconds=0.02,
+        candidate_freshness_seconds=0.2,
+        health_timeout_seconds=1,
+        connector=connector,
+        wall_clock_ms=lambda: 1_786_330_923_150,
+    )
+    try:
+        with pytest.raises(
+            MarketEngineClientFailure, match="MARKET_ENGINE_WRITE_TIMEOUT"
+        ):
+            await asyncio.wait_for(client.connect(), timeout=0.2)
+        with pytest.raises(MarketEngineClientFailure, match="failed generation"):
+            await client.connect()
+        with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_WRITE_TIMEOUT"):
+            fence.assert_open()
+        assert writer.closed is True
+        assert connect_count == 1
+    finally:
+        writer.release.set()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_post_ready_write_timeout_fails_closed() -> None:
+    writer = _HangingWriter(block_on_drain=3)
+    client, _reader, _writer, fence = await _connected_client(
+        handshake_timeout=0.02,
+        writer=writer,
+    )
+    try:
+        with pytest.raises(
+            MarketEngineClientFailure, match="MARKET_ENGINE_WRITE_TIMEOUT"
+        ):
+            await asyncio.wait_for(client.apply_fill(_fill()), timeout=0.2)
+        with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_WRITE_TIMEOUT"):
+            fence.assert_open()
+        assert writer.closed is True
+    finally:
+        writer.release.set()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_closes_execution_fence_before_events_reports_failure() -> None:
+    client, reader, _writer, fence = await _connected_client()
+
+    reader.feed_eof()
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_EOF"):
+        await anext(client.events())
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_EOF"):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["malformed", "generation", "rust_fault"])
+async def test_protocol_or_rust_fault_closes_fence_before_propagation(failure: str) -> None:
+    client, reader, _writer, fence = await _connected_client()
+    if failure == "malformed":
+        reader.feed_data((2).to_bytes(4, "big") + b"{}")
+        code = "MARKET_ENGINE_PROTOCOL"
+    elif failure == "generation":
+        reader.feed_data(_ready(generation="gen-2"))
+        code = "MARKET_ENGINE_GENERATION"
+    else:
+        reader.feed_data(_health(ready=False, faults=["GateProtocol"]))
+        code = "MARKET_ENGINE_RUST_FAULT"
+
+    with pytest.raises(MarketEngineClientFailure, match=code):
+        await anext(client.events())
+    with pytest.raises(ExecutionFenceClosed, match=code):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_health_timeout_closes_fence_without_reconnecting() -> None:
+    connect_count = 0
+    reader = asyncio.StreamReader()
+    writer = _Writer()
+    fence = ExecutionFence()
+
+    async def connector(_path: str):
+        nonlocal connect_count
+        connect_count += 1
+        return reader, writer
+
+    client = MarketEngineClient(
+        strategy_group_id=7,
+        engine_generation="gen-1",
+        execution_fence=fence,
+        socket_path="/run/gate-quant/market-engine.sock",
+        handshake_timeout_seconds=0.5,
+        candidate_freshness_seconds=0.2,
+        health_timeout_seconds=0.03,
+        connector=connector,
+        wall_clock_ms=lambda: 1_786_330_923_150,
+    )
+    await client.connect()
+    install = asyncio.create_task(client.install_snapshot(_snapshot()))
+    await asyncio.sleep(0)
+    reader.feed_data(_ready())
+    await install
+
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_HEALTH_TIMEOUT"):
+        await asyncio.wait_for(anext(client.events()), timeout=0.2)
+    with pytest.raises(ExecutionFenceClosed):
+        fence.assert_open()
+    assert connect_count == 1
+    with pytest.raises(MarketEngineClientFailure, match="cannot reconnect"):
+        await client.connect()
+    assert connect_count == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_candidate_fails_closed_before_it_can_be_consumed() -> None:
+    client, reader, _writer, fence = await _connected_client(
+        now_ms=lambda: 1_786_330_924_000
+    )
+    candidate = OrderCandidate(
+        candidate_id="cand-7",
+        trigger_identity="trigger-7",
+        purpose="entry",
+        contract="BTC_USDT",
+        side="buy",
+        quantity="1.000000000000000000",
+        reduce_only=False,
+        layer_no=1,
+        quote_sequence=1,
+        quote_received_at=1_786_330_923_000,
+        config_version=4,
+        position_version=8,
+        aggregate_group_version=3,
+        calculation_evidence=CalculationEvidence(
+            trigger_price="101.000000000000000000",
+            bid="100.000000000000000000",
+            ask="101.000000000000000000",
+        ),
+    )
+    reader.feed_data(
+        encode_frame(
+            order_candidate(
+                _header("123e4567-e89b-12d3-a456-426614174003"), candidate
+            )
+        )
+    )
+
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_STALE_CANDIDATE"):
+        await anext(client.events())
+    with pytest.raises(ExecutionFenceClosed):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_candidates_from_distinct_positions_do_not_share_version_tracker() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    events = client.events()
+    for index, position_version in ((1, 10), (2, 3)):
+        candidate = OrderCandidate(
+            candidate_id=f"cand-{index}",
+            trigger_identity=f"trigger-{index}",
+            purpose="entry",
+            contract="BTC_USDT" if index == 1 else "ETH_USDT",
+            side="buy",
+            quantity="1.000000000000000000",
+            reduce_only=False,
+            layer_no=1,
+            quote_sequence=index,
+            quote_received_at=1_786_330_923_100 + index,
+            config_version=4,
+            position_version=position_version,
+            aggregate_group_version=1,
+            calculation_evidence=CalculationEvidence(
+                trigger_price="101.000000000000000000",
+                bid="100.000000000000000000",
+                ask="101.000000000000000000",
+            ),
+        )
+        reader.feed_data(
+            encode_frame(
+                order_candidate(
+                    _header(
+                        f"123e4567-e89b-12d3-a456-42661417401{index}",
+                        sent_at=1_786_330_923_130 + index,
+                    ),
+                    candidate,
+                )
+            )
+        )
+        assert (await anext(events)).candidate_id == f"cand-{index}"
+
+    fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_typed_resnapshot_latches_then_reopens_on_matching_full_snapshot() -> None:
+    client, reader, writer, fence = await _connected_client()
+    request = ResnapshotRequest(
+        request_id="rs:version:1",
+        reason="version_gap",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=None,
+        transition=None,
+    )
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174005",
+                    sent_at=1_786_330_923_126,
+                ),
+                request,
+            )
+        )
+    )
+    event = await anext(client.events())
+
+    assert event.resnapshot_request == request
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_RESNAPSHOT_REQUIRED"):
+        fence.assert_open()
+
+    install = asyncio.create_task(client.install_snapshot(_snapshot()))
+    await asyncio.sleep(0)
+    reader.feed_data(
+        _ready(
+            message_id="123e4567-e89b-12d3-a456-426614174006",
+            sent_at=1_786_330_923_127,
+        )
+    )
+    await install
+
+    fence.assert_open()
+    assert client.ready is True
+    assert [item["type"] for item in _frames(bytes(writer.data))] == [
+        "hello",
+        "state_snapshot",
+        "state_snapshot",
+    ]
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resnapshot_recovery_accepts_health_with_historical_faults() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    request = ResnapshotRequest(
+        request_id="rs:public-ws:1",
+        reason="public_ws_reconnect",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=None,
+        transition=None,
+    )
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174020",
+                    sent_at=1_786_330_923_140,
+                ),
+                request,
+            )
+        )
+    )
+    events = client.events()
+    assert (await anext(events)).resnapshot_request == request
+
+    install = asyncio.create_task(client.install_snapshot(_snapshot()))
+    await asyncio.sleep(0)
+    reader.feed_data(
+        _ready(
+            message_id="123e4567-e89b-12d3-a456-426614174021",
+            sent_at=1_786_330_923_141,
+        )
+    )
+    await install
+    reader.feed_data(
+        _health(
+            faults=["PUBLIC_WS_RECONNECT"],
+            message_id="123e4567-e89b-12d3-a456-426614174022",
+            sent_at=1_786_330_923_142,
+        )
+    )
+
+    health = await anext(events)
+    assert health.message_type == "engine_health"
+    assert client.ready is True
+    fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_non_ready_health_without_pending_resnapshot_fails_closed() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    reader.feed_data(
+        _health(
+            ready=False,
+            faults=["PUBLIC_WS_RECONNECT"],
+            message_id="123e4567-e89b-12d3-a456-426614174023",
+            sent_at=1_786_330_923_143,
+        )
+    )
+
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_RUST_FAULT"):
+        await anext(client.events())
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_RUST_FAULT"):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_resnapshot_rejects_snapshot_behind_requested_versions() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    request = ResnapshotRequest(
+        request_id="rs:version:2",
+        reason="version_gap",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=5,
+        expected_state_version=10,
+        aggregate=None,
+        transition=None,
+    )
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174007",
+                    sent_at=1_786_330_923_128,
+                ),
+                request,
+            )
+        )
+    )
+    await anext(client.events())
+
+    with pytest.raises(ValueError, match="behind requested versions"):
+        await client.install_snapshot(_snapshot())
+    with pytest.raises(ExecutionFenceClosed):
+        fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_health_watchdog_remains_active_while_resnapshot_is_latched() -> None:
+    client, reader, _writer, fence = await _connected_client(health_timeout=0.03)
+    request = ResnapshotRequest(
+        request_id="rs:health:1",
+        reason="version_gap",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=None,
+        transition=None,
+    )
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174008",
+                    sent_at=1_786_330_923_129,
+                ),
+                request,
+            )
+        )
+    )
+    events = client.events()
+    assert (await anext(events)).resnapshot_request == request
+
+    with pytest.raises(
+        MarketEngineClientFailure, match="MARKET_ENGINE_HEALTH_TIMEOUT"
+    ):
+        await asyncio.wait_for(anext(events), timeout=0.2)
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_HEALTH_TIMEOUT"):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_resnapshot_latch_wins_race_with_waiting_apply_fill_write() -> None:
+    client, reader, writer, fence = await _connected_client()
+    request = ResnapshotRequest(
+        request_id="rs:write-race:1",
+        reason="version_gap",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=None,
+        transition=None,
+    )
+    await client._write_lock.acquire()
+    before = bytes(writer.data)
+    apply_task = asyncio.create_task(client.apply_fill(_fill()))
+    await asyncio.sleep(0)
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174025",
+                    sent_at=1_786_330_923_145,
+                ),
+                request,
+            )
+        )
+    )
+    assert (await anext(client.events())).resnapshot_request == request
+    client._write_lock.release()
+
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_WRITE_FAILED"):
+        await apply_task
+    assert bytes(writer.data) == before
+    with pytest.raises(ExecutionFenceClosed):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_permanent_poison_wins_race_with_waiting_apply_fill_write() -> None:
+    client, _reader, writer, fence = await _connected_client()
+    await client._write_lock.acquire()
+    before = bytes(writer.data)
+    apply_task = asyncio.create_task(client.apply_fill(_fill()))
+    await asyncio.sleep(0)
+    fence.poison("PRIVATE_STREAM_FAILED")
+    client._write_lock.release()
+
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_WRITE_FAILED"):
+        await apply_task
+    assert bytes(writer.data) == before
+    with pytest.raises(ExecutionFenceClosed, match="PRIVATE_STREAM_FAILED"):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_replace_config_and_apply_fill_are_serialized() -> None:
+    client, reader, writer, _fence = await _connected_client()
+    replacement = replace(_snapshot(), config_version=5, state_version=10)
+
+    replace_task = asyncio.create_task(client.replace_config(replacement))
+    await asyncio.sleep(0)
+    reader.feed_data(
+        encode_frame(
+            EngineFrame(
+                header=_header(
+                    "123e4567-e89b-12d3-a456-426614174004",
+                    sent_at=1_786_330_923_125,
+                ),
+                message_type="engine_ready",
+                payload={
+                    "config_version": 5,
+                    "state_version": 10,
+                    "ws_generation": 1,
+                    "desired_contracts": [],
+                },
+            )
+        )
+    )
+    await replace_task
+    await client.apply_fill(_fill())
+
+    assert writer.overlapped is False
+    assert [item["type"] for item in _frames(bytes(writer.data))] == [
+        "hello",
+        "state_snapshot",
+        "replace_config",
+        "apply_fill",
+    ]
+    await client.aclose()

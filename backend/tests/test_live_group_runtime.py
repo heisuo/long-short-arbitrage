@@ -24,6 +24,7 @@ from app.models import (
     StrategyRun,
 )
 from app.services.execution_authority import build_execution_authority
+from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
 from app.services.gate_stream_client import GateStreamFailure
 from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.live_group_runtime import LiveGroupExecutionWorker
@@ -219,16 +220,32 @@ def _event(kind: str, contract: str, now: datetime) -> GateStreamEvent:
 
 
 class _Stream:
+    public_channel_modes: list[bool] = []
+    public_event_count = 0
+
     def __init__(self, global_stop: asyncio.Event):
         self._global_stop = global_stop
 
-    async def observe(self, *, contracts, on_ready, on_message, on_event, stop, **_kwargs):
+    async def observe(
+        self,
+        *,
+        contracts,
+        on_ready,
+        on_message,
+        on_event,
+        stop,
+        include_public_channels=True,
+        **_kwargs,
+    ):
+        type(self).public_channel_modes.append(include_public_channels)
         on_ready()
         now = datetime.now(timezone.utc)
-        for contract in contracts:
-            for kind in ("trade", "book_ticker"):
-                await on_event(_event(kind, contract, now))
-                on_message(now)
+        if include_public_channels:
+            for contract in contracts:
+                for kind in ("trade", "book_ticker"):
+                    type(self).public_event_count += 1
+                    await on_event(_event(kind, contract, now))
+                    on_message(now)
         self._global_stop.set()
         stop.set()
 
@@ -374,6 +391,241 @@ async def test_group_runtime_fans_one_ws_into_active_symbols_and_ignores_stopped
                 ExecutionIntent.kind == "create_price_triggered"
             )
         ) is None
+
+
+class _EngineSnapshotBuilder:
+    generations: list[str] = []
+
+    def __init__(self, _database):
+        pass
+
+    def build(self, group_id: int, generation: str):
+        type(self).generations.append(generation)
+        return SimpleNamespace(
+            strategy_group_id=group_id,
+            engine_generation=generation,
+        )
+
+
+class _EngineClient:
+    instances: list["_EngineClient"] = []
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.connected = False
+        self.snapshot = None
+        self.closed = False
+        type(self).instances.append(self)
+
+    async def connect(self):
+        self.connected = True
+
+    async def install_snapshot(self, snapshot):
+        self.snapshot = snapshot
+
+    async def events(self):
+        yield SimpleNamespace(message_type="order_candidate")
+        await asyncio.Event().wait()
+
+    async def aclose(self):
+        self.closed = True
+
+
+class _ResnapshotClient:
+    def __init__(self, request, stop: asyncio.Event):
+        self.request = request
+        self.stop = stop
+        self.installed = []
+
+    async def events(self):
+        yield SimpleNamespace(
+            message_type="resnapshot_required",
+            resnapshot_request=self.request,
+        )
+        await asyncio.Event().wait()
+
+    async def install_snapshot(self, snapshot):
+        self.installed.append(snapshot)
+        self.stop.set()
+
+
+@pytest.mark.asyncio
+async def test_runtime_answers_resnapshot_with_full_authoritative_snapshot() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._market_engine_shadow_observer = None
+    worker._market_engine_candidate_handler = None
+    worker._market_engine_resnapshot_provider = None
+    worker._market_engine_snapshot_builder = _EngineSnapshotBuilder(None)
+    worker._group_id = 7
+    request = SimpleNamespace(
+        reason="version_gap",
+        engine_generation="engine-resnapshot",
+        transition=None,
+    )
+    stop = asyncio.Event()
+    client = _ResnapshotClient(request, stop)
+    fence = ExecutionFence()
+
+    await asyncio.wait_for(
+        worker._consume_market_engine(
+            client=client,
+            mode="shadow",
+            local_stop=stop,
+            execution_fence=fence,
+        ),
+        timeout=0.1,
+    )
+
+    assert len(client.installed) == 1
+    assert client.installed[0].engine_generation == "engine-resnapshot"
+
+
+@pytest.mark.asyncio
+async def test_transition_resnapshot_without_persistence_provider_fails_closed() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._market_engine_shadow_observer = None
+    worker._market_engine_candidate_handler = None
+    worker._market_engine_resnapshot_provider = None
+    worker._market_engine_snapshot_builder = _EngineSnapshotBuilder(None)
+    worker._group_id = 7
+    request = SimpleNamespace(
+        reason="cross_symbol_transition",
+        engine_generation="engine-transition",
+        transition=object(),
+    )
+    stop = asyncio.Event()
+    fence = ExecutionFence()
+
+    with pytest.raises(
+        GateStreamFailure,
+        match="MARKET_ENGINE_RESNAPSHOT_COORDINATION_UNAVAILABLE",
+    ):
+        await asyncio.wait_for(
+            worker._consume_market_engine(
+                client=_ResnapshotClient(request, stop),
+                mode="rust",
+                local_stop=stop,
+                execution_fence=fence,
+            ),
+            timeout=0.1,
+        )
+
+    with pytest.raises(ExecutionFenceClosed):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_transition_resnapshot_uses_persistence_provider_before_snapshot() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._market_engine_shadow_observer = None
+    worker._market_engine_candidate_handler = None
+    worker._market_engine_snapshot_builder = _EngineSnapshotBuilder(None)
+    worker._group_id = 7
+    coordinated: list[object] = []
+
+    async def provider(request):
+        coordinated.append(request)
+        return None
+
+    worker._market_engine_resnapshot_provider = provider
+    request = SimpleNamespace(
+        reason="cross_symbol_transition",
+        engine_generation="engine-transition",
+        transition=object(),
+    )
+    stop = asyncio.Event()
+    client = _ResnapshotClient(request, stop)
+
+    await asyncio.wait_for(
+        worker._consume_market_engine(
+            client=client,
+            mode="rust",
+            local_stop=stop,
+            execution_fence=ExecutionFence(),
+        ),
+        timeout=0.1,
+    )
+
+    assert coordinated == [request]
+    assert client.installed[0].engine_generation == "engine-transition"
+
+
+@pytest.mark.asyncio
+async def test_rust_candidate_without_dispatcher_fails_closed() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._market_engine_shadow_observer = None
+    worker._market_engine_candidate_handler = None
+    fence = ExecutionFence()
+    stop = asyncio.Event()
+
+    with pytest.raises(GateStreamFailure, match="MARKET_ENGINE_DISPATCH_UNAVAILABLE"):
+        await asyncio.wait_for(
+            worker._consume_market_engine(
+                client=_EngineClient(),
+                mode="rust",
+                local_stop=stop,
+                execution_fence=fence,
+            ),
+            timeout=0.1,
+        )
+
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_DISPATCH_UNAVAILABLE"):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("engine_mode", "python_steps", "shadow_candidates", "rust_candidates"),
+    (("shadow", True, 1, 0), ("rust", False, 0, 1)),
+)
+async def test_market_engine_modes_keep_one_decision_owner_and_private_runtime(
+    tmp_path,
+    engine_mode,
+    python_steps,
+    shadow_candidates,
+    rust_candidates,
+) -> None:
+    database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    settings = settings.model_copy(update={"market_engine_mode": engine_mode})
+    stop = asyncio.Event()
+    _Lane.steps = []
+    _EngineClient.instances = []
+    _EngineSnapshotBuilder.generations = []
+    _Stream.public_channel_modes = []
+    _Stream.public_event_count = 0
+    shadow_events: list[object] = []
+    rust_events: list[object] = []
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        holder_id=f"market-engine-{engine_mode}-test",
+        stream_factory=lambda: _Stream(stop),
+        lane_factory=lambda **kwargs: _Lane(**kwargs),
+        market_engine_client_factory=lambda **kwargs: _EngineClient(**kwargs),
+        market_engine_snapshot_builder=_EngineSnapshotBuilder(database),
+        market_engine_shadow_observer=lambda event: shadow_events.append(event),
+        market_engine_candidate_handler=lambda event: rust_events.append(event),
+    )
+
+    async def account(_connection, _contracts):
+        return "1", "key", "secret"
+
+    worker._account = account
+    await worker.run(stop)
+
+    assert bool(_Lane.steps) is python_steps
+    assert len(shadow_events) == shadow_candidates
+    assert len(rust_events) == rust_candidates
+    assert len(_EngineClient.instances) == 1
+    assert _Stream.public_channel_modes == [engine_mode == "shadow"]
+    assert _Stream.public_event_count == (4 if engine_mode == "shadow" else 0)
+    client = _EngineClient.instances[0]
+    assert client.connected is True
+    assert client.closed is True
+    assert client.snapshot.engine_generation == _EngineSnapshotBuilder.generations[0]
+    assert client.kwargs["execution_fence"].reason is not None
+    assert client.kwargs["strategy_group_id"] == ids["group"]
 
 
 @pytest.mark.asyncio

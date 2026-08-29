@@ -165,11 +165,14 @@ class GateStreamClient:
         contracts: tuple[str, ...],
         now_seconds: int,
         include_book_ticker: bool = False,
+        include_public_channels: bool = True,
     ) -> tuple[tuple[str, str], ...]:
         requests: list[tuple[str, str]] = []
-        public_channels = ["futures.trades", "futures.tickers"]
-        if include_book_ticker:
-            public_channels.append("futures.book_ticker")
+        public_channels: list[str] = []
+        if include_public_channels:
+            public_channels.extend(("futures.trades", "futures.tickers"))
+            if include_book_ticker:
+                public_channels.append("futures.book_ticker")
         for channel in public_channels:
             requests.append(
                 (
@@ -345,6 +348,7 @@ class GateStreamClient:
         on_message: Callable[[datetime], None],
         on_event: Callable[[GateStreamEvent], None | Awaitable[None]] | None = None,
         endpoint: str = TESTNET_WS_URL,
+        include_public_channels: bool = True,
         stop: asyncio.Event,
     ) -> None:
         if (
@@ -353,6 +357,7 @@ class GateStreamClient:
             or not callable(on_ready)
             or not callable(on_message)
             or (on_event is not None and not callable(on_event))
+            or type(include_public_channels) is not bool
             or not isinstance(stop, asyncio.Event)
         ):
             raise ValueError("stream observer arguments are invalid")
@@ -366,6 +371,7 @@ class GateStreamClient:
                 contracts=contracts,
                 now_seconds=self._now_seconds(),
                 include_book_ticker=endpoint == LIVE_WS_URL,
+                include_public_channels=include_public_channels,
             )
             async with self._connector(
                 endpoint,

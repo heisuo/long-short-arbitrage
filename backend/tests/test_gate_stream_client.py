@@ -35,17 +35,19 @@ def _message(channel: str, event: str, result: object, **extra: object) -> str:
     )
 
 
-def _acks(*, include_book_ticker: bool = False) -> list[str]:
+def _acks(
+    *, include_book_ticker: bool = False, include_public_channels: bool = True
+) -> list[str]:
     channels = [
-        "futures.trades",
-        "futures.tickers",
         "futures.orders",
         "futures.usertrades",
         "futures.positions",
         "futures.autoorders",
         "futures.balances",
     ]
-    if include_book_ticker:
+    if include_public_channels:
+        channels[0:0] = ["futures.trades", "futures.tickers"]
+    if include_book_ticker and include_public_channels:
         channels.insert(2, "futures.book_ticker")
     return [
         _message(channel, "subscribe", {"status": "success"})
@@ -120,6 +122,7 @@ async def _observe(
     on_message: Callable[[datetime], None] | None = None,
     on_event: Callable[[GateStreamEvent], None] | None = None,
     endpoint: str = TESTNET_WS_URL,
+    include_public_channels: bool = True,
 ) -> MarketSnapshotStore:
     store = MarketSnapshotStore(frozenset({"BTC_USDT"}))
     await client.observe(
@@ -132,6 +135,7 @@ async def _observe(
         on_message=on_message or (lambda _at: None),
         on_event=on_event,
         endpoint=endpoint,
+        include_public_channels=include_public_channels,
         stop=stop,
     )
     return store
@@ -170,6 +174,28 @@ async def test_connects_only_to_fixed_testnet_origin_and_subscribes_observer_cha
     }
     assert not any("place" in item["channel"] or "cancel" in item["channel"] for item in sent)
     assert socket.closed is True
+
+
+@pytest.mark.asyncio
+async def test_private_only_observer_subscribes_no_public_market_channels() -> None:
+    socket = FakeSocket(_acks(include_public_channels=False))
+    client, _connector = _client(socket)
+    stop = asyncio.Event()
+
+    await _observe(
+        client,
+        stop,
+        include_public_channels=False,
+        on_ready=stop.set,
+    )
+
+    assert {json.loads(item)["channel"] for item in socket.sent} == {
+        "futures.orders",
+        "futures.usertrades",
+        "futures.positions",
+        "futures.autoorders",
+        "futures.balances",
+    }
 
 
 @pytest.mark.asyncio
@@ -324,7 +350,10 @@ async def test_reports_monotonic_message_time_across_out_of_order_channels() -> 
 
 
 @pytest.mark.asyncio
-async def test_same_timestamp_private_orders_are_all_forwarded() -> None:
+@pytest.mark.parametrize("include_public_channels", (True, False))
+async def test_same_timestamp_private_orders_are_all_forwarded(
+    include_public_channels: bool,
+) -> None:
     orders = [
         _message(
             "futures.orders",
@@ -346,7 +375,9 @@ async def test_same_timestamp_private_orders_are_all_forwarded() -> None:
             ("4872461", "web-manual-order"),
         )
     ]
-    socket = FakeSocket(_acks() + orders)
+    socket = FakeSocket(
+        _acks(include_public_channels=include_public_channels) + orders
+    )
     client, _connector = _client(socket)
     stop = asyncio.Event()
     seen: list[str] = []
@@ -356,7 +387,12 @@ async def test_same_timestamp_private_orders_are_all_forwarded() -> None:
         if len(seen) == 2:
             stop.set()
 
-    await _observe(client, stop, on_event=on_event)
+    await _observe(
+        client,
+        stop,
+        on_event=on_event,
+        include_public_channels=include_public_channels,
+    )
 
     assert seen == ["4872460", "4872461"]
 
