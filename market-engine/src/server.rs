@@ -2683,6 +2683,13 @@ mod socket_publication_tests {
         fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
+    #[test]
+    fn tls_client_builder_has_an_unambiguous_crypto_provider() {
+        let builder = std::panic::catch_unwind(rustls::ClientConfig::builder);
+
+        assert!(builder.is_ok());
+    }
+
     #[tokio::test]
     async fn adversarial_final_creation_during_publication_is_never_overwritten() {
         let path = private_test_path("publish-race");
