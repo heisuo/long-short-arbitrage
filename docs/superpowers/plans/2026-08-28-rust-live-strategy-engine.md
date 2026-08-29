@@ -764,7 +764,7 @@ Close the execution fence, perform Gate/SQLite reconciliation, set the explicit 
 
 Close the fence, restore the previous image/config, run Gate/SQLite recovery, and return to Python mode. Never automatically replay a candidate whose transport result is unknown.
 
-- [ ] **Step 7: Commit documentation and push the verified branch**
+- [x] **Step 7: Commit documentation and push the verified branch**
 
 ```bash
 git add market-engine/Dockerfile compose.yaml .env.example README.md docs/runbooks/rust-market-engine-rollout.md
