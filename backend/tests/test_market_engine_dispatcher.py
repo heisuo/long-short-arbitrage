@@ -124,6 +124,7 @@ class Client:
         self.release_ack = asyncio.Event()
         self.release_ack.set()
         self.fill_error: Exception | None = None
+        self.fill_result = None
 
     async def prepare_candidate(self, prepared):
         self.prepared.append(prepared)
@@ -140,6 +141,11 @@ class Client:
         if self.fill_error is not None:
             raise self.fill_error
         self.fills.append(payload)
+        return self.fill_result
+
+    async def reconcile_candidate_no_fill(self, *args, **kwargs):
+        self.results.append(("no_fill", args, kwargs))
+        return self.fill_result
 
 
 class Coordinator:
@@ -173,6 +179,7 @@ def dispatcher(
     fence=None,
     private_ready=lambda: True,
     now_ms=lambda: NOW_MS + 100,
+    resnapshot_coordinator=None,
 ):
     return MarketEngineDispatcher(
         strategy_group_id=7,
@@ -184,6 +191,7 @@ def dispatcher(
         execution_fence=fence or ExecutionFence(),
         private_execution_ready=private_ready,
         wall_clock_ms=now_ms,
+        resnapshot_coordinator=resnapshot_coordinator,
     )
 
 
@@ -418,6 +426,47 @@ async def test_apply_fill_delivery_failure_poisons_generation() -> None:
         await worker.apply_committed_fill(fill)
     with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_FILL_DELIVERY_FAILED"):
         fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_aggregate_fill_completes_authoritative_resnapshot_before_returning() -> None:
+    events = []
+    resnapshot_started = asyncio.Event()
+    engine_ready = asyncio.Event()
+    request = object()
+    client = Client()
+    client.fill_result = request
+
+    async def coordinate(value):
+        resnapshot_started.set()
+        await engine_ready.wait()
+        events.append(("resnapshot", value))
+
+    worker = dispatcher(
+        Repository(prepared()),
+        client,
+        Coordinator(),
+        resnapshot_coordinator=coordinate,
+    )
+    payload = {
+        "candidate_id": "cand-7",
+        "intent_id": "intent:41",
+        "aggregate_transition": {
+            "kind": "cross_symbol",
+            "aggregate_group_id": 31,
+        },
+    }
+
+    task = asyncio.create_task(
+        worker.apply_committed_fill(CommittedMarketEngineFill(payload=payload))
+    )
+    await resnapshot_started.wait()
+    assert not task.done()
+    engine_ready.set()
+    await task
+
+    assert client.fills == [payload]
+    assert events == [("resnapshot", request)]
 
 
 def repository_context(tmp_path, *, canonical_namespace=False):
@@ -964,6 +1013,53 @@ def test_repository_finalizes_direct_fill_once_with_exact_version_step(tmp_path)
     with database.session() as session:
         assert session.get(StrategyRun, ids["BTC_USDT:run"]).version == 2
         assert session.get(StrategyGroup, ids["group"]).version == 2
+
+
+def test_repository_claims_canceled_zero_market_engine_order_once(tmp_path) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-1",
+        candidate(
+            candidate_id="cand-zero",
+            trigger_identity="trigger-zero",
+            contract="BTC_USDT",
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+        ),
+        holder_id="order-worker",
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.status = "canceled"
+        order.gate_order_id = "8002"
+        order.filled_quantity = Decimal("0")
+        order.terminal_fill_quantity = Decimal("0")
+        intent.status = "confirmed"
+        intent.gate_order_id = "8002"
+        intent.gate_order_id_format_version = 1
+        session.commit()
+
+    first = repository.committed_market_engine_no_fills(
+        ids["group"], "gen-1", ids["BTC_USDT:run"]
+    )
+    replay = repository.committed_market_engine_no_fills(
+        ids["group"], "gen-1", ids["BTC_USDT:run"]
+    )
+
+    assert first == (
+        {
+            "candidate_id": "cand-zero",
+            "intent_id": f"intent:{prepared_value.intent_id}",
+            "aggregate_kind": None,
+            "aggregate_group_id": None,
+        },
+    )
+    assert replay == ()
 
 
 def test_repository_finalizes_same_symbol_fill_with_exact_terminal_proof(

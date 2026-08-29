@@ -3576,6 +3576,56 @@ class ExecutionRepository:
             raise StateConflict("prepared same-symbol fill result conflicts")
         return result
 
+    def prepared_same_symbol_fill_quantity(
+        self, order_id: int, *, candidate_namespace: str
+    ) -> Decimal:
+        """Return the durable quantity already applied for one Rust candidate."""
+
+        order_id = _positive_int("order_id", order_id)
+        if (
+            not isinstance(candidate_namespace, str)
+            or _NAMESPACE_RE.fullmatch(candidate_namespace) is None
+        ):
+            raise RepositoryValidationError(
+                "same-symbol candidate namespace is invalid"
+            )
+        with self._transaction(immediate=False) as session:
+            order = session.get(ManagedOrder, order_id)
+            if order is None:
+                raise RepositoryNotFound("managed order was not found")
+            applied = ZERO
+            receipts = session.scalars(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.run_id == order.run_id,
+                    ExecutionIntent.kind == "apply_cross_aggregate_fill",
+                    ExecutionIntent.status == "confirmed",
+                    ExecutionIntent.idempotency_key.like(
+                        f"repo-cross-fill:{candidate_namespace}:%"
+                    ),
+                )
+            )
+            for receipt in receipts:
+                try:
+                    payload = json.loads(receipt.payload_json)
+                    if payload.get("order_id") != order.id:
+                        continue
+                    delta = _canonical_positive_decimal(
+                        "exact_fill_delta",
+                        Decimal(payload["exact_fill_delta"]),
+                    )
+                except (
+                    AttributeError,
+                    KeyError,
+                    RepositoryValidationError,
+                    TypeError,
+                    ValueError,
+                ):
+                    raise StateConflict(
+                        "same-symbol fill receipt is invalid"
+                    ) from None
+                applied += delta
+            return applied
+
     def _apply_cross_aggregate_fill(
         self,
         order_id: int,
@@ -4303,14 +4353,27 @@ class ExecutionRepository:
                 raise RepositoryNotFound(
                     "entry completion cycle, runtime, order, or batch was not found"
                 )
+            positive_terminal_fill = (
+                order.terminal_fill_quantity == order.filled_quantity
+                and order.filled_quantity > ZERO
+                and (
+                    (
+                        order.status == "filled"
+                        and order.filled_quantity == order.requested_quantity
+                    )
+                    or (
+                        order.status == "canceled"
+                        and order.filled_quantity < order.requested_quantity
+                    )
+                )
+            )
             if (
                 order.side_cycle_id != cycle.id
                 or order.run_id != cycle.run_id
                 or order.side != cycle.side
                 or order.purpose not in {"initial", "replenishment"}
                 or order.reduce_only
-                or order.status != "filled"
-                or order.filled_quantity != order.requested_quantity
+                or not positive_terminal_fill
                 or order.average_fill_price is None
                 or order.layer_no is None
                 or batch.side_cycle_id != cycle.id
@@ -5659,6 +5722,104 @@ class ExecutionRepository:
                 aggregate_allocations=protocol_bindings,
             )
 
+    def committed_market_engine_no_fills(
+        self,
+        strategy_group_id: int,
+        engine_generation: str,
+        run_id: int,
+    ) -> tuple[dict[str, object], ...]:
+        """Claim each exact canceled-zero Rust order once before recovery control."""
+
+        strategy_group_id = _positive_int(
+            "strategy_group_id", strategy_group_id
+        )
+        run_id = _positive_int("run_id", run_id)
+        if (
+            not isinstance(engine_generation, str)
+            or _MARKET_ENGINE_ID_RE.fullmatch(engine_generation) is None
+        ):
+            raise RepositoryValidationError(
+                "market engine generation is invalid"
+            )
+        now = self._now()
+        claimed = []
+        with self._transaction() as session:
+            group = session.get(StrategyGroup, strategy_group_id)
+            run = session.get(StrategyRun, run_id)
+            if group is None or run is None:
+                raise StateConflict(
+                    "market engine no-fill runtime ownership conflicts"
+                )
+            intents = session.scalars(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.run_id == run.id,
+                    ExecutionIntent.kind == "create_ordinary",
+                    ExecutionIntent.managed_order_id.is_not(None),
+                    ExecutionIntent.status == "confirmed",
+                )
+            )
+            for intent in intents:
+                try:
+                    material = json.loads(intent.payload_json)
+                    binding = _market_engine_binding(
+                        material.get("market_engine_binding")
+                    )
+                except (
+                    AttributeError,
+                    RepositoryValidationError,
+                    TypeError,
+                    ValueError,
+                ):
+                    continue
+                if (
+                    binding["engine_generation"] != engine_generation
+                    or binding["strategy_group_id"] != group.id
+                ):
+                    continue
+                order = session.get(ManagedOrder, intent.managed_order_id)
+                if (
+                    order is None
+                    or order.run_id != run.id
+                    or order.status != "canceled"
+                    or order.filled_quantity != ZERO
+                    or order.terminal_fill_quantity != ZERO
+                ):
+                    continue
+                handoff_key = f"repo-market-engine-no-fill:{intent.id}"
+                if session.scalar(
+                    select(ExecutionIntent.id).where(
+                        ExecutionIntent.idempotency_key == handoff_key
+                    )
+                ) is not None:
+                    continue
+                plan = binding["aggregate_plan"]
+                payload = {
+                    "candidate_id": binding["candidate_id"],
+                    "intent_id": f"intent:{intent.id}",
+                    "aggregate_kind": (
+                        None if plan is None else plan["kind"]
+                    ),
+                    "aggregate_group_id": (
+                        None if plan is None else plan["aggregate_group_id"]
+                    ),
+                }
+                session.add(
+                    ExecutionIntent(
+                        run_id=run.id,
+                        side=order.side,
+                        kind="market_engine_no_fill_handoff",
+                        idempotency_key=handoff_key,
+                        payload_json=_canonical_json_object(
+                            "market engine no-fill handoff", payload
+                        ),
+                        status="confirmed",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                claimed.append(payload)
+        return tuple(claimed)
+
     def committed_market_engine_fills(
         self,
         strategy_group_id: int,
@@ -5725,6 +5886,24 @@ class ExecutionRepository:
                     "emergency_close": "allocate_emergency_close",
                 }.get(order.purpose)
 
+            def positive_terminal_fill(order: ManagedOrder) -> bool:
+                return (
+                    order.terminal_fill_quantity == order.filled_quantity
+                    and order.filled_quantity > ZERO
+                    and (
+                        (
+                            order.status == "filled"
+                            and order.filled_quantity
+                            == order.requested_quantity
+                        )
+                        or (
+                            order.status == "canceled"
+                            and order.filled_quantity
+                            < order.requested_quantity
+                        )
+                    )
+                )
+
             def has_direct_ledger_receipt(order: ManagedOrder, kind: str) -> bool:
                 receipts = session.scalars(
                     select(ExecutionIntent).where(
@@ -5769,11 +5948,7 @@ class ExecutionRepository:
                 if (
                     candidate_order is None
                     or candidate_order.run_id != run.id
-                    or candidate_order.status != "filled"
-                    or candidate_order.filled_quantity
-                    != candidate_order.requested_quantity
-                    or candidate_order.terminal_fill_quantity
-                    != candidate_order.requested_quantity
+                    or not positive_terminal_fill(candidate_order)
                     or candidate_intent.status != "confirmed"
                     or session.scalar(
                         select(ExecutionIntent.id).where(
@@ -5818,9 +5993,7 @@ class ExecutionRepository:
                 if (
                     order is None
                     or order.run_id != run.id
-                    or order.status != "filled"
-                    or order.filled_quantity != order.requested_quantity
-                    or order.terminal_fill_quantity != order.requested_quantity
+                    or not positive_terminal_fill(order)
                     or intent.status != "confirmed"
                 ):
                     continue
@@ -10114,17 +10287,29 @@ class ExecutionRepository:
                     )
                 ).all()
             )
+            positive_terminal_fill = (
+                order.terminal_fill_quantity == order.filled_quantity
+                and order.filled_quantity > ZERO
+                and (
+                    (
+                        order.status == "filled"
+                        and order.filled_quantity == order.requested_quantity
+                    )
+                    or (
+                        order.status == "canceled"
+                        and order.filled_quantity < order.requested_quantity
+                    )
+                )
+            )
             common_conflict = (
                 order.side_cycle_id != cycle.id
                 or order.run_id != cycle.run_id
                 or order.side != cycle.side
                 or order.purpose != "take_profit"
                 or not order.reduce_only
-                or order.status != "filled"
+                or not positive_terminal_fill
                 or order.gate_order_id is None
-                or order.terminal_fill_quantity != order.requested_quantity
                 or filled_quantity != order.filled_quantity
-                or filled_quantity != order.requested_quantity
                 or len(create_intents) != 1
             )
             intent = create_intents[0] if len(create_intents) == 1 else None
@@ -10203,7 +10388,15 @@ class ExecutionRepository:
             if receipt is not None:
                 try:
                     payload = json.loads(receipt.payload_json)
+                    previous_filled = _canonical_positive_decimal(
+                        "previous filled quantity",
+                        Decimal(payload["filled_quantity"]),
+                    )
                 except (TypeError, ValueError):
+                    raise AllocationConflict(
+                        "executable aggregate exit receipt is invalid"
+                    ) from None
+                except (KeyError, RepositoryValidationError):
                     raise AllocationConflict(
                         "executable aggregate exit receipt is invalid"
                     ) from None
@@ -10214,7 +10407,6 @@ class ExecutionRepository:
                     or receipt.status != "confirmed"
                     or payload.get("managed_order_id") != order.id
                     or payload.get("side_cycle_id") != cycle.id
-                    or payload.get("filled_quantity") != str(filled_quantity)
                     or payload.get("size_step") != str(size_step)
                     or payload.get("mode")
                     not in {"single_batch", "aggregate", "tail_only"}
@@ -10222,10 +10414,72 @@ class ExecutionRepository:
                     raise AllocationConflict(
                         "executable aggregate exit receipt conflicts"
                     )
-                session.expunge(cycle)
-                session.expunge(runtime)
-                detached = self._detach_many(session, batches)
-                return ExecutableExitAllocation(cycle, runtime, detached)
+                if filled_quantity < previous_filled:
+                    raise AllocationConflict(
+                        "executable aggregate exit cumulative fill decreased"
+                    )
+                if filled_quantity == previous_filled:
+                    session.expunge(cycle)
+                    session.expunge(runtime)
+                    detached = self._detach_many(session, batches)
+                    return ExecutableExitAllocation(cycle, runtime, detached)
+
+                by_id = {item.id: item for item in batches}
+
+                def restore(batch_id: object, raw_quantity: object) -> None:
+                    try:
+                        identity = _positive_int("batch_id", batch_id)
+                        quantity = _canonical_positive_decimal(
+                            "restored quantity", Decimal(raw_quantity)
+                        )
+                    except (
+                        RepositoryValidationError,
+                        TypeError,
+                        ValueError,
+                    ):
+                        raise AllocationConflict(
+                            "executable aggregate exit receipt is invalid"
+                        ) from None
+                    batch = by_id.get(identity)
+                    if batch is None:
+                        raise AllocationConflict(
+                            "executable aggregate exit receipt batch is missing"
+                        )
+                    batch.remaining_quantity += quantity
+                    if batch.remaining_quantity > batch.original_quantity:
+                        raise AllocationConflict(
+                            "executable aggregate exit receipt over-restores a batch"
+                        )
+
+                mode = payload["mode"]
+                if mode == "single_batch":
+                    restore(payload.get("batch_id"), payload.get("quantity"))
+                elif mode == "tail_only":
+                    restore(
+                        payload.get("tail_batch_id"),
+                        payload.get("tail_quantity"),
+                    )
+                else:
+                    allocations = payload.get("base_allocations")
+                    if not isinstance(allocations, list):
+                        raise AllocationConflict(
+                            "executable aggregate exit receipt is invalid"
+                        )
+                    for allocation in allocations:
+                        if not isinstance(allocation, dict):
+                            raise AllocationConflict(
+                                "executable aggregate exit receipt is invalid"
+                            )
+                        restore(
+                            allocation.get("batch_id"),
+                            allocation.get("quantity"),
+                        )
+                    restore(
+                        payload.get("tail_batch_id"),
+                        payload.get("tail_quantity"),
+                    )
+                session.delete(receipt)
+                session.flush()
 
             views = tuple(
                 VirtualBatchView(
@@ -10266,12 +10520,13 @@ class ExecutionRepository:
                     raise AllocationConflict(
                         "take-profit order does not match sole remaining batch"
                     )
-                sole.remaining_quantity = ZERO
+                sole.remaining_quantity -= filled_quantity
                 next_carry = ZERO
                 receipt_evidence = {
                     "mode": "single_batch",
                     "batch_id": sole.id,
-                    "quantity": str(order.requested_quantity),
+                    "authorized_quantity": str(order.requested_quantity),
+                    "quantity": str(filled_quantity),
                     "average_price": str(sole.average_price),
                     "carry_before": str(carry_before),
                     "carry_after": str(next_carry),
@@ -10294,14 +10549,17 @@ class ExecutionRepository:
                         raise AllocationConflict(
                             "tail-only order does not match newest batch"
                         )
-                    tail.remaining_quantity = ZERO
+                    tail.remaining_quantity -= filled_quantity
                     receipt_evidence = {
                         "mode": "tail_only",
                         "tail_layer": effective_tail_layer,
                         "tail_batch_id": tail.id,
                         "tail_average_price": str(tail.average_price),
-                        "tail_quantity": str(order.requested_quantity),
-                        "actual_quantity": str(order.requested_quantity),
+                        "authorized_tail_quantity": str(
+                            order.requested_quantity
+                        ),
+                        "tail_quantity": str(filled_quantity),
+                        "actual_quantity": str(filled_quantity),
                         "base_allocations": [],
                         "actual_base_quantity": str(ZERO),
                         "carry_before": str(carry_before),
@@ -10370,8 +10628,24 @@ class ExecutionRepository:
                             raise AllocationConflict(
                                 "executable aggregate allocation exceeds real batches"
                             )
-                        allocated_batch.remaining_quantity -= quantity
-                    tail.remaining_quantity -= aggregate.tail_quantity
+                    applied_tail_quantity = min(
+                        filled_quantity, aggregate.tail_quantity
+                    )
+                    remaining_fill = filled_quantity - applied_tail_quantity
+                    applied_base_allocations: list[tuple[int, Decimal]] = []
+                    for batch_id, quantity in aggregate.base_allocations:
+                        if remaining_fill == ZERO:
+                            break
+                        applied = min(quantity, remaining_fill)
+                        by_id[batch_id].remaining_quantity -= applied
+                        applied_base_allocations.append((batch_id, applied))
+                        remaining_fill -= applied
+                    if remaining_fill != ZERO:
+                        raise AllocationConflict(
+                            "partial executable aggregate exceeds authorization"
+                        )
+                    tail.remaining_quantity -= applied_tail_quantity
+                    actual_base_quantity = filled_quantity - applied_tail_quantity
                     receipt_evidence = {
                         "mode": "aggregate",
                         "tail_layer": aggregate.tail_layer,
@@ -10390,18 +10664,31 @@ class ExecutionRepository:
                             aggregate.virtual_average_price
                         ),
                         "actual_base_quantity": str(
-                            aggregate.actual_base_quantity
+                            actual_base_quantity
                         ),
+                        "authorized_base_allocations": [
+                            {
+                                "batch_id": batch_id,
+                                "quantity": str(quantity),
+                                "average_price": str(
+                                    by_id[batch_id].average_price
+                                ),
+                            }
+                            for batch_id, quantity in aggregate.base_allocations
+                        ],
                         "base_allocations": [
                             {
                                 "batch_id": batch_id,
                                 "quantity": str(quantity),
                                 "average_price": str(by_id[batch_id].average_price),
                             }
-                            for batch_id, quantity in aggregate.base_allocations
+                            for batch_id, quantity in applied_base_allocations
                         ],
-                        "tail_quantity": str(aggregate.tail_quantity),
-                        "actual_quantity": str(aggregate.actual_quantity),
+                        "authorized_tail_quantity": str(
+                            aggregate.tail_quantity
+                        ),
+                        "tail_quantity": str(applied_tail_quantity),
+                        "actual_quantity": str(filled_quantity),
                         "carry_before": str(carry_before),
                         "carry_after": str(next_carry),
                     }

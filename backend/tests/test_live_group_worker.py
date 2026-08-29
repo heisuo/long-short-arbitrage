@@ -13,6 +13,10 @@ from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
 from app.services.live_group_worker import LiveGroupCleanupTimeout, LiveGroupWorker
 from app.services.live_market_hub import LiveMarketHub, MarketDataUnavailable
 from app.services.live_symbol_executor import LiveSymbolExecutor
+from app.services.market_engine_dispatcher import (
+    CommittedMarketEngineFill,
+    MarketEngineDispatcher,
+)
 
 
 NOW = datetime(2026, 8, 25, tzinfo=timezone.utc)
@@ -239,6 +243,131 @@ async def test_private_account_failure_pauses_whole_group() -> None:
     assert worker.lifecycle_state == "paused"
     assert btc.lifecycle_state == "isolated"
     assert eth.lifecycle_state == "isolated"
+
+
+@pytest.mark.asyncio
+async def test_account_wide_two_aggregate_fills_finish_each_resnapshot_before_next_lane() -> None:
+    events: list[str] = []
+    completed = asyncio.Event()
+    fence = ExecutionFence()
+
+    class Repository:
+        def prepare_market_engine_candidate(self, *_args, **_kwargs):
+            raise AssertionError("private fill handoff cannot prepare a candidate")
+
+        def begin_intent_dispatch(self, *_args, **_kwargs):
+            raise AssertionError("private fill handoff cannot dispatch an order")
+
+    class Client:
+        async def prepare_candidate(self, *_args, **_kwargs):
+            raise AssertionError("private fill handoff cannot prepare a candidate")
+
+        async def reject_candidate(self, *_args, **_kwargs):
+            raise AssertionError("private fill handoff cannot reject a candidate")
+
+        async def report_dispatch_result(self, *_args, **_kwargs):
+            raise AssertionError("private fill handoff cannot report dispatch")
+
+        async def reconcile_candidate_no_fill(self, *_args, **_kwargs):
+            raise AssertionError("private fill handoff is not a no-fill")
+
+        async def apply_fill(self, payload):
+            events.append(f"apply:{payload['candidate_id']}")
+            return object()
+
+    class Coordinator:
+        async def create_ordinary_order(self, *_args, **_kwargs):
+            raise AssertionError("private fill handoff cannot submit an order")
+
+    async def resnapshot(_request):
+        events.append("resnapshot-ready")
+
+    dispatcher = MarketEngineDispatcher(
+        strategy_group_id=1,
+        engine_generation="gen-two-leg",
+        holder_id="two-leg-test",
+        repository=Repository(),
+        market_engine_client=Client(),
+        ordinary_coordinator=Coordinator(),
+        execution_fence=fence,
+        private_execution_ready=lambda: True,
+        wall_clock_ms=lambda: 1,
+        resnapshot_coordinator=resnapshot,
+    )
+
+    def fill(candidate_id: str, aggregate_group_id: int):
+        return CommittedMarketEngineFill(
+            payload={
+                "candidate_id": candidate_id,
+                "intent_id": f"intent:{candidate_id}",
+                "aggregate_transition": {
+                    "kind": "cross_symbol",
+                    "aggregate_group_id": aggregate_group_id,
+                },
+            }
+        )
+
+    async def apply_btc(_event):
+        await dispatcher.apply_committed_fill(fill("source-leg", 31))
+        events.append("source-returned")
+
+    async def apply_eth(_event):
+        assert events[-2:] == ["resnapshot-ready", "source-returned"]
+        await dispatcher.apply_committed_fill(fill("target-leg", 31))
+        events.append("target-returned")
+        completed.set()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=lambda _quote: (),
+        submit_market=lambda _signal: None,
+        apply_private=apply_btc,
+    )
+    eth = LiveSymbolExecutor(
+        contract="ETH_USDT",
+        decide=lambda _quote: (),
+        submit_market=lambda _signal: None,
+        apply_private=apply_eth,
+    )
+    await btc.start()
+    await eth.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT", "ETH_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc, eth),
+        execution_fence=fence,
+    )
+    await hub.publish(
+        GateStreamEvent(
+            kind="private",
+            channel="futures.usertrades",
+            event="update",
+            occurred_at=NOW,
+            contract=None,
+            identifier="account-fill-two-leg",
+        )
+    )
+    task = asyncio.create_task(worker._dispatch_private())
+    await asyncio.wait_for(completed.wait(), timeout=0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert events == [
+        "apply:source-leg",
+        "resnapshot-ready",
+        "source-returned",
+        "apply:target-leg",
+        "resnapshot-ready",
+        "target-returned",
+    ]
+    assert worker.pause_reason is None
+    fence.assert_open()
 
 
 @pytest.mark.asyncio

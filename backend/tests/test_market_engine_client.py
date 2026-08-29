@@ -16,6 +16,7 @@ from app.services.market_engine_client import (
 )
 from app.services.live_group_runtime import LiveGroupExecutionWorker
 from app.services.market_engine_protocol import (
+    AggregateRootExpectation,
     CandidatePrepared,
     CandidatePreparedAccepted,
     CalculationEvidence,
@@ -1478,6 +1479,180 @@ async def test_bounded_writer_queue_preserves_concurrent_burst_order() -> None:
         if item["type"] == "apply_fill"
     ] == candidate_ids
     fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_aggregate_apply_fill_waits_for_and_claims_exact_recovery_request() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    payload = _fill("cand-aggregate-fill")
+    payload["aggregate_transition"] = {
+        "kind": "cross_symbol",
+        "aggregate_group_id": 31,
+    }
+    request = ResnapshotRequest(
+        request_id="rs:aggregate-fill:1",
+        reason="aggregate_recovery",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=AggregateRootExpectation(
+            kind="cross_symbol", id=31, version=2, status="draining"
+        ),
+        transition=None,
+    )
+
+    apply_task = asyncio.create_task(client.apply_fill(payload))
+    await asyncio.sleep(0)
+    assert not apply_task.done()
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174081",
+                    sent_at=1_786_330_923_181,
+                ),
+                request,
+            )
+        )
+    )
+
+    assert await asyncio.wait_for(apply_task, timeout=0.1) == request
+    assert client._events.empty()
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_RESNAPSHOT_REQUIRED"):
+        fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_aggregate_canceled_zero_reconciliation_waits_for_exact_recovery() -> None:
+    client, reader, writer, fence = await _connected_client()
+    request = ResnapshotRequest(
+        request_id="rs:aggregate-zero:1",
+        reason="aggregate_recovery",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=AggregateRootExpectation(
+            kind="cross_symbol", id=31, version=2, status="draining"
+        ),
+        transition=None,
+    )
+    task = asyncio.create_task(
+        client.reconcile_candidate_no_fill(
+            "cand-zero",
+            "intent:42",
+            aggregate_kind="cross_symbol",
+            aggregate_group_id=31,
+        )
+    )
+    await asyncio.sleep(0)
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174082",
+                    sent_at=1_786_330_923_182,
+                ),
+                request,
+            )
+        )
+    )
+
+    assert await asyncio.wait_for(task, timeout=0.1) == request
+    assert [item["payload"]["outcome"] for item in _frames(bytes(writer.data)) if item["type"] == "order_dispatch_result"] == [
+        "reconciled_no_fill"
+    ]
+    assert client._events.empty()
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_RESNAPSHOT_REQUIRED"):
+        fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_aggregate_apply_fill_timeout_permanently_poisons_generation() -> None:
+    client, _reader, _writer, fence = await _connected_client()
+    client._handshake_timeout = 0.1
+    payload = _fill("cand-aggregate-timeout")
+    payload["aggregate_transition"] = {
+        "kind": "cross_symbol",
+        "aggregate_group_id": 31,
+    }
+
+    with pytest.raises(
+        MarketEngineClientFailure,
+        match="MARKET_ENGINE_AGGREGATE_RESNAPSHOT_TIMEOUT",
+    ):
+        await client.apply_fill(payload)
+    with pytest.raises(
+        ExecutionFenceClosed,
+        match="MARKET_ENGINE_AGGREGATE_RESNAPSHOT_TIMEOUT",
+    ):
+        fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mismatch", ("reason", "generation"))
+async def test_aggregate_apply_fill_rejects_mismatched_recovery_fail_closed(
+    mismatch,
+) -> None:
+    client, reader, _writer, fence = await _connected_client()
+    payload = _fill(f"cand-aggregate-{mismatch}")
+    payload["aggregate_transition"] = {
+        "kind": "cross_symbol",
+        "aggregate_group_id": 31,
+    }
+    request = ResnapshotRequest(
+        request_id=f"rs:aggregate-{mismatch}:1",
+        reason=("version_gap" if mismatch == "reason" else "aggregate_recovery"),
+        engine_generation=("gen-stale" if mismatch == "generation" else "gen-1"),
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=(
+            None
+            if mismatch == "reason"
+            else AggregateRootExpectation(
+                kind="cross_symbol", id=31, version=2, status="draining"
+            )
+        ),
+        transition=None,
+    )
+    task = asyncio.create_task(client.apply_fill(payload))
+    await asyncio.sleep(0)
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                replace(
+                    _header(
+                        f"123e4567-e89b-12d3-a456-42661417408{3 if mismatch == 'reason' else 4}",
+                        sent_at=(
+                            1_786_330_923_183
+                            if mismatch == "reason"
+                            else 1_786_330_923_184
+                        ),
+                    ),
+                    engine_generation=(
+                        "gen-stale" if mismatch == "generation" else "gen-1"
+                    ),
+                ),
+                request,
+            )
+        )
+    )
+
+    expected_code = (
+        "MARKET_ENGINE_GENERATION"
+        if mismatch == "generation"
+        else "MARKET_ENGINE_PROTOCOL"
+    )
+    with pytest.raises(MarketEngineClientFailure, match=expected_code):
+        await asyncio.wait_for(task, timeout=0.1)
+    with pytest.raises(ExecutionFenceClosed, match=expected_code):
+        fence.assert_open()
     await client.aclose()
 
 

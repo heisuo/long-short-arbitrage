@@ -897,12 +897,12 @@ fn validate_candidate(value: &Value) -> Result<(), ProtocolError> {
     let candidate: OrderCandidate = serde_json::from_value(value.clone()).map_err(json_error)?;
     if let Some(plan) = &candidate.aggregate_plan {
         plan.validate()?;
-        let batches = plan
-            .allocations
-            .iter()
-            .map(|item| item.batch_id.to_string())
-            .collect::<Vec<_>>();
-        if batches != candidate.calculation_evidence.batch_ids {
+        if !plan.allocations.iter().all(|item| {
+            candidate
+                .calculation_evidence
+                .batch_ids
+                .contains(&item.batch_id.to_string())
+        }) {
             return Err(ProtocolError::InvalidHeader);
         }
     }

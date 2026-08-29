@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_CEILING
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_EVEN, localcontext
+from fractions import Fraction
 import json
 import hashlib
 import secrets
@@ -76,6 +77,7 @@ from app.services.group_aggregation_repository import (
 from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.market_engine_dispatcher import (
     CommittedMarketEngineFill,
+    CommittedMarketEngineNoFill,
     MarketEngineDispatcher,
 )
 
@@ -158,6 +160,71 @@ def _initial_fill_recovery_request(contract: str) -> FillRecoveryRequest:
         contract,
         max_lookback_seconds=2_592_000,
     )
+
+
+def _positive_terminal_cap(order: ManagedOrder) -> bool:
+    """Prove Gate's positive terminal cap before exact fills are recovered."""
+
+    filled = order.filled_quantity
+    terminal = order.terminal_fill_quantity
+    requested = order.requested_quantity
+    return (
+        isinstance(filled, Decimal)
+        and isinstance(terminal, Decimal)
+        and isinstance(requested, Decimal)
+        and Decimal("0") <= filled <= terminal <= requested
+        and Decimal("0") < terminal
+        and (
+            (order.status == "filled" and terminal == requested)
+            or (order.status == "canceled" and terminal < requested)
+        )
+    )
+
+
+def _positive_terminal_fill(order: ManagedOrder) -> bool:
+    """Prove exact recovered fills match Gate's positive terminal cap."""
+
+    return (
+        _positive_terminal_cap(order)
+        and order.filled_quantity == order.terminal_fill_quantity
+    )
+
+
+def _incremental_fill_average(
+    fills: list[ExecutionFill],
+    *,
+    applied_quantity: Decimal,
+    cumulative_quantity: Decimal,
+) -> Decimal:
+    """Derive the exact price of only the newly ledgered cumulative slice."""
+
+    if not Decimal("0") <= applied_quantity < cumulative_quantity:
+        raise LiveExecutionError("market_engine_fill_delta_conflicts")
+    skipped = applied_quantity
+    remaining = cumulative_quantity - applied_quantity
+    value = Fraction(0)
+    consumed = Decimal("0")
+    for fill in fills:
+        quantity = fill.quantity
+        if skipped >= quantity:
+            skipped -= quantity
+            continue
+        available = quantity - skipped
+        skipped = Decimal("0")
+        take = min(available, remaining)
+        value += Fraction(take) * Fraction(fill.price)
+        consumed += take
+        remaining -= take
+        if remaining == Decimal("0"):
+            break
+    if skipped != Decimal("0") or remaining != Decimal("0") or consumed <= 0:
+        raise LiveExecutionError("market_engine_fill_delta_conflicts")
+    exact = value / Fraction(consumed)
+    with localcontext() as context:
+        context.prec = 80
+        return (Decimal(exact.numerator) / Decimal(exact.denominator)).quantize(
+            Decimal("0.000000000000000001"), rounding=ROUND_HALF_EVEN
+        )
 
 
 def _runtime_error_code(value: object) -> str:
@@ -1533,6 +1600,15 @@ class LiveStrategyWorker:
             ):
                 raise LiveExecutionError("market_engine_dispatch_binding_conflicts")
             aggregate_receipts = tuple(self._market_engine_cross_fill_receipts)
+            no_fills = self._repository.committed_market_engine_no_fills(
+                self._market_engine_group_id,
+                self._market_engine_generation,
+                run.id,
+            )
+            for payload in no_fills:
+                await dispatcher.reconcile_committed_no_fill(
+                    CommittedMarketEngineNoFill(**payload)
+                )
             committed = self._repository.committed_market_engine_fills(
                 self._market_engine_group_id,
                 self._market_engine_generation,
@@ -2100,20 +2176,19 @@ class LiveStrategyWorker:
                     "emergency_close",
                 }
                 or order.kind not in {"ordinary", "price_triggered"}
-                or order.status != "filled"
+                or not _positive_terminal_cap(order)
                 or order.reduce_only != expected_reduce_only
                 or order.gate_order_id is None
-                or order.terminal_fill_quantity != order.requested_quantity
             ):
                 raise LiveExecutionError("completed_fill_order_unproven")
-            if order.filled_quantity == order.requested_quantity:
+            if order.filled_quantity == order.terminal_fill_quantity:
                 return
             if order.filled_quantity > order.requested_quantity:
                 raise LiveExecutionError("completed_fill_quantity_conflicts")
             connection_id = run.api_connection_id
             contract = run.contract
             gate_order_id = order.gate_order_id
-            expected_quantity = order.requested_quantity
+            expected_quantity = order.terminal_fill_quantity
         await self._ingest_exact_fills(
             connection_id,
             contract,
@@ -2134,8 +2209,7 @@ class LiveStrategyWorker:
         if (
             order.purpose != "take_profit"
             or not order.reduce_only
-            or order.status != "filled"
-            or order.filled_quantity != order.requested_quantity
+            or not _positive_terminal_fill(order)
             or order.average_fill_price is None
             or intent.status != "confirmed"
             or intent.managed_order_id != order.id
@@ -2206,11 +2280,29 @@ class LiveStrategyWorker:
                 ).encode("ascii")
             ).hexdigest()
         )
+        already_applied = self._group_aggregation.prepared_leg_fill_quantity(
+            leg_id, source_namespace=candidate_namespace
+        )
+        if already_applied > order.filled_quantity:
+            raise LiveExecutionError(
+                "market_engine_cross_fill_quantity_conflicts"
+            )
+        exact_delta = order.filled_quantity - already_applied
+        if exact_delta == Decimal("0"):
+            return True
+        delta_price = _incremental_fill_average(
+            confirmed,
+            applied_quantity=already_applied,
+            cumulative_quantity=order.filled_quantity,
+        )
         receipt = self._group_aggregation.apply_prepared_leg_fill(
             leg_id,
-            fill_id=f"order:{order.id}:terminal",
-            quantity=order.filled_quantity,
-            price=order.average_fill_price,
+            fill_id=(
+                f"order:{order.id}:cumulative:"
+                f"{_compact_decimal(order.filled_quantity)}"
+            ),
+            quantity=exact_delta,
+            price=delta_price,
             allocations=tuple(allocations),
             expected_group_version=expected_group_version,
             source_namespace=candidate_namespace,
@@ -2241,7 +2333,7 @@ class LiveStrategyWorker:
                         ManagedOrder.purpose.in_(
                             ("base_refill", "cross_take_profit")
                         ),
-                        ManagedOrder.status == "filled",
+                        ManagedOrder.status.in_(("filled", "canceled")),
                         ManagedOrder.gate_order_id.is_not(None),
                         ManagedOrder.terminal_fill_quantity.is_not(None),
                         ManagedOrder.filled_quantity
@@ -2359,8 +2451,7 @@ class LiveStrategyWorker:
             )
             if isinstance(plan, dict) and plan.get("kind") == "same_symbol":
                 if (
-                    order.status != "filled"
-                    or order.filled_quantity != order.requested_quantity
+                    not _positive_terminal_fill(order)
                 ):
                     continue
                 raw_demands = plan.get("allocations")
@@ -2406,10 +2497,25 @@ class LiveStrategyWorker:
                         f"{binding['aggregate_group_version']}"
                     ).encode("ascii")
                 ).hexdigest()
+                already_applied = (
+                    self._repository.prepared_same_symbol_fill_quantity(
+                        order.id, candidate_namespace=namespace
+                    )
+                )
+                if already_applied > order.filled_quantity:
+                    raise LiveExecutionError(
+                        "market_engine_same_fill_quantity_conflicts"
+                    )
+                exact_delta = order.filled_quantity - already_applied
+                if exact_delta == Decimal("0"):
+                    continue
                 group = self._repository.apply_prepared_same_symbol_fill(
                     order.id,
-                    order.filled_quantity,
-                    f"order-{order.id}-terminal",
+                    exact_delta,
+                    (
+                        f"order-{order.id}-cumulative-"
+                        f"{_compact_decimal(order.filled_quantity)}"
+                    ),
                     expected_group_version=binding["aggregate_group_version"],
                     frozen_allocations=tuple(frozen),
                     candidate_namespace=namespace,
@@ -2464,7 +2570,11 @@ class LiveStrategyWorker:
                     select(ManagedOrder)
                     .where(
                         ManagedOrder.run_id == run_id,
-                        ManagedOrder.status == "filled",
+                        ManagedOrder.status.in_(("filled", "canceled")),
+                        ManagedOrder.terminal_fill_quantity.is_not(None),
+                        ManagedOrder.terminal_fill_quantity > 0,
+                        ManagedOrder.filled_quantity
+                        <= ManagedOrder.terminal_fill_quantity,
                     )
                     .order_by(ManagedOrder.id)
                 ).all()
@@ -2552,7 +2662,7 @@ class LiveStrategyWorker:
                 event_key=event_key,
             ):
                 continue
-            if order.filled_quantity != order.requested_quantity:
+            if order.filled_quantity != order.terminal_fill_quantity:
                 await self._recover_completed_order_fill(order.id)
                 with self._database.session() as session:
                     refreshed = session.get(ManagedOrder, order.id)

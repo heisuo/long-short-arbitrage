@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+import inspect
 from typing import Callable, Literal, Mapping
 
 from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
@@ -69,6 +70,16 @@ class CommittedMarketEngineFill:
     payload: Mapping[str, object]
 
 
+@dataclass(frozen=True, slots=True)
+class CommittedMarketEngineNoFill:
+    """Durable canceled-zero outcome for one submitted Rust candidate."""
+
+    candidate_id: str
+    intent_id: str
+    aggregate_kind: str | None
+    aggregate_group_id: int | None
+
+
 def _decimal(value: object) -> Decimal:
     if not isinstance(value, str):
         raise CandidateSafetyRejected("invalid_decimal_evidence")
@@ -96,6 +107,7 @@ class MarketEngineDispatcher:
         execution_fence: ExecutionFence,
         private_execution_ready: Callable[[], bool],
         wall_clock_ms: Callable[[], int],
+        resnapshot_coordinator: Callable[[object], object] | None = None,
     ) -> None:
         if type(strategy_group_id) is not int or strategy_group_id <= 0:
             raise ValueError("strategy group id is invalid")
@@ -107,12 +119,17 @@ class MarketEngineDispatcher:
             raise ValueError("execution fence is invalid")
         if not callable(private_execution_ready) or not callable(wall_clock_ms):
             raise ValueError("dispatcher readiness or clock is invalid")
+        if resnapshot_coordinator is not None and not callable(
+            resnapshot_coordinator
+        ):
+            raise ValueError("dispatcher resnapshot coordinator is invalid")
         for owner, method in (
             (repository, "prepare_market_engine_candidate"),
             (repository, "begin_intent_dispatch"),
             (market_engine_client, "prepare_candidate"),
             (market_engine_client, "reject_candidate"),
             (market_engine_client, "report_dispatch_result"),
+            (market_engine_client, "reconcile_candidate_no_fill"),
             (market_engine_client, "apply_fill"),
             (ordinary_coordinator, "create_ordinary_order"),
         ):
@@ -127,6 +144,7 @@ class MarketEngineDispatcher:
         self._fence = execution_fence
         self._private_ready = private_execution_ready
         self._wall_clock_ms = wall_clock_ms
+        self._resnapshot_coordinator = resnapshot_coordinator
 
     def _prevalidate(self, frame: EngineFrame) -> OrderCandidate:
         if (
@@ -286,7 +304,60 @@ class MarketEngineDispatcher:
             raise ValueError("committed market-engine fill is invalid")
         self._fence.assert_open()
         try:
-            await self._client.apply_fill(fill.payload)
+            request = await self._client.apply_fill(fill.payload)
+            aggregate_transition = fill.payload.get("aggregate_transition")
+            if aggregate_transition is None:
+                if request is not None:
+                    raise RuntimeError(
+                        "direct fill returned an aggregate resnapshot request"
+                    )
+                return
+            coordinator = self._resnapshot_coordinator
+            if coordinator is None or request is None:
+                raise RuntimeError(
+                    "aggregate fill resnapshot coordination is unavailable"
+                )
+            coordinated = coordinator(request)
+            if inspect.isawaitable(coordinated):
+                await coordinated
+        except Exception:
+            self._fence.poison("MARKET_ENGINE_FILL_DELIVERY_FAILED")
+            raise
+
+    async def reconcile_committed_no_fill(
+        self, outcome: CommittedMarketEngineNoFill
+    ) -> None:
+        if not isinstance(outcome, CommittedMarketEngineNoFill):
+            raise ValueError("committed market-engine no-fill is invalid")
+        self._fence.assert_open()
+        try:
+            if outcome.aggregate_kind is None:
+                if outcome.aggregate_group_id is not None:
+                    raise ValueError(
+                        "direct market-engine no-fill has aggregate identity"
+                    )
+                await self._client.report_dispatch_result(
+                    outcome.candidate_id,
+                    outcome.intent_id,
+                    "definitive_failure",
+                )
+                return
+            if (
+                outcome.aggregate_kind not in {"same_symbol", "cross_symbol"}
+                or type(outcome.aggregate_group_id) is not int
+                or outcome.aggregate_group_id < 1
+                or self._resnapshot_coordinator is None
+            ):
+                raise ValueError("aggregate market-engine no-fill is invalid")
+            request = await self._client.reconcile_candidate_no_fill(
+                outcome.candidate_id,
+                outcome.intent_id,
+                aggregate_kind=outcome.aggregate_kind,
+                aggregate_group_id=outcome.aggregate_group_id,
+            )
+            coordinated = self._resnapshot_coordinator(request)
+            if inspect.isawaitable(coordinated):
+                await coordinated
         except Exception:
             self._fence.poison("MARKET_ENGINE_FILL_DELIVERY_FAILED")
             raise
@@ -295,6 +366,7 @@ class MarketEngineDispatcher:
 __all__ = [
     "CandidateSafetyRejected",
     "CommittedMarketEngineFill",
+    "CommittedMarketEngineNoFill",
     "MarketEngineDispatcher",
     "MarketEngineDispatchOutcome",
     "PreparedMarketEngineCandidate",

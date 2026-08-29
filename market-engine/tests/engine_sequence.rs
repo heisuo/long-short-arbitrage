@@ -7,7 +7,8 @@ use market_engine::{
     protocol::{
         AggregateAllocationFillProof, AggregateBatchFillProof, AggregateBatchPostStateProof,
         AggregateFillTransitionProof, AggregateLegFillProof, AggregateQuantityLockFillProof,
-        CandidatePrepared, OrderCandidate, PreparedAggregateAllocationBinding,
+        CandidatePrepared, EngineFrame, EngineMessage, FrameHeader, OrderCandidate,
+        PreparedAggregateAllocationBinding, encode_frame,
     },
     state::{
         AggregateDependencySnapshot, AggregateOrderOwnerSnapshot, ContractMetadataSnapshot,
@@ -746,6 +747,76 @@ fn terminal_cross_fill_case() -> (StrategyEngine, FillUpdate) {
         aggregate_dependencies: vec![],
     };
     (engine, update)
+}
+
+#[test]
+fn real_aggregate_candidates_encode_when_each_leg_plan_is_an_evidence_subset() {
+    let mut same = StrategyEngine::new();
+    same.install_snapshot(same_symbol_aggregate_snapshot("gen-a"))
+        .unwrap();
+    let same_candidates = same
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "105", "105"),
+            bbo(2, "SOXL_USDT", "102", "102"),
+        ])
+        .unwrap();
+
+    let mut cross = StrategyEngine::new();
+    cross
+        .install_snapshot(terminal_cross_symbol_snapshot())
+        .unwrap();
+    let mut cross_candidates = Vec::new();
+    for event in [
+        bbo(1, "SOXL_USDT", "100", "100"),
+        bbo(2, "BTC_USDT", "100", "100"),
+        bbo(3, "SOXL_USDT", "120", "120"),
+        bbo(4, "BTC_USDT", "85", "85"),
+        bbo(5, "SOXL_USDT", "116", "116"),
+    ] {
+        cross_candidates.extend(cross.process_batch(vec![event]).unwrap());
+    }
+
+    let same_aggregate_candidates = same_candidates
+        .into_iter()
+        .filter(|candidate| candidate.aggregate_plan.is_some())
+        .collect::<Vec<_>>();
+    let cross_aggregate_candidates = cross_candidates
+        .into_iter()
+        .filter(|candidate| candidate.aggregate_plan.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(same_aggregate_candidates.len(), 2);
+    assert_eq!(cross_aggregate_candidates.len(), 1);
+    let aggregate_candidates = same_aggregate_candidates
+        .into_iter()
+        .chain(cross_aggregate_candidates);
+    for (index, candidate) in aggregate_candidates.into_iter().enumerate() {
+        let plan = candidate.aggregate_plan.as_ref().unwrap();
+        let planned_batches = plan
+            .allocations
+            .iter()
+            .map(|allocation| allocation.batch_id.to_string())
+            .collect::<std::collections::BTreeSet<_>>();
+        let evidence_batches = candidate
+            .calculation_evidence
+            .batch_ids
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(planned_batches.is_subset(&evidence_batches));
+        assert!(planned_batches.len() < evidence_batches.len());
+
+        let frame = EngineFrame {
+            header: FrameHeader {
+                protocol_version: 1,
+                engine_generation: "gen-a".to_owned(),
+                strategy_group_id: 1,
+                message_id: format!("00000000-0000-0000-0000-{index:012x}"),
+                sent_at: 1_786_330_923_100 + index as u64,
+            },
+            message: EngineMessage::OrderCandidate(Box::new(candidate)),
+        };
+        encode_frame(&frame).expect("real aggregate candidate must encode");
+    }
 }
 
 fn add_sol_long_three_layers(snapshot: &mut StateSnapshot) {

@@ -124,6 +124,13 @@ class _PreparedAckWaiter:
     completion: asyncio.Future[None]
 
 
+@dataclass(slots=True)
+class _AggregateResnapshotWaiter:
+    kind: str
+    aggregate_group_id: int
+    completion: asyncio.Future[ResnapshotRequest]
+
+
 async def _open_unix_connection(path: str) -> tuple[Any, Any]:
     opener = getattr(asyncio, "open_unix_connection", None)
     if opener is None:
@@ -263,6 +270,7 @@ class MarketEngineClient:
         self._candidate_claims: dict[str, _CandidateClaim] = {}
         self._prepared_ack_waiters: dict[str, _PreparedAckWaiter] = {}
         self._consumed_prepared_ack_ids: set[str] = set()
+        self._aggregate_resnapshot_waiter: _AggregateResnapshotWaiter | None = None
         self._ready_ws_generation: int | None = None
         self._last_ws_generation = 0
         self._last_plan_epoch = 0
@@ -383,11 +391,51 @@ class MarketEngineClient:
         await ready_waiter
         return None
 
-    async def apply_fill(self, payload: Mapping[str, object]) -> None:
+    async def apply_fill(
+        self, payload: Mapping[str, object]
+    ) -> ResnapshotRequest | None:
         self._require_ready()
         if not isinstance(payload, Mapping) or set(payload) != _FILL_FIELDS:
             raise ValueError("market engine fill payload schema is invalid")
-        await self._send("apply_fill", dict(payload))
+        transition = payload.get("aggregate_transition")
+        if transition is None:
+            if self._aggregate_resnapshot_waiter is not None:
+                raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+            await self._send("apply_fill", dict(payload))
+            return None
+        if not isinstance(transition, Mapping):
+            raise ValueError("market engine aggregate fill transition is invalid")
+        kind = transition.get("kind")
+        aggregate_group_id = transition.get("aggregate_group_id")
+        if (
+            kind not in {"same_symbol", "cross_symbol"}
+            or type(aggregate_group_id) is not int
+            or aggregate_group_id < 1
+            or self._aggregate_resnapshot_waiter is not None
+        ):
+            raise ValueError("market engine aggregate fill transition is invalid")
+        completion = asyncio.get_running_loop().create_future()
+        completion.add_done_callback(_consume_future_error)
+        waiter = _AggregateResnapshotWaiter(
+            kind=kind,
+            aggregate_group_id=aggregate_group_id,
+            completion=completion,
+        )
+        self._aggregate_resnapshot_waiter = waiter
+        try:
+            await self._send("apply_fill", dict(payload))
+            return await asyncio.wait_for(
+                asyncio.shield(completion), timeout=self._handshake_timeout
+            )
+        except asyncio.TimeoutError:
+            failure = MarketEngineClientFailure(
+                "MARKET_ENGINE_AGGREGATE_RESNAPSHOT_TIMEOUT"
+            )
+            await self._fail(failure)
+            raise failure from None
+        finally:
+            if self._aggregate_resnapshot_waiter is waiter:
+                self._aggregate_resnapshot_waiter = None
 
     async def prepare_candidate(self, prepared: CandidatePrepared) -> None:
         """Send one frozen binding and wait for Rust to process that exact frame."""
@@ -482,6 +530,49 @@ class MarketEngineClient:
                 "outcome": outcome,
             },
         )
+
+    async def reconcile_candidate_no_fill(
+        self,
+        candidate_id: str,
+        intent_id: str,
+        *,
+        aggregate_kind: str,
+        aggregate_group_id: int,
+    ) -> ResnapshotRequest:
+        """Report one submitted aggregate IOC no-fill and await exact recovery."""
+
+        self._require_ready()
+        if (
+            aggregate_kind not in {"same_symbol", "cross_symbol"}
+            or type(aggregate_group_id) is not int
+            or aggregate_group_id < 1
+            or self._aggregate_resnapshot_waiter is not None
+        ):
+            raise ValueError("market engine aggregate no-fill identity is invalid")
+        completion = asyncio.get_running_loop().create_future()
+        completion.add_done_callback(_consume_future_error)
+        waiter = _AggregateResnapshotWaiter(
+            kind=aggregate_kind,
+            aggregate_group_id=aggregate_group_id,
+            completion=completion,
+        )
+        self._aggregate_resnapshot_waiter = waiter
+        try:
+            await self.report_dispatch_result(
+                candidate_id, intent_id, "reconciled_no_fill"
+            )
+            return await asyncio.wait_for(
+                asyncio.shield(completion), timeout=self._handshake_timeout
+            )
+        except asyncio.TimeoutError:
+            failure = MarketEngineClientFailure(
+                "MARKET_ENGINE_AGGREGATE_RESNAPSHOT_TIMEOUT"
+            )
+            await self._fail(failure)
+            raise failure from None
+        finally:
+            if self._aggregate_resnapshot_waiter is waiter:
+                self._aggregate_resnapshot_waiter = None
 
     def consume_candidate_claim(self, frame: EngineFrame) -> bool:
         """Consume one exact, current candidate immediately before dispatch."""
@@ -851,6 +942,11 @@ class MarketEngineClient:
 
     def _accept_resnapshot(self, frame: EngineFrame) -> bool:
         request = frame.resnapshot_request
+        if request is not None and (
+            request.engine_generation != self.engine_generation
+            or request.strategy_group_id != self.strategy_group_id
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
         if request is not None:
             self._invalidate_candidate_claims()
         config_waiter = self._config_resnapshot_waiter
@@ -903,7 +999,20 @@ class MarketEngineClient:
         self._availability_token = self._fence.suspend(
             "MARKET_ENGINE_RESNAPSHOT_REQUIRED"
         )
-        return True
+        aggregate_waiter = self._aggregate_resnapshot_waiter
+        if aggregate_waiter is None:
+            return True
+        aggregate = request.aggregate
+        if (
+            request.reason != "aggregate_recovery"
+            or aggregate is None
+            or aggregate.kind != aggregate_waiter.kind
+            or aggregate.id != aggregate_waiter.aggregate_group_id
+            or aggregate_waiter.completion.done()
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        aggregate_waiter.completion.set_result(request)
+        return False
 
     def _resume_availability(self) -> None:
         token = self._availability_token
@@ -1092,6 +1201,12 @@ class MarketEngineClient:
             request.completion.set_exception(failure)
 
     def _fail_pending_writes(self, failure: MarketEngineClientFailure) -> None:
+        aggregate_waiter = self._aggregate_resnapshot_waiter
+        if (
+            aggregate_waiter is not None
+            and not aggregate_waiter.completion.done()
+        ):
+            aggregate_waiter.completion.set_exception(failure)
         active = self._active_write
         if active is not None:
             self._fail_write(active, failure)

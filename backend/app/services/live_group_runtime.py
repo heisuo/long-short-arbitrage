@@ -87,6 +87,12 @@ _ACTIVE_SYMBOL_STATES = frozenset(
         "close_requested",
     }
 )
+_MARKET_ENGINE_CANDIDATE_STATES = frozenset(
+    {"running", "exit_only_requested", "exit_only", "close_requested"}
+)
+_MARKET_ENGINE_REDUCE_ONLY_PURPOSES = frozenset(
+    {"take_profit", "cross_take_profit", "emergency_close"}
+)
 
 
 @dataclass(slots=True)
@@ -473,13 +479,19 @@ class LiveGroupExecutionWorker:
         execution_fence: ExecutionFence,
         private_execution_ready: asyncio.Event,
     ) -> Callable[[object], object]:
-        """Bind one current running contract to exactly one lane dispatcher."""
+        """Bind one current active contract to exactly one lane dispatcher."""
 
         if not isinstance(generation, str) or not generation:
             raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ROUTE")
-        routes: dict[str, MarketEngineDispatcher] = {}
+
+        async def coordinate_aggregate_resnapshot(request) -> None:
+            snapshot = await self._authoritative_resnapshot(request)
+            await client.install_snapshot(snapshot)
+
+        routes: dict[str, tuple[MarketEngineDispatcher, str]] = {}
         for lane in lanes:
-            if lane.lifecycle_state != "running":
+            lifecycle_state = lane.lifecycle_state
+            if lifecycle_state not in _MARKET_ENGINE_CANDIDATE_STATES:
                 continue
             contract = lane.contract
             if (
@@ -504,13 +516,14 @@ class LiveGroupExecutionWorker:
                 wall_clock_ms=lambda: int(
                     datetime.now(timezone.utc).timestamp() * 1000
                 ),
+                resnapshot_coordinator=coordinate_aggregate_resnapshot,
             )
             lane.worker.bind_market_engine_dispatcher(
                 dispatcher,
                 strategy_group_id=self._group_id,
                 engine_generation=generation,
             )
-            routes[contract] = dispatcher
+            routes[contract] = dispatcher, lifecycle_state
         if not routes:
             raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ROUTE")
 
@@ -525,7 +538,20 @@ class LiveGroupExecutionWorker:
                 or contract not in routes
             ):
                 raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ROUTE")
-            await routes[contract].handle(frame)
+            dispatcher, lifecycle_state = routes[contract]
+            if lifecycle_state != "running" and (
+                getattr(candidate, "reduce_only", None) is not True
+                or getattr(candidate, "purpose", None)
+                not in _MARKET_ENGINE_REDUCE_ONLY_PURPOSES
+            ):
+                candidate_id = getattr(candidate, "candidate_id", None)
+                if not isinstance(candidate_id, str) or not candidate_id:
+                    raise MarketEngineClientFailure(
+                        "MARKET_ENGINE_CANDIDATE_ROUTE"
+                    )
+                await client.reject_candidate(candidate_id)
+                return
+            await dispatcher.handle(frame)
 
         return handle
 

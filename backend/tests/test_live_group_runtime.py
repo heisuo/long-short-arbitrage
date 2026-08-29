@@ -513,6 +513,14 @@ class _RoutedDispatcher:
         self.frames.append(frame)
 
 
+class _RoutedClient:
+    def __init__(self):
+        self.rejected = []
+
+    async def reject_candidate(self, candidate_id):
+        self.rejected.append(candidate_id)
+
+
 @pytest.mark.asyncio
 async def test_production_candidate_router_uses_only_exact_current_running_contract(
     monkeypatch,
@@ -531,7 +539,7 @@ async def test_production_candidate_router_uses_only_exact_current_running_contr
         ),
         SimpleNamespace(
             contract="ETH_USDT",
-            lifecycle_state="exit_only",
+            lifecycle_state="stopped",
             worker=_RoutedLaneWorker("eth"),
         ),
     )
@@ -589,6 +597,68 @@ async def test_production_candidate_router_uses_only_exact_current_running_contr
     ):
         with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_CANDIDATE_ROUTE"):
             await handler(rejected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lifecycle_state",
+    ("exit_only_requested", "exit_only", "close_requested"),
+)
+async def test_production_candidate_router_allows_only_reduce_only_work_on_active_nonrunning_lane(
+    monkeypatch, lifecycle_state
+) -> None:
+    monkeypatch.setattr(
+        live_group_runtime_module, "MarketEngineDispatcher", _RoutedDispatcher
+    )
+    _RoutedDispatcher.instances = []
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._group_id = 7
+    lane = _RoutedLaneWorker("btc")
+    client = _RoutedClient()
+    handler = worker._build_market_engine_candidate_handler(
+        lanes=(
+            SimpleNamespace(
+                contract="BTC_USDT",
+                lifecycle_state=lifecycle_state,
+                worker=lane,
+            ),
+        ),
+        client=client,
+        generation="gen-route",
+        execution_fence=ExecutionFence(),
+        private_execution_ready=asyncio.Event(),
+    )
+    header = SimpleNamespace(
+        strategy_group_id=7,
+        engine_generation="gen-route",
+    )
+    reduce_only = SimpleNamespace(
+        candidate_id="candidate-close",
+        contract="BTC_USDT",
+        purpose="take_profit",
+        reduce_only=True,
+    )
+    await handler(SimpleNamespace(header=header, order_candidate=reduce_only))
+
+    dispatcher = _RoutedDispatcher.instances[0]
+    assert [frame.order_candidate for frame in dispatcher.frames] == [reduce_only]
+    assert client.rejected == []
+
+    for purpose, flag in (("entry", False), ("base_refill", False), ("entry", True)):
+        candidate = SimpleNamespace(
+            candidate_id=f"candidate-{purpose}-{flag}",
+            contract="BTC_USDT",
+            purpose=purpose,
+            reduce_only=flag,
+        )
+        await handler(SimpleNamespace(header=header, order_candidate=candidate))
+
+    assert [frame.order_candidate for frame in dispatcher.frames] == [reduce_only]
+    assert client.rejected == [
+        "candidate-entry-False",
+        "candidate-base_refill-False",
+        "candidate-entry-True",
+    ]
 
 
 def test_production_candidate_router_rejects_duplicate_running_contract(

@@ -1419,6 +1419,34 @@ class GroupAggregationRepository:
         except IntegrityError as error:
             raise GroupAggregationConflict("prepared aggregate fill conflicts") from error
 
+    def prepared_leg_fill_quantity(
+        self, leg_id: int, *, source_namespace: str
+    ) -> Decimal:
+        """Return the durable cumulative quantity owned by one frozen Rust leg."""
+
+        if (
+            type(leg_id) is not int
+            or leg_id < 1
+            or not isinstance(source_namespace, str)
+            or not 1 <= len(source_namespace) <= 80
+            or not source_namespace.isascii()
+        ):
+            raise GroupAggregationValidationError(
+                "prepared fill identity is invalid"
+            )
+        with self._database.session() as session:
+            leg = self._leg(session, leg_id)
+            return sum(
+                session.scalars(
+                    select(CrossSymbolLegFill.quantity).where(
+                        CrossSymbolLegFill.leg_id == leg.id,
+                        CrossSymbolLegFill.source_namespace
+                        == source_namespace,
+                    )
+                ),
+                ZERO,
+            )
+
     def complete_group(self, group_id: int) -> CrossSymbolAggregateGroup:
         with self._database.immediate_session() as session:
             group = self._group(session, group_id)
