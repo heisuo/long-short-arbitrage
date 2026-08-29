@@ -110,6 +110,7 @@ class LocalTriggerEngine:
         *,
         max_reconnect_overshoot: Decimal = Decimal("0.01"),
         max_execution_slippage: Decimal = Decimal("0.01"),
+        side_aware_open_prices: bool = False,
     ) -> None:
         if (
             not isinstance(max_reconnect_overshoot, Decimal)
@@ -121,16 +122,19 @@ class LocalTriggerEngine:
             not isinstance(max_execution_slippage, Decimal)
             or not max_execution_slippage.is_finite()
             or not Decimal("0") <= max_execution_slippage <= Decimal("0.05")
+            or type(side_aware_open_prices) is not bool
         ):
-            raise ValueError("execution slippage is invalid")
+            raise ValueError("local trigger configuration is invalid")
         self._max_reconnect_overshoot = max_reconnect_overshoot
         self._max_execution_slippage = max_execution_slippage
+        self._side_aware_open_prices = side_aware_open_prices
 
-    @staticmethod
-    def _price(state: LocalTriggerState, quote: ExecutableQuote) -> Decimal:
+    def _price(self, state: LocalTriggerState, quote: ExecutableQuote) -> Decimal:
         if not isinstance(quote, ExecutableQuote):
             raise TypeError("local trigger quote is invalid")
         if not state.signal.reduce_only:
+            if self._side_aware_open_prices:
+                return quote.ask if state.signal.side is Side.LONG else quote.bid
             return quote.last
         return quote.bid if state.signal.side is Side.LONG else quote.ask
 
@@ -156,7 +160,12 @@ class LocalTriggerEngine:
             executable = quote.bid if state.signal.reduce_only else quote.ask
         else:
             executable = quote.ask if state.signal.reduce_only else quote.bid
-        deviation = abs(executable - quote.last) / quote.last
+        reference = (
+            self._price(state, quote)
+            if self._side_aware_open_prices
+            else quote.last
+        )
+        deviation = abs(executable - reference) / reference
         return deviation <= self._max_execution_slippage
 
     def _chase_safe(

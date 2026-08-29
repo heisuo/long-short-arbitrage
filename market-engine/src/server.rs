@@ -20,7 +20,7 @@ use std::{
 
 use async_trait::async_trait;
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
@@ -59,6 +59,8 @@ use crate::{
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/gate-quant/market-engine.sock";
 const MAX_FAULT_HISTORY: usize = 32;
+pub const RUST_REPLAY_PRODUCER: &str = "market-engine-rust-replay-v1";
+pub const RUST_REPLAY_PROTOCOL: &str = "gate-public-stream+strategy-engine";
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -83,6 +85,413 @@ impl Default for ServerConfig {
             ping_timeout: Duration::from_secs(30),
         }
     }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayCaptureRow {
+    received_offset_ms: u64,
+    raw: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayStage {
+    name: String,
+    start_offset_ms: u64,
+    snapshot: StateSnapshot,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayScenario {
+    schema: String,
+    stages: Vec<ReplayStage>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfflineReplayReport {
+    pub producer: &'static str,
+    pub protocol: &'static str,
+    pub test_harness: bool,
+    pub speed: String,
+    pub event_count: u64,
+    pub candidate_count: usize,
+    pub candidates: Vec<OrderCandidate>,
+    pub batch_count: usize,
+    pub max_batch_events: usize,
+    pub p50_ms: f64,
+    pub p99_ms: f64,
+    pub cpu_ms: f64,
+    pub max_batch_ms: f64,
+    pub buffer_high_water: usize,
+    pub overflow: bool,
+    pub stage_count: usize,
+    pub category_counts: BTreeMap<String, usize>,
+}
+
+fn replay_stages(path: &Path) -> Result<Vec<ReplayStage>, ServerFault> {
+    let raw = fs::read_to_string(path).map_err(|_| ServerFault::ControlState)?;
+    let value: Value = serde_json::from_str(&raw).map_err(|_| ServerFault::ControlState)?;
+    if value.get("schema").is_none() {
+        let snapshot: StateSnapshot =
+            serde_json::from_value(value).map_err(|_| ServerFault::ControlState)?;
+        return Ok(vec![ReplayStage {
+            name: "snapshot".to_owned(),
+            start_offset_ms: 0,
+            snapshot,
+        }]);
+    }
+    let scenario: ReplayScenario =
+        serde_json::from_value(value).map_err(|_| ServerFault::ControlState)?;
+    if scenario.schema != "market-engine-replay-scenario-v1" || scenario.stages.is_empty() {
+        return Err(ServerFault::ControlState);
+    }
+    let first = scenario.stages.first().ok_or(ServerFault::ControlState)?;
+    if first.start_offset_ms != 0 || first.name.is_empty() {
+        return Err(ServerFault::ControlState);
+    }
+    let generation = first.snapshot.engine_generation.clone();
+    let strategy_group_id = first.snapshot.strategy_group_id;
+    let mut prior_start = None;
+    let mut prior_snapshot: Option<&StateSnapshot> = None;
+    let mut prior_state = None;
+    let mut position_versions = BTreeMap::new();
+    for stage in &scenario.stages {
+        if stage.name.is_empty()
+            || prior_start.is_some_and(|prior| stage.start_offset_ms <= prior)
+            || stage.snapshot.engine_generation != generation
+            || stage.snapshot.strategy_group_id != strategy_group_id
+            || prior_snapshot
+                .is_some_and(|prior| stage.snapshot.config_version < prior.config_version)
+            || prior_state.is_some_and(|prior| stage.snapshot.state_version <= prior)
+        {
+            return Err(ServerFault::ControlState);
+        }
+        if prior_snapshot.is_some_and(|prior| {
+            stage.snapshot.config_version == prior.config_version
+                && (stage.snapshot.cross_symbol_aggregate_enabled
+                    != prior.cross_symbol_aggregate_enabled
+                    || stage.snapshot.desired_contracts != prior.desired_contracts
+                    || stage.snapshot.replenishment_rules != prior.replenishment_rules
+                    || stage.snapshot.take_profit_tiers != prior.take_profit_tiers
+                    || stage.snapshot.symbols != prior.symbols
+                    || stage.snapshot.contracts != prior.contracts)
+        }) {
+            return Err(ServerFault::ControlState);
+        }
+        for position in &stage.snapshot.positions {
+            if position_versions
+                .get(&position.id)
+                .is_some_and(|prior| position.position_version <= *prior)
+            {
+                return Err(ServerFault::ControlState);
+            }
+            position_versions.insert(position.id, position.position_version);
+        }
+        prior_start = Some(stage.start_offset_ms);
+        prior_snapshot = Some(&stage.snapshot);
+        prior_state = Some(stage.snapshot.state_version);
+    }
+    Ok(scenario.stages)
+}
+
+fn replay_category_counts(
+    candidates: &[OrderCandidate],
+) -> Result<BTreeMap<String, usize>, ServerFault> {
+    let mut counts = BTreeMap::new();
+    for candidate in candidates {
+        let category = match &candidate.aggregate_plan {
+            None if matches!(
+                candidate.purpose.as_str(),
+                "initial" | "take_profit" | "replenishment"
+            ) =>
+            {
+                candidate.purpose.clone()
+            }
+            Some(plan)
+                if plan.kind == "same_symbol"
+                    && matches!(plan.role.as_str(), "initiator" | "opposite") =>
+            {
+                "same_symbol_aggregate".to_owned()
+            }
+            Some(plan)
+                if plan.kind == "cross_symbol"
+                    && matches!(plan.role.as_str(), "source" | "target") =>
+            {
+                format!("cross_symbol_{}", plan.role)
+            }
+            _ => return Err(ServerFault::ControlState),
+        };
+        *counts.entry(category).or_insert(0) += 1;
+    }
+    Ok(counts)
+}
+
+fn replay_cpu_micros() -> Result<u64, ServerFault> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage writes one complete rusage value on a successful call.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return Err(ServerFault::Clock);
+    }
+    // SAFETY: the successful call above initialized the complete value.
+    let usage = unsafe { usage.assume_init() };
+    let timeval_micros = |value: libc::timeval| -> Result<u64, ServerFault> {
+        let seconds = u64::try_from(value.tv_sec).map_err(|_| ServerFault::Clock)?;
+        let micros = u64::try_from(value.tv_usec).map_err(|_| ServerFault::Clock)?;
+        seconds
+            .checked_mul(1_000_000)
+            .and_then(|total| total.checked_add(micros))
+            .ok_or(ServerFault::Clock)
+    };
+    timeval_micros(usage.ru_utime)?
+        .checked_add(timeval_micros(usage.ru_stime)?)
+        .ok_or(ServerFault::Clock)
+}
+
+fn replay_percentile(mut rows: Vec<u128>, numerator: usize) -> f64 {
+    rows.sort_unstable();
+    let index = (rows.len() * numerator).div_ceil(100).saturating_sub(1);
+    rows[index] as f64 / 1_000_000.0
+}
+
+/// Run a secret-free capture through the real Gate decoder and StrategyEngine.
+///
+/// This entry point deliberately has no dispatcher or socket output: it can
+/// produce evidence, but it cannot execute any candidate.
+pub fn run_offline_replay(
+    snapshot_path: &Path,
+    fixture_path: &Path,
+    speed: &str,
+    buffer_capacity: usize,
+) -> Result<OfflineReplayReport, ServerFault> {
+    if buffer_capacity == 0 || !snapshot_path.is_file() || !fixture_path.is_file() {
+        return Err(ServerFault::InvalidConfig);
+    }
+    let speed_divisor = match speed {
+        "burst" => None,
+        value => Some(
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or(ServerFault::InvalidConfig)?,
+        ),
+    };
+    let stages = replay_stages(snapshot_path)?;
+    let desired = stages
+        .iter()
+        .flat_map(|stage| stage.snapshot.desired_contracts.iter())
+        .map(|value| Contract::parse(value).map_err(|_| ServerFault::ControlState))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let mut engine = StrategyEngine::new();
+    engine
+        .install_snapshot(stages[0].snapshot.clone())
+        .map_err(|_| ServerFault::ControlState)?;
+
+    let mut gate = GatePublicStream::new();
+    let subscription_requests = gate
+        .replace_contracts_at(desired.clone(), 1_786_330_923)
+        .map_err(|_| ServerFault::GateProtocol)?;
+    for request in subscription_requests {
+        let request: Value =
+            serde_json::from_str(&request).map_err(|_| ServerFault::GateProtocol)?;
+        let acknowledgement = json!({
+            "time": request["time"],
+            "time_ms": request["time"].as_u64().ok_or(ServerFault::GateProtocol)? * 1_000,
+            "channel": "futures.book_ticker",
+            "event": request["event"],
+            "payload": request["payload"],
+            "result": {"status": "success"}
+        });
+        gate.decode_text(
+            &serde_json::to_string(&acknowledgement).map_err(|_| ServerFault::GateProtocol)?,
+            1_786_330_923_000,
+        )
+        .map_err(|_| ServerFault::GateProtocol)?;
+    }
+
+    let buffer = MicroBatchBuffer::new(buffer_capacity);
+    let mut current_bucket: Option<u64> = None;
+    let mut prior_offset: Option<u64> = None;
+    let mut event_count = 0_u64;
+    let mut candidates = Vec::new();
+    let mut candidate_latencies = Vec::new();
+    let mut batch_latencies = Vec::new();
+    let mut max_batch_events = 0_usize;
+    let mut stage_index = 0_usize;
+    let cpu_started = replay_cpu_micros()?;
+
+    let process_batch = |engine: &mut StrategyEngine,
+                         buffer: &MicroBatchBuffer,
+                         candidates: &mut Vec<OrderCandidate>,
+                         candidate_latencies: &mut Vec<u128>,
+                         batch_latencies: &mut Vec<u128>,
+                         max_batch_events: &mut usize,
+                         boundary_offset_ms: u64|
+     -> Result<(), ServerFault> {
+        let batch = buffer
+            .take_batch()
+            .map_err(|_| ServerFault::MarketBufferOverflow)?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        *max_batch_events = (*max_batch_events).max(batch.len());
+        let started = Instant::now();
+        let generated = engine
+            .process_batch(batch)
+            .map_err(|_| ServerFault::ControlState)?;
+        let processing_ns = started.elapsed().as_nanos();
+        let boundary_at = 1_786_330_923_000_u64
+            .checked_add(boundary_offset_ms)
+            .ok_or(ServerFault::Clock)?;
+        for candidate in &generated {
+            let scheduled_wait_ms = boundary_at
+                .checked_sub(candidate.quote_received_at)
+                .ok_or(ServerFault::Clock)?;
+            candidate_latencies.push(
+                u128::from(scheduled_wait_ms)
+                    .checked_mul(1_000_000)
+                    .and_then(|wait| wait.checked_add(processing_ns))
+                    .ok_or(ServerFault::Clock)?,
+            );
+        }
+        candidates.extend(generated);
+        batch_latencies.push(processing_ns);
+        Ok(())
+    };
+
+    let capture = fs::read_to_string(fixture_path).map_err(|_| ServerFault::GateProtocol)?;
+    for line in capture.lines() {
+        let row: ReplayCaptureRow =
+            serde_json::from_str(line).map_err(|_| ServerFault::GateProtocol)?;
+        if prior_offset.is_some_and(|prior| row.received_offset_ms < prior) || row.raw.is_empty() {
+            return Err(ServerFault::GateProtocol);
+        }
+        prior_offset = Some(row.received_offset_ms);
+        while stage_index + 1 < stages.len()
+            && row.received_offset_ms >= stages[stage_index + 1].start_offset_ms
+        {
+            if let Some(bucket) = current_bucket {
+                process_batch(
+                    &mut engine,
+                    &buffer,
+                    &mut candidates,
+                    &mut candidate_latencies,
+                    &mut batch_latencies,
+                    &mut max_batch_events,
+                    bucket
+                        .checked_add(1)
+                        .and_then(|value| value.checked_mul(100))
+                        .ok_or(ServerFault::Clock)?,
+                )?;
+                current_bucket = None;
+            }
+            stage_index += 1;
+            engine
+                .install_snapshot(stages[stage_index].snapshot.clone())
+                .map_err(|_| ServerFault::ControlState)?;
+        }
+        let envelope: Value =
+            serde_json::from_str(&row.raw).map_err(|_| ServerFault::GateProtocol)?;
+        if envelope.get("channel").and_then(Value::as_str) != Some("futures.book_ticker")
+            || envelope.get("event").and_then(Value::as_str) != Some("update")
+        {
+            continue;
+        }
+        let Some(contract) = envelope
+            .get("result")
+            .and_then(|result| result.get("s"))
+            .and_then(Value::as_str)
+        else {
+            return Err(ServerFault::GateProtocol);
+        };
+        let contract = Contract::parse(contract).map_err(|_| ServerFault::GateProtocol)?;
+        if !desired.contains(&contract) {
+            continue;
+        }
+        let bucket = speed_divisor.map_or(0, |divisor| {
+            (row.received_offset_ms / divisor) / MICRO_BATCH_PERIOD.as_millis() as u64
+        });
+        if current_bucket.is_some_and(|current| current != bucket) {
+            let prior_bucket = current_bucket.ok_or(ServerFault::Clock)?;
+            process_batch(
+                &mut engine,
+                &buffer,
+                &mut candidates,
+                &mut candidate_latencies,
+                &mut batch_latencies,
+                &mut max_batch_events,
+                prior_bucket
+                    .checked_add(1)
+                    .and_then(|value| value.checked_mul(100))
+                    .ok_or(ServerFault::Clock)?,
+            )?;
+        }
+        current_bucket = Some(bucket);
+        let replay_offset = speed_divisor
+            .map(|divisor| row.received_offset_ms / divisor)
+            .unwrap_or(0);
+        let received_at = 1_786_330_923_000_u64
+            .checked_add(replay_offset)
+            .ok_or(ServerFault::Clock)?;
+        let GateInbound::Bbo(event) = gate
+            .decode_text(&row.raw, received_at)
+            .map_err(|_| ServerFault::GateProtocol)?
+        else {
+            return Err(ServerFault::GateProtocol);
+        };
+        buffer
+            .push(event)
+            .map_err(|_| ServerFault::MarketBufferOverflow)?;
+        event_count = event_count.checked_add(1).ok_or(ServerFault::Clock)?;
+    }
+    process_batch(
+        &mut engine,
+        &buffer,
+        &mut candidates,
+        &mut candidate_latencies,
+        &mut batch_latencies,
+        &mut max_batch_events,
+        current_bucket
+            .unwrap_or(0)
+            .checked_add(1)
+            .and_then(|value| value.checked_mul(100))
+            .ok_or(ServerFault::Clock)?,
+    )?;
+    if event_count == 0
+        || batch_latencies.is_empty()
+        || candidate_latencies.is_empty()
+        || stage_index + 1 != stages.len()
+    {
+        return Err(ServerFault::GateProtocol);
+    }
+    let cpu_micros = replay_cpu_micros()?
+        .checked_sub(cpu_started)
+        .ok_or(ServerFault::Clock)?;
+    let max_batch_ms =
+        *batch_latencies.iter().max().ok_or(ServerFault::Clock)? as f64 / 1_000_000.0;
+    let category_counts = replay_category_counts(&candidates)?;
+    Ok(OfflineReplayReport {
+        producer: RUST_REPLAY_PRODUCER,
+        protocol: RUST_REPLAY_PROTOCOL,
+        test_harness: false,
+        speed: speed.to_owned(),
+        event_count,
+        candidate_count: candidates.len(),
+        candidates,
+        batch_count: batch_latencies.len(),
+        max_batch_events,
+        p50_ms: replay_percentile(candidate_latencies.clone(), 50),
+        p99_ms: replay_percentile(candidate_latencies, 99),
+        cpu_ms: cpu_micros as f64 / 1_000.0,
+        max_batch_ms,
+        buffer_high_water: buffer.high_water_mark(),
+        overflow: buffer.is_faulted(),
+        stage_count: stages.len(),
+        category_counts,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -225,18 +225,6 @@ class ExecutionEngine:
         if market_age < timedelta(0) or market_age > self._max_market_age:
             return ExecutionDecision((), (), "stale_market_data")
 
-        initial_quantity = contracts_for_margin(
-            state.base_margin_usdt,
-            state.leverage,
-            state.market.last_price,
-            state.contract_rules.quanto_multiplier,
-            state.contract_rules.size_step,
-            state.contract_rules.size_min,
-            state.contract_rules.size_max,
-        )
-        if state.opening_double_enabled:
-            initial_quantity = initial_quantity * 2
-
         candidate = self._select_cross_aggregate_candidate(state)
         has_cross_group = any(
             side_state.cross_aggregate_group is not None
@@ -345,6 +333,19 @@ class ExecutionEngine:
                 continue
             active_batches = side_state.active_batches()
             if not active_batches:
+                initial_quantity = contracts_for_margin(
+                    state.base_margin_usdt,
+                    state.leverage,
+                    state.market.operation_price(
+                        side_state.side, reduce_only=False
+                    ),
+                    state.contract_rules.quanto_multiplier,
+                    state.contract_rules.size_step,
+                    state.contract_rules.size_min,
+                    state.contract_rules.size_max,
+                )
+                if state.opening_double_enabled:
+                    initial_quantity = initial_quantity * 2
                 tracker = ReplenishmentTracker()
                 projections.append(
                     SideProjection(side_state, tracker, side_state.take_profit_tracker)
@@ -675,7 +676,7 @@ class ExecutionEngine:
         current_rate = profit_rate(
             group.initiator_side,
             group.virtual_price,
-            state.market.last_price,
+            state.market.operation_price(group.initiator_side, reduce_only=True),
         )
         tracker = advance_take_profit(
             restored, current_rate, state.take_profit_tiers
@@ -886,7 +887,7 @@ class ExecutionEngine:
                 side_state.rolling_base_reference_quantity,
                 rolling_base.remaining_quantity,
                 side_state.rolling_base_reference_average_price,
-                state.market.last_price,
+                state.market.operation_price(side_state.side, reduce_only=False),
                 state.contract_rules.size_step,
             )
             if refill is None:
@@ -963,7 +964,7 @@ class ExecutionEngine:
             current_rate = profit_rate(
                 side_state.side,
                 monitoring_price,
-                state.market.last_price,
+                state.market.operation_price(side_state.side, reduce_only=True),
             )
             updated_tp = advance_take_profit(
                 side_state.take_profit_tracker,
@@ -1026,7 +1027,9 @@ class ExecutionEngine:
                         tail_rate = profit_rate(
                             side_state.side,
                             monitoring_price,
-                            state.market.last_price,
+                            state.market.operation_price(
+                                side_state.side, reduce_only=True
+                            ),
                         )
                         updated_tp = advance_take_profit(
                             updated_tp,
@@ -1096,7 +1099,7 @@ class ExecutionEngine:
                 side_state.rolling_base_reference_quantity,
                 rolling_base.remaining_quantity,
                 side_state.rolling_base_reference_average_price,
-                state.market.last_price,
+                state.market.operation_price(side_state.side, reduce_only=False),
                 state.contract_rules.size_step,
             )
             if refill is not None:
@@ -1139,7 +1142,7 @@ class ExecutionEngine:
                 side_state.last_fill_price,
                 rule.gap_rate,
                 rule.callback_rate,
-                state.market.last_price,
+                state.market.operation_price(side_state.side, reduce_only=False),
                 replenishment,
             )
             if replenishment.armed:

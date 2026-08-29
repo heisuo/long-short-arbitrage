@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import inspect
 import json
 import re
+import time
 from typing import Callable, Protocol
 from uuid import uuid4
 
@@ -60,6 +62,7 @@ from app.services.market_engine_client import (
 )
 from app.services.market_engine_dispatcher import MarketEngineDispatcher
 from app.services.market_engine_snapshot import MarketEngineSnapshotBuilder
+from app.services.market_engine_shadow import MarketEngineShadowRuntime
 from app.services.notifications import NotificationEvent, enqueue_notification
 from app.services.strategy_groups import strategy_group_state_signature
 from app.services.trigger_candidate import (
@@ -100,6 +103,150 @@ _MARKET_ENGINE_CANDIDATE_STATES = frozenset(
 _MARKET_ENGINE_REDUCE_ONLY_PURPOSES = frozenset(
     {"take_profit", "cross_take_profit", "emergency_close"}
 )
+
+
+class _ShadowLifecycleCoordinator:
+    """Pair Rust pending candidates with completed authoritative Python actions."""
+
+    def __init__(
+        self,
+        *,
+        pair_timeout_seconds: float = 8.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if (
+            not isinstance(pair_timeout_seconds, (int, float))
+            or isinstance(pair_timeout_seconds, bool)
+            or not 0 < pair_timeout_seconds <= 120
+            or not callable(clock)
+        ):
+            raise ValueError("shadow lifecycle timeout is invalid")
+        self._rust: Counter[str] = Counter()
+        self._completed: list[tuple[str, ...]] = []
+        self._ready_index: int | None = None
+        self._ready = asyncio.Event()
+        self._pair_timeout_seconds = float(pair_timeout_seconds)
+        self._clock = clock
+        self._pending_since: float | None = None
+        self._failure_reason: str | None = None
+        self._failure_python_identities: tuple[str, ...] = ()
+        self._failure_rust_identities: tuple[str, ...] = ()
+
+    @staticmethod
+    def _identities(values: tuple[str, ...]) -> tuple[str, ...]:
+        if (
+            not isinstance(values, tuple)
+            or not values
+            or any(not isinstance(item, str) or not item for item in values)
+        ):
+            raise ValueError("shadow lifecycle identities are invalid")
+        return values
+
+    @property
+    def ready(self) -> bool:
+        return self._ready.is_set()
+
+    @property
+    def failure_reason(self) -> str | None:
+        return self._failure_reason
+
+    @property
+    def pair_timeout_seconds(self) -> float:
+        return self._pair_timeout_seconds
+
+    @property
+    def failure_identities(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        return (
+            self._failure_python_identities,
+            self._failure_rust_identities,
+        )
+
+    @property
+    def remaining_seconds(self) -> float | None:
+        if self.ready or self._pending_since is None:
+            return None
+        return max(
+            0.0,
+            self._pending_since + self._pair_timeout_seconds - self._clock(),
+        )
+
+    async def wait(self) -> None:
+        await self._ready.wait()
+
+    def rust_candidate(self, trigger_identity: str) -> None:
+        if not isinstance(trigger_identity, str) or not trigger_identity:
+            raise ValueError("shadow Rust trigger identity is invalid")
+        self._rust[trigger_identity] += 1
+        self._start_timeout()
+        self._refresh()
+
+    def authoritative_completed(self, identities: tuple[str, ...]) -> None:
+        self._completed.append(self._identities(identities))
+        self._start_timeout()
+        self._refresh()
+
+    def _start_timeout(self) -> None:
+        if self._pending_since is None:
+            current = self._clock()
+            if not isinstance(current, (int, float)) or isinstance(current, bool):
+                raise ValueError("shadow lifecycle clock is invalid")
+            self._pending_since = float(current)
+
+    def _refresh(self) -> None:
+        if self._ready_index is not None:
+            return
+        python = Counter(
+            identity for batch in self._completed for identity in batch
+        )
+        if python and python == self._rust:
+            self._ready_index = 0
+            self._ready.set()
+
+    def expire(self) -> None:
+        remaining = self.remaining_seconds
+        if remaining is not None and remaining <= 0:
+            python_identities = tuple(
+                identity for batch in self._completed for identity in batch
+            )
+            rust_identities = tuple(sorted(self._rust.elements()))
+            self._failure_python_identities = python_identities
+            self._failure_rust_identities = rust_identities
+            self._failure_reason = (
+                "shadow_lifecycle_identity_mismatch"
+                if python_identities
+                and rust_identities
+                and len(python_identities) == len(rust_identities)
+                else "shadow_lifecycle_pair_timeout"
+            )
+            self._ready.set()
+
+    def acknowledge(self) -> None:
+        if self._failure_reason is not None:
+            self._rust.clear()
+            self._completed.clear()
+            self._failure_reason = None
+            self._failure_python_identities = ()
+            self._failure_rust_identities = ()
+            self._pending_since = None
+            self._ready.clear()
+            return
+        if self._ready_index is None:
+            return
+        self._completed.clear()
+        self._rust.clear()
+        self._ready_index = None
+        self._ready.clear()
+        self._pending_since = None
+
+    def reset(self) -> None:
+        self._rust.clear()
+        self._completed.clear()
+        self._ready_index = None
+        self._failure_reason = None
+        self._failure_python_identities = ()
+        self._failure_rust_identities = ()
+        self._pending_since = None
+        self._ready.clear()
 
 
 @dataclass(slots=True)
@@ -257,6 +404,27 @@ class LiveGroupExecutionWorker:
         self._market_engine_shadow_observer = market_engine_shadow_observer
         self._market_engine_candidate_handler = market_engine_candidate_handler
         self._market_engine_resnapshot_provider = market_engine_resnapshot_provider
+        self._market_engine_shadow_runtime = (
+            MarketEngineShadowRuntime(
+                strategy_group_id=self._group_id,
+                database=self._database,
+            )
+            if settings.market_engine_mode == "shadow"
+            else None
+        )
+        self._market_engine_shadow_lifecycle = (
+            _ShadowLifecycleCoordinator(
+                pair_timeout_seconds=(
+                    settings.execution_worker_ack_timeout_seconds
+                    + settings.market_engine_health_timeout_seconds
+                )
+            )
+            if self._market_engine_shadow_runtime is not None
+            else None
+        )
+        self._market_engine_cross_shadow_identities: dict[
+            int, tuple[object, tuple[str, ...]]
+        ] = {}
 
     async def aclose(self) -> None:
         """Lanes and stream clients are scoped and closed inside ``run``."""
@@ -269,6 +437,102 @@ class LiveGroupExecutionWorker:
             value = await value
         if value is not None:
             raise RuntimeError("market engine callback returned a value")
+
+    def _disqualify_market_engine_shadow(self, reason: str) -> None:
+        runtime = getattr(self, "_market_engine_shadow_runtime", None)
+        if runtime is None:
+            return
+        try:
+            runtime.disqualify(reason)
+        except Exception:
+            # A shadow durability failure must never enter the Python execution
+            # path. The concrete runtime permanently closes its own promotion
+            # gate before returning or raising.
+            comparator = getattr(runtime, "comparator", None)
+            if comparator is not None:
+                comparator.promotion_eligible = False
+
+    def _install_market_engine_shadow_snapshot(self, snapshot: object) -> None:
+        runtime = getattr(self, "_market_engine_shadow_runtime", None)
+        if runtime is None:
+            return
+        try:
+            runtime.install_snapshot(snapshot)
+        except Exception:
+            self._disqualify_market_engine_shadow("snapshot_observer")
+
+    def _observe_python_shadow_decision(self, decision: object) -> None:
+        runtime = getattr(self, "_market_engine_shadow_runtime", None)
+        if runtime is None:
+            return
+        try:
+            runtime.observe_python_batch(decision)
+        except Exception:
+            self._disqualify_market_engine_shadow("python_observer")
+
+    def _complete_python_shadow_decision(self, decision: object) -> None:
+        runtime = getattr(self, "_market_engine_shadow_runtime", None)
+        lifecycle = getattr(self, "_market_engine_shadow_lifecycle", None)
+        if runtime is None or lifecycle is None:
+            return
+        try:
+            lifecycle.authoritative_completed(
+                runtime.python_trigger_identities(decision)
+            )
+        except Exception:
+            self._disqualify_market_engine_shadow("python_completion_observer")
+
+    def _observe_cross_symbol_shadow_decision(self, decision: object) -> None:
+        runtime = getattr(self, "_market_engine_shadow_runtime", None)
+        if runtime is None:
+            return
+        try:
+            identities = runtime.observe_cross_symbol(decision)
+            if (
+                not isinstance(identities, tuple)
+                or not identities
+                or any(not isinstance(item, str) or not item for item in identities)
+            ):
+                raise ValueError("cross-symbol shadow identities are unavailable")
+            key = id(decision)
+            cache = self._market_engine_cross_shadow_identities
+            if key in cache:
+                raise ValueError("cross-symbol shadow observation is duplicated")
+            cache[key] = (decision, identities)
+        except Exception:
+            self._disqualify_market_engine_shadow("cross_symbol_observer")
+
+    def _complete_cross_symbol_shadow_decision(self, decision: object) -> None:
+        runtime = getattr(self, "_market_engine_shadow_runtime", None)
+        lifecycle = getattr(self, "_market_engine_shadow_lifecycle", None)
+        if runtime is None or lifecycle is None:
+            return
+        try:
+            frozen = self._market_engine_cross_shadow_identities.pop(
+                id(decision), None
+            )
+            if frozen is None or frozen[0] is not decision:
+                raise ValueError("cross-symbol shadow completion is unpaired")
+            lifecycle.authoritative_completed(frozen[1])
+        except Exception:
+            self._disqualify_market_engine_shadow(
+                "cross_symbol_completion_observer"
+            )
+
+    def _observe_rust_shadow_frame(self, event: object) -> None:
+        runtime = getattr(self, "_market_engine_shadow_runtime", None)
+        if runtime is None:
+            return
+        try:
+            runtime.observe_rust_frame(event)
+            if getattr(event, "message_type", None) == "order_candidate":
+                candidate = getattr(event, "order_candidate", None)
+                identity = getattr(candidate, "trigger_identity", None)
+                lifecycle = getattr(self, "_market_engine_shadow_lifecycle", None)
+                if lifecycle is not None:
+                    lifecycle.rust_candidate(identity)
+        except Exception:
+            self._disqualify_market_engine_shadow("rust_observer")
 
     async def _connect_market_engine(
         self,
@@ -300,6 +564,18 @@ class LiveGroupExecutionWorker:
                 self._group_id, generation
             )
             await client.install_snapshot(snapshot)
+            self._install_market_engine_shadow_snapshot(snapshot)
+            lifecycle = getattr(self, "_market_engine_shadow_lifecycle", None)
+            if lifecycle is not None:
+                lifecycle.reset()
+            pending_cross = getattr(
+                self, "_market_engine_cross_shadow_identities", None
+            )
+            if pending_cross:
+                self._disqualify_market_engine_shadow(
+                    "cross_symbol_completion_missing"
+                )
+                pending_cross.clear()
             unbatched = self._repository.pending_market_engine_recovery_outcomes(
                 self._group_id, None
             )
@@ -419,6 +695,7 @@ class LiveGroupExecutionWorker:
                     async def recover() -> None:
                         snapshot = await self._authoritative_resnapshot(request)
                         await client.install_snapshot(snapshot)
+                        self._install_market_engine_shadow_snapshot(snapshot)
 
                     if resnapshot_guard is None:
                         await recover()
@@ -437,10 +714,16 @@ class LiveGroupExecutionWorker:
                         and not client.consume_candidate_claim(event)
                     ):
                         continue
+                    self._observe_rust_shadow_frame(event)
                     if self._market_engine_shadow_observer is not None:
-                        await self._invoke_market_engine_callback(
-                            self._market_engine_shadow_observer, event
-                        )
+                        try:
+                            await self._invoke_market_engine_callback(
+                                self._market_engine_shadow_observer, event
+                            )
+                        except Exception:
+                            self._disqualify_market_engine_shadow(
+                                "external_rust_observer"
+                            )
                 elif (
                     mode == "rust"
                     and getattr(event, "message_type", None) == "order_candidate"
@@ -776,6 +1059,19 @@ class LiveGroupExecutionWorker:
         stop_events: tuple[asyncio.Event, ...],
         candidate_handler: Callable[[object], object] | None = None,
     ) -> None:
+        lifecycle_task = None
+        if (
+            mode == "shadow"
+            and getattr(self, "_market_engine_shadow_lifecycle", None) is not None
+        ):
+            lifecycle_task = asyncio.create_task(
+                self._supervise_shadow_lifecycle_resnapshots(
+                    worker=worker,
+                    client=client,
+                    local_stop=local_stop,
+                    stop_events=stop_events,
+                )
+            )
         group_task = asyncio.create_task(worker.run(local_stop))
         engine_task = asyncio.create_task(
             self._consume_market_engine(
@@ -803,10 +1099,142 @@ class LiveGroupExecutionWorker:
                 await group_task
         finally:
             local_stop.set()
-            for task in (group_task, engine_task):
+            tasks = (
+                group_task,
+                engine_task,
+                *((lifecycle_task,) if lifecycle_task is not None else ()),
+            )
+            for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(group_task, engine_task, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if mode == "shadow":
+                runtime = getattr(self, "_market_engine_shadow_runtime", None)
+                if runtime is not None:
+                    pending_cross = getattr(
+                        self, "_market_engine_cross_shadow_identities", None
+                    )
+                    if pending_cross:
+                        self._disqualify_market_engine_shadow(
+                            "cross_symbol_completion_missing"
+                        )
+                        pending_cross.clear()
+                    try:
+                        runtime.finalize()
+                    except Exception:
+                        self._disqualify_market_engine_shadow("finalize")
+
+    async def _run_shadow_lifecycle_resnapshots(
+        self,
+        *,
+        worker: LiveGroupWorker,
+        client,
+        local_stop: asyncio.Event,
+        stop_events: tuple[asyncio.Event, ...],
+    ) -> None:
+        lifecycle = getattr(self, "_market_engine_shadow_lifecycle", None)
+        if lifecycle is None:
+            return
+        stops = (local_stop, *tuple(item for item in stop_events if item is not local_stop))
+        while not any(item.is_set() for item in stops):
+            ready_task = asyncio.create_task(lifecycle.wait())
+            stop_tasks = tuple(asyncio.create_task(item.wait()) for item in stops)
+            done, pending = await asyncio.wait(
+                (ready_task, *stop_tasks),
+                timeout=lifecycle.remaining_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if any(item.is_set() for item in stops):
+                return
+            if not done:
+                lifecycle.expire()
+                continue
+            if not lifecycle.ready:
+                continue
+            failure_reason = lifecycle.failure_reason
+            if failure_reason is not None:
+                runtime = getattr(self, "_market_engine_shadow_runtime", None)
+                python_identities, rust_identities = lifecycle.failure_identities
+                try:
+                    runtime.resolve_lifecycle_failure(
+                        failure_reason,
+                        python_identities=python_identities,
+                        rust_identities=rust_identities,
+                    )
+                except Exception:
+                    self._disqualify_market_engine_shadow(
+                        "shadow_lifecycle_evidence"
+                    )
+
+            async def authoritative_resnapshot() -> None:
+                generation = getattr(client, "engine_generation", None)
+                if not isinstance(generation, str) or not generation:
+                    raise ValueError("shadow engine generation is unavailable")
+                snapshot = self._market_engine_snapshot_builder.build(
+                    self._group_id, generation
+                )
+                if (
+                    getattr(snapshot, "strategy_group_id", None) != self._group_id
+                    or getattr(snapshot, "engine_generation", None) != generation
+                ):
+                    raise ValueError("shadow authoritative snapshot drifted")
+                await client.install_snapshot(snapshot)
+                self._install_market_engine_shadow_snapshot(snapshot)
+
+            synchronized_ok = False
+            try:
+                synchronized = worker.synchronize_market_engine(
+                    authoritative_resnapshot
+                )
+                if inspect.isawaitable(synchronized):
+                    synchronized = await synchronized
+                if synchronized is not None:
+                    raise RuntimeError("shadow synchronization returned a value")
+                synchronized_ok = True
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._disqualify_market_engine_shadow(
+                    "shadow_authoritative_resnapshot"
+                )
+                retry_stops = tuple(
+                    asyncio.create_task(item.wait()) for item in stops
+                )
+                _done, pending = await asyncio.wait(
+                    retry_stops,
+                    timeout=0.05,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            if synchronized_ok:
+                lifecycle.acknowledge()
+
+    async def _supervise_shadow_lifecycle_resnapshots(self, **kwargs) -> None:
+        local_stop = kwargs["local_stop"]
+        stop_events = kwargs["stop_events"]
+        try:
+            await self._run_shadow_lifecycle_resnapshots(**kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._disqualify_market_engine_shadow("shadow_lifecycle_task")
+            stops = (
+                local_stop,
+                *tuple(item for item in stop_events if item is not local_stop),
+            )
+            waits = tuple(asyncio.create_task(item.wait()) for item in stops)
+            try:
+                await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in waits:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*waits, return_exceptions=True)
 
     def _records(self) -> tuple[StrategyGroup, ApiConnection, tuple[StrategyGroupSymbol, ...]]:
         with self._database.session() as session:
@@ -1023,6 +1451,16 @@ class LiveGroupExecutionWorker:
                 owner_symbol_id=symbol.id,
                 owner_contract=symbol.contract,
                 dispatcher=lane.group_cross_symbol_dispatcher(),
+                decision_observer=(
+                    self._observe_cross_symbol_shadow_decision
+                    if self._market_engine_shadow_runtime is not None
+                    else None
+                ),
+                decision_completed_observer=(
+                    self._complete_cross_symbol_shadow_decision
+                    if self._market_engine_shadow_runtime is not None
+                    else None
+                ),
             )
 
             exit_state = {"settled": False}
@@ -1077,6 +1515,16 @@ class LiveGroupExecutionWorker:
                         ),
                         allow_replenishment=current.replenishment_enabled,
                         freshness_guard=candidate_guard,
+                        decision_observer=(
+                            self._observe_python_shadow_decision
+                            if self._market_engine_shadow_runtime is not None
+                            else None
+                        ),
+                        decision_completed_observer=(
+                            self._complete_python_shadow_decision
+                            if self._market_engine_shadow_runtime is not None
+                            else None
+                        ),
                     )
                 except StaleTriggerCandidate:
                     worker.invalidate_group_market_state()
@@ -1111,6 +1559,7 @@ class LiveGroupExecutionWorker:
                             aggregate.source_run_id,
                             group_snapshot=aggregate,
                             quote_sequence=quote.sequence,
+                            decision_receive_sequence=quote.bbo_sequence,
                             observed_at=quote.received_at,
                         )
                         if outcome != "tracking":
@@ -1500,6 +1949,9 @@ class LiveGroupExecutionWorker:
                     private_queue_size=(
                         self._settings.execution_worker_private_queue_size
                     ),
+                    bbo_decision_source=(
+                        self._settings.market_engine_mode == "shadow"
+                    ),
                 )
                 lanes: tuple[_Lane, ...] = ()
                 local_stop = asyncio.Event()
@@ -1648,6 +2100,9 @@ class LiveGroupExecutionWorker:
                             execution_fence=execution_fence,
                             public_decisions_enabled=(
                                 self._settings.market_engine_mode != "rust"
+                            ),
+                            bbo_decisions_only=(
+                                self._settings.market_engine_mode == "shadow"
                             ),
                             private_stage_audit=private_stage_audit,
                             private_stage_finalize=private_stage_finalize,

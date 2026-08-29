@@ -1,0 +1,1536 @@
+{
+  "schema": "market-engine-replay-scenario-v1",
+  "stages": [
+    {
+      "name": "initial",
+      "start_offset_ms": 0,
+      "snapshot": {
+        "engine_generation": "replay-v2",
+        "strategy_group_id": 1,
+        "config_version": 1,
+        "state_version": 1,
+        "group_status": "running",
+        "cross_symbol_aggregate_enabled": false,
+        "desired_contracts": [
+          "BNB_USDT",
+          "CRCLX_USDT",
+          "RKLB_USDT",
+          "SOXL_USDT"
+        ],
+        "replenishment_rules": [],
+        "take_profit_tiers": [
+          {
+            "id": 1,
+            "tier_no": 1,
+            "activation_profit_rate": "1.500000000000000000",
+            "peak_drawdown_rate": "15.000000000000000000"
+          },
+          {
+            "id": 2,
+            "tier_no": 2,
+            "activation_profit_rate": "2.200000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          },
+          {
+            "id": 3,
+            "tier_no": 3,
+            "activation_profit_rate": "3.500000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          },
+          {
+            "id": 4,
+            "tier_no": 4,
+            "activation_profit_rate": "4.000000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          }
+        ],
+        "symbols": [
+          {
+            "id": 1,
+            "strategy_id": 11,
+            "contract": "SOXL_USDT",
+            "lifecycle_state": "running",
+            "direction": "both",
+            "cycle_mode": "cycle",
+            "leverage": "5.000000000000000000",
+            "base_margin_usdt": "30.000000000000000000",
+            "opening_double_enabled": false,
+            "cross_first_order_aggregate_enabled": false,
+            "first_order_share": "0.100000000000000000",
+            "max_layers": 30,
+            "risk_warning_layer": 20,
+            "replenishment_enabled": true,
+            "source_enabled": true,
+            "target_enabled": true,
+            "version": 1
+          },
+          {
+            "id": 2,
+            "strategy_id": 12,
+            "contract": "BNB_USDT",
+            "lifecycle_state": "running",
+            "direction": "long",
+            "cycle_mode": "cycle",
+            "leverage": "5.000000000000000000",
+            "base_margin_usdt": "30.000000000000000000",
+            "opening_double_enabled": false,
+            "cross_first_order_aggregate_enabled": false,
+            "first_order_share": "0.100000000000000000",
+            "max_layers": 30,
+            "risk_warning_layer": 20,
+            "replenishment_enabled": true,
+            "source_enabled": true,
+            "target_enabled": true,
+            "version": 1
+          },
+          {
+            "id": 3,
+            "strategy_id": 13,
+            "contract": "CRCLX_USDT",
+            "lifecycle_state": "running",
+            "direction": "long",
+            "cycle_mode": "cycle",
+            "leverage": "5.000000000000000000",
+            "base_margin_usdt": "30.000000000000000000",
+            "opening_double_enabled": false,
+            "cross_first_order_aggregate_enabled": false,
+            "first_order_share": "0.100000000000000000",
+            "max_layers": 30,
+            "risk_warning_layer": 20,
+            "replenishment_enabled": true,
+            "source_enabled": true,
+            "target_enabled": true,
+            "version": 1
+          },
+          {
+            "id": 4,
+            "strategy_id": 14,
+            "contract": "RKLB_USDT",
+            "lifecycle_state": "running",
+            "direction": "long",
+            "cycle_mode": "cycle",
+            "leverage": "5.000000000000000000",
+            "base_margin_usdt": "30.000000000000000000",
+            "opening_double_enabled": false,
+            "cross_first_order_aggregate_enabled": false,
+            "first_order_share": "0.100000000000000000",
+            "max_layers": 30,
+            "risk_warning_layer": 20,
+            "replenishment_enabled": true,
+            "source_enabled": true,
+            "target_enabled": true,
+            "version": 1
+          }
+        ],
+        "contracts": [
+          {
+            "id": 1,
+            "contract": "SOXL_USDT",
+            "status": "trading",
+            "multiplier": "1.000000000000000000",
+            "quantity_min": "1.000000000000000000",
+            "quantity_max": "100000.000000000000000000",
+            "quantity_step": "1.000000000000000000",
+            "price_step": "0.010000000000000000",
+            "leverage_max": "5.000000000000000000",
+            "contract_revision": "replay-rev-1"
+          },
+          {
+            "id": 2,
+            "contract": "BNB_USDT",
+            "status": "trading",
+            "multiplier": "1.000000000000000000",
+            "quantity_min": "1.000000000000000000",
+            "quantity_max": "100000.000000000000000000",
+            "quantity_step": "1.000000000000000000",
+            "price_step": "0.010000000000000000",
+            "leverage_max": "5.000000000000000000",
+            "contract_revision": "replay-rev-1"
+          },
+          {
+            "id": 3,
+            "contract": "CRCLX_USDT",
+            "status": "trading",
+            "multiplier": "1.000000000000000000",
+            "quantity_min": "1.000000000000000000",
+            "quantity_max": "100000.000000000000000000",
+            "quantity_step": "1.000000000000000000",
+            "price_step": "0.010000000000000000",
+            "leverage_max": "5.000000000000000000",
+            "contract_revision": "replay-rev-1"
+          },
+          {
+            "id": 4,
+            "contract": "RKLB_USDT",
+            "status": "trading",
+            "multiplier": "1.000000000000000000",
+            "quantity_min": "1.000000000000000000",
+            "quantity_max": "100000.000000000000000000",
+            "quantity_step": "1.000000000000000000",
+            "price_step": "0.010000000000000000",
+            "leverage_max": "5.000000000000000000",
+            "contract_revision": "replay-rev-1"
+          }
+        ],
+        "runs": [
+          {
+            "id": 101,
+            "symbol_id": 1,
+            "strategy_id": 11,
+            "contract": "SOXL_USDT",
+            "status": "running",
+            "desired_state": "running",
+            "position_version": 1
+          },
+          {
+            "id": 102,
+            "symbol_id": 2,
+            "strategy_id": 12,
+            "contract": "BNB_USDT",
+            "status": "running",
+            "desired_state": "running",
+            "position_version": 1
+          },
+          {
+            "id": 103,
+            "symbol_id": 3,
+            "strategy_id": 13,
+            "contract": "CRCLX_USDT",
+            "status": "running",
+            "desired_state": "running",
+            "position_version": 1
+          },
+          {
+            "id": 104,
+            "symbol_id": 4,
+            "strategy_id": 14,
+            "contract": "RKLB_USDT",
+            "status": "running",
+            "desired_state": "running",
+            "position_version": 1
+          }
+        ],
+        "cycles": [
+          {
+            "id": 201,
+            "run_id": 101,
+            "side": "long",
+            "cycle_no": 1,
+            "status": "running",
+            "next_layer": 1,
+            "last_fill_price": null,
+            "armed": false,
+            "extremum_price": null,
+            "peak_profit_rate": "0.000000000000000000",
+            "active_tier": null,
+            "version": 1
+          },
+          {
+            "id": 202,
+            "run_id": 102,
+            "side": "long",
+            "cycle_no": 1,
+            "status": "running",
+            "next_layer": 1,
+            "last_fill_price": null,
+            "armed": false,
+            "extremum_price": null,
+            "peak_profit_rate": "0.000000000000000000",
+            "active_tier": null,
+            "version": 1
+          },
+          {
+            "id": 203,
+            "run_id": 103,
+            "side": "long",
+            "cycle_no": 1,
+            "status": "running",
+            "next_layer": 1,
+            "last_fill_price": null,
+            "armed": false,
+            "extremum_price": null,
+            "peak_profit_rate": "0.000000000000000000",
+            "active_tier": null,
+            "version": 1
+          },
+          {
+            "id": 204,
+            "run_id": 104,
+            "side": "long",
+            "cycle_no": 1,
+            "status": "running",
+            "next_layer": 1,
+            "last_fill_price": null,
+            "armed": false,
+            "extremum_price": null,
+            "peak_profit_rate": "0.000000000000000000",
+            "active_tier": null,
+            "version": 1
+          },
+          {
+            "id": 205,
+            "run_id": 101,
+            "side": "short",
+            "cycle_no": 2,
+            "status": "running",
+            "next_layer": 1,
+            "last_fill_price": null,
+            "armed": false,
+            "extremum_price": null,
+            "peak_profit_rate": "0.000000000000000000",
+            "active_tier": null,
+            "version": 1
+          }
+        ],
+        "run_trackers": [
+          {
+            "id": 251,
+            "run_id": 101,
+            "command_kind": "start",
+            "command_sequence": 1,
+            "risk_action": "normal",
+            "consecutive_rest_failures": 0,
+            "cross_first_order_aggregate_status": "disabled",
+            "last_market_at_ms": null,
+            "version": 1
+          },
+          {
+            "id": 252,
+            "run_id": 102,
+            "command_kind": "start",
+            "command_sequence": 1,
+            "risk_action": "normal",
+            "consecutive_rest_failures": 0,
+            "cross_first_order_aggregate_status": "disabled",
+            "last_market_at_ms": null,
+            "version": 1
+          },
+          {
+            "id": 253,
+            "run_id": 103,
+            "command_kind": "start",
+            "command_sequence": 1,
+            "risk_action": "normal",
+            "consecutive_rest_failures": 0,
+            "cross_first_order_aggregate_status": "disabled",
+            "last_market_at_ms": null,
+            "version": 1
+          },
+          {
+            "id": 254,
+            "run_id": 104,
+            "command_kind": "start",
+            "command_sequence": 1,
+            "risk_action": "normal",
+            "consecutive_rest_failures": 0,
+            "cross_first_order_aggregate_status": "disabled",
+            "last_market_at_ms": null,
+            "version": 1
+          }
+        ],
+        "cycle_trackers": [
+          {
+            "id": 301,
+            "cycle_id": 201,
+            "replenishment_armed": false,
+            "replenishment_target_price": null,
+            "active_tier_snapshot": null,
+            "take_profit_target_price": null,
+            "base_exit_entitlement_carry": "0.000000000000000000",
+            "rolling_base_batch_id": null,
+            "rolling_base_reference_quantity": null,
+            "rolling_base_reference_average_price": null,
+            "rolling_base_refill_order_id": null,
+            "rolling_base_reference_version": 1,
+            "last_market_at_ms": null,
+            "version": 1
+          },
+          {
+            "id": 302,
+            "cycle_id": 202,
+            "replenishment_armed": false,
+            "replenishment_target_price": null,
+            "active_tier_snapshot": null,
+            "take_profit_target_price": null,
+            "base_exit_entitlement_carry": "0.000000000000000000",
+            "rolling_base_batch_id": null,
+            "rolling_base_reference_quantity": null,
+            "rolling_base_reference_average_price": null,
+            "rolling_base_refill_order_id": null,
+            "rolling_base_reference_version": 1,
+            "last_market_at_ms": null,
+            "version": 1
+          },
+          {
+            "id": 303,
+            "cycle_id": 203,
+            "replenishment_armed": false,
+            "replenishment_target_price": null,
+            "active_tier_snapshot": null,
+            "take_profit_target_price": null,
+            "base_exit_entitlement_carry": "0.000000000000000000",
+            "rolling_base_batch_id": null,
+            "rolling_base_reference_quantity": null,
+            "rolling_base_reference_average_price": null,
+            "rolling_base_refill_order_id": null,
+            "rolling_base_reference_version": 1,
+            "last_market_at_ms": null,
+            "version": 1
+          },
+          {
+            "id": 304,
+            "cycle_id": 204,
+            "replenishment_armed": false,
+            "replenishment_target_price": null,
+            "active_tier_snapshot": null,
+            "take_profit_target_price": null,
+            "base_exit_entitlement_carry": "0.000000000000000000",
+            "rolling_base_batch_id": null,
+            "rolling_base_reference_quantity": null,
+            "rolling_base_reference_average_price": null,
+            "rolling_base_refill_order_id": null,
+            "rolling_base_reference_version": 1,
+            "last_market_at_ms": null,
+            "version": 1
+          },
+          {
+            "id": 305,
+            "cycle_id": 205,
+            "replenishment_armed": false,
+            "replenishment_target_price": null,
+            "active_tier_snapshot": null,
+            "take_profit_target_price": null,
+            "base_exit_entitlement_carry": "0.000000000000000000",
+            "rolling_base_batch_id": null,
+            "rolling_base_reference_quantity": null,
+            "rolling_base_reference_average_price": null,
+            "rolling_base_refill_order_id": null,
+            "rolling_base_reference_version": 1,
+            "last_market_at_ms": null,
+            "version": 1
+          }
+        ],
+        "positions": [
+          {
+            "id": 101,
+            "run_id": 101,
+            "contract": "SOXL_USDT",
+            "position_version": 1,
+            "local_long_size": "0.000000000000000000",
+            "local_long_average_price": null,
+            "local_short_size": "0.000000000000000000",
+            "local_short_average_price": null,
+            "gate_observation_id": 501,
+            "gate_long_size": "0.000000000000000000",
+            "gate_long_entry_price": null,
+            "gate_short_size": "0.000000000000000000",
+            "gate_short_entry_price": null
+          },
+          {
+            "id": 102,
+            "run_id": 102,
+            "contract": "BNB_USDT",
+            "position_version": 1,
+            "local_long_size": "0.000000000000000000",
+            "local_long_average_price": null,
+            "local_short_size": "0.000000000000000000",
+            "local_short_average_price": null,
+            "gate_observation_id": 502,
+            "gate_long_size": "0.000000000000000000",
+            "gate_long_entry_price": null,
+            "gate_short_size": "0.000000000000000000",
+            "gate_short_entry_price": null
+          },
+          {
+            "id": 103,
+            "run_id": 103,
+            "contract": "CRCLX_USDT",
+            "position_version": 1,
+            "local_long_size": "0.000000000000000000",
+            "local_long_average_price": null,
+            "local_short_size": "0.000000000000000000",
+            "local_short_average_price": null,
+            "gate_observation_id": 503,
+            "gate_long_size": "0.000000000000000000",
+            "gate_long_entry_price": null,
+            "gate_short_size": "0.000000000000000000",
+            "gate_short_entry_price": null
+          },
+          {
+            "id": 104,
+            "run_id": 104,
+            "contract": "RKLB_USDT",
+            "position_version": 1,
+            "local_long_size": "0.000000000000000000",
+            "local_long_average_price": null,
+            "local_short_size": "0.000000000000000000",
+            "local_short_average_price": null,
+            "gate_observation_id": 504,
+            "gate_long_size": "0.000000000000000000",
+            "gate_long_entry_price": null,
+            "gate_short_size": "0.000000000000000000",
+            "gate_short_entry_price": null
+          }
+        ],
+        "virtual_batches": [],
+        "pending_order_locks": [],
+        "same_symbol_aggregate_groups": [],
+        "same_symbol_allocations": [],
+        "target_selections": [],
+        "cross_symbol_aggregate_groups": [],
+        "cross_symbol_legs": [],
+        "cross_symbol_allocations": [],
+        "quantity_locks": [],
+        "aggregate_dependencies": []
+      }
+    },
+    {
+      "name": "take_profit",
+      "start_offset_ms": 200,
+      "snapshot": {
+        "engine_generation": "replay-v2",
+        "strategy_group_id": 1,
+        "config_version": 2,
+        "state_version": 2,
+        "group_status": "running",
+        "cross_symbol_aggregate_enabled": false,
+        "desired_contracts": [
+          "SOXL_USDT"
+        ],
+        "replenishment_rules": [
+          {
+            "id": 1,
+            "layer_no": 2,
+            "quantity_multiple": "1.000000000000000000",
+            "price_gap_rate": "5.000000000000000000",
+            "callback_rate": "1.000000000000000000"
+          }
+        ],
+        "take_profit_tiers": [
+          {
+            "id": 1,
+            "tier_no": 1,
+            "activation_profit_rate": "1.500000000000000000",
+            "peak_drawdown_rate": "15.000000000000000000"
+          },
+          {
+            "id": 2,
+            "tier_no": 2,
+            "activation_profit_rate": "2.200000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          },
+          {
+            "id": 3,
+            "tier_no": 3,
+            "activation_profit_rate": "3.500000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          },
+          {
+            "id": 4,
+            "tier_no": 4,
+            "activation_profit_rate": "4.000000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          }
+        ],
+        "symbols": [
+          {
+            "id": 1,
+            "strategy_id": 11,
+            "contract": "SOXL_USDT",
+            "lifecycle_state": "running",
+            "direction": "long",
+            "cycle_mode": "cycle",
+            "leverage": "5.000000000000000000",
+            "base_margin_usdt": "30.000000000000000000",
+            "opening_double_enabled": false,
+            "cross_first_order_aggregate_enabled": false,
+            "first_order_share": "0.100000000000000000",
+            "max_layers": 30,
+            "risk_warning_layer": 20,
+            "replenishment_enabled": true,
+            "source_enabled": true,
+            "target_enabled": true,
+            "version": 2
+          }
+        ],
+        "contracts": [
+          {
+            "id": 1,
+            "contract": "SOXL_USDT",
+            "status": "trading",
+            "multiplier": "1.000000000000000000",
+            "quantity_min": "1.000000000000000000",
+            "quantity_max": "100000.000000000000000000",
+            "quantity_step": "1.000000000000000000",
+            "price_step": "0.010000000000000000",
+            "leverage_max": "5.000000000000000000",
+            "contract_revision": "replay-rev-1"
+          }
+        ],
+        "runs": [
+          {
+            "id": 101,
+            "symbol_id": 1,
+            "strategy_id": 11,
+            "contract": "SOXL_USDT",
+            "status": "running",
+            "desired_state": "running",
+            "position_version": 2
+          }
+        ],
+        "cycles": [
+          {
+            "id": 201,
+            "run_id": 101,
+            "side": "long",
+            "cycle_no": 1,
+            "status": "running",
+            "next_layer": 2,
+            "last_fill_price": "100.000000000000000000",
+            "armed": false,
+            "extremum_price": null,
+            "peak_profit_rate": "0.000000000000000000",
+            "active_tier": null,
+            "version": 2
+          }
+        ],
+        "run_trackers": [
+          {
+            "id": 251,
+            "run_id": 101,
+            "command_kind": "start",
+            "command_sequence": 1,
+            "risk_action": "normal",
+            "consecutive_rest_failures": 0,
+            "cross_first_order_aggregate_status": "disabled",
+            "last_market_at_ms": null,
+            "version": 2
+          }
+        ],
+        "cycle_trackers": [
+          {
+            "id": 301,
+            "cycle_id": 201,
+            "replenishment_armed": false,
+            "replenishment_target_price": null,
+            "active_tier_snapshot": null,
+            "take_profit_target_price": null,
+            "base_exit_entitlement_carry": "0.000000000000000000",
+            "rolling_base_batch_id": 401,
+            "rolling_base_reference_quantity": "1.000000000000000000",
+            "rolling_base_reference_average_price": "100.000000000000000000",
+            "rolling_base_refill_order_id": null,
+            "rolling_base_reference_version": 2,
+            "last_market_at_ms": null,
+            "version": 2
+          }
+        ],
+        "positions": [
+          {
+            "id": 101,
+            "run_id": 101,
+            "contract": "SOXL_USDT",
+            "position_version": 2,
+            "local_long_size": "1.000000000000000000",
+            "local_long_average_price": "100.000000000000000000",
+            "local_short_size": "0.000000000000000000",
+            "local_short_average_price": null,
+            "gate_observation_id": 501,
+            "gate_long_size": "1.000000000000000000",
+            "gate_long_entry_price": "100.000000000000000000",
+            "gate_short_size": "0.000000000000000000",
+            "gate_short_entry_price": null
+          }
+        ],
+        "virtual_batches": [
+          {
+            "id": 401,
+            "cycle_id": 201,
+            "sequence_no": 1,
+            "layer_no": 0,
+            "source_order_id": 601,
+            "original_quantity": "1.000000000000000000",
+            "remaining_quantity": "1.000000000000000000",
+            "average_price": "100.000000000000000000"
+          }
+        ],
+        "pending_order_locks": [],
+        "same_symbol_aggregate_groups": [],
+        "same_symbol_allocations": [],
+        "target_selections": [],
+        "cross_symbol_aggregate_groups": [],
+        "cross_symbol_legs": [],
+        "cross_symbol_allocations": [],
+        "quantity_locks": [],
+        "aggregate_dependencies": []
+      }
+    },
+    {
+      "name": "replenishment",
+      "start_offset_ms": 500,
+      "snapshot": {
+        "engine_generation": "replay-v2",
+        "strategy_group_id": 1,
+        "config_version": 2,
+        "state_version": 3,
+        "group_status": "running",
+        "cross_symbol_aggregate_enabled": false,
+        "desired_contracts": [
+          "SOXL_USDT"
+        ],
+        "replenishment_rules": [
+          {
+            "id": 1,
+            "layer_no": 2,
+            "quantity_multiple": "1.000000000000000000",
+            "price_gap_rate": "5.000000000000000000",
+            "callback_rate": "1.000000000000000000"
+          }
+        ],
+        "take_profit_tiers": [
+          {
+            "id": 1,
+            "tier_no": 1,
+            "activation_profit_rate": "1.500000000000000000",
+            "peak_drawdown_rate": "15.000000000000000000"
+          },
+          {
+            "id": 2,
+            "tier_no": 2,
+            "activation_profit_rate": "2.200000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          },
+          {
+            "id": 3,
+            "tier_no": 3,
+            "activation_profit_rate": "3.500000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          },
+          {
+            "id": 4,
+            "tier_no": 4,
+            "activation_profit_rate": "4.000000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          }
+        ],
+        "symbols": [
+          {
+            "id": 1,
+            "strategy_id": 11,
+            "contract": "SOXL_USDT",
+            "lifecycle_state": "running",
+            "direction": "long",
+            "cycle_mode": "cycle",
+            "leverage": "5.000000000000000000",
+            "base_margin_usdt": "30.000000000000000000",
+            "opening_double_enabled": false,
+            "cross_first_order_aggregate_enabled": false,
+            "first_order_share": "0.100000000000000000",
+            "max_layers": 30,
+            "risk_warning_layer": 20,
+            "replenishment_enabled": true,
+            "source_enabled": true,
+            "target_enabled": true,
+            "version": 2
+          }
+        ],
+        "contracts": [
+          {
+            "id": 1,
+            "contract": "SOXL_USDT",
+            "status": "trading",
+            "multiplier": "1.000000000000000000",
+            "quantity_min": "1.000000000000000000",
+            "quantity_max": "100000.000000000000000000",
+            "quantity_step": "1.000000000000000000",
+            "price_step": "0.010000000000000000",
+            "leverage_max": "5.000000000000000000",
+            "contract_revision": "replay-rev-1"
+          }
+        ],
+        "runs": [
+          {
+            "id": 101,
+            "symbol_id": 1,
+            "strategy_id": 11,
+            "contract": "SOXL_USDT",
+            "status": "running",
+            "desired_state": "running",
+            "position_version": 3
+          }
+        ],
+        "cycles": [
+          {
+            "id": 201,
+            "run_id": 101,
+            "side": "long",
+            "cycle_no": 1,
+            "status": "running",
+            "next_layer": 2,
+            "last_fill_price": "100.000000000000000000",
+            "armed": false,
+            "extremum_price": null,
+            "peak_profit_rate": "0.000000000000000000",
+            "active_tier": null,
+            "version": 3
+          }
+        ],
+        "run_trackers": [
+          {
+            "id": 251,
+            "run_id": 101,
+            "command_kind": "start",
+            "command_sequence": 1,
+            "risk_action": "normal",
+            "consecutive_rest_failures": 0,
+            "cross_first_order_aggregate_status": "disabled",
+            "last_market_at_ms": null,
+            "version": 3
+          }
+        ],
+        "cycle_trackers": [
+          {
+            "id": 301,
+            "cycle_id": 201,
+            "replenishment_armed": false,
+            "replenishment_target_price": null,
+            "active_tier_snapshot": null,
+            "take_profit_target_price": null,
+            "base_exit_entitlement_carry": "0.000000000000000000",
+            "rolling_base_batch_id": 401,
+            "rolling_base_reference_quantity": "1.000000000000000000",
+            "rolling_base_reference_average_price": "100.000000000000000000",
+            "rolling_base_refill_order_id": null,
+            "rolling_base_reference_version": 3,
+            "last_market_at_ms": null,
+            "version": 3
+          }
+        ],
+        "positions": [
+          {
+            "id": 101,
+            "run_id": 101,
+            "contract": "SOXL_USDT",
+            "position_version": 3,
+            "local_long_size": "1.000000000000000000",
+            "local_long_average_price": "100.000000000000000000",
+            "local_short_size": "0.000000000000000000",
+            "local_short_average_price": null,
+            "gate_observation_id": 501,
+            "gate_long_size": "1.000000000000000000",
+            "gate_long_entry_price": "100.000000000000000000",
+            "gate_short_size": "0.000000000000000000",
+            "gate_short_entry_price": null
+          }
+        ],
+        "virtual_batches": [
+          {
+            "id": 401,
+            "cycle_id": 201,
+            "sequence_no": 1,
+            "layer_no": 0,
+            "source_order_id": 601,
+            "original_quantity": "1.000000000000000000",
+            "remaining_quantity": "1.000000000000000000",
+            "average_price": "100.000000000000000000"
+          }
+        ],
+        "pending_order_locks": [],
+        "same_symbol_aggregate_groups": [],
+        "same_symbol_allocations": [],
+        "target_selections": [],
+        "cross_symbol_aggregate_groups": [],
+        "cross_symbol_legs": [],
+        "cross_symbol_allocations": [],
+        "quantity_locks": [],
+        "aggregate_dependencies": []
+      }
+    },
+    {
+      "name": "same_symbol_aggregate",
+      "start_offset_ms": 800,
+      "snapshot": {
+        "engine_generation": "replay-v2",
+        "strategy_group_id": 1,
+        "config_version": 3,
+        "state_version": 4,
+        "group_status": "running",
+        "cross_symbol_aggregate_enabled": false,
+        "desired_contracts": [
+          "SOXL_USDT"
+        ],
+        "replenishment_rules": [
+          {
+            "id": 1,
+            "layer_no": 2,
+            "quantity_multiple": "1.000000000000000000",
+            "price_gap_rate": "5.000000000000000000",
+            "callback_rate": "1.000000000000000000"
+          }
+        ],
+        "take_profit_tiers": [
+          {
+            "id": 1,
+            "tier_no": 1,
+            "activation_profit_rate": "1.500000000000000000",
+            "peak_drawdown_rate": "15.000000000000000000"
+          },
+          {
+            "id": 2,
+            "tier_no": 2,
+            "activation_profit_rate": "2.200000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          },
+          {
+            "id": 3,
+            "tier_no": 3,
+            "activation_profit_rate": "3.500000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          },
+          {
+            "id": 4,
+            "tier_no": 4,
+            "activation_profit_rate": "4.000000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          }
+        ],
+        "symbols": [
+          {
+            "id": 1,
+            "strategy_id": 11,
+            "contract": "SOXL_USDT",
+            "lifecycle_state": "running",
+            "direction": "both",
+            "cycle_mode": "cycle",
+            "leverage": "5.000000000000000000",
+            "base_margin_usdt": "30.000000000000000000",
+            "opening_double_enabled": false,
+            "cross_first_order_aggregate_enabled": true,
+            "first_order_share": "0.100000000000000000",
+            "max_layers": 30,
+            "risk_warning_layer": 20,
+            "replenishment_enabled": true,
+            "source_enabled": true,
+            "target_enabled": true,
+            "version": 3
+          }
+        ],
+        "contracts": [
+          {
+            "id": 1,
+            "contract": "SOXL_USDT",
+            "status": "trading",
+            "multiplier": "1.000000000000000000",
+            "quantity_min": "1.000000000000000000",
+            "quantity_max": "100000.000000000000000000",
+            "quantity_step": "1.000000000000000000",
+            "price_step": "0.010000000000000000",
+            "leverage_max": "5.000000000000000000",
+            "contract_revision": "replay-rev-1"
+          }
+        ],
+        "runs": [
+          {
+            "id": 101,
+            "symbol_id": 1,
+            "strategy_id": 11,
+            "contract": "SOXL_USDT",
+            "status": "running",
+            "desired_state": "running",
+            "position_version": 4
+          }
+        ],
+        "cycles": [
+          {
+            "id": 201,
+            "run_id": 101,
+            "side": "long",
+            "cycle_no": 1,
+            "status": "running",
+            "next_layer": 2,
+            "last_fill_price": "100.000000000000000000",
+            "armed": false,
+            "extremum_price": null,
+            "peak_profit_rate": "0.000000000000000000",
+            "active_tier": null,
+            "version": 4
+          },
+          {
+            "id": 211,
+            "run_id": 101,
+            "side": "short",
+            "cycle_no": 2,
+            "status": "running",
+            "next_layer": 2,
+            "last_fill_price": "110.000000000000000000",
+            "armed": false,
+            "extremum_price": null,
+            "peak_profit_rate": "0.000000000000000000",
+            "active_tier": null,
+            "version": 4
+          }
+        ],
+        "run_trackers": [
+          {
+            "id": 251,
+            "run_id": 101,
+            "command_kind": "start",
+            "command_sequence": 1,
+            "risk_action": "normal",
+            "consecutive_rest_failures": 0,
+            "cross_first_order_aggregate_status": "enabled",
+            "last_market_at_ms": null,
+            "version": 4
+          }
+        ],
+        "cycle_trackers": [
+          {
+            "id": 301,
+            "cycle_id": 201,
+            "replenishment_armed": false,
+            "replenishment_target_price": null,
+            "active_tier_snapshot": null,
+            "take_profit_target_price": null,
+            "base_exit_entitlement_carry": "0.000000000000000000",
+            "rolling_base_batch_id": 401,
+            "rolling_base_reference_quantity": "2.000000000000000000",
+            "rolling_base_reference_average_price": "100.000000000000000000",
+            "rolling_base_refill_order_id": null,
+            "rolling_base_reference_version": 4,
+            "last_market_at_ms": null,
+            "version": 4
+          },
+          {
+            "id": 311,
+            "cycle_id": 211,
+            "replenishment_armed": false,
+            "replenishment_target_price": null,
+            "active_tier_snapshot": null,
+            "take_profit_target_price": null,
+            "base_exit_entitlement_carry": "0.000000000000000000",
+            "rolling_base_batch_id": 402,
+            "rolling_base_reference_quantity": "1.000000000000000000",
+            "rolling_base_reference_average_price": "110.000000000000000000",
+            "rolling_base_refill_order_id": null,
+            "rolling_base_reference_version": 4,
+            "last_market_at_ms": null,
+            "version": 4
+          }
+        ],
+        "positions": [
+          {
+            "id": 101,
+            "run_id": 101,
+            "contract": "SOXL_USDT",
+            "position_version": 4,
+            "local_long_size": "2.000000000000000000",
+            "local_long_average_price": "100.000000000000000000",
+            "local_short_size": "1.000000000000000000",
+            "local_short_average_price": "110.000000000000000000",
+            "gate_observation_id": 501,
+            "gate_long_size": "2.000000000000000000",
+            "gate_long_entry_price": "100.000000000000000000",
+            "gate_short_size": "1.000000000000000000",
+            "gate_short_entry_price": "110.000000000000000000"
+          }
+        ],
+        "virtual_batches": [
+          {
+            "id": 401,
+            "cycle_id": 201,
+            "sequence_no": 1,
+            "layer_no": 0,
+            "source_order_id": 601,
+            "original_quantity": "2.000000000000000000",
+            "remaining_quantity": "2.000000000000000000",
+            "average_price": "100.000000000000000000"
+          },
+          {
+            "id": 402,
+            "cycle_id": 211,
+            "sequence_no": 1,
+            "layer_no": 0,
+            "source_order_id": 602,
+            "original_quantity": "1.000000000000000000",
+            "remaining_quantity": "1.000000000000000000",
+            "average_price": "110.000000000000000000"
+          }
+        ],
+        "pending_order_locks": [],
+        "same_symbol_aggregate_groups": [
+          {
+            "id": 7,
+            "run_id": 101,
+            "initiator_cycle_id": 201,
+            "opposite_cycle_id": 211,
+            "initiator_side": "long",
+            "status": "active",
+            "opposite_layer_count": 1,
+            "total_layer_count": 2,
+            "replan_requested": false,
+            "selection_share": "0.500000000000000000",
+            "initiator_quantity": "2.000000000000000000",
+            "aggregate_quantity": "1.000000000000000000",
+            "net_quantity": "1.000000000000000000",
+            "initiator_reference_price": "100.000000000000000000",
+            "opposite_reference_quantity": "1.000000000000000000",
+            "opposite_reference_price": "110.000000000000000000",
+            "virtual_price": "100.000000000000000000",
+            "active_tier": null,
+            "peak_profit_rate": "0.000000000000000000",
+            "trigger_price": null,
+            "version": 4
+          }
+        ],
+        "same_symbol_allocations": [
+          {
+            "id": 901,
+            "aggregate_group_id": 7,
+            "leg": "initiator",
+            "batch_id": 401,
+            "planned_quantity": "2.000000000000000000",
+            "applied_quantity": "1.000000000000000000"
+          },
+          {
+            "id": 902,
+            "aggregate_group_id": 7,
+            "leg": "opposite",
+            "batch_id": 402,
+            "planned_quantity": "1.000000000000000000",
+            "applied_quantity": "0.250000000000000000"
+          }
+        ],
+        "target_selections": [],
+        "cross_symbol_aggregate_groups": [],
+        "cross_symbol_legs": [],
+        "cross_symbol_allocations": [],
+        "quantity_locks": [],
+        "aggregate_dependencies": [
+          {
+            "id": 7,
+            "kind": "same_symbol",
+            "contracts": [
+              "SOXL_USDT"
+            ],
+            "version": 4
+          }
+        ]
+      }
+    },
+    {
+      "name": "cross_symbol_aggregate",
+      "start_offset_ms": 1100,
+      "snapshot": {
+        "engine_generation": "replay-v2",
+        "strategy_group_id": 1,
+        "config_version": 4,
+        "state_version": 5,
+        "group_status": "running",
+        "cross_symbol_aggregate_enabled": true,
+        "desired_contracts": [
+          "BTC_USDT",
+          "SOXL_USDT"
+        ],
+        "replenishment_rules": [
+          {
+            "id": 1,
+            "layer_no": 2,
+            "quantity_multiple": "1.000000000000000000",
+            "price_gap_rate": "5.000000000000000000",
+            "callback_rate": "1.000000000000000000"
+          }
+        ],
+        "take_profit_tiers": [
+          {
+            "id": 1,
+            "tier_no": 1,
+            "activation_profit_rate": "1.500000000000000000",
+            "peak_drawdown_rate": "15.000000000000000000"
+          },
+          {
+            "id": 2,
+            "tier_no": 2,
+            "activation_profit_rate": "2.200000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          },
+          {
+            "id": 3,
+            "tier_no": 3,
+            "activation_profit_rate": "3.500000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          },
+          {
+            "id": 4,
+            "tier_no": 4,
+            "activation_profit_rate": "4.000000000000000000",
+            "peak_drawdown_rate": "10.000000000000000000"
+          }
+        ],
+        "symbols": [
+          {
+            "id": 1,
+            "strategy_id": 11,
+            "contract": "SOXL_USDT",
+            "lifecycle_state": "running",
+            "direction": "long",
+            "cycle_mode": "cycle",
+            "leverage": "5.000000000000000000",
+            "base_margin_usdt": "30.000000000000000000",
+            "opening_double_enabled": false,
+            "cross_first_order_aggregate_enabled": false,
+            "first_order_share": "0.100000000000000000",
+            "max_layers": 30,
+            "risk_warning_layer": 20,
+            "replenishment_enabled": true,
+            "source_enabled": true,
+            "target_enabled": true,
+            "version": 4
+          },
+          {
+            "id": 5,
+            "strategy_id": 15,
+            "contract": "BTC_USDT",
+            "lifecycle_state": "running",
+            "direction": "long",
+            "cycle_mode": "cycle",
+            "leverage": "10.000000000000000000",
+            "base_margin_usdt": "30.000000000000000000",
+            "opening_double_enabled": false,
+            "cross_first_order_aggregate_enabled": false,
+            "first_order_share": "0.100000000000000000",
+            "max_layers": 30,
+            "risk_warning_layer": 20,
+            "replenishment_enabled": true,
+            "source_enabled": true,
+            "target_enabled": true,
+            "version": 4
+          }
+        ],
+        "contracts": [
+          {
+            "id": 1,
+            "contract": "SOXL_USDT",
+            "status": "trading",
+            "multiplier": "1.000000000000000000",
+            "quantity_min": "1.000000000000000000",
+            "quantity_max": "100000.000000000000000000",
+            "quantity_step": "1.000000000000000000",
+            "price_step": "0.010000000000000000",
+            "leverage_max": "5.000000000000000000",
+            "contract_revision": "replay-rev-1"
+          },
+          {
+            "id": 5,
+            "contract": "BTC_USDT",
+            "status": "trading",
+            "multiplier": "0.010000000000000000",
+            "quantity_min": "1.000000000000000000",
+            "quantity_max": "100000.000000000000000000",
+            "quantity_step": "1.000000000000000000",
+            "price_step": "0.010000000000000000",
+            "leverage_max": "10.000000000000000000",
+            "contract_revision": "replay-rev-1"
+          }
+        ],
+        "runs": [
+          {
+            "id": 101,
+            "symbol_id": 1,
+            "strategy_id": 11,
+            "contract": "SOXL_USDT",
+            "status": "running",
+            "desired_state": "running",
+            "position_version": 5
+          },
+          {
+            "id": 105,
+            "symbol_id": 5,
+            "strategy_id": 15,
+            "contract": "BTC_USDT",
+            "status": "running",
+            "desired_state": "running",
+            "position_version": 1
+          }
+        ],
+        "cycles": [
+          {
+            "id": 201,
+            "run_id": 101,
+            "side": "long",
+            "cycle_no": 1,
+            "status": "running",
+            "next_layer": 2,
+            "last_fill_price": "100.000000000000000000",
+            "armed": false,
+            "extremum_price": null,
+            "peak_profit_rate": "0.000000000000000000",
+            "active_tier": null,
+            "version": 5
+          },
+          {
+            "id": 205,
+            "run_id": 105,
+            "side": "long",
+            "cycle_no": 1,
+            "status": "running",
+            "next_layer": 3,
+            "last_fill_price": "90.000000000000000000",
+            "armed": false,
+            "extremum_price": null,
+            "peak_profit_rate": "0.000000000000000000",
+            "active_tier": null,
+            "version": 5
+          }
+        ],
+        "run_trackers": [
+          {
+            "id": 251,
+            "run_id": 101,
+            "command_kind": "start",
+            "command_sequence": 1,
+            "risk_action": "normal",
+            "consecutive_rest_failures": 0,
+            "cross_first_order_aggregate_status": "disabled",
+            "last_market_at_ms": null,
+            "version": 5
+          },
+          {
+            "id": 255,
+            "run_id": 105,
+            "command_kind": "start",
+            "command_sequence": 1,
+            "risk_action": "normal",
+            "consecutive_rest_failures": 0,
+            "cross_first_order_aggregate_status": "disabled",
+            "last_market_at_ms": null,
+            "version": 5
+          }
+        ],
+        "cycle_trackers": [
+          {
+            "id": 301,
+            "cycle_id": 201,
+            "replenishment_armed": false,
+            "replenishment_target_price": null,
+            "active_tier_snapshot": null,
+            "take_profit_target_price": null,
+            "base_exit_entitlement_carry": "0.000000000000000000",
+            "rolling_base_batch_id": 401,
+            "rolling_base_reference_quantity": "1.000000000000000000",
+            "rolling_base_reference_average_price": "100.000000000000000000",
+            "rolling_base_refill_order_id": null,
+            "rolling_base_reference_version": 5,
+            "last_market_at_ms": null,
+            "version": 5
+          },
+          {
+            "id": 305,
+            "cycle_id": 205,
+            "replenishment_armed": false,
+            "replenishment_target_price": null,
+            "active_tier_snapshot": null,
+            "take_profit_target_price": null,
+            "base_exit_entitlement_carry": "0.000000000000000000",
+            "rolling_base_batch_id": 405,
+            "rolling_base_reference_quantity": "50.000000000000000000",
+            "rolling_base_reference_average_price": "100.000000000000000000",
+            "rolling_base_refill_order_id": null,
+            "rolling_base_reference_version": 5,
+            "last_market_at_ms": null,
+            "version": 5
+          }
+        ],
+        "positions": [
+          {
+            "id": 101,
+            "run_id": 101,
+            "contract": "SOXL_USDT",
+            "position_version": 5,
+            "local_long_size": "1.000000000000000000",
+            "local_long_average_price": "100.000000000000000000",
+            "local_short_size": "0.000000000000000000",
+            "local_short_average_price": null,
+            "gate_observation_id": 501,
+            "gate_long_size": "1.000000000000000000",
+            "gate_long_entry_price": "100.000000000000000000",
+            "gate_short_size": "0.000000000000000000",
+            "gate_short_entry_price": null
+          },
+          {
+            "id": 105,
+            "run_id": 105,
+            "contract": "BTC_USDT",
+            "position_version": 1,
+            "local_long_size": "100.000000000000000000",
+            "local_long_average_price": "95.000000000000000000",
+            "local_short_size": "0.000000000000000000",
+            "local_short_average_price": null,
+            "gate_observation_id": 505,
+            "gate_long_size": "100.000000000000000000",
+            "gate_long_entry_price": "95.000000000000000000",
+            "gate_short_size": "0.000000000000000000",
+            "gate_short_entry_price": null
+          }
+        ],
+        "virtual_batches": [
+          {
+            "id": 401,
+            "cycle_id": 201,
+            "sequence_no": 1,
+            "layer_no": 0,
+            "source_order_id": 601,
+            "original_quantity": "1.000000000000000000",
+            "remaining_quantity": "1.000000000000000000",
+            "average_price": "100.000000000000000000"
+          },
+          {
+            "id": 405,
+            "cycle_id": 205,
+            "sequence_no": 1,
+            "layer_no": 0,
+            "source_order_id": 605,
+            "original_quantity": "50.000000000000000000",
+            "remaining_quantity": "50.000000000000000000",
+            "average_price": "100.000000000000000000"
+          },
+          {
+            "id": 406,
+            "cycle_id": 205,
+            "sequence_no": 2,
+            "layer_no": 1,
+            "source_order_id": 606,
+            "original_quantity": "50.000000000000000000",
+            "remaining_quantity": "50.000000000000000000",
+            "average_price": "90.000000000000000000"
+          }
+        ],
+        "pending_order_locks": [],
+        "same_symbol_aggregate_groups": [],
+        "same_symbol_allocations": [],
+        "target_selections": [
+          {
+            "id": 701,
+            "symbol_id": 5,
+            "contract": "BTC_USDT",
+            "side": "long",
+            "max_loss_layers": 2,
+            "target_active_layers": 2,
+            "candidate_digest": "860b4253935d51516267f30a279245573d79f0519418bbb450bd8d106df96fd9",
+            "selection_seed": 0,
+            "candidate_material": "BTC_USDT:long",
+            "target_reference_version": 5,
+            "version": 5
+          }
+        ],
+        "cross_symbol_aggregate_groups": [
+          {
+            "id": 8,
+            "owner_symbol_id": 1,
+            "source_symbol_id": 1,
+            "target_symbol_id": 5,
+            "source_run_id": 101,
+            "source_cycle_id": 201,
+            "source_batch_id": 401,
+            "target_cycle_id": 205,
+            "source_contract": "SOXL_USDT",
+            "source_side": "long",
+            "target_contract": "BTC_USDT",
+            "target_side": "long",
+            "target_loss_layers": 2,
+            "target_active_layers": 2,
+            "target_reference_version": 5,
+            "config_version": 4,
+            "selection_version": 5,
+            "selection_share": "0.250000000000000000",
+            "source_quantity": "1.000000000000000000",
+            "target_reference_quantity": "50.000000000000000000",
+            "source_entry_price": "100.000000000000000000",
+            "target_reference_price": "100.000000000000000000",
+            "source_contract_multiplier": "1.000000000000000000",
+            "target_contract_multiplier": "0.010000000000000000",
+            "raw_target_quantity": "25.000000000000000000",
+            "target_quantity": "25.000000000000000000",
+            "source_notional_usdt": "100.000000000000000000",
+            "source_projected_pnl_usdt": "0.000000000000000000",
+            "target_projected_pnl_usdt": "0.000000000000000000",
+            "combined_projected_pnl_usdt": "0.000000000000000000",
+            "current_profit_rate": "0.000000000000000000",
+            "status": "prepared",
+            "active_tier": null,
+            "peak_profit_rate": "0.000000000000000000",
+            "trigger_profit_rate": null,
+            "version": 5
+          }
+        ],
+        "cross_symbol_legs": [
+          {
+            "id": 801,
+            "aggregate_group_id": 8,
+            "role": "source",
+            "contract": "SOXL_USDT",
+            "side": "long",
+            "cycle_id": 201,
+            "planned_quantity": "1.000000000000000000",
+            "filled_quantity": "0.000000000000000000",
+            "average_fill_price": null,
+            "client_tag": "replay-cross-source",
+            "status": "pending",
+            "version": 5
+          },
+          {
+            "id": 802,
+            "aggregate_group_id": 8,
+            "role": "target",
+            "contract": "BTC_USDT",
+            "side": "long",
+            "cycle_id": 205,
+            "planned_quantity": "25.000000000000000000",
+            "filled_quantity": "0.000000000000000000",
+            "average_fill_price": null,
+            "client_tag": "replay-cross-target",
+            "status": "pending",
+            "version": 5
+          }
+        ],
+        "cross_symbol_allocations": [],
+        "quantity_locks": [
+          {
+            "id": 911,
+            "aggregate_group_id": 8,
+            "cycle_id": 201,
+            "role": "source",
+            "contract": "SOXL_USDT",
+            "side": "long",
+            "quantity": "1.000000000000000000",
+            "consumed_quantity": "0.000000000000000000",
+            "status": "active",
+            "version": 5
+          },
+          {
+            "id": 912,
+            "aggregate_group_id": 8,
+            "cycle_id": 205,
+            "role": "target",
+            "contract": "BTC_USDT",
+            "side": "long",
+            "quantity": "25.000000000000000000",
+            "consumed_quantity": "0.000000000000000000",
+            "status": "active",
+            "version": 5
+          }
+        ],
+        "aggregate_dependencies": [
+          {
+            "id": 8,
+            "kind": "cross_symbol",
+            "contracts": [
+              "BTC_USDT",
+              "SOXL_USDT"
+            ],
+            "version": 5
+          }
+        ]
+      }
+    }
+  ]
+}

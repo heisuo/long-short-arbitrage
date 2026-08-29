@@ -1,14 +1,16 @@
+use std::collections::BTreeSet;
+
 use market_engine::{
     Fixed18,
     dependency::{AggregateId, AggregateKind},
     engine::{DispatchOutcome, DispatchUpdate, EngineFault, FillUpdate, StrategyEngine},
-    gate::Contract,
+    gate::{Contract, GateInbound, GatePublicStream},
     market::BboEvent,
     protocol::{
         AggregateAllocationFillProof, AggregateBatchFillProof, AggregateBatchPostStateProof,
         AggregateFillTransitionProof, AggregateLegFillProof, AggregateQuantityLockFillProof,
-        CandidatePrepared, EngineFrame, EngineMessage, FrameHeader, OrderCandidate,
-        PreparedAggregateAllocationBinding, encode_frame,
+        CalculationEvidence, CandidatePrepared, EngineFrame, EngineMessage, FrameHeader,
+        OrderCandidate, PreparedAggregateAllocationBinding, encode_frame,
     },
     state::{
         AggregateDependencySnapshot, AggregateOrderOwnerSnapshot, ContractMetadataSnapshot,
@@ -615,6 +617,64 @@ fn terminal_cross_symbol_snapshot() -> StateSnapshot {
         });
     assert_eq!(snapshot.validate(), Ok(()));
     snapshot
+}
+
+fn active_cross_symbol_snapshot() -> StateSnapshot {
+    let mut snapshot = terminal_cross_symbol_snapshot();
+    snapshot.cross_symbol_aggregate_groups[0].status = "prepared".to_owned();
+    snapshot.positions[1].local_long_size = fixed("100");
+    snapshot.positions[1].local_long_average_price = Some(fixed("95"));
+    snapshot.positions[1].gate_long_size = Some(fixed("100"));
+    snapshot.positions[1].gate_long_entry_price = Some(fixed("95"));
+    snapshot.virtual_batches[1].remaining_quantity = fixed("50");
+    let target_leg = snapshot
+        .cross_symbol_legs
+        .iter_mut()
+        .find(|leg| leg.role == "target")
+        .unwrap();
+    target_leg.filled_quantity = fixed("0");
+    target_leg.average_fill_price = None;
+    target_leg.status = "pending".to_owned();
+    target_leg.version = 5;
+    snapshot.cross_symbol_allocations.clear();
+    let target_lock = snapshot
+        .quantity_locks
+        .iter_mut()
+        .find(|lock| lock.role == "target")
+        .unwrap();
+    target_lock.consumed_quantity = fixed("0");
+    target_lock.version = 5;
+    assert_eq!(snapshot.validate(), Ok(()));
+    snapshot
+}
+
+#[test]
+fn prepared_cross_snapshot_emits_both_pending_legs_from_one_trigger() {
+    let mut engine = StrategyEngine::new();
+    engine
+        .install_snapshot(active_cross_symbol_snapshot())
+        .unwrap();
+    let mut candidates = Vec::new();
+    for event in [
+        bbo(1, "SOXL_USDT", "100", "100"),
+        bbo(2, "BTC_USDT", "100", "100"),
+        bbo(3, "SOXL_USDT", "120", "120"),
+        bbo(4, "BTC_USDT", "85", "85"),
+        bbo(5, "SOXL_USDT", "116", "116"),
+    ] {
+        candidates.extend(engine.process_batch(vec![event]).unwrap());
+    }
+    let roles = candidates
+        .iter()
+        .filter_map(|candidate| {
+            candidate
+                .aggregate_plan
+                .as_ref()
+                .map(|plan| plan.role.as_str())
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(roles, BTreeSet::from(["source", "target"]));
+    assert_eq!(candidates.len(), 2);
 }
 
 fn terminal_cross_fill_case() -> (StrategyEngine, FillUpdate) {
@@ -2436,6 +2496,105 @@ fn terminal_cross_candidate() -> (StrategyEngine, OrderCandidate) {
         .find(|candidate| candidate.contract == "SOXL_USDT")
         .expect("source terminal candidate");
     (engine, candidate)
+}
+
+fn eth_cross_snapshot() -> StateSnapshot {
+    let mut snapshot = terminal_cross_symbol_snapshot();
+    snapshot.desired_contracts[1] = "ETH_USDT".to_owned();
+    snapshot.desired_contracts.sort();
+    snapshot.symbols[0].contract = "ETH_USDT".to_owned();
+    snapshot.contracts[0].contract = "ETH_USDT".to_owned();
+    snapshot.runs[0].contract = "ETH_USDT".to_owned();
+    snapshot.positions[0].contract = "ETH_USDT".to_owned();
+    snapshot.cross_symbol_aggregate_groups[0].source_contract = "ETH_USDT".to_owned();
+    snapshot.cross_symbol_legs[0].contract = "ETH_USDT".to_owned();
+    snapshot.quantity_locks[0].contract = "ETH_USDT".to_owned();
+    snapshot.aggregate_dependencies[0].contracts =
+        vec!["BTC_USDT".to_owned(), "ETH_USDT".to_owned()];
+    assert_eq!(snapshot.validate(), Ok(()));
+    snapshot
+}
+
+fn replay_cross_order(rows: &[(&str, &str)]) -> CalculationEvidence {
+    let mut gate = GatePublicStream::new();
+    let desired = ["BTC_USDT", "ETH_USDT"]
+        .into_iter()
+        .map(|value| Contract::parse(value).unwrap())
+        .collect::<BTreeSet<_>>();
+    let requests = gate.replace_contracts_at(desired, 1_786_330_923).unwrap();
+    assert_eq!(requests.len(), 1);
+    let ack = serde_json::json!({
+        "time": 1_786_330_923_u64,
+        "time_ms": 1_786_330_923_000_u64,
+        "channel": "futures.book_ticker",
+        "event": "subscribe",
+        "payload": ["BTC_USDT", "ETH_USDT"],
+        "result": {"status": "success"}
+    });
+    gate.decode_text(&ack.to_string(), 1_786_330_923_000)
+        .unwrap();
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(eth_cross_snapshot()).unwrap();
+    let mut candidates = Vec::new();
+    for (index, (contract, price)) in rows.iter().enumerate() {
+        let sequence = u64::try_from(index).unwrap() + 1;
+        let received_at = 1_786_330_923_000_u64 + sequence;
+        let raw = serde_json::json!({
+            "time": 1_786_330_923_u64,
+            "time_ms": received_at,
+            "channel": "futures.book_ticker",
+            "event": "update",
+            "result": {
+                "t": received_at,
+                "u": sequence,
+                "s": contract,
+                "b": price,
+                "B": "1",
+                "a": price,
+                "A": "1"
+            }
+        });
+        let GateInbound::Bbo(event) = gate.decode_text(&raw.to_string(), received_at).unwrap()
+        else {
+            panic!("expected replay BBO");
+        };
+        candidates.extend(engine.process_batch(vec![event]).unwrap());
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| {
+            candidate.contract == "ETH_USDT" && candidate.purpose == "cross_take_profit"
+        })
+        .expect("source cross candidate")
+        .calculation_evidence
+}
+
+#[test]
+fn gate_replay_global_order_changes_cross_evidence_but_each_order_is_deterministic() {
+    let eth_before_btc = [
+        ("ETH_USDT", "100"),
+        ("BTC_USDT", "85"),
+        ("ETH_USDT", "120"),
+        ("BTC_USDT", "80"),
+        ("ETH_USDT", "114"),
+    ];
+    let btc_before_eth = [
+        ("ETH_USDT", "100"),
+        ("BTC_USDT", "85"),
+        ("BTC_USDT", "80"),
+        ("ETH_USDT", "120"),
+        ("ETH_USDT", "114"),
+    ];
+
+    let first = replay_cross_order(&eth_before_btc);
+    let first_repeat = replay_cross_order(&eth_before_btc);
+    let reverse = replay_cross_order(&btc_before_eth);
+    let reverse_repeat = replay_cross_order(&btc_before_eth);
+
+    assert_eq!(first, first_repeat);
+    assert_eq!(reverse, reverse_repeat);
+    assert_ne!(first, reverse);
+    assert_ne!(first.interval_peak, reverse.interval_peak);
 }
 
 fn terminal_source_prepared(

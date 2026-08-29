@@ -9,6 +9,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 import json
 import hashlib
+import inspect
 import secrets
 from typing import Callable
 
@@ -77,6 +78,7 @@ from app.services.group_aggregation_repository import (
 )
 from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.market_engine_dispatcher import MarketEngineDispatcher
+from app.services.market_engine_shadow import PythonDecisionBatch
 
 
 _GLOBAL_LEASE = "execution-observer"
@@ -396,7 +398,13 @@ class LiveStrategyWorker:
             max_market_age=timedelta(seconds=300), runtime_mode=runtime_mode
         )
         self._runtime_mode = runtime_mode
-        self._local_trigger = LocalTriggerEngine()
+        self._side_aware_bbo = (
+            runtime_mode == "group_websocket"
+            and settings.market_engine_mode == "shadow"
+        )
+        self._local_trigger = LocalTriggerEngine(
+            side_aware_open_prices=self._side_aware_bbo
+        )
         self._group_contract = None
         self._group_restore_next_quote = True
         self._group_local_trigger_states = {}
@@ -1352,6 +1360,8 @@ class LiveStrategyWorker:
         allow_new_positions: bool = True,
         allow_replenishment: bool = True,
         freshness_guard=None,
+        decision_observer=None,
+        decision_completed_observer=None,
     ) -> None:
         """Advance one symbol solely from a fresh WS quote and market IOC actions."""
 
@@ -1366,6 +1376,11 @@ class LiveStrategyWorker:
             or type(allow_new_positions) is not bool
             or type(allow_replenishment) is not bool
             or (freshness_guard is not None and not callable(freshness_guard))
+            or (decision_observer is not None and not callable(decision_observer))
+            or (
+                decision_completed_observer is not None
+                and not callable(decision_completed_observer)
+            )
         ):
             raise ValueError("group symbol quote context is invalid")
         if freshness_guard is not None:
@@ -1387,9 +1402,15 @@ class LiveStrategyWorker:
             ),
             contract=self._group_contract,
             now=_utc_now(),
+            **(
+                {"bid_price": quote.bid, "ask_price": quote.ask}
+                if getattr(self, "_side_aware_bbo", False)
+                else {}
+            ),
         )
         decision = self._engine.decide(loaded.state)
         actions = []
+        action_triggers = []
         for action in decision.actions:
             if (
                 isinstance(action, CreateOrdinaryAction)
@@ -1410,6 +1431,7 @@ class LiveStrategyWorker:
             ):
                 continue
             actions.append(action)
+            action_triggers.append(None)
         retained_trigger_states = {}
         for trigger in decision.local_triggers:
             signal = trigger.signal
@@ -1477,20 +1499,52 @@ class LiveStrategyWorker:
                     ),
                 )
             )
+            action_triggers.append(trigger_state)
         self._group_local_trigger_states = retained_trigger_states
         self._group_restore_next_quote = False
         if freshness_guard is not None:
             freshness_guard()
-        await self._actions.execute(
-            loaded,
-            ExecutionDecision(
-                actions=tuple(actions),
-                projections=decision.projections,
-                pause_reason=decision.pause_reason,
-            ),
-            holder_id=self._holder,
+        final_decision = ExecutionDecision(
+            actions=tuple(actions),
+            projections=decision.projections,
+            pause_reason=decision.pause_reason,
         )
-        await self._process_completed_orders(run.id)
+        decision_batch = (
+            PythonDecisionBatch(
+                loaded=loaded,
+                quote=quote,
+                decision=final_decision,
+                trigger_states=tuple(action_triggers),
+            )
+            if final_decision.actions
+            else None
+        )
+        if decision_observer is not None and decision_batch is not None:
+            try:
+                observed = decision_observer(decision_batch)
+                if inspect.isawaitable(observed):
+                    await observed
+            except Exception:
+                # Shadow parity can disqualify promotion but cannot become an
+                # execution dependency for the authoritative Python worker.
+                pass
+        try:
+            await self._actions.execute(
+                loaded,
+                final_decision,
+                holder_id=self._holder,
+            )
+            await self._process_completed_orders(run.id)
+        finally:
+            if decision_completed_observer is not None and decision_batch is not None:
+                try:
+                    completed = decision_completed_observer(decision_batch)
+                    if inspect.isawaitable(completed):
+                        await completed
+                except Exception:
+                    # Authoritative execution and recovery remain independent
+                    # from all shadow lifecycle bookkeeping.
+                    pass
 
     def group_quote_requires_review(self, quote: ExecutableQuote) -> bool:
         """Advance cached local triggers and flag only crossings for full review."""

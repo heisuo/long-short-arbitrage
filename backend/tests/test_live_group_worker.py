@@ -81,6 +81,66 @@ async def test_group_routes_eth_quote_only_to_eth_executor() -> None:
 
 
 @pytest.mark.asyncio
+async def test_shadow_bbo_parity_mode_decides_without_trade_and_ignores_later_trade() -> None:
+    observed: list[tuple[int, int, Decimal]] = []
+
+    async def decide(quote):
+        observed.append((quote.sequence, quote.bbo_sequence, quote.last))
+        return ()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=decide,
+        submit_market=lambda _signal: None,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+        bbo_decision_source=True,
+    )
+    worker = LiveGroupWorker(
+        group_id=1,
+        hub=hub,
+        executors=(btc,),
+        bbo_decisions_only=True,
+    )
+
+    await worker.handle_event(book("BTC_USDT", 1))
+    await worker.handle_event(trade("BTC_USDT", 2))
+
+    assert observed == [(1, 1, Decimal("101"))]
+    assert hub.quote("BTC_USDT").last == Decimal("101")
+
+
+@pytest.mark.asyncio
+async def test_default_python_mode_still_decides_on_trade_after_bbo() -> None:
+    observed: list[tuple[int, int]] = []
+
+    async def decide(quote):
+        observed.append((quote.sequence, quote.bbo_sequence))
+        return ()
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=decide,
+        submit_market=lambda _signal: None,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"}, stale_after=timedelta(seconds=3), clock=lambda: NOW
+    )
+    worker = LiveGroupWorker(group_id=1, hub=hub, executors=(btc,))
+
+    await worker.handle_event(trade("BTC_USDT", 1))
+    await worker.handle_event(book("BTC_USDT", 1))
+    await worker.handle_event(trade("BTC_USDT", 2))
+
+    assert observed == [(2, 1), (3, 1)]
+
+
+@pytest.mark.asyncio
 async def test_rust_mode_disables_public_decisions_but_keeps_private_events() -> None:
     private_events: list[str] = []
     stop = asyncio.Event()

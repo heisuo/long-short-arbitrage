@@ -29,6 +29,29 @@ class MarketState:
     last_price: Decimal
     mark_price: Decimal
     occurred_at: datetime
+    bid_price: Decimal | None = None
+    ask_price: Decimal | None = None
+
+    def operation_price(self, side: Side, *, reduce_only: bool) -> Decimal:
+        if not isinstance(side, Side) or type(reduce_only) is not bool:
+            raise ValueError("market operation identity is invalid")
+        if self.bid_price is None and self.ask_price is None:
+            return self.last_price
+        if (
+            not isinstance(self.bid_price, Decimal)
+            or not isinstance(self.ask_price, Decimal)
+            or not self.bid_price.is_finite()
+            or not self.ask_price.is_finite()
+            or self.bid_price <= 0
+            or self.ask_price <= 0
+            or self.bid_price > self.ask_price
+        ):
+            raise ValueError("market BBO is invalid")
+        if (side is Side.LONG and not reduce_only) or (
+            side is Side.SHORT and reduce_only
+        ):
+            return self.ask_price
+        return self.bid_price
 
 
 @dataclass(frozen=True)
@@ -59,6 +82,7 @@ class CrossAggregateAllocationView:
     batch_id: int
     planned_quantity: Decimal
     applied_quantity: Decimal
+    allocation_id: int | None = None
 
 
 @dataclass(frozen=True)

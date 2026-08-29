@@ -49,6 +49,7 @@ class LiveGroupWorker:
         private_drain_timeout_seconds: float = 5.0,
         execution_fence: ExecutionFence | None = None,
         public_decisions_enabled: bool = True,
+        bbo_decisions_only: bool = False,
         private_stage_audit: Callable[[tuple[object, ...]], object] | None = None,
         private_stage_finalize: Callable[
             [GateStreamEvent, tuple[object, ...]], object
@@ -88,7 +89,10 @@ class LiveGroupWorker:
             execution_fence, ExecutionFence
         ):
             raise ValueError("live group execution fence is invalid")
-        if type(public_decisions_enabled) is not bool:
+        if (
+            type(public_decisions_enabled) is not bool
+            or type(bbo_decisions_only) is not bool
+        ):
             raise ValueError("live group public decision mode is invalid")
         if (private_stage_audit is None) != (private_stage_finalize is None) or (
             private_stage_audit is not None
@@ -118,6 +122,7 @@ class LiveGroupWorker:
         self._poison_reason: str | None = None
         self._execution_fence = execution_fence or ExecutionFence()
         self._public_decisions_enabled = public_decisions_enabled
+        self._bbo_decisions_only = bbo_decisions_only
         self._private_stage_audit = private_stage_audit
         self._private_stage_finalize = private_stage_finalize
         self._shutdown_pending_tasks: set[asyncio.Task[object]] = set()
@@ -163,7 +168,11 @@ class LiveGroupWorker:
         result = await self._hub.publish(event)
         if event.kind == "private":
             return
-        if result is None or not self._public_decisions_enabled:
+        if (
+            result is None
+            or not self._public_decisions_enabled
+            or (self._bbo_decisions_only and event.kind != "book_ticker")
+        ):
             return
         try:
             self._hub.assert_fresh((result.contract,))

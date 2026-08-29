@@ -28,6 +28,7 @@ class ExecutableQuote:
     exchange_at: datetime
     received_at: datetime
     sequence: int
+    bbo_sequence: int = 0
     trade_exchange_at: datetime | None = None
     book_exchange_at: datetime | None = None
     trade_received_at: datetime | None = None
@@ -46,6 +47,7 @@ class _QuoteState:
     book_received_at: datetime | None = None
     updated_received_at: datetime | None = None
     sequence: int = 0
+    bbo_sequence: int = 0
 
 
 def _utc_now() -> datetime:
@@ -62,6 +64,7 @@ class LiveMarketHub:
         stale_after: timedelta,
         private_queue_size: int = 4_096,
         clock: Callable[[], datetime] = _utc_now,
+        bbo_decision_source: bool = False,
     ) -> None:
         if (
             not isinstance(contracts, (set, frozenset))
@@ -81,15 +84,19 @@ class LiveMarketHub:
             raise ValueError("market hub private queue size is invalid")
         if not callable(clock):
             raise ValueError("market hub clock is invalid")
+        if type(bbo_decision_source) is not bool:
+            raise ValueError("market hub decision source is invalid")
         self._contracts = frozenset(contracts)
         self._stale_after = stale_after
         self._clock = clock
+        self._bbo_decision_source = bbo_decision_source
         self._states = {item: _QuoteState() for item in self._contracts}
         self._conditions = {item: asyncio.Condition() for item in self._contracts}
         self._private: asyncio.Queue[GateStreamEvent] = asyncio.Queue(
             maxsize=private_queue_size
         )
         self._sequence = 0
+        self._bbo_sequence = 0
         self._connected = True
 
     @property
@@ -111,6 +118,10 @@ class LiveMarketHub:
     @property
     def latest_sequence(self) -> int:
         return self._sequence
+
+    @property
+    def latest_bbo_sequence(self) -> int:
+        return self._bbo_sequence
 
     def add_contract(self, contract: str) -> None:
         if not isinstance(contract, str) or _CONTRACT_RE.fullmatch(contract) is None:
@@ -134,34 +145,47 @@ class LiveMarketHub:
             raise MarketDataUnavailable("market clock is invalid")
         return result.astimezone(timezone.utc)
 
-    @staticmethod
-    def _quote(contract: str, state: _QuoteState) -> ExecutableQuote | None:
+    def _quote(self, contract: str, state: _QuoteState) -> ExecutableQuote | None:
         if (
-            state.last is None
-            or state.bid is None
+            state.bid is None
             or state.ask is None
-            or state.trade_exchange_at is None
             or state.book_exchange_at is None
-            or state.trade_received_at is None
             or state.book_received_at is None
         ):
             return None
-        return ExecutableQuote(
-            contract=contract,
-            last=state.last,
-            bid=state.bid,
-            ask=state.ask,
+        if self._bbo_decision_source:
+            last = (state.bid + state.ask) / Decimal("2")
+            exchange_at = state.book_exchange_at
+            received_at = state.book_received_at
+            updated_received_at = state.book_received_at
+        else:
+            if (
+                state.last is None
+                or state.trade_exchange_at is None
+                or state.trade_received_at is None
+            ):
+                return None
+            last = state.last
             # The conservative combined timestamp prevents either component
             # from making a half-stale quote look newer than it is.  Keep the
             # component proofs as well so execution gates can validate both.
-            exchange_at=min(state.trade_exchange_at, state.book_exchange_at),
-            received_at=min(state.trade_received_at, state.book_received_at),
+            exchange_at = min(state.trade_exchange_at, state.book_exchange_at)
+            received_at = min(state.trade_received_at, state.book_received_at)
+            updated_received_at = state.updated_received_at
+        return ExecutableQuote(
+            contract=contract,
+            last=last,
+            bid=state.bid,
+            ask=state.ask,
+            exchange_at=exchange_at,
+            received_at=received_at,
             sequence=state.sequence,
             trade_exchange_at=state.trade_exchange_at,
             book_exchange_at=state.book_exchange_at,
             trade_received_at=state.trade_received_at,
             book_received_at=state.book_received_at,
-            updated_received_at=state.updated_received_at,
+            updated_received_at=updated_received_at,
+            bbo_sequence=state.bbo_sequence,
         )
 
     async def publish(self, event: GateStreamEvent) -> ExecutableQuote | None:
@@ -201,6 +225,8 @@ class LiveMarketHub:
                 state.trade_exchange_at = event.occurred_at
                 state.trade_received_at = received_at
                 state.updated_received_at = received_at
+                if self._bbo_decision_source:
+                    return None
             else:
                 try:
                     bid = event.payload["bid"]
@@ -220,6 +246,12 @@ class LiveMarketHub:
                     and event.occurred_at < state.book_exchange_at
                 ):
                     return None
+                # This is the canonical decision sequence shared with the Rust
+                # Gate decoder.  Every valid, subscribed BBO advances it, even
+                # when the business quote is an exact duplicate and is later
+                # coalesced away by this hub.
+                self._bbo_sequence += 1
+                state.bbo_sequence = self._bbo_sequence
                 if (
                     state.book_exchange_at is not None
                     and event.occurred_at == state.book_exchange_at
@@ -293,10 +325,13 @@ class LiveMarketHub:
             state = self._states[contract]
             if self._quote(contract, state) is None:
                 raise MarketDataUnavailable(f"market quote is incomplete for {contract}")
+            if state.book_received_at is None or state.book_received_at < cutoff:
+                raise MarketDataUnavailable(f"market quote is stale for {contract}")
             if (
-                state.trade_received_at is None
-                or state.book_received_at is None
-                or state.trade_received_at < cutoff
-                or state.book_received_at < cutoff
+                not self._bbo_decision_source
+                and (
+                    state.trade_received_at is None
+                    or state.trade_received_at < cutoff
+                )
             ):
                 raise MarketDataUnavailable(f"market quote is stale for {contract}")

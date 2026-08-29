@@ -61,6 +61,26 @@ def test_first_tick_opens_equal_long_and_short_from_margin() -> None:
     )
 
 
+def test_bbo_market_opens_long_at_ask_and_short_at_bid() -> None:
+    state = replace(
+        empty_state("100"),
+        market=MarketState(
+            D("100"),
+            D("100"),
+            NOW,
+            bid_price=D("90"),
+            ask_price=D("110"),
+        ),
+    )
+
+    decision = ExecutionEngine().decide(state)
+
+    assert decision.actions == (
+        CreateOrdinaryAction(Side.LONG, D("9"), "initial", False, 0),
+        CreateOrdinaryAction(Side.SHORT, D("11"), "initial", False, 0),
+    )
+
+
 def test_long_replenishment_tracks_lower_extremum_and_rounds_to_gate_tick() -> None:
     side = SideExecutionState(
         side=Side.LONG,

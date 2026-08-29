@@ -21,6 +21,8 @@ from app.services.group_aggregation_repository import (
     GroupAggregationRepository,
 )
 from app.services.live_market_hub import MarketDataUnavailable
+from app.services.live_group_runtime import LiveGroupExecutionWorker
+from app.services.market_engine_shadow import MarketEngineShadowRuntime
 from tests.cross_symbol_fixtures import cross_symbol_context
 from tests.test_group_aggregation_repository import plan
 
@@ -91,7 +93,14 @@ def test_terminal_dispatch_requires_exact_recovered_fill_quantity() -> None:
     assert result.fills == ()
 
 
-def build(tmp_path, *, owner_contract="ETH_USDT", clock=None):
+def build(
+    tmp_path,
+    *,
+    owner_contract="ETH_USDT",
+    clock=None,
+    decision_observer=None,
+    decision_completed_observer=None,
+):
     database, ids = cross_symbol_context(tmp_path)
     repo = GroupAggregationRepository(database)
     group = repo.upsert_tracking_group(plan(ids))
@@ -105,6 +114,16 @@ def build(tmp_path, *, owner_contract="ETH_USDT", clock=None):
         owner_contract=owner_contract,
         dispatcher=dispatcher,
         **({"clock": clock} if clock is not None else {}),
+        **(
+            {"decision_observer": decision_observer}
+            if decision_observer is not None
+            else {}
+        ),
+        **(
+            {"decision_completed_observer": decision_completed_observer}
+            if decision_completed_observer is not None
+            else {}
+        ),
     )
     return database, ids, repo, group, hub, dispatcher, executor
 
@@ -407,6 +426,243 @@ async def test_snapshot_trigger_freezes_version_before_first_gate_post(
         == "completed"
     )
     assert [item.contract for item in gate.orders] == ["ETH_USDT", "BTC_USDT"]
+
+
+@pytest.mark.asyncio
+async def test_snapshot_trigger_observes_cross_decision_before_metric_write_and_gate(
+    tmp_path,
+) -> None:
+    observations = []
+    completions = []
+    holder = {}
+
+    async def observe(decision):
+        repo = holder["repo"]
+        gate = holder["gate"]
+        assert repo.group(decision.group.id).status == "tracking"
+        assert gate.orders == []
+        observations.append(decision)
+
+    async def complete(decision):
+        assert decision is observations[0]
+        assert [item.contract for item in holder["gate"].orders] == [
+            "ETH_USDT",
+            "BTC_USDT",
+        ]
+        assert holder["repo"].group(decision.group.id).status == "completed"
+        completions.append(decision)
+
+    _database, _ids, repo, group, hub, gate, executor = build(
+        tmp_path,
+        decision_observer=observe,
+        decision_completed_observer=complete,
+    )
+    holder.update(repo=repo, gate=gate)
+    observed_at = datetime.now(timezone.utc)
+    hub.quotes["ETH_USDT"] = Quote("79", "80")
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=1,
+            decision_receive_sequence=101,
+            observed_at=observed_at,
+        )
+        == "tracking"
+    )
+    hub.quotes["ETH_USDT"] = Quote("84", "85")
+
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=2,
+            decision_receive_sequence=102,
+            observed_at=observed_at,
+        )
+        == "completed"
+    )
+    assert len(observations) == 1
+    observation = observations[0]
+    assert observation.group is group
+    assert observation.metric.group_version == group.version
+    assert observation.source_quote is hub.quotes["ETH_USDT"]
+    assert observation.target_quote is hub.quotes["BTC_USDT"]
+    assert observation.metric.quote_sequence == 2
+    assert observation.receive_sequence == 102
+    assert completions == [observation]
+
+
+@pytest.mark.asyncio
+async def test_snapshot_trigger_revalidates_freshness_after_shadow_observer(
+    tmp_path, monkeypatch
+) -> None:
+    now = [datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)]
+    observations = []
+
+    def observe(decision):
+        observations.append(decision)
+        now[0] += timedelta(milliseconds=201)
+
+    _database, _ids, repo, group, hub, gate, executor = build(
+        tmp_path,
+        clock=lambda: now[0],
+        decision_observer=observe,
+    )
+    writes = []
+    original_write = repo.write_metric
+
+    def counted_write(metric):
+        writes.append(metric)
+        return original_write(metric)
+
+    monkeypatch.setattr(repo, "write_metric", counted_write)
+    observed_at = now[0]
+    hub.quotes["ETH_USDT"] = Quote("79", "80")
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=1,
+            decision_receive_sequence=101,
+            observed_at=observed_at,
+        )
+        == "tracking"
+    )
+    hub.quotes["ETH_USDT"] = Quote("84", "85")
+
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=2,
+            decision_receive_sequence=102,
+            observed_at=observed_at,
+        )
+        == "stale"
+    )
+    assert len(observations) == 1
+    assert writes == []
+    assert gate.orders == []
+    assert repo.group(group.id).status == "tracking"
+
+
+@pytest.mark.asyncio
+async def test_shadow_cross_completion_acks_frozen_pre_fill_identities_after_two_leg_dispatch(
+    tmp_path,
+) -> None:
+    holder = {}
+    completed: list[tuple[str, ...]] = []
+
+    def observe(decision):
+        holder["owner"]._observe_cross_symbol_shadow_decision(decision)
+
+    def complete(decision):
+        holder["owner"]._complete_cross_symbol_shadow_decision(decision)
+
+    database, ids, repo, group, hub, gate, executor = build(
+        tmp_path,
+        decision_observer=observe,
+        decision_completed_observer=complete,
+    )
+    runtime = MarketEngineShadowRuntime(
+        strategy_group_id=ids["group"],
+        database=database,
+        clock_ms=lambda: 1_000,
+    )
+    runtime.install_snapshot(
+        SimpleNamespace(
+            strategy_group_id=ids["group"],
+            engine_generation="gen-cross-freeze",
+            config_version=3,
+            state_version=5,
+        )
+    )
+    owner = object.__new__(LiveGroupExecutionWorker)
+    owner._market_engine_shadow_runtime = runtime
+    owner._market_engine_shadow_lifecycle = SimpleNamespace(
+        authoritative_completed=completed.append
+    )
+    owner._market_engine_cross_shadow_identities = {}
+    holder["owner"] = owner
+    observed_at = datetime.now(timezone.utc)
+    hub.quotes["ETH_USDT"] = Quote("79", "80")
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=1,
+            decision_receive_sequence=101,
+            observed_at=observed_at,
+        )
+        == "tracking"
+    )
+    hub.quotes["ETH_USDT"] = Quote("84", "85")
+
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=2,
+            decision_receive_sequence=102,
+            observed_at=observed_at,
+        )
+        == "completed"
+    )
+
+    assert [item.role for item in gate.orders] == ["source", "target"]
+    assert repo.group(group.id).status == "completed"
+    assert len(completed) == 1
+    assert len(completed[0]) == 2
+    assert len(set(completed[0])) == 1
+    assert owner._market_engine_cross_shadow_identities == {}
+    assert runtime.comparator.promotion_eligible is True
+    runtime.finalize()
+
+
+@pytest.mark.asyncio
+async def test_cross_decision_observer_failure_does_not_stop_python_fire(
+    tmp_path,
+) -> None:
+    def broken(_decision):
+        raise RuntimeError("shadow observer failed")
+
+    _database, _ids, _repo, group, hub, gate, executor = build(
+        tmp_path, decision_observer=broken
+    )
+    observed_at = datetime.now(timezone.utc)
+    hub.quotes["ETH_USDT"] = Quote("79", "80")
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=1,
+            decision_receive_sequence=1,
+            observed_at=observed_at,
+        )
+        == "tracking"
+    )
+    hub.quotes["ETH_USDT"] = Quote("84", "85")
+
+    assert (
+        await executor.on_market_change(
+            group.id,
+            group.source_run_id,
+            group_snapshot=group,
+            quote_sequence=2,
+            decision_receive_sequence=2,
+            observed_at=observed_at,
+        )
+        == "completed"
+    )
+    assert [item.role for item in gate.orders] == ["source", "target"]
 
 
 @pytest.mark.asyncio

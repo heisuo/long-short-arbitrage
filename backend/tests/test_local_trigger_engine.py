@@ -53,6 +53,22 @@ def test_replenishment_recross_emits_market_open_not_price_order() -> None:
     assert decision.state.triggered is True
 
 
+def test_shadow_side_aware_open_uses_long_ask_instead_of_latest_trade() -> None:
+    state = LocalTriggerState(
+        trigger_price=Decimal("101"),
+        trigger_rule="gte",
+        signal=signal(
+            purpose="replenishment", side=Side.LONG, reduce_only=False
+        ),
+    )
+
+    decision = LocalTriggerEngine(side_aware_open_prices=True).advance(
+        state, quote(last="100", bid="100", ask="101")
+    )
+
+    assert decision.market_signal == state.signal
+
+
 def test_reconnected_replenishment_far_beyond_trigger_waits_for_return_and_recross() -> None:
     state = LocalTriggerState(
         trigger_price=Decimal("91"),

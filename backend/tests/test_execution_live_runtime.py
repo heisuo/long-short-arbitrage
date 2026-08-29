@@ -1090,6 +1090,141 @@ async def test_group_quote_can_pause_replenishment_without_blocking_initial() ->
 
 
 @pytest.mark.asyncio
+async def test_group_quote_observes_final_python_decision_before_execution() -> None:
+    worker = object.__new__(LiveStrategyWorker)
+    worker._runtime_mode = "group_websocket"
+    worker._group_contract = object()
+    worker._group_restore_next_quote = False
+    worker._group_local_trigger_states = {}
+    worker._holder = "group-shadow-observer-test"
+    worker._assert_group_has_no_live_price_orders = lambda _run_id: None
+
+    process_calls = []
+
+    async def process(_run_id):
+        process_calls.append("processed")
+        return None
+
+    async def resume(_run_id):
+        return None
+
+    worker._resume_prepared_orders = resume
+    worker._process_completed_orders = process
+    side_state = SimpleNamespace(side=Side.LONG, active_batches=lambda: ())
+    loaded = SimpleNamespace(state=SimpleNamespace(sides=(side_state,)))
+    worker._projection = SimpleNamespace(load=lambda *_args, **_kwargs: loaded)
+    trigger = LocalTriggerState(
+        trigger_price=Decimal("100"),
+        trigger_rule="gte",
+        signal=MarketSignal(
+            purpose="take_profit",
+            side=Side.LONG,
+            quantity=Decimal("1"),
+            reduce_only=True,
+            layer_no=1,
+        ),
+    )
+    worker._engine = SimpleNamespace(
+        decide=lambda _state: ExecutionDecision(
+            actions=(), projections=(), local_triggers=(trigger,)
+        )
+    )
+    worker._local_trigger = LocalTriggerEngine()
+    order = []
+    observed = []
+
+    async def observe(batch):
+        order.append("observe")
+        observed.append(batch)
+
+    async def completed(batch):
+        assert batch is observed[0]
+        assert order == ["observe", "execute"]
+        assert process_calls == ["processed", "processed"]
+        order.append("complete")
+
+    async def execute(_loaded, decision, *, holder_id):
+        order.append("execute")
+        assert [item.purpose for item in decision.actions] == ["take_profit"]
+
+    worker._actions = SimpleNamespace(execute=execute)
+    run = StrategyRun(id=70, contract="BTC_USDT")
+    market = ExecutableQuote(
+        contract="BTC_USDT",
+        last=Decimal("101"),
+        bid=Decimal("100"),
+        ask=Decimal("101"),
+        exchange_at=NOW,
+        received_at=NOW,
+        sequence=9,
+    )
+
+    await worker.step_group_quote(
+        run,
+        market,
+        decision_observer=observe,
+        decision_completed_observer=completed,
+    )
+
+    assert order == ["observe", "execute", "complete"]
+    assert len(observed) == 1
+    assert observed[0].loaded is loaded
+    assert observed[0].quote is market
+    assert observed[0].decision.actions[0].purpose == "take_profit"
+    assert observed[0].trigger_states == (trigger,)
+
+
+@pytest.mark.asyncio
+async def test_group_quote_shadow_observer_failure_does_not_stop_python_execution() -> None:
+    worker = object.__new__(LiveStrategyWorker)
+    worker._runtime_mode = "group_websocket"
+    worker._group_contract = object()
+    worker._group_restore_next_quote = False
+    worker._group_local_trigger_states = {}
+    worker._holder = "group-shadow-fail-open-test"
+    worker._assert_group_has_no_live_price_orders = lambda _run_id: None
+
+    async def no_op(_run_id):
+        return None
+
+    worker._resume_prepared_orders = no_op
+    worker._process_completed_orders = no_op
+    loaded = SimpleNamespace(state=SimpleNamespace(sides=()))
+    worker._projection = SimpleNamespace(load=lambda *_args, **_kwargs: loaded)
+    worker._engine = SimpleNamespace(
+        decide=lambda _state: ExecutionDecision(
+            actions=(
+                CreateOrdinaryAction(Side.LONG, Decimal("1"), "initial", False, 0),
+            ),
+            projections=(),
+        )
+    )
+    executed = []
+
+    def broken_observer(_batch):
+        raise RuntimeError("shadow audit unavailable")
+
+    async def execute(_loaded, decision, *, holder_id):
+        executed.extend(decision.actions)
+
+    worker._actions = SimpleNamespace(execute=execute)
+    run = StrategyRun(id=71, contract="BTC_USDT")
+    market = ExecutableQuote(
+        contract="BTC_USDT",
+        last=Decimal("100"),
+        bid=Decimal("99"),
+        ask=Decimal("101"),
+        exchange_at=NOW,
+        received_at=NOW,
+        sequence=10,
+    )
+
+    await worker.step_group_quote(run, market, decision_observer=broken_observer)
+
+    assert [item.purpose for item in executed] == ["initial"]
+
+
+@pytest.mark.asyncio
 async def test_group_quote_blocks_normal_close_on_quantity_locked_side() -> None:
     worker = object.__new__(LiveStrategyWorker)
     worker._runtime_mode = "group_websocket"
@@ -3614,6 +3749,13 @@ def test_projection_exposes_one_exact_active_cross_group(tmp_path):
         item.planned_quantity
         for item in long_state.cross_aggregate_group.opposite_allocations
     ) == Decimal("2")
+    assert all(
+        type(item.allocation_id) is int and item.allocation_id > 0
+        for item in (
+            *long_state.cross_aggregate_group.initiator_allocations,
+            *long_state.cross_aggregate_group.opposite_allocations,
+        )
+    )
 
     with database.session() as session:
         group_row = session.get(CrossAggregateGroup, group.id)

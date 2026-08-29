@@ -102,6 +102,26 @@ class CrossSymbolDispatchResult:
             raise ValueError("unknown dispatch cannot claim fills")
 
 
+@dataclass(frozen=True, slots=True)
+class CrossSymbolDecisionObservation:
+    """Frozen Python cross-symbol evidence captured before any durable mutation."""
+
+    group: object
+    metric: AggregateMetric
+    source_quote: object
+    target_quote: object
+    receive_sequence: int
+    observed_at: datetime
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.metric, AggregateMetric):
+            raise ValueError("cross-symbol decision metric is invalid")
+        if type(self.receive_sequence) is not int or self.receive_sequence < 1:
+            raise ValueError("cross-symbol decision sequence is invalid")
+        if not isinstance(self.observed_at, datetime) or self.observed_at.tzinfo is None:
+            raise ValueError("cross-symbol decision time is invalid")
+
+
 @dataclass(slots=True)
 class _AggregateTracker:
     formula: LinearAggregateFormula
@@ -397,6 +417,12 @@ class CrossSymbolExecutor:
         owner_contract: str,
         dispatcher: CrossSymbolDispatcher,
         clock: Callable[[], datetime] | None = None,
+        decision_observer: Callable[[CrossSymbolDecisionObservation], object]
+        | None = None,
+        decision_completed_observer: Callable[
+            [CrossSymbolDecisionObservation], object
+        ]
+        | None = None,
     ) -> None:
         if not isinstance(database, Database) or not isinstance(
             repository, GroupAggregationRepository
@@ -410,6 +436,12 @@ class CrossSymbolExecutor:
             raise ValueError("cross-symbol dispatcher is invalid")
         if clock is not None and not callable(clock):
             raise ValueError("cross-symbol clock is invalid")
+        if decision_observer is not None and not callable(decision_observer):
+            raise ValueError("cross-symbol decision observer is invalid")
+        if decision_completed_observer is not None and not callable(
+            decision_completed_observer
+        ):
+            raise ValueError("cross-symbol completion observer is invalid")
         self._database = database
         self._repository = repository
         self._market_hub = market_hub
@@ -417,6 +449,8 @@ class CrossSymbolExecutor:
         self._owner_contract = owner_contract
         self._dispatcher = dispatcher
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._decision_observer = decision_observer
+        self._decision_completed_observer = decision_completed_observer
         self._checkpoint = AggregateMetricCheckpoint(
             sink=repository,
             interval=timedelta(seconds=1),
@@ -518,6 +552,21 @@ class CrossSymbolExecutor:
         )
         self._tier_cache[key] = tiers
         return tiers
+
+    @staticmethod
+    async def _notify_shadow_observer(callback, observation) -> None:
+        if callback is None:
+            return
+        try:
+            result = callback(observation)
+            if inspect.isawaitable(result):
+                result = await result
+            if result is not None:
+                raise RuntimeError("cross-symbol shadow observer returned a value")
+        except Exception:
+            # Python remains authoritative; the production wrapper closes the
+            # promotion gate before any callback failure returns here.
+            pass
 
     def flush_metrics(self) -> int:
         return self._checkpoint.flush_all()
@@ -748,6 +797,7 @@ class CrossSymbolExecutor:
         *,
         group_snapshot=None,
         quote_sequence: int = 0,
+        decision_receive_sequence: int | None = None,
         observed_at: datetime | None = None,
     ) -> str:
         group = group_snapshot or self._repository.group(group_id)
@@ -807,26 +857,58 @@ class CrossSymbolExecutor:
                         group.id, snapshot_version=group.version
                     )
                     return "stale"
-                if not self._repository.write_metric(metric):
-                    self._discard_snapshot_state(
-                        group.id, snapshot_version=group.version
+                observation = None
+                if (
+                    self._decision_observer is not None
+                    or self._decision_completed_observer is not None
+                ):
+                    observation = CrossSymbolDecisionObservation(
+                        group=group,
+                        metric=metric,
+                        source_quote=source_quote,
+                        target_quote=target_quote,
+                        receive_sequence=decision_receive_sequence,
+                        observed_at=observed,
                     )
-                    return "stale"
-                self._checkpoint.discard(group.id)
                 try:
-                    result = await self.fire(
-                        group.id, expected_version=metric.group_version
+                    await self._notify_shadow_observer(
+                        self._decision_observer, observation
                     )
-                except GroupAggregationConflict:
-                    self._discard_snapshot_state(
-                        group.id, snapshot_version=group.version
+                    if not self._snapshot_candidate_is_current(
+                        group,
+                        quote_sequence=quote_sequence,
+                        observed_at=observed,
+                        source_quote=source_quote,
+                        target_quote=target_quote,
+                    ):
+                        self._discard_snapshot_state(
+                            group.id, snapshot_version=group.version
+                        )
+                        return "stale"
+                    if not self._repository.write_metric(metric):
+                        self._discard_snapshot_state(
+                            group.id, snapshot_version=group.version
+                        )
+                        return "stale"
+                    self._checkpoint.discard(group.id)
+                    try:
+                        result = await self.fire(
+                            group.id, expected_version=metric.group_version
+                        )
+                    except GroupAggregationConflict:
+                        self._discard_snapshot_state(
+                            group.id, snapshot_version=group.version
+                        )
+                        return "stale"
+                    if result != "tracking":
+                        self._discard_snapshot_state(
+                            group.id, snapshot_version=group.version
+                        )
+                    return result
+                finally:
+                    await self._notify_shadow_observer(
+                        self._decision_completed_observer, observation
                     )
-                    return "stale"
-                if result != "tracking":
-                    self._discard_snapshot_state(
-                        group.id, snapshot_version=group.version
-                    )
-                return result
             self._checkpoint.flush_due(self._clock())
             return "tracking"
         metrics = combined_profit_rate(
@@ -860,6 +942,7 @@ class CrossSymbolExecutor:
 
 __all__ = [
     "CrossSymbolDispatchResult",
+    "CrossSymbolDecisionObservation",
     "CrossSymbolExecutionError",
     "CrossSymbolExecutor",
     "CrossSymbolFill",

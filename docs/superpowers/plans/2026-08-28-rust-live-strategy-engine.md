@@ -621,25 +621,44 @@ git commit -m "feat: execute validated rust candidates"
 - Produces canonical `DecisionTrace` records from both Python and Rust.
 - Produces CLI JSON metrics: event count, candidate count, mismatches, p50/p99 latency, CPU time, max batch, and buffer high-water mark.
 
-- [ ] **Step 1: Write shadow comparator tests**
+- [x] **Step 1: Write shadow comparator tests**
 
 Match traces by trigger identity and state versions, not wall-clock candidate arrival. Decimal values, batch allocations, target identity, and candidate purpose must be exact. Record both sides of every mismatch and close promotion eligibility without stopping the currently active Python engine.
 
-- [ ] **Step 2: Write a replay test for global cross-symbol ordering**
+- [x] **Step 2: Write a replay test for global cross-symbol ordering**
 
 Replay a fixture where ETH reaches profit before BTC changes and a second fixture with the reverse order. Assert different evidence and deterministic repeated output.
 
-- [ ] **Step 3: Implement replay and live shadow metrics**
+- [x] **Step 3: Implement replay and live shadow metrics**
 
 Shadow Rust receives the same active configuration and public BBOs but has no execution dispatch path. Persist only one-second health/checkpoint summaries and mismatch events, never every quote.
 
-- [ ] **Step 4: Run 1x, 2x, and burst replay gates**
+- [x] **Step 4: Run 1x, 2x, and burst replay gates**
 
-Run: `backend/.venv/Scripts/python.exe -m app.cli.market_engine_replay --fixture backend/tests/fixtures/live_group_market_capture.ndjson --speeds 1,2,burst --json-output artifacts/market-engine-replay.json`
+Run: `backend/.venv/Scripts/python.exe -m app.cli.market_engine_replay --fixture backend/tests/fixtures/live_group_market_replay.ndjson --snapshot backend/tests/fixtures/live_group_market_replay.scenario.json --performance-fixture backend/tests/fixtures/live_group_market_capture.ndjson --performance-snapshot backend/tests/fixtures/live_group_market_capture.snapshot.json --speeds 1,2,burst --json-output artifacts/market-engine-replay.json`
 
 Expected: zero mismatches; 2x p50 <= 60 ms; p99 <= 120 ms; zero overflow.
 
-- [ ] **Step 5: Commit shadow and replay tooling**
+The five-stage parity fixture gates exact initial, take-profit, replenishment,
+same-symbol, and cross-symbol evidence (including dual-side nonzero-spread BBO
+pricing). The 2x latency limits apply only to the separate 3001-row performance
+capture, not to the short correctness scenario's deliberately spaced events.
+Production shadow mode uses BBO as its sole decision/freshness source (trade
+frames remain diagnostic only), and cross-symbol candidates are revalidated
+after shadow observation before any metric write or Gate dispatch.
+
+Verification evidence (2026-08-29):
+
+- Real Rust `1x`, `2x`, and `burst` parity produced 11 candidates in each run:
+  initial 5, take-profit 1, replenishment 1, same-symbol 2, cross-symbol source
+  1, and cross-symbol target 1; every run had zero mismatches and zero overflow.
+- The separate full 3001-row/1500-BBO performance replay kept the strict 2x
+  gate: p50 `50.112 ms`, p99 `90.112 ms`, buffer high-water `5`, zero overflow.
+- Remote Rust verification passed `cargo fmt --check`, Clippy with warnings
+  denied, and all 147 release tests. Local focused Python replay tests passed
+  35/35; the final nine-file BBO/runtime/shadow/execution set passed 290/290.
+
+- [x] **Step 5: Commit shadow and replay tooling**
 
 ```bash
 git add backend/app/services/market_engine_shadow.py backend/tests/test_market_engine_shadow.py backend/app/cli/market_engine_replay.py backend/tests/test_market_engine_replay.py backend/app/services/live_group_runtime.py market-engine/src/server.rs

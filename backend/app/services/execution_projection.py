@@ -149,6 +149,8 @@ class ExecutionProjectionLoader:
         latest: GateLatestTrade,
         contract: GateFuturesContract,
         now: datetime,
+        bid_price: Decimal | None = None,
+        ask_price: Decimal | None = None,
     ) -> LoadedExecutionProjection:
         if type(run_id) is not int or run_id <= 0:
             raise ValueError("run_id must be positive")
@@ -339,6 +341,7 @@ class ExecutionProjectionLoader:
                     batch_id=item.batch_id,
                     planned_quantity=item.planned_quantity,
                     applied_quantity=item.applied_quantity,
+                    allocation_id=item.id,
                 )
                 group_views[group.initiator_cycle_id] = ActiveCrossAggregateGroup(
                     id=group.id,
@@ -574,6 +577,8 @@ class ExecutionProjectionLoader:
                     latest.price,
                     latest.price,
                     observed_at,
+                    bid_price=bid_price,
+                    ask_price=ask_price,
                 ),
                 now=now,
                 contract_rules=ContractRules(

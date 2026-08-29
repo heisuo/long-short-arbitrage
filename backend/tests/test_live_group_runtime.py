@@ -31,6 +31,11 @@ from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.live_execution_worker import MarketEnginePrivateLaneStage
 from app.services.live_group_runtime import LiveGroupExecutionWorker
 from app.services.market_engine_client import MarketEngineClientFailure
+from app.services.market_engine_shadow import (
+    DatabaseShadowSink,
+    MarketEngineShadowRuntime,
+    QueuedShadowSink,
+)
 from app.services.live_market_hub import LiveMarketHub
 from tests.cross_symbol_fixtures import cross_symbol_context
 import app.services.live_group_runtime as live_group_runtime_module
@@ -538,6 +543,86 @@ async def test_new_generation_ready_snapshot_absorbs_prior_pending_recovery(
     )
 
 
+def test_shadow_mode_creates_durable_comparator_without_rust_dispatcher(
+    tmp_path,
+) -> None:
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    settings = settings.model_copy(update={"market_engine_mode": "shadow"})
+
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+    )
+
+    assert isinstance(worker._market_engine_shadow_runtime, MarketEngineShadowRuntime)
+    queued = worker._market_engine_shadow_runtime.comparator._sink
+    assert isinstance(queued, QueuedShadowSink)
+    assert isinstance(queued._delegate, DatabaseShadowSink)
+    assert worker._market_engine_shadow_lifecycle.pair_timeout_seconds == (
+        settings.execution_worker_ack_timeout_seconds
+        + settings.market_engine_health_timeout_seconds
+    )
+    assert worker._market_engine_candidate_handler is None
+    worker._market_engine_shadow_runtime.finalize()
+    assert queued.worker_alive is False
+
+
+@pytest.mark.asyncio
+async def test_connect_installs_identical_snapshot_into_rust_and_shadow_runtime(
+    tmp_path,
+) -> None:
+    database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    settings = settings.model_copy(update={"market_engine_mode": "shadow"})
+    installed: list[tuple[str, object]] = []
+    snapshot = SimpleNamespace(
+        strategy_group_id=ids["group"],
+        engine_generation="gen-exact",
+        config_version=3,
+        state_version=5,
+        positions=(),
+    )
+
+    class Client:
+        async def connect(self):
+            return None
+
+        async def install_snapshot(self, value):
+            installed.append(("rust", value))
+
+        async def aclose(self):
+            return None
+
+    class ShadowRuntime:
+        def install_snapshot(self, value):
+            installed.append(("shadow", value))
+
+        def disqualify(self, reason):
+            raise AssertionError(reason)
+
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        market_engine_client_factory=lambda **_kwargs: Client(),
+        market_engine_snapshot_builder=SimpleNamespace(
+            build=lambda _group, _generation: snapshot
+        ),
+    )
+    worker._market_engine_shadow_runtime = ShadowRuntime()
+    worker._repository = SimpleNamespace(
+        pending_market_engine_recovery_outcomes=lambda *_args: (),
+        pending_market_engine_recovery_batches=lambda *_args: (),
+    )
+
+    await worker._connect_market_engine(
+        execution_fence=ExecutionFence(), generation="gen-exact"
+    )
+
+    assert installed == [("rust", snapshot), ("shadow", snapshot)]
+    assert installed[0][1] is installed[1][1]
+
+
 @pytest.mark.asyncio
 async def test_group_account_uses_futures_identity_without_account_permission(
     tmp_path, monkeypatch
@@ -684,6 +769,7 @@ class _Stream:
                     type(self).public_event_count += 1
                     await on_event(_event(kind, contract, now))
                     on_message(now)
+                    await asyncio.sleep(0)
         self._global_stop.set()
         stop.set()
 
@@ -798,6 +884,8 @@ class _Lane:
         allow_new_positions,
         allow_replenishment,
         freshness_guard,
+        decision_observer=None,
+        decision_completed_observer=None,
     ):
         freshness_guard()
         assert blocked_cycle_sides == frozenset()
@@ -924,6 +1012,404 @@ class _CandidateThenWaitClient:
 
     def consume_candidate_claim(self, _event):
         return True
+
+
+def test_shadow_lifecycle_pairs_exact_identity_in_either_arrival_order() -> None:
+    coordinator = live_group_runtime_module._ShadowLifecycleCoordinator()
+
+    coordinator.authoritative_completed(("trigger:first",))
+    assert coordinator.ready is False
+    coordinator.rust_candidate("trigger:first")
+    assert coordinator.ready is True
+    coordinator.acknowledge()
+
+    coordinator.rust_candidate("trigger:second")
+    assert coordinator.ready is False
+    coordinator.authoritative_completed(("trigger:second",))
+    assert coordinator.ready is True
+    coordinator.acknowledge()
+
+    assert coordinator.ready is False
+
+
+def test_shadow_lifecycle_mismatch_and_one_sided_timeout_still_request_resnapshot() -> None:
+    now = [0.0]
+    coordinator = live_group_runtime_module._ShadowLifecycleCoordinator(
+        pair_timeout_seconds=0.1,
+        clock=lambda: now[0],
+    )
+
+    coordinator.authoritative_completed(("trigger:python",))
+    coordinator.rust_candidate("trigger:rust")
+    assert coordinator.ready is False
+    now[0] = 0.101
+    coordinator.expire()
+    assert coordinator.ready is True
+    assert coordinator.failure_reason == "shadow_lifecycle_identity_mismatch"
+    assert coordinator.failure_identities == (
+        ("trigger:python",),
+        ("trigger:rust",),
+    )
+    coordinator.acknowledge()
+
+    coordinator.rust_candidate("trigger:orphan")
+    now[0] = 0.202
+    coordinator.expire()
+    assert coordinator.ready is True
+    assert coordinator.failure_reason == "shadow_lifecycle_pair_timeout"
+
+
+def test_shadow_lifecycle_does_not_misclassify_crossed_concurrent_arrivals() -> None:
+    coordinator = live_group_runtime_module._ShadowLifecycleCoordinator()
+
+    coordinator.authoritative_completed(("trigger:a",))
+    coordinator.rust_candidate("trigger:b")
+    assert coordinator.ready is False
+    coordinator.authoritative_completed(("trigger:b",))
+    assert coordinator.ready is False
+    coordinator.rust_candidate("trigger:a")
+
+    assert coordinator.ready is True
+    assert coordinator.failure_reason is None
+    coordinator.acknowledge()
+    assert coordinator.ready is False
+
+
+def test_shadow_lifecycle_does_not_expire_before_execution_ack_budget() -> None:
+    now = [0.0]
+    coordinator = live_group_runtime_module._ShadowLifecycleCoordinator(
+        pair_timeout_seconds=8.0,
+        clock=lambda: now[0],
+    )
+    coordinator.rust_candidate("trigger:waiting-for-gate")
+
+    now[0] = 0.3
+    coordinator.expire()
+    assert coordinator.ready is False
+    now[0] = 7.999
+    coordinator.expire()
+    assert coordinator.ready is False
+    now[0] = 8.001
+    coordinator.expire()
+    assert coordinator.ready is True
+    assert coordinator.failure_reason == "shadow_lifecycle_pair_timeout"
+
+
+@pytest.mark.asyncio
+async def test_shadow_candidate_only_observes_and_external_failure_disqualifies() -> None:
+    worker = object.__new__(LiveGroupExecutionWorker)
+    stop = asyncio.Event()
+    frame = SimpleNamespace(message_type="order_candidate")
+    observed: list[object] = []
+    disqualified: list[str] = []
+    dispatched: list[object] = []
+
+    class Runtime:
+        def observe_rust_frame(self, event):
+            observed.append(event)
+
+        def disqualify(self, reason):
+            disqualified.append(reason)
+
+    class Client:
+        async def events(self):
+            yield frame
+            await asyncio.Event().wait()
+
+        def consume_candidate_claim(self, event):
+            assert event is frame
+            return True
+
+    def broken_external(event):
+        assert event is frame
+        stop.set()
+        raise RuntimeError("observer failed")
+
+    worker._market_engine_shadow_runtime = Runtime()
+    worker._market_engine_shadow_observer = broken_external
+    worker._market_engine_candidate_handler = dispatched.append
+
+    await asyncio.wait_for(
+        worker._consume_market_engine(
+            client=Client(),
+            mode="shadow",
+            local_stop=stop,
+            execution_fence=ExecutionFence(),
+        ),
+        timeout=0.1,
+    )
+
+    assert observed == [frame]
+    assert disqualified == ["external_rust_observer"]
+    assert dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_shadow_runtime_finalizes_unmatched_observations_on_normal_exit() -> None:
+    owner = object.__new__(LiveGroupExecutionWorker)
+    finalized: list[bool] = []
+
+    class Runtime:
+        def finalize(self):
+            finalized.append(True)
+            return False
+
+    class GroupWorker:
+        async def run(self, _stop):
+            return None
+
+        async def synchronize_market_engine(self, callback):
+            return await callback()
+
+    async def consume(**_kwargs):
+        await asyncio.Event().wait()
+
+    owner._market_engine_shadow_runtime = Runtime()
+    owner._consume_market_engine = consume
+
+    await owner._run_group_with_market_engine(
+        worker=GroupWorker(),
+        client=SimpleNamespace(),
+        mode="shadow",
+        local_stop=asyncio.Event(),
+        execution_fence=ExecutionFence(),
+        private_execution_ready=asyncio.Event(),
+        stop_events=(),
+    )
+
+    assert finalized == [True]
+
+
+@pytest.mark.asyncio
+async def test_shadow_authoritative_resnapshot_releases_candidate_for_a_second_match() -> None:
+    owner = object.__new__(LiveGroupExecutionWorker)
+    local_stop = asyncio.Event()
+    first_install = asyncio.Event()
+    second_install = asyncio.Event()
+    second_candidate = asyncio.Event()
+    observed = []
+    installed = []
+    barrier_calls = []
+    dispatched = []
+
+    class Runtime:
+        def observe_rust_frame(self, frame):
+            observed.append(("rust", frame.order_candidate.trigger_identity))
+
+        def observe_python_batch(self, batch):
+            observed.append(("python", batch))
+
+        def python_trigger_identities(self, batch):
+            return (batch,)
+
+        def install_snapshot(self, snapshot):
+            installed.append(("shadow", snapshot.state_version))
+
+        def disqualify(self, reason):
+            raise AssertionError(reason)
+
+        def finalize(self):
+            return True
+
+    class Builder:
+        version = 10
+
+        def build(self, group_id, generation):
+            type(self).version += 1
+            return SimpleNamespace(
+                strategy_group_id=group_id,
+                engine_generation=generation,
+                state_version=type(self).version,
+            )
+
+    class Client:
+        engine_generation = "gen-shadow"
+
+        async def events(self):
+            yield SimpleNamespace(
+                message_type="order_candidate",
+                order_candidate=SimpleNamespace(trigger_identity="trigger:first"),
+            )
+            await first_install.wait()
+            yield SimpleNamespace(
+                message_type="order_candidate",
+                order_candidate=SimpleNamespace(trigger_identity="trigger:second"),
+            )
+            second_candidate.set()
+            await second_install.wait()
+            local_stop.set()
+
+        def consume_candidate_claim(self, _frame):
+            return True
+
+        async def install_snapshot(self, snapshot):
+            installed.append(("rust", snapshot.state_version))
+            if len([item for item in installed if item[0] == "rust"]) == 1:
+                first_install.set()
+            else:
+                second_install.set()
+
+    class GroupWorker:
+        async def run(self, _stop):
+            owner._observe_python_shadow_decision("trigger:first")
+            owner._complete_python_shadow_decision("trigger:first")
+            await first_install.wait()
+            await second_candidate.wait()
+            owner._observe_python_shadow_decision("trigger:second")
+            owner._complete_python_shadow_decision("trigger:second")
+            await second_install.wait()
+
+        async def synchronize_market_engine(self, callback):
+            barrier_calls.append("barrier")
+            return await callback()
+
+    owner._group_id = 7
+    owner._market_engine_shadow_runtime = Runtime()
+    owner._market_engine_shadow_lifecycle = (
+        live_group_runtime_module._ShadowLifecycleCoordinator()
+    )
+    owner._market_engine_shadow_observer = None
+    owner._market_engine_candidate_handler = dispatched.append
+    owner._market_engine_snapshot_builder = Builder()
+
+    await asyncio.wait_for(
+        owner._run_group_with_market_engine(
+            worker=GroupWorker(),
+            client=Client(),
+            mode="shadow",
+            local_stop=local_stop,
+            execution_fence=ExecutionFence(),
+            private_execution_ready=asyncio.Event(),
+            stop_events=(),
+        ),
+        timeout=0.5,
+    )
+
+    assert barrier_calls == ["barrier", "barrier"]
+    assert installed == [
+        ("rust", 11),
+        ("shadow", 11),
+        ("rust", 12),
+        ("shadow", 12),
+    ]
+    assert observed == [
+        ("python", "trigger:first"),
+        ("rust", "trigger:first"),
+        ("rust", "trigger:second"),
+        ("python", "trigger:second"),
+    ]
+    assert dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_shadow_resnapshot_install_failure_retries_without_blocking_python() -> None:
+    owner = object.__new__(LiveGroupExecutionWorker)
+    stop = asyncio.Event()
+    reasons = []
+    installs = []
+    lifecycle = live_group_runtime_module._ShadowLifecycleCoordinator()
+    lifecycle.authoritative_completed(("trigger:one",))
+    lifecycle.rust_candidate("trigger:one")
+
+    class Runtime:
+        def disqualify(self, reason):
+            reasons.append(reason)
+
+        def install_snapshot(self, snapshot):
+            installs.append(("shadow", snapshot.engine_generation))
+
+    class Client:
+        engine_generation = "gen-shadow"
+
+        async def install_snapshot(self, snapshot):
+            installs.append(("rust", snapshot.engine_generation))
+            if len([item for item in installs if item[0] == "rust"]) == 1:
+                raise RuntimeError("socket write failed")
+            stop.set()
+
+    class GroupWorker:
+        async def synchronize_market_engine(self, callback):
+            return await callback()
+
+    owner._group_id = 7
+    owner._market_engine_shadow_runtime = Runtime()
+    owner._market_engine_shadow_lifecycle = lifecycle
+    owner._market_engine_snapshot_builder = SimpleNamespace(
+        build=lambda group_id, generation: SimpleNamespace(
+            strategy_group_id=group_id,
+            engine_generation=generation,
+        )
+    )
+
+    await owner._run_shadow_lifecycle_resnapshots(
+        worker=GroupWorker(),
+        client=Client(),
+        local_stop=stop,
+        stop_events=(),
+    )
+
+    assert reasons == ["shadow_authoritative_resnapshot"]
+    assert installs == [
+        ("rust", "gen-shadow"),
+        ("rust", "gen-shadow"),
+        ("shadow", "gen-shadow"),
+    ]
+    assert lifecycle.ready is False
+
+
+@pytest.mark.asyncio
+async def test_shadow_lifecycle_task_failure_disqualifies_but_group_keeps_running() -> None:
+    owner = object.__new__(LiveGroupExecutionWorker)
+    local_stop = asyncio.Event()
+    failed = asyncio.Event()
+    group_progress = []
+    reasons = []
+
+    class Runtime:
+        def disqualify(self, reason):
+            reasons.append(reason)
+            failed.set()
+
+        def finalize(self):
+            return False
+
+    class GroupWorker:
+        async def run(self, _stop):
+            await failed.wait()
+            group_progress.append("python-still-running")
+            local_stop.set()
+
+        async def synchronize_market_engine(self, callback):
+            return await callback()
+
+    class Client:
+        async def events(self):
+            if False:
+                yield None
+            await asyncio.Event().wait()
+
+    async def broken_lifecycle(**_kwargs):
+        raise RuntimeError("unexpected coordinator failure")
+
+    owner._market_engine_shadow_runtime = Runtime()
+    owner._market_engine_shadow_lifecycle = (
+        live_group_runtime_module._ShadowLifecycleCoordinator()
+    )
+    owner._market_engine_shadow_observer = None
+    owner._run_shadow_lifecycle_resnapshots = broken_lifecycle
+
+    await owner._run_group_with_market_engine(
+        worker=GroupWorker(),
+        client=Client(),
+        mode="shadow",
+        local_stop=local_stop,
+        execution_fence=ExecutionFence(),
+        private_execution_ready=asyncio.Event(),
+        stop_events=(),
+    )
+
+    assert group_progress == ["python-still-running"]
+    assert reasons[0] == "shadow_lifecycle_task"
 
 
 class _RoutedLaneWorker:
@@ -1452,6 +1938,61 @@ async def test_market_engine_modes_keep_one_decision_owner_and_private_runtime(
 
 
 @pytest.mark.asyncio
+async def test_shadow_runtime_steps_python_lane_from_book_without_trade(tmp_path) -> None:
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    settings = settings.model_copy(update={"market_engine_mode": "shadow"})
+    stop = asyncio.Event()
+    _Lane.steps = []
+
+    class BookOnlyStream:
+        def __init__(self, global_stop: asyncio.Event):
+            self._global_stop = global_stop
+
+        async def observe(
+            self,
+            *,
+            contracts,
+            on_ready,
+            on_message,
+            on_event,
+            stop: asyncio.Event,
+            include_public_channels,
+            **_kwargs,
+        ):
+            assert include_public_channels is True
+            on_ready()
+            now = datetime.now(timezone.utc)
+            for contract in contracts:
+                await on_event(_event("book_ticker", contract, now))
+                on_message(now)
+                await asyncio.sleep(0)
+            self._global_stop.set()
+            stop.set()
+
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        holder_id="shadow-book-only-test",
+        stream_factory=lambda: BookOnlyStream(stop),
+        lane_factory=lambda **kwargs: _Lane(**kwargs),
+        market_engine_client_factory=lambda **kwargs: _EngineClient(**kwargs),
+        market_engine_snapshot_builder=_EngineSnapshotBuilder(database),
+    )
+
+    async def account(_connection, _contracts):
+        return "1", "key", "secret"
+
+    worker._account = account
+    await worker.run(stop)
+
+    assert sorted(contract for contract, _new, _add in _Lane.steps) == [
+        "BTC_USDT",
+        "ETH_USDT",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_quote_decision_blocks_sources_active_before_or_after_refresh(
     tmp_path, monkeypatch
 ) -> None:
@@ -1554,7 +2095,7 @@ async def test_cross_quote_wakes_only_aggregate_groups_dependent_on_contract(
             return frozenset()
 
     class CapturingCrossExecutor:
-        calls: list[tuple[int, int, int, object, int, datetime]] = []
+        calls: list[tuple[int, int, int, object, int, int, datetime]] = []
 
         def __init__(self, *, owner_symbol_id, **_kwargs):
             self.owner_symbol_id = owner_symbol_id
@@ -1566,6 +2107,7 @@ async def test_cross_quote_wakes_only_aggregate_groups_dependent_on_contract(
             *,
             group_snapshot=None,
             quote_sequence=-1,
+            decision_receive_sequence=-1,
             observed_at=None,
         ):
             type(self).calls.append(
@@ -1575,6 +2117,7 @@ async def test_cross_quote_wakes_only_aggregate_groups_dependent_on_contract(
                     source_run_id,
                     group_snapshot,
                     quote_sequence,
+                    decision_receive_sequence,
                     observed_at,
                 )
             )
@@ -1638,6 +2181,7 @@ async def test_cross_quote_wakes_only_aggregate_groups_dependent_on_contract(
             ids["BTC_USDT:run"],
             groups[0],
             quote.sequence,
+            quote.bbo_sequence,
             quote.received_at,
         )
     ]
