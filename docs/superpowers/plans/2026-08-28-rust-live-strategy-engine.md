@@ -722,7 +722,7 @@ git commit -m "feat: show rust engine health in position audit"
 
 Build with a pinned Rust image, copy only the release binary and CA certificates into a slim non-root runtime, mount no database or secrets, and share only `/run/gate-quant` with the worker.
 
-- [ ] **Step 2: Run the complete local verification suite**
+- [x] **Step 2: Run the complete local verification suite**
 
 Run: `docker compose build market-engine api worker web`
 
@@ -733,6 +733,20 @@ Run: `backend/.venv/Scripts/python.exe -m pytest backend/tests -q`
 Run: `cd frontend && npm test -- --run && npm run build`
 
 Expected: every command exits 0.
+
+Verification evidence (2026-08-29): the final backend suite passed 2565/2565,
+the frontend suite passed 31/31 and its production build completed, and the
+Rust release suite passed all 152 tests after `cargo fmt --check` and strict
+Clippy. The exact `85c0469` image also completed a real Gate TLS connection,
+accepted the production SOXL subscription, and completed `EngineReady` for an
+idle real-database snapshot. SOXL itself correctly remained not-ready during
+the weekend because Gate emitted no fresh BBO after subscription.
+
+The verified image was installed on the server as a healthy standby sidecar
+while the unchanged Worker remained in `MARKET_ENGINE_MODE=python`. Shadow and
+promotion stay deliberately unchecked until SOXL resumes emitting fresh BBOs;
+entering shadow during the closed session would fail the required fresh-quote
+handshake and unnecessarily pause the live group.
 
 - [ ] **Step 3: Deploy shadow mode without changing live order ownership**
 
