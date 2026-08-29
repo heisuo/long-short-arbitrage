@@ -15,6 +15,7 @@ from app.core.security import SecretBox
 from app.models import (
     ApiConnection,
     AuditLog,
+    ContractCache,
     CrossAggregateGroup,
     ExecutionCycleRuntime,
     ExecutionFill,
@@ -23,8 +24,11 @@ from app.models import (
     ManagedOrder,
     NotificationOutbox,
     NotificationSetting,
+    PositionAuditSnapshot,
     SideCycle,
     StrategyConfig,
+    StrategyGroup,
+    StrategyGroupSymbol,
     StrategyRun,
     VirtualBatch,
 )
@@ -52,6 +56,7 @@ from app.services.live_execution_worker import (
     LiveExecutionError,
     LiveExecutionNotificationSink,
     LiveStrategyWorker,
+    MarketEnginePrivateLaneStage,
     _bootstrap_action_prefix,
     _initial_fill_recovery_request,
     _opening_contract_quantity,
@@ -127,70 +132,32 @@ async def test_group_private_manual_order_is_rejected_before_recovery(tmp_path) 
 
 
 @pytest.mark.asyncio
-async def test_group_private_fill_handoff_uses_only_repository_post_commit_receipt() -> None:
-    events: list[str] = []
-    payload = {"candidate_id": "cand-fill", "intent_id": "intent:41"}
+async def test_bound_group_rust_lane_forbids_legacy_single_lane_fill_finalize() -> None:
     worker = object.__new__(LiveStrategyWorker)
     worker._runtime_mode = "group_websocket"
     worker._market_engine_dispatcher = SimpleNamespace()
     worker._market_engine_group_id = 7
-    worker._market_engine_generation = "gen-fill"
-    worker._assert_group_private_order_identity = lambda *_args: None
-
-    class Reconciler:
-        async def recover_fills(self, _request):
-            return CoordinationResult("completed", "recover_fills", None)
+    worker._market_engine_generation = "gen-strict-group"
 
     class Repository:
         def committed_market_engine_no_fills(self, *_args, **_kwargs):
-            return ()
+            pytest.fail("group-rust cannot claim recovery through a single lane")
 
-        def committed_market_engine_fills(
-            self, group_id, generation, run_id, *, aggregate_receipts
-        ):
-            events.append("repository_after_commit")
-            assert (group_id, generation, run_id) == (7, "gen-fill", 11)
-            assert aggregate_receipts == ()
-            return (payload,)
+        def committed_market_engine_fills(self, *_args, **_kwargs):
+            pytest.fail("group-rust cannot claim recovery through a single lane")
 
-    class Dispatcher:
-        async def apply_committed_fill(self, fill):
-            events.append("send_apply_fill")
-            assert fill.payload is payload
-
-    async def process(_run_id):
-        events.append("ledger_committed")
-
-    async def audit(_run_id):
-        events.append("gate_ledger_matched")
-
-    worker._reconciler = Reconciler()
     worker._repository = Repository()
-    worker._market_engine_dispatcher = Dispatcher()
-    worker._market_engine_cross_fill_receipts = []
-    worker._process_completed_orders = process
-    worker._assert_position_ledger_match = audit
-    worker.invalidate_group_market_state = lambda: events.append("invalidate")
-    event = GateStreamEvent(
-        kind="private",
-        channel="futures.usertrades",
-        event="update",
-        occurred_at=NOW,
+    stage = MarketEnginePrivateLaneStage(
+        worker=worker,
+        run_id=11,
         contract="BTC_USDT",
-        identifier="trade-1",
     )
 
-    await worker.apply_group_private_event(
-        StrategyRun(id=11, contract="BTC_USDT"), event
-    )
-
-    assert events == [
-        "ledger_committed",
-        "gate_ledger_matched",
-        "repository_after_commit",
-        "send_apply_fill",
-        "invalidate",
-    ]
+    with pytest.raises(
+        LiveExecutionError,
+        match="market_engine_group_recovery_barrier_required",
+    ):
+        await worker.finalize_group_private_stage(stage)
 
 
 @pytest.mark.asyncio
@@ -255,120 +222,6 @@ async def test_group_private_stage_defers_gate_position_audit_until_group_audit(
     ]
 
 
-@pytest.mark.asyncio
-async def test_group_private_fill_delivery_failure_retains_aggregate_receipt_for_resnapshot() -> None:
-    receipt = object()
-    worker = object.__new__(LiveStrategyWorker)
-    worker._runtime_mode = "group_websocket"
-    worker._market_engine_dispatcher = SimpleNamespace()
-    worker._market_engine_group_id = 7
-    worker._market_engine_generation = "gen-fill"
-    worker._assert_group_private_order_identity = lambda *_args: None
-
-    class Reconciler:
-        async def recover_fills(self, _request):
-            return CoordinationResult("completed", "recover_fills", None)
-
-    class Repository:
-        def committed_market_engine_no_fills(self, *_args, **_kwargs):
-            return ()
-
-        def committed_market_engine_fills(
-            self, group_id, generation, run_id, *, aggregate_receipts
-        ):
-            assert aggregate_receipts == ((41, receipt),)
-            return ({"candidate_id": "cand-fill", "intent_id": "intent:41"},)
-
-    class Dispatcher:
-        async def apply_committed_fill(self, _fill):
-            raise RuntimeError("delivery failed")
-
-    worker._reconciler = Reconciler()
-    worker._repository = Repository()
-    worker._market_engine_dispatcher = Dispatcher()
-    worker._market_engine_cross_fill_receipts = [(41, receipt)]
-    worker._process_completed_orders = lambda _run_id: asyncio.sleep(0)
-    worker._assert_position_ledger_match = lambda _run_id: asyncio.sleep(0)
-    worker.invalidate_group_market_state = lambda: pytest.fail(
-        "failed fill delivery cannot resume the current generation"
-    )
-    event = GateStreamEvent(
-        kind="private",
-        channel="futures.usertrades",
-        event="update",
-        occurred_at=NOW,
-        contract="BTC_USDT",
-        identifier="trade-1",
-    )
-
-    with pytest.raises(RuntimeError, match="delivery failed"):
-        await worker.apply_group_private_event(
-            StrategyRun(id=11, contract="BTC_USDT"), event
-        )
-
-    assert worker._market_engine_cross_fill_receipts == [(41, receipt)]
-
-
-@pytest.mark.asyncio
-async def test_group_private_canceled_zero_market_engine_order_hands_off_no_fill_once() -> None:
-    events = []
-    payload = {
-        "candidate_id": "cand-zero",
-        "intent_id": "intent:42",
-        "aggregate_kind": "cross_symbol",
-        "aggregate_group_id": 31,
-    }
-    worker = object.__new__(LiveStrategyWorker)
-    worker._runtime_mode = "group_websocket"
-    worker._market_engine_group_id = 7
-    worker._market_engine_generation = "gen-zero"
-    worker._assert_group_private_order_identity = lambda *_args: None
-
-    class Reconciler:
-        async def recover_fills(self, _request):
-            return CoordinationResult("completed", "recover_fills", None)
-
-    class Repository:
-        claimed = False
-
-        def committed_market_engine_no_fills(self, *_args, **_kwargs):
-            if self.claimed:
-                return ()
-            self.claimed = True
-            return (payload,)
-
-        def committed_market_engine_fills(self, *_args, **_kwargs):
-            return ()
-
-    class Dispatcher:
-        async def reconcile_committed_no_fill(self, outcome):
-            events.append(("no_fill", outcome))
-
-    worker._reconciler = Reconciler()
-    worker._repository = Repository()
-    worker._market_engine_dispatcher = Dispatcher()
-    worker._market_engine_cross_fill_receipts = []
-    worker._process_completed_orders = lambda _run_id: asyncio.sleep(0)
-    worker._assert_position_ledger_match = lambda _run_id: asyncio.sleep(0)
-    worker.invalidate_group_market_state = lambda: events.append(("invalidate",))
-    event = GateStreamEvent(
-        kind="private",
-        channel="futures.positions",
-        event="update",
-        occurred_at=NOW,
-        contract="BTC_USDT",
-        identifier="position-zero",
-    )
-
-    run = StrategyRun(id=11, contract="BTC_USDT")
-    await worker.apply_group_private_event(run, event)
-    await worker.apply_group_private_event(run, event)
-
-    assert len([item for item in events if item[0] == "no_fill"]) == 1
-    assert events[0][1].candidate_id == "cand-zero"
-    assert events[-1] == ("invalidate",)
-
-
 @pytest.mark.parametrize(
     (
         "order_status",
@@ -377,6 +230,7 @@ async def test_group_private_canceled_zero_market_engine_order_hands_off_no_fill
         "terminal_quantity",
         "intent_status",
         "terminal",
+        "terminal_after",
     ),
     (
         (
@@ -386,6 +240,7 @@ async def test_group_private_canceled_zero_market_engine_order_hands_off_no_fill
             Decimal("1"),
             "confirmed",
             True,
+            None,
         ),
         (
             "partially_filled",
@@ -394,6 +249,16 @@ async def test_group_private_canceled_zero_market_engine_order_hands_off_no_fill
             None,
             "submitted",
             False,
+            Decimal("5"),
+        ),
+        (
+            "partially_filled",
+            Decimal("10"),
+            Decimal("3"),
+            None,
+            "submitted",
+            False,
+            Decimal("3"),
         ),
     ),
 )
@@ -405,6 +270,7 @@ def test_same_symbol_market_engine_terminal_fill_uses_exact_strict_ledger_before
     terminal_quantity,
     intent_status,
     terminal,
+    terminal_after,
 ) -> None:
     database, _repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
     with database.session() as session:
@@ -529,7 +395,7 @@ def test_same_symbol_market_engine_terminal_fill_uses_exact_strict_ledger_before
         def apply_prepared_same_symbol_fill(self, *args, **kwargs):
             events.append(("strict", args, kwargs))
             self.applied += args[1]
-            return terminal_receipt
+            return None if args[1] == Decimal("0") else terminal_receipt
 
         def allocate_executable_batch_exit(self, *_args, **_kwargs):
             pytest.fail("ordinary take-profit allocator cannot own a Rust aggregate fill")
@@ -571,9 +437,13 @@ def test_same_symbol_market_engine_terminal_fill_uses_exact_strict_ledger_before
         with database.session() as session:
             stored = session.get(ManagedOrder, order_id)
             stored.status = "canceled"
-            stored.filled_quantity = Decimal("5")
-            stored.terminal_fill_quantity = Decimal("5")
-            stored.average_fill_price = Decimal("104")
+            stored.filled_quantity = terminal_after
+            stored.terminal_fill_quantity = terminal_after
+            stored.average_fill_price = (
+                Decimal("103")
+                if terminal_after == filled_quantity
+                else Decimal("104")
+            )
             create_intent = session.scalar(
                 select(ExecutionIntent).where(
                     ExecutionIntent.managed_order_id == order_id,
@@ -581,30 +451,40 @@ def test_same_symbol_market_engine_terminal_fill_uses_exact_strict_ledger_before
                 )
             )
             create_intent.status = "confirmed"
-            session.add(
-                ExecutionFill(
-                    managed_order_id=order_id,
-                    source_namespace=namespace,
-                    gate_trade_id="9900102",
-                    quantity=Decimal("2"),
-                    price=Decimal("105.5"),
-                    fee=Decimal("0"),
-                    occurred_at=NOW + timedelta(milliseconds=1),
-                    created_at=NOW,
+            if terminal_after > filled_quantity:
+                session.add(
+                    ExecutionFill(
+                        managed_order_id=order_id,
+                        source_namespace=namespace,
+                        gate_trade_id="9900102",
+                        quantity=terminal_after - filled_quantity,
+                        price=Decimal("105.5"),
+                        fee=Decimal("0"),
+                        occurred_at=NOW + timedelta(milliseconds=1),
+                        created_at=NOW,
+                    )
                 )
-            )
             session.commit()
-        asyncio.run(worker._process_completed_orders(run_id))
         asyncio.run(worker._process_completed_orders(run_id))
         assert [
             item[1][1] for item in events if item[0] == "strict"
-        ] == [Decimal("3"), Decimal("2")]
-        assert repository.applied == Decimal("5")
+        ] == [filled_quantity, terminal_after - filled_quantity]
+        assert repository.applied == terminal_after
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("terminal_cumulative", "terminal_average", "terminal_delta_price"),
+    (
+        (Decimal("5"), Decimal("104"), Decimal("105.5")),
+        (Decimal("3"), Decimal("103"), Decimal("103")),
+    ),
+)
 async def test_canceled_partial_cross_symbol_ioc_uses_frozen_strict_ledger_once(
     tmp_path,
+    terminal_cumulative,
+    terminal_average,
+    terminal_delta_price,
 ) -> None:
     database, _repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
     binding = {
@@ -706,7 +586,13 @@ async def test_canceled_partial_cross_symbol_ioc_uses_frozen_strict_ledger_once(
         def apply_prepared_leg_fill(self, *args, **kwargs):
             calls.append((args, kwargs))
             self.applied += kwargs["quantity"]
-            return receipts[len(calls) - 1]
+            return (
+                None
+                if kwargs["quantity"] == Decimal("0")
+                else receipts[
+                    len([item for item in calls if item[1]["quantity"] > 0]) - 1
+                ]
+            )
 
     worker = object.__new__(LiveStrategyWorker)
     worker._database = database
@@ -723,24 +609,25 @@ async def test_canceled_partial_cross_symbol_ioc_uses_frozen_strict_ledger_once(
     assert await worker._apply_market_engine_cross_symbol_order(
         run_id, order, intent, binding
     )
-    with database.session() as session:
-        session.add(
-            ExecutionFill(
-                managed_order_id=order.id,
-                source_namespace=namespace,
-                gate_trade_id="9910102",
-                quantity=Decimal("2"),
-                price=Decimal("105.5"),
-                fee=Decimal("0"),
-                occurred_at=NOW + timedelta(milliseconds=1),
-                created_at=NOW,
+    if terminal_cumulative > Decimal("3"):
+        with database.session() as session:
+            session.add(
+                ExecutionFill(
+                    managed_order_id=order.id,
+                    source_namespace=namespace,
+                    gate_trade_id="9910102",
+                    quantity=terminal_cumulative - Decimal("3"),
+                    price=terminal_delta_price,
+                    fee=Decimal("0"),
+                    occurred_at=NOW + timedelta(milliseconds=1),
+                    created_at=NOW,
+                )
             )
-        )
-        session.commit()
-    order.filled_quantity = Decimal("5")
+            session.commit()
+    order.filled_quantity = terminal_cumulative
     order.status = "canceled"
-    order.terminal_fill_quantity = Decimal("5")
-    order.average_fill_price = Decimal("104")
+    order.terminal_fill_quantity = terminal_cumulative
+    order.average_fill_price = terminal_average
     intent.status = "confirmed"
     assert await worker._apply_market_engine_cross_symbol_order(
         run_id, order, intent, binding
@@ -749,15 +636,101 @@ async def test_canceled_partial_cross_symbol_ioc_uses_frozen_strict_ledger_once(
         run_id, order, intent, binding
     )
 
-    assert [item[1]["quantity"] for item in calls] == [Decimal("3"), Decimal("2")]
+    expected_delta = terminal_cumulative - Decimal("3")
+    assert [item[1]["quantity"] for item in calls] == [
+        Decimal("3"),
+        expected_delta,
+        Decimal("0"),
+    ]
     assert [item[1]["price"] for item in calls] == [
         Decimal("103"),
-        Decimal("105.5"),
+        terminal_delta_price,
+        terminal_average,
     ]
-    assert worker._market_engine_cross_fill_receipts == [
-        (intent.id, receipts[0]),
-        (intent.id, receipts[1]),
-    ]
+    expected_receipts = [(intent.id, receipts[0])]
+    if expected_delta > 0:
+        expected_receipts.append((intent.id, receipts[1]))
+    assert worker._market_engine_cross_fill_receipts == expected_receipts
+
+
+def _attach_market_engine_group(
+    database: Database,
+    run_id: int,
+    *,
+    long_size: Decimal = Decimal("0"),
+    short_size: Decimal = Decimal("0"),
+) -> int:
+    with database.session() as session:
+        run = session.get(StrategyRun, run_id)
+        group = StrategyGroup(
+            name=f"market-engine-group-{run_id}",
+            api_connection_id=run.api_connection_id,
+            status="running",
+            config_version=1,
+            version=1,
+        )
+        session.add(group)
+        session.flush()
+        session.add(
+            StrategyGroupSymbol(
+                group_id=group.id,
+                strategy_id=run.strategy_id,
+                contract=run.contract,
+                leverage=Decimal("20"),
+                base_margin_usdt=Decimal("0.5"),
+                lifecycle_state="running",
+            )
+        )
+        session.add(
+            ContractCache(
+                environment=run.environment,
+                settle=run.settle,
+                symbol=run.contract,
+                status="trading",
+                mark_price=Decimal("100"),
+                quanto_multiplier=Decimal("0.01"),
+                order_size_min=Decimal("1"),
+                order_size_max=Decimal("1000"),
+                order_size_step=Decimal("1"),
+                leverage_max=Decimal("100"),
+                synced_at=NOW,
+            )
+        )
+        session.add(
+            PositionAuditSnapshot(
+                run_id=run.id,
+                strategy_id=run.strategy_id,
+                api_connection_id=run.api_connection_id,
+                environment=run.environment,
+                settle=run.settle,
+                contract=run.contract,
+                observed_at=NOW,
+                reason="startup_reconcile",
+                consistency_status="matched",
+                event_fingerprint="a" * 64,
+                gate_long_size=long_size,
+                gate_long_entry_price=(
+                    Decimal("100") if long_size > 0 else None
+                ),
+                gate_short_size=short_size,
+                gate_short_entry_price=(
+                    Decimal("100") if short_size > 0 else None
+                ),
+                local_long_size=long_size,
+                local_long_average_price=(
+                    Decimal("100") if long_size > 0 else None
+                ),
+                local_short_size=short_size,
+                local_short_average_price=(
+                    Decimal("100") if short_size > 0 else None
+                ),
+                open_ordinary_orders=0,
+                open_condition_orders=0,
+                created_at=NOW,
+            )
+        )
+        session.commit()
+        return group.id
 
 
 def test_direct_market_engine_partial_ioc_ledgers_each_cumulative_delta_before_audit(
@@ -776,6 +749,9 @@ def test_direct_market_engine_partial_ioc_ledgers_each_cumulative_delta_before_a
             quantity=Decimal("7"),
         )
         repository.apply_entry_order_completion(cycles["short"], entry_id)
+    group_id = _attach_market_engine_group(
+        database, run_id, short_size=Decimal("14")
+    )
     order_id = _filled_ordinary_take_profit(
         database,
         namespace,
@@ -806,7 +782,7 @@ def test_direct_market_engine_partial_ioc_ledgers_each_cumulative_delta_before_a
         payload["market_engine_binding"] = {
             "protocol_version": 1,
             "engine_generation": "gen-direct-partial",
-            "strategy_group_id": 1,
+            "strategy_group_id": group_id,
             "candidate_id": "cand-direct-partial",
             "trigger_identity": "trigger-direct-partial",
             "quote_sequence": 1,
@@ -922,6 +898,7 @@ def test_direct_market_engine_partial_entry_snapshots_batch_before_terminal_comp
     tmp_path,
 ) -> None:
     database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    group_id = _attach_market_engine_group(database, run_id)
     with database.session() as session:
         order = ManagedOrder(
             run_id=run_id,
@@ -946,7 +923,7 @@ def test_direct_market_engine_partial_entry_snapshots_batch_before_terminal_comp
         binding = {
             "protocol_version": 1,
             "engine_generation": "gen-entry-partial",
-            "strategy_group_id": 1,
+            "strategy_group_id": group_id,
             "candidate_id": "cand-entry-partial",
             "trigger_identity": "trigger-entry-partial",
             "quote_sequence": 1,

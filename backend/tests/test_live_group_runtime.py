@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import json
 from types import SimpleNamespace
 
 from cryptography.fernet import Fernet
@@ -138,9 +139,13 @@ async def test_market_engine_private_barrier_audits_all_lanes_then_recovers_and_
     )
 
     class Repository:
-        def collect_market_engine_recovery_outcomes(self, group, generation, runs):
-            events.append(("collect", group, generation, runs))
+        def pending_market_engine_recovery_outcomes(self, group, generation):
+            events.append(("collect", group, generation))
             return outcomes
+
+        def claim_singleton_market_engine_incremental_fill(self, *args, **kwargs):
+            events.append(("incremental", args, kwargs))
+            return None
 
         def prepare_market_engine_recovery_batch(self, *args, **kwargs):
             events.append(("prepare", args, kwargs))
@@ -181,6 +186,10 @@ async def test_market_engine_private_barrier_audits_all_lanes_then_recovers_and_
         engine_generation="gen-private",
         config_version=4,
         state_version=11,
+        positions=(
+            SimpleNamespace(id=ids["BTC_USDT:run"], position_version=2),
+            SimpleNamespace(id=ids["ETH_USDT:run"], position_version=3),
+        ),
     )
 
     async def resnapshot(request):
@@ -239,8 +248,11 @@ async def test_market_engine_private_recovery_failure_keeps_durable_and_memory_r
     )
 
     class Repository:
-        def collect_market_engine_recovery_outcomes(self, *_args):
+        def pending_market_engine_recovery_outcomes(self, *_args):
             return (outcome,)
+
+        def claim_singleton_market_engine_incremental_fill(self, *args, **kwargs):
+            return None
 
         def prepare_market_engine_recovery_batch(self, *_args, **_kwargs):
             return batch
@@ -270,6 +282,7 @@ async def test_market_engine_private_recovery_failure_keeps_durable_and_memory_r
             engine_generation="gen-private",
             config_version=4,
             state_version=9,
+            positions=(SimpleNamespace(id=11, position_version=2),),
         ),
     )
     event = GateStreamEvent(
@@ -295,6 +308,153 @@ async def test_market_engine_private_recovery_failure_keeps_durable_and_memory_r
 
 
 @pytest.mark.asyncio
+async def test_singleton_direct_terminal_outcome_uses_exact_ack_fastpath() -> None:
+    events = []
+    receipt = {
+        "candidate_id": "cand-fast",
+        "intent_id": "intent:41",
+        "outcome_identity": "order:51:cumulative:3",
+        "position_version": 2,
+        "state_version": 2,
+        "terminal": True,
+        "aggregate_transition": None,
+    }
+    outcome = SimpleNamespace(
+        id=81,
+        outcome_identity=receipt["outcome_identity"],
+        receipt_payload_json=json.dumps(receipt),
+    )
+
+    class LaneWorker:
+        _market_engine_cross_fill_receipts = []
+
+        def invalidate_group_market_state(self):
+            events.append("invalidate")
+
+    class Repository:
+        def pending_market_engine_recovery_outcomes(self, group, generation):
+            events.append(("pending", group, generation))
+            return (outcome,)
+
+        def claim_singleton_market_engine_incremental_fill(
+            self, group, generation, *, request_message_id
+        ):
+            events.append(("claim", group, generation, request_message_id))
+            return outcome
+
+        def mark_market_engine_incremental_fill_applied(self, identity, **kwargs):
+            events.append(("applied", identity, kwargs))
+
+        def prepare_market_engine_recovery_batch(self, *_args, **_kwargs):
+            raise AssertionError("singleton fastpath must not prepare a batch")
+
+        def pending_market_engine_recovery_batches(self, *_args, **_kwargs):
+            raise AssertionError("singleton fastpath must not scan batches")
+
+    class Client:
+        async def apply_fill_accepted(self, payload, *, request_message_id):
+            events.append(("send", payload, request_message_id))
+            return SimpleNamespace(
+                request_message_id=request_message_id,
+                candidate_id="cand-fast",
+                intent_id="intent:41",
+                outcome_identity="order:51:cumulative:3",
+                post_position_version=2,
+                post_state_version=2,
+            )
+
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._group_id = 7
+    worker._repository = Repository()
+    stage = MarketEnginePrivateLaneStage(LaneWorker(), 11, "BTC_USDT")
+    event = GateStreamEvent(
+        kind="private",
+        channel="futures.orders",
+        event="update",
+        occurred_at=datetime(2026, 8, 29, tzinfo=timezone.utc),
+        identifier="99102",
+    )
+
+    await worker._finalize_market_engine_private_stages(
+        event,
+        (stage,),
+        client=Client(),
+        generation="gen-private",
+    )
+
+    kinds = [item[0] if isinstance(item, tuple) else item for item in events]
+    assert kinds == ["pending", "claim", "send", "applied", "invalidate"]
+    request_id = events[1][3]
+    assert events[2][2] == request_id
+    assert events[3][2]["request_message_id"] == request_id
+
+
+@pytest.mark.asyncio
+async def test_singleton_ack_failure_keeps_claimed_outcome_for_new_generation() -> None:
+    events = []
+    outcome = SimpleNamespace(
+        id=82,
+        outcome_identity="order:52:cumulative:1",
+        receipt_payload_json=json.dumps(
+            {
+                "candidate_id": "cand-timeout",
+                "intent_id": "intent:42",
+                "outcome_identity": "order:52:cumulative:1",
+                "position_version": 2,
+                "state_version": 2,
+                "terminal": True,
+                "aggregate_transition": None,
+            }
+        ),
+    )
+
+    class LaneWorker:
+        _market_engine_cross_fill_receipts = []
+
+        def invalidate_group_market_state(self):
+            events.append("invalidate")
+
+    class Repository:
+        def pending_market_engine_recovery_outcomes(self, *_args):
+            return (outcome,)
+
+        def claim_singleton_market_engine_incremental_fill(self, *args, **kwargs):
+            events.append(("claimed", args, kwargs))
+            return outcome
+
+        def mark_market_engine_incremental_fill_applied(self, *_args, **_kwargs):
+            events.append("applied")
+
+    class Client:
+        async def apply_fill_accepted(self, *_args, **_kwargs):
+            raise MarketEngineClientFailure("MARKET_ENGINE_FILL_ACK_TIMEOUT")
+
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._group_id = 7
+    worker._repository = Repository()
+    stage = MarketEnginePrivateLaneStage(LaneWorker(), 11, "BTC_USDT")
+    event = GateStreamEvent(
+        kind="private",
+        channel="futures.orders",
+        event="update",
+        occurred_at=datetime(2026, 8, 29, tzinfo=timezone.utc),
+        identifier="99103",
+    )
+
+    with pytest.raises(
+        MarketEngineClientFailure, match="MARKET_ENGINE_FILL_ACK_TIMEOUT"
+    ):
+        await worker._finalize_market_engine_private_stages(
+            event,
+            (stage,),
+            client=Client(),
+            generation="gen-private",
+        )
+    assert len(events) == 1
+    assert events[0][0] == "claimed"
+
+
+@pytest.mark.asyncio
 async def test_new_generation_ready_snapshot_absorbs_prior_pending_recovery(
     tmp_path,
 ) -> None:
@@ -311,6 +471,10 @@ async def test_new_generation_ready_snapshot_absorbs_prior_pending_recovery(
         engine_generation="gen-new",
         config_version=4,
         state_version=8,
+        positions=(
+            SimpleNamespace(id=ids["BTC_USDT:run"], position_version=2),
+            SimpleNamespace(id=ids["ETH_USDT:run"], position_version=2),
+        ),
     )
 
     class Client:
@@ -325,6 +489,10 @@ async def test_new_generation_ready_snapshot_absorbs_prior_pending_recovery(
             events.append("close")
 
     class Repository:
+        def pending_market_engine_recovery_outcomes(self, group, generation):
+            events.append(("outcomes", group, generation))
+            return ()
+
         def pending_market_engine_recovery_batches(self, group, generation):
             events.append(("pending", group, generation))
             return (pending,)
@@ -348,12 +516,13 @@ async def test_new_generation_ready_snapshot_absorbs_prior_pending_recovery(
     )
 
     assert isinstance(connected, Client)
-    assert events[0:3] == [
+    assert events[0:4] == [
         "connect",
         "ready",
+        ("outcomes", ids["group"], None),
         ("pending", ids["group"], None),
     ]
-    assert events[3] == (
+    assert events[4] == (
         "absorbed",
         91,
         {
@@ -361,6 +530,10 @@ async def test_new_generation_ready_snapshot_absorbs_prior_pending_recovery(
             "snapshot_engine_generation": "gen-new",
             "snapshot_config_version": 4,
             "snapshot_state_version": 8,
+            "snapshot_position_versions": (
+                (ids["ETH_USDT:run"], 2),
+                (ids["BTC_USDT:run"], 2),
+            ),
         },
     )
 
@@ -706,6 +879,9 @@ class _EngineSnapshotBuilder:
         return SimpleNamespace(
             strategy_group_id=group_id,
             engine_generation=generation,
+            config_version=1,
+            state_version=1,
+            positions=(),
         )
 
 

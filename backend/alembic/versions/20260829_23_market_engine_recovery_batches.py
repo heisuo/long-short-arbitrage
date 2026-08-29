@@ -1,7 +1,10 @@
-"""Persist group-scoped market-engine recovery batches and outcomes.
+"""Persist group-scoped market-engine recovery outcomes and batches.
 
 Revision ID: 20260829_23
 Revises: 20260829_22
+
+This revision has not been deployed. Its pre-review intermediate shape is not
+an upgrade source; supported upgrades start at revision 22.
 """
 
 from alembic import op
@@ -50,7 +53,151 @@ def _utc(column: str) -> str:
     )
 
 
+def _timestamps() -> tuple[sa.Column, sa.Column]:
+    return (
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.text(_UTC_DEFAULT),
+        ),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.text(_UTC_DEFAULT),
+        ),
+    )
+
+
 def upgrade() -> None:
+    op.create_table(
+        "market_engine_recovery_outcomes",
+        sa.Column("id", sa.Integer(), primary_key=True),
+        sa.Column(
+            "strategy_group_id",
+            sa.Integer(),
+            sa.ForeignKey("strategy_groups.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column("source_engine_generation", sa.String(128), nullable=False),
+        sa.Column(
+            "run_id",
+            sa.Integer(),
+            sa.ForeignKey("strategy_runs.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column(
+            "candidate_intent_id",
+            sa.Integer(),
+            sa.ForeignKey("execution_intents.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column(
+            "managed_order_id",
+            sa.Integer(),
+            sa.ForeignKey("managed_orders.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column("outcome_kind", sa.String(16), nullable=False),
+        sa.Column("outcome_identity", sa.String(160), nullable=False),
+        sa.Column("cumulative_quantity", sa.String(38), nullable=False),
+        sa.Column("terminal", sa.Boolean(), nullable=False),
+        sa.Column("aggregate_kind", sa.String(16), nullable=True),
+        sa.Column("aggregate_group_id", sa.Integer(), nullable=True),
+        sa.Column("post_position_version", sa.Integer(), nullable=False),
+        sa.Column("post_state_version", sa.Integer(), nullable=False),
+        sa.Column("receipt_payload_json", sa.Text(), nullable=True),
+        sa.Column(
+            "incremental_request_message_id", sa.String(36), nullable=True
+        ),
+        sa.Column(
+            "status",
+            sa.String(24),
+            nullable=False,
+            server_default=sa.text("'pending'"),
+        ),
+        sa.Column(
+            "version", sa.Integer(), nullable=False, server_default=sa.text("1")
+        ),
+        *_timestamps(),
+        sa.UniqueConstraint(
+            "outcome_identity", name="uq_market_engine_recovery_outcome_identity"
+        ),
+        sa.CheckConstraint(
+            "length(source_engine_generation) BETWEEN 1 AND 128 "
+            "AND source_engine_generation NOT GLOB '*[^A-Za-z0-9_.:-]*'",
+            name="ck_market_engine_recovery_outcome_generation",
+        ),
+        sa.CheckConstraint(
+            "outcome_kind IN ('fill', 'no_fill')",
+            name="ck_market_engine_recovery_outcome_kind",
+        ),
+        sa.CheckConstraint(
+            "length(outcome_identity) BETWEEN 1 AND 160 "
+            "AND outcome_identity NOT GLOB '*[^A-Za-z0-9_.:-]*'",
+            name="ck_market_engine_recovery_outcome_identity",
+        ),
+        sa.CheckConstraint(
+            "((outcome_kind = 'fill' AND "
+            + _positive("cumulative_quantity")
+            + ") OR (outcome_kind = 'no_fill' AND cumulative_quantity = '"
+            + _ZERO
+            + "'))",
+            name="ck_market_engine_recovery_outcome_quantity_kind",
+        ),
+        sa.CheckConstraint(
+            _canonical("cumulative_quantity"),
+            name="ck_market_engine_recovery_outcome_quantity_canonical",
+        ),
+        sa.CheckConstraint(
+            "terminal IN (0, 1)",
+            name="ck_market_engine_recovery_outcome_terminal",
+        ),
+        sa.CheckConstraint(
+            "((aggregate_kind IS NULL AND aggregate_group_id IS NULL) OR "
+            "(aggregate_kind IN ('same_symbol', 'cross_symbol') "
+            "AND aggregate_group_id IS NOT NULL AND aggregate_group_id >= 1))",
+            name="ck_market_engine_recovery_outcome_aggregate",
+        ),
+        sa.CheckConstraint(
+            "post_position_version >= 1 AND post_state_version >= 1",
+            name="ck_market_engine_recovery_outcome_post_versions",
+        ),
+        sa.CheckConstraint(
+            "status IN ('pending', 'incremental_claimed', 'incremental_applied', "
+            "'batch_claimed', 'snapshot_absorbed')",
+            name="ck_market_engine_recovery_outcome_status",
+        ),
+        sa.CheckConstraint(
+            "incremental_request_message_id IS NULL OR "
+            "(length(incremental_request_message_id) = 36 "
+            "AND incremental_request_message_id NOT GLOB '*[^0-9A-Fa-f-]*')",
+            name="ck_market_engine_recovery_outcome_incremental_request",
+        ),
+        sa.CheckConstraint(
+            "version >= 1", name="ck_market_engine_recovery_outcome_version"
+        ),
+        sa.CheckConstraint(
+            _utc("created_at"), name="ck_market_engine_recovery_outcome_created_utc"
+        ),
+        sa.CheckConstraint(
+            _utc("updated_at"), name="ck_market_engine_recovery_outcome_updated_utc"
+        ),
+    )
+    for column in (
+        "strategy_group_id",
+        "source_engine_generation",
+        "run_id",
+        "candidate_intent_id",
+        "managed_order_id",
+    ):
+        op.create_index(
+            f"ix_market_engine_recovery_outcomes_{column}",
+            "market_engine_recovery_outcomes",
+            [column],
+        )
+
     op.create_table(
         "market_engine_recovery_batches",
         sa.Column("id", sa.Integer(), primary_key=True),
@@ -83,18 +230,7 @@ def upgrade() -> None:
         sa.Column(
             "version", sa.Integer(), nullable=False, server_default=sa.text("1")
         ),
-        sa.Column(
-            "created_at",
-            sa.DateTime(timezone=True),
-            nullable=False,
-            server_default=sa.text(_UTC_DEFAULT),
-        ),
-        sa.Column(
-            "updated_at",
-            sa.DateTime(timezone=True),
-            nullable=False,
-            server_default=sa.text(_UTC_DEFAULT),
-        ),
+        *_timestamps(),
         sa.UniqueConstraint(
             "strategy_group_id",
             "engine_generation",
@@ -162,6 +298,7 @@ def upgrade() -> None:
         "market_engine_recovery_batches",
         ["strategy_group_id"],
     )
+
     op.create_table(
         "market_engine_recovery_items",
         sa.Column("id", sa.Integer(), primary_key=True),
@@ -172,82 +309,25 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column(
-            "run_id",
+            "outcome_id",
             sa.Integer(),
-            sa.ForeignKey("strategy_runs.id", ondelete="CASCADE"),
+            sa.ForeignKey("market_engine_recovery_outcomes.id", ondelete="RESTRICT"),
             nullable=False,
         ),
-        sa.Column(
-            "candidate_intent_id",
-            sa.Integer(),
-            sa.ForeignKey("execution_intents.id", ondelete="RESTRICT"),
-            nullable=False,
-        ),
-        sa.Column(
-            "managed_order_id",
-            sa.Integer(),
-            sa.ForeignKey("managed_orders.id", ondelete="RESTRICT"),
-            nullable=False,
-        ),
-        sa.Column("outcome_kind", sa.String(16), nullable=False),
-        sa.Column("outcome_identity", sa.String(160), nullable=False),
-        sa.Column("cumulative_quantity", sa.String(38), nullable=False),
-        sa.Column("terminal", sa.Boolean(), nullable=False),
-        sa.Column("aggregate_kind", sa.String(16), nullable=True),
-        sa.Column("aggregate_group_id", sa.Integer(), nullable=True),
         sa.Column(
             "status",
             sa.String(16),
             nullable=False,
             server_default=sa.text("'pending'"),
         ),
-        sa.Column(
-            "created_at",
-            sa.DateTime(timezone=True),
-            nullable=False,
-            server_default=sa.text(_UTC_DEFAULT),
-        ),
-        sa.Column(
-            "updated_at",
-            sa.DateTime(timezone=True),
-            nullable=False,
-            server_default=sa.text(_UTC_DEFAULT),
-        ),
+        *_timestamps(),
         sa.UniqueConstraint(
             "recovery_batch_id",
-            "outcome_identity",
-            name="uq_market_engine_recovery_item_outcome",
+            "outcome_id",
+            name="uq_market_engine_recovery_item_pair",
         ),
-        sa.CheckConstraint(
-            "outcome_kind IN ('fill', 'no_fill')",
-            name="ck_market_engine_recovery_item_kind",
-        ),
-        sa.CheckConstraint(
-            "length(outcome_identity) BETWEEN 1 AND 160 "
-            "AND outcome_identity NOT GLOB '*[^A-Za-z0-9_.:-]*'",
-            name="ck_market_engine_recovery_item_identity",
-        ),
-        sa.CheckConstraint(
-            "((outcome_kind = 'fill' AND "
-            + _positive("cumulative_quantity")
-            + ") OR (outcome_kind = 'no_fill' AND cumulative_quantity = '"
-            + _ZERO
-            + "'))",
-            name="ck_market_engine_recovery_item_quantity_kind",
-        ),
-        sa.CheckConstraint(
-            _canonical("cumulative_quantity"),
-            name="ck_market_engine_recovery_item_quantity_canonical",
-        ),
-        sa.CheckConstraint(
-            "terminal IN (0, 1)",
-            name="ck_market_engine_recovery_item_terminal",
-        ),
-        sa.CheckConstraint(
-            "((aggregate_kind IS NULL AND aggregate_group_id IS NULL) OR "
-            "(aggregate_kind IN ('same_symbol', 'cross_symbol') "
-            "AND aggregate_group_id IS NOT NULL AND aggregate_group_id >= 1))",
-            name="ck_market_engine_recovery_item_aggregate",
+        sa.UniqueConstraint(
+            "outcome_id", name="uq_market_engine_recovery_item_outcome"
         ),
         sa.CheckConstraint(
             "status IN ('pending', 'absorbed')",
@@ -260,19 +340,37 @@ def upgrade() -> None:
             _utc("updated_at"), name="ck_market_engine_recovery_item_updated_utc"
         ),
     )
-    for column in (
-        "recovery_batch_id",
-        "run_id",
-        "candidate_intent_id",
-        "managed_order_id",
-    ):
-        op.create_index(
-            f"ix_market_engine_recovery_items_{column}",
-            "market_engine_recovery_items",
-            [column],
-        )
+    op.create_index(
+        "ix_market_engine_recovery_items_recovery_batch_id",
+        "market_engine_recovery_items",
+        ["recovery_batch_id"],
+    )
+    op.create_index(
+        "ix_market_engine_recovery_items_outcome_id",
+        "market_engine_recovery_items",
+        ["outcome_id"],
+    )
 
 
 def downgrade() -> None:
+    connection = op.get_bind()
+    unabsorbed_outcome = connection.execute(
+        sa.text(
+            "SELECT 1 FROM market_engine_recovery_outcomes "
+            "WHERE status IN ('pending', 'incremental_claimed', 'batch_claimed') "
+            "LIMIT 1"
+        )
+    ).first()
+    pending_batch = connection.execute(
+        sa.text(
+            "SELECT 1 FROM market_engine_recovery_batches "
+            "WHERE status = 'pending' LIMIT 1"
+        )
+    ).first()
+    if unabsorbed_outcome is not None or pending_batch is not None:
+        raise RuntimeError(
+            "market-engine recovery work must be absorbed before downgrade"
+        )
     op.drop_table("market_engine_recovery_items")
     op.drop_table("market_engine_recovery_batches")
+    op.drop_table("market_engine_recovery_outcomes")

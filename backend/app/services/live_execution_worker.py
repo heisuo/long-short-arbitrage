@@ -76,11 +76,7 @@ from app.services.group_aggregation_repository import (
     GroupAggregationRepository,
 )
 from app.services.gate_stream_protocol import GateStreamEvent
-from app.services.market_engine_dispatcher import (
-    CommittedMarketEngineFill,
-    CommittedMarketEngineNoFill,
-    MarketEngineDispatcher,
-)
+from app.services.market_engine_dispatcher import MarketEngineDispatcher
 
 
 _GLOBAL_LEASE = "execution-observer"
@@ -1782,34 +1778,12 @@ class LiveStrategyWorker:
     ) -> None:
         if not isinstance(stage, MarketEnginePrivateLaneStage) or stage.worker is not self:
             raise LiveExecutionError("market_engine_private_stage_conflicts")
-        dispatcher = getattr(self, "_market_engine_dispatcher", None)
-        if dispatcher is not None:
-            if (
-                self._market_engine_group_id is None
-                or self._market_engine_generation is None
-            ):
-                raise LiveExecutionError("market_engine_dispatch_binding_conflicts")
-            aggregate_receipts = tuple(self._market_engine_cross_fill_receipts)
-            no_fills = self._repository.committed_market_engine_no_fills(
-                self._market_engine_group_id,
-                self._market_engine_generation,
-                stage.run_id,
-            )
-            for payload in no_fills:
-                await dispatcher.reconcile_committed_no_fill(
-                    CommittedMarketEngineNoFill(**payload)
-                )
-            committed = self._repository.committed_market_engine_fills(
-                self._market_engine_group_id,
-                self._market_engine_generation,
-                stage.run_id,
-                aggregate_receipts=aggregate_receipts,
-            )
-            for payload in committed:
-                await dispatcher.apply_committed_fill(
-                    CommittedMarketEngineFill(payload=payload)
-                )
-            self._market_engine_cross_fill_receipts.clear()
+        if getattr(self, "_market_engine_dispatcher", None) is not None:
+            # A bound group-rust lane must be finalized only by the group-wide
+            # recovery barrier.  Per-lane handoff can otherwise race a second
+            # lane after Rust installs a recovery snapshot and clears pending
+            # candidate state, bypassing the strict FillAccepted ACK protocol.
+            raise LiveExecutionError("market_engine_group_recovery_barrier_required")
 
     async def _step(self, run: StrategyRun) -> None:
         await self._resume_prepared_orders(run.id)
@@ -2478,24 +2452,34 @@ class LiveStrategyWorker:
                 "market_engine_cross_fill_quantity_conflicts"
             )
         exact_delta = order.filled_quantity - already_applied
-        if exact_delta == Decimal("0"):
+        terminal_without_delta = (
+            exact_delta == Decimal("0") and _positive_terminal_fill(order)
+        )
+        if exact_delta == Decimal("0") and not terminal_without_delta:
             return True
-        delta_price = _incremental_fill_average(
-            confirmed,
-            applied_quantity=already_applied,
-            cumulative_quantity=order.filled_quantity,
+        delta_price = (
+            order.average_fill_price
+            if terminal_without_delta
+            else _incremental_fill_average(
+                confirmed,
+                applied_quantity=already_applied,
+                cumulative_quantity=order.filled_quantity,
+            )
         )
         receipt = self._group_aggregation.apply_prepared_leg_fill(
             leg_id,
             fill_id=(
                 f"order:{order.id}:cumulative:"
                 f"{_compact_decimal(order.filled_quantity)}"
+                f"{':terminal' if terminal_without_delta else ''}"
             ),
             quantity=exact_delta,
             price=delta_price,
             allocations=tuple(allocations),
             expected_group_version=expected_group_version,
             source_namespace=candidate_namespace,
+            candidate_intent_id=intent.id,
+            managed_order_id=order.id,
         )
         if receipt is not None:
             self._market_engine_cross_fill_receipts.append(
@@ -2695,7 +2679,11 @@ class LiveStrategyWorker:
                         "market_engine_same_fill_quantity_conflicts"
                     )
                 exact_delta = order.filled_quantity - already_applied
-                if exact_delta == Decimal("0"):
+                terminal_without_delta = (
+                    exact_delta == Decimal("0")
+                    and _positive_terminal_fill(order)
+                )
+                if exact_delta == Decimal("0") and not terminal_without_delta:
                     continue
                 group = self._repository.apply_prepared_same_symbol_fill(
                     order.id,
@@ -2703,6 +2691,7 @@ class LiveStrategyWorker:
                     (
                         f"order-{order.id}-cumulative-"
                         f"{_compact_decimal(order.filled_quantity)}"
+                        f"{'-terminal' if terminal_without_delta else ''}"
                     ),
                     expected_group_version=binding["aggregate_group_version"],
                     frozen_allocations=tuple(frozen),

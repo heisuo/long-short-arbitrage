@@ -22,12 +22,14 @@ from app.services.market_engine_protocol import (
     CalculationEvidence,
     ClientFrame,
     EngineFrame,
+    FillAccepted,
     FrameHeader,
     OrderCandidate,
     RecoveryRequired,
     ResnapshotRequest,
     StateSnapshot,
     encode_frame,
+    fill_accepted,
     order_candidate,
     candidate_prepared_accepted,
     resnapshot_required,
@@ -393,6 +395,111 @@ async def test_post_ready_write_timeout_fails_closed() -> None:
     finally:
         writer.release.set()
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_incremental_fill_waits_for_exact_fill_accepted_before_returning() -> None:
+    client, reader, writer, fence = await _connected_client()
+    payload = _fill("cand-fill-accepted")
+    payload["terminal"] = True
+    payload["outcome_identity"] = "order:51:cumulative:3"
+    request_message_id = "123e4567-e89b-12d3-a456-426614174071"
+
+    task = asyncio.create_task(
+        client.apply_fill_accepted(
+            payload,
+            request_message_id=request_message_id,
+        )
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+        requests = [
+            item
+            for item in _frames(bytes(writer.data))
+            if item["type"] == "apply_fill"
+            and item["payload"].get("outcome_identity")
+            == "order:51:cumulative:3"
+        ]
+        if requests:
+            break
+    assert len(requests) == 1
+    assert requests[0]["message_id"] == request_message_id
+    assert not task.done()
+    accepted = FillAccepted(
+        request_message_id=request_message_id,
+        candidate_id="cand-fill-accepted",
+        intent_id="intent-7",
+        outcome_identity="order:51:cumulative:3",
+        post_position_version=10,
+        post_state_version=11,
+    )
+    reader.feed_data(
+        encode_frame(
+            fill_accepted(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174072",
+                    sent_at=1_786_330_923_160,
+                ),
+                accepted,
+            )
+        )
+    )
+
+    assert await task == accepted
+    fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_incremental_fill_mismatched_ack_poisons_and_never_accepts() -> None:
+    client, reader, writer, fence = await _connected_client()
+    payload = _fill("cand-fill-mismatch")
+    payload["terminal"] = True
+    payload["outcome_identity"] = "order:52:cumulative:1"
+    request_message_id = "123e4567-e89b-12d3-a456-426614174073"
+    task = asyncio.create_task(
+        client.apply_fill_accepted(
+            payload,
+            request_message_id=request_message_id,
+        )
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if any(
+            item["type"] == "apply_fill"
+            and item["message_id"] == request_message_id
+            for item in _frames(bytes(writer.data))
+        ):
+            break
+    reader.feed_data(
+        encode_frame(
+            fill_accepted(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174074",
+                    sent_at=1_786_330_923_160,
+                ),
+                FillAccepted(
+                    request_message_id=request_message_id,
+                    candidate_id="cand-fill-mismatch",
+                    intent_id="intent-7",
+                    outcome_identity="order:52:cumulative:1",
+                    post_position_version=10,
+                    post_state_version=12,
+                ),
+            )
+        )
+    )
+
+    with pytest.raises(
+        MarketEngineClientFailure,
+        match="MARKET_ENGINE_FILL_ACK_MISMATCH",
+    ):
+        await task
+    with pytest.raises(
+        ExecutionFenceClosed, match="MARKET_ENGINE_FILL_ACK_MISMATCH"
+    ):
+        fence.assert_open()
+    await client.aclose()
 
 
 @pytest.mark.asyncio

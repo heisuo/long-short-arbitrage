@@ -20,6 +20,7 @@ from app.models import (
     ExecutionIntent,
     MarketEngineRecoveryBatch,
     MarketEngineRecoveryItem,
+    MarketEngineRecoveryOutcomeRecord,
     ManagedOrder,
     PositionAuditSnapshot,
     SideCycle,
@@ -659,7 +660,263 @@ def test_repository_direct_preparation_is_idempotent_and_version_rejection_is_em
         ) == counts
 
 
-def test_repository_recovery_batch_is_durable_exact_and_absorbed_only_by_proven_snapshot(
+def test_repository_entry_completion_persists_atomic_direct_recovery_outcome(
+    tmp_path,
+) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-entry",
+        candidate(
+            candidate_id="cand-entry",
+            trigger_identity="trigger-entry",
+            purpose="replenishment",
+            contract="BTC_USDT",
+            side="buy",
+            quantity="2.000000000000000000",
+            reduce_only=False,
+            layer_no=3,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+        ),
+        holder_id="order-worker",
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.status = "open"
+        order.gate_order_id = "8401"
+        order.gate_order_id_format_version = 1
+        intent.status = "confirmed"
+        intent.gate_order_id = "8401"
+        intent.gate_order_id_format_version = 1
+        session.commit()
+
+    repository.record_fill(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        "84001",
+        3,
+        Decimal("2"),
+        Decimal("99"),
+        Decimal("0"),
+        occurred_at=NOW,
+    )
+    repository.apply_entry_order_completion(
+        ids["BTC_USDT:cycle"], prepared_value.managed_order_id
+    )
+
+    outcomes = repository.pending_market_engine_recovery_outcomes(
+        ids["group"], "gen-entry"
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0].outcome_kind == "fill"
+    assert outcomes[0].aggregate_kind is None
+    assert outcomes[0].terminal is True
+    assert outcomes[0].post_position_version == 2
+    assert outcomes[0].post_state_version == 2
+    assert outcomes[0].receipt_payload_json is not None
+
+
+def test_repository_base_refill_deltas_persist_atomic_cumulative_outcomes(
+    tmp_path,
+) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    with database.session() as session:
+        base = session.get(VirtualBatch, ids["BTC_USDT:batch:1"])
+        base.original_quantity = Decimal("20")
+        session.commit()
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-refill",
+        candidate(
+            candidate_id="cand-refill",
+            trigger_identity="trigger-refill",
+            purpose="base_refill",
+            contract="BTC_USDT",
+            side="buy",
+            quantity="19.000000000000000000",
+            reduce_only=False,
+            layer_no=1,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+        ),
+        holder_id="order-worker",
+    )
+    repository.bind_base_refill_order(
+        ids["BTC_USDT:cycle"],
+        1,
+        prepared_value.managed_order_id,
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.status = "open"
+        order.gate_order_id = "8501"
+        order.gate_order_id_format_version = 1
+        intent.status = "confirmed"
+        intent.gate_order_id = "8501"
+        intent.gate_order_id_format_version = 1
+        session.commit()
+
+    repository.record_fill(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        "85001",
+        1,
+        Decimal("10"),
+        Decimal("100"),
+        Decimal("0"),
+        occurred_at=NOW,
+    )
+    repository.record_fill(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        "85002",
+        1,
+        Decimal("9"),
+        Decimal("101"),
+        Decimal("0"),
+        occurred_at=NOW + timedelta(milliseconds=1),
+    )
+    repository.apply_confirmed_base_refill(
+        prepared_value.managed_order_id,
+        Decimal("10"),
+        Decimal("100"),
+        "execution-fill:85001",
+    )
+    repository.apply_confirmed_base_refill(
+        prepared_value.managed_order_id,
+        Decimal("9"),
+        Decimal("101"),
+        "execution-fill:85002",
+    )
+
+    outcomes = repository.pending_market_engine_recovery_outcomes(
+        ids["group"], "gen-refill"
+    )
+    assert [item.cumulative_quantity for item in outcomes] == [
+        Decimal("10"),
+        Decimal("19"),
+    ]
+    assert [item.terminal for item in outcomes] == [False, True]
+    assert [item.post_position_version for item in outcomes] == [2, 3]
+    assert [item.post_state_version for item in outcomes] == [2, 3]
+    assert all(item.receipt_payload_json is not None for item in outcomes)
+
+
+def test_repository_base_refill_same_cumulative_terminal_is_a_distinct_idempotent_outcome(
+    tmp_path,
+) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    with database.session() as session:
+        session.get(
+            VirtualBatch, ids["BTC_USDT:batch:1"]
+        ).original_quantity = Decimal("20")
+        session.commit()
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-refill-same-cumulative",
+        candidate(
+            candidate_id="cand-refill-same-cumulative",
+            trigger_identity="trigger-refill-same-cumulative",
+            purpose="base_refill",
+            contract="BTC_USDT",
+            side="buy",
+            quantity="19.000000000000000000",
+            reduce_only=False,
+            layer_no=1,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+        ),
+        holder_id="order-worker",
+    )
+    repository.bind_base_refill_order(
+        ids["BTC_USDT:cycle"], 1, prepared_value.managed_order_id
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.status = "submitted"
+        order.gate_order_id = "8502"
+        order.gate_order_id_format_version = 1
+        order.version += 1
+        intent.status = "submitted"
+        intent.gate_order_id = "8502"
+        intent.gate_order_id_format_version = 1
+        intent.version += 1
+        session.commit()
+        order_version = order.version
+
+    repository.apply_ordinary_order_lifecycle_snapshot(
+        prepared_value.managed_order_id,
+        expected_version=order_version,
+        gate_order_id="8502",
+        order_status="partially_filled",
+        cumulative_filled_quantity=Decimal("3"),
+    )
+    repository.record_fill(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        "85021",
+        1,
+        Decimal("3"),
+        Decimal("103"),
+        Decimal("0"),
+        occurred_at=NOW,
+    )
+    repository.apply_confirmed_base_refill(
+        prepared_value.managed_order_id,
+        Decimal("3"),
+        Decimal("103"),
+        "execution-fill:85021",
+    )
+    with database.session() as session:
+        first_version = session.get(
+            ManagedOrder, prepared_value.managed_order_id
+        ).version
+    repository.apply_ordinary_order_lifecycle_snapshot(
+        prepared_value.managed_order_id,
+        expected_version=first_version,
+        gate_order_id="8502",
+        order_status="canceled",
+        cumulative_filled_quantity=Decimal("3"),
+    )
+    repository.apply_confirmed_base_refill(
+        prepared_value.managed_order_id,
+        Decimal("3"),
+        Decimal("103"),
+        "execution-fill:85021",
+    )
+    repository.apply_confirmed_base_refill(
+        prepared_value.managed_order_id,
+        Decimal("3"),
+        Decimal("103"),
+        "execution-fill:85021",
+    )
+
+    outcomes = repository.pending_market_engine_recovery_outcomes(
+        ids["group"], "gen-refill-same-cumulative"
+    )
+    assert [(item.cumulative_quantity, item.terminal) for item in outcomes] == [
+        (Decimal("3"), False),
+        (Decimal("3"), True),
+    ]
+    assert len({item.outcome_identity for item in outcomes}) == 2
+    assert [item.post_position_version for item in outcomes] == [2, 3]
+    assert [item.post_state_version for item in outcomes] == [2, 3]
+
+
+def test_repository_no_fill_outcome_is_atomic_unique_cross_generation_and_absorbed_only_by_proven_snapshot(
     tmp_path,
 ) -> None:
     database, ids, repository = repository_context(tmp_path)
@@ -681,98 +938,137 @@ def test_repository_recovery_batch_is_durable_exact_and_absorbed_only_by_proven_
         intent = session.get(ExecutionIntent, prepared_value.intent_id)
         order.gate_order_id = "880001"
         order.gate_order_id_format_version = 1
-        order.status = "canceled"
-        order.terminal_fill_quantity = Decimal("0")
+        order.status = "submitted"
         order.version += 1
         intent.gate_order_id = "880001"
         intent.gate_order_id_format_version = 1
-        intent.status = "confirmed"
+        intent.status = "submitted"
         intent.version += 1
         session.commit()
+        order_version = order.version
 
-    collected = repository.collect_market_engine_recovery_outcomes(
-        ids["group"],
+    terminal = repository.apply_ordinary_order_lifecycle_snapshot(
+        prepared_value.managed_order_id,
+        expected_version=order_version,
+        gate_order_id="880001",
+        order_status="canceled",
+        cumulative_filled_quantity=Decimal("0"),
+    )
+    assert terminal.status == "canceled"
+    pending = repository.pending_market_engine_recovery_outcomes(
+        ids["group"], None
+    )
+    assert len(pending) == 1
+    outcome = pending[0]
+    assert (
+        outcome.source_engine_generation,
+        outcome.run_id,
+        outcome.candidate_intent_id,
+        outcome.managed_order_id,
+        outcome.outcome_kind,
+        outcome.outcome_identity,
+        outcome.cumulative_quantity,
+        outcome.terminal,
+        outcome.aggregate_kind,
+        outcome.aggregate_group_id,
+        outcome.post_position_version,
+        outcome.post_state_version,
+        outcome.status,
+    ) == (
         "gen-recovery",
-        (ids["BTC_USDT:run"],),
+        ids["BTC_USDT:run"],
+        prepared_value.intent_id,
+        prepared_value.managed_order_id,
+        "no_fill",
+        f"order:{prepared_value.managed_order_id}:kind:no_fill:cumulative:0:terminal:1",
+        Decimal("0"),
+        True,
+        None,
+        None,
+        2,
+        2,
+        "pending",
     )
-    assert collected == (
-        MarketEngineRecoveryOutcome(
-            run_id=ids["BTC_USDT:run"],
-            candidate_intent_id=prepared_value.intent_id,
-            managed_order_id=prepared_value.managed_order_id,
-            outcome_kind="no_fill",
-            outcome_identity=(
-                f"order:{prepared_value.managed_order_id}:cumulative:0"
-            ),
-            cumulative_quantity=Decimal("0"),
-            terminal=True,
-            aggregate_kind=None,
-            aggregate_group_id=None,
-        ),
+    with database.session() as session:
+        assert session.get(StrategyRun, ids["BTC_USDT:run"]).version == 2
+        assert session.get(StrategyGroup, ids["group"]).version == 2
+        assert session.scalar(
+            select(func.count()).select_from(MarketEngineRecoveryOutcomeRecord)
+        ) == 1
+
+    replay_terminal = repository.apply_ordinary_order_lifecycle_snapshot(
+        prepared_value.managed_order_id,
+        expected_version=terminal.version,
+        gate_order_id="880001",
+        order_status="canceled",
+        cumulative_filled_quantity=Decimal("0"),
     )
-    outcome = collected[0]
+    assert replay_terminal.status == "canceled"
+    with database.session() as session:
+        assert session.get(StrategyRun, ids["BTC_USDT:run"]).version == 2
+        assert session.get(StrategyGroup, ids["group"]).version == 2
+        assert session.scalar(
+            select(func.count()).select_from(MarketEngineRecoveryOutcomeRecord)
+        ) == 1
+
     first = repository.prepare_market_engine_recovery_batch(
         ids["group"],
-        "gen-recovery",
+        "gen-next",
         "event:private-order-880001",
         expected_config_version=1,
         expected_state_version=1,
-        outcomes=(outcome,),
     )
+    assert first is not None
     replay = repository.prepare_market_engine_recovery_batch(
         ids["group"],
-        "gen-recovery",
+        "gen-next",
         "event:private-order-880001",
         expected_config_version=1,
         expected_state_version=1,
-        outcomes=(outcome,),
     )
 
     assert replay == first
     assert first.request_id.startswith("recovery:")
+    assert tuple(item.outcome_identity for item in first.outcomes) == (
+        outcome.outcome_identity,
+    )
+    assert tuple(item.status for item in first.outcomes) == ("batch_claimed",)
     assert repository.pending_market_engine_recovery_batches(
-        ids["group"], "gen-recovery"
+        ids["group"], "gen-next"
     ) == (first,)
     assert repository.pending_market_engine_recovery_batches(
         ids["group"], None
     ) == (first,)
-    assert repository.collect_market_engine_recovery_outcomes(
-        ids["group"], "gen-recovery", (ids["BTC_USDT:run"],)
+    assert repository.pending_market_engine_recovery_outcomes(
+        ids["group"], None
     ) == ()
-    with pytest.raises(StateConflict, match="recovery batch replay"):
-        repository.prepare_market_engine_recovery_batch(
-            ids["group"],
-            "gen-recovery",
-            "event:private-order-880001",
-            expected_config_version=1,
-            expected_state_version=1,
-            outcomes=(
-                replace(
-                    outcome,
-                    outcome_identity=(
-                        f"order:{prepared_value.managed_order_id}:cumulative:changed"
-                    ),
-                ),
-            ),
-        )
+    assert repository.prepare_market_engine_recovery_batch(
+        ids["group"],
+        "gen-next",
+        "event:private-order-880001-second",
+        expected_config_version=1,
+        expected_state_version=1,
+    ) is None
     with pytest.raises(StateConflict, match="recovery snapshot floor"):
         repository.mark_market_engine_recovery_absorbed(
             first.id,
-            engine_generation="gen-recovery",
+            engine_generation="gen-next",
             snapshot_config_version=1,
-            snapshot_state_version=0,
+            snapshot_state_version=2,
+            snapshot_position_versions=((ids["BTC_USDT:run"], 1),),
         )
     absorbed = repository.mark_market_engine_recovery_absorbed(
         first.id,
-        engine_generation="gen-recovery",
+        engine_generation="gen-next",
         snapshot_engine_generation="gen-next",
         snapshot_config_version=1,
-        snapshot_state_version=1,
+        snapshot_state_version=2,
+        snapshot_position_versions=((ids["BTC_USDT:run"], 2),),
     )
     assert absorbed.status == "absorbed"
     assert absorbed.snapshot_engine_generation == "gen-next"
     assert repository.pending_market_engine_recovery_batches(
-        ids["group"], "gen-recovery"
+        ids["group"], "gen-next"
     ) == ()
     with database.session() as session:
         stored = session.get(MarketEngineRecoveryBatch, first.id)
@@ -781,12 +1077,406 @@ def test_repository_recovery_batch_is_durable_exact_and_absorbed_only_by_proven_
                 MarketEngineRecoveryItem.recovery_batch_id == first.id
             )
         )
+        stored_outcome = session.get(MarketEngineRecoveryOutcomeRecord, outcome.id)
         assert stored.status == item.status == "absorbed"
+        assert stored_outcome.status == "snapshot_absorbed"
         assert (
             stored.snapshot_engine_generation,
             stored.snapshot_config_version,
             stored.snapshot_state_version,
-        ) == ("gen-next", 1, 1)
+        ) == ("gen-next", 1, 2)
+
+
+def test_direct_partial_stage_atomically_advances_versions_and_persists_each_cumulative_outcome(
+    tmp_path, monkeypatch,
+) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    with database.session() as session:
+        first = session.get(VirtualBatch, ids["BTC_USDT:batch:1"])
+        second = session.get(VirtualBatch, ids["BTC_USDT:batch:2"])
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id
+                == ids["BTC_USDT:cycle"]
+            )
+        )
+        first.original_quantity = Decimal("10")
+        first.remaining_quantity = Decimal("10")
+        second.original_quantity = Decimal("10")
+        second.remaining_quantity = Decimal("10")
+        runtime.rolling_base_batch_id = first.id
+        runtime.rolling_base_reference_quantity = Decimal("10")
+        runtime.rolling_base_reference_average_price = first.average_price
+        audit = session.scalar(
+            select(PositionAuditSnapshot)
+            .where(
+                PositionAuditSnapshot.run_id == ids["BTC_USDT:run"]
+            )
+            .order_by(PositionAuditSnapshot.id.desc())
+        )
+        audit.local_long_size = audit.gate_long_size = Decimal("20")
+        audit.local_long_average_price = audit.gate_long_entry_price = Decimal(
+            "101.5"
+        )
+        session.commit()
+
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-partial",
+        candidate(
+            candidate_id="cand-partial",
+            trigger_identity="trigger-partial",
+            purpose="take_profit",
+            contract="BTC_USDT",
+            side="sell",
+            quantity="15.000000000000000000",
+            reduce_only=True,
+            layer_no=1,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+            calculation_evidence=replace(
+                candidate().calculation_evidence,
+                batch_ids=(
+                    str(ids["BTC_USDT:batch:1"]),
+                    str(ids["BTC_USDT:batch:2"]),
+                ),
+            ),
+        ),
+        holder_id="order-worker",
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.gate_order_id = "880002"
+        order.gate_order_id_format_version = 1
+        order.status = "submitted"
+        order.version += 1
+        intent.gate_order_id = "880002"
+        intent.gate_order_id_format_version = 1
+        intent.status = "submitted"
+        intent.version += 1
+        session.commit()
+        order_version = order.version
+
+    repository.apply_ordinary_order_lifecycle_snapshot(
+        prepared_value.managed_order_id,
+        expected_version=order_version,
+        gate_order_id="880002",
+        order_status="partially_filled",
+        cumulative_filled_quantity=Decimal("3"),
+    )
+    repository.record_fill(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        "880021",
+        1,
+        Decimal("3"),
+        Decimal("103"),
+        Decimal("0"),
+        occurred_at=NOW + timedelta(seconds=1),
+    )
+    persist_outcome = repository._persist_market_engine_recovery_outcome_in_session
+
+    def fail_after_ledger(*_args, **_kwargs):
+        raise StateConflict("injected outcome failure")
+
+    monkeypatch.setattr(
+        repository,
+        "_persist_market_engine_recovery_outcome_in_session",
+        fail_after_ledger,
+    )
+    with pytest.raises(StateConflict, match="injected outcome failure"):
+        repository.allocate_executable_batch_exit(
+            ids["BTC_USDT:cycle"],
+            prepared_value.managed_order_id,
+            Decimal("3"),
+            size_step=Decimal("1"),
+            allow_partial_market_engine=True,
+        )
+    with database.session() as session:
+        assert [
+            item.remaining_quantity
+            for item in session.scalars(
+                select(VirtualBatch)
+                .where(
+                    VirtualBatch.side_cycle_id == ids["BTC_USDT:cycle"]
+                )
+                .order_by(VirtualBatch.sequence_no)
+            )
+        ] == [Decimal("10"), Decimal("10")]
+        assert session.get(StrategyRun, ids["BTC_USDT:run"]).version == 1
+        assert session.get(StrategyGroup, ids["group"]).version == 1
+        assert session.scalar(
+            select(func.count()).select_from(
+                MarketEngineRecoveryOutcomeRecord
+            )
+        ) == 0
+    monkeypatch.setattr(
+        repository,
+        "_persist_market_engine_recovery_outcome_in_session",
+        persist_outcome,
+    )
+    repository.allocate_executable_batch_exit(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        Decimal("3"),
+        size_step=Decimal("1"),
+        allow_partial_market_engine=True,
+    )
+
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        first_version = order.version
+        assert session.get(StrategyRun, ids["BTC_USDT:run"]).version == 2
+        assert session.get(StrategyGroup, ids["group"]).version == 2
+    repository.apply_ordinary_order_lifecycle_snapshot(
+        prepared_value.managed_order_id,
+        expected_version=first_version,
+        gate_order_id="880002",
+        order_status="canceled",
+        cumulative_filled_quantity=Decimal("5"),
+    )
+    repository.record_fill(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        "880022",
+        1,
+        Decimal("2"),
+        Decimal("105.5"),
+        Decimal("0"),
+        occurred_at=NOW + timedelta(seconds=2),
+    )
+    repository.allocate_executable_batch_exit(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        Decimal("5"),
+        size_step=Decimal("1"),
+        allow_partial_market_engine=True,
+    )
+    repository.allocate_executable_batch_exit(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        Decimal("5"),
+        size_step=Decimal("1"),
+        allow_partial_market_engine=True,
+    )
+
+    outcomes = repository.pending_market_engine_recovery_outcomes(
+        ids["group"], "gen-partial"
+    )
+    assert tuple(
+        (
+            item.outcome_identity,
+            item.cumulative_quantity,
+            item.terminal,
+            item.post_position_version,
+            item.post_state_version,
+        )
+        for item in outcomes
+    ) == (
+        (
+            f"order:{prepared_value.managed_order_id}:kind:fill:cumulative:3:terminal:0",
+            Decimal("3"),
+            False,
+            2,
+            2,
+        ),
+        (
+            f"order:{prepared_value.managed_order_id}:kind:fill:cumulative:5:terminal:1",
+            Decimal("5"),
+            True,
+            3,
+            3,
+        ),
+    )
+    assert all(item.receipt_payload_json is not None for item in outcomes)
+    assert repository.claim_singleton_market_engine_incremental_fill(
+        ids["group"],
+        "gen-partial",
+        request_message_id="123e4567-e89b-12d3-a456-426614174001",
+    ) is None
+    with database.session() as session:
+        first_outcome = session.get(
+            MarketEngineRecoveryOutcomeRecord, outcomes[0].id
+        )
+        first_outcome.status = "snapshot_absorbed"
+        session.commit()
+    claimed = repository.claim_singleton_market_engine_incremental_fill(
+        ids["group"],
+        "gen-partial",
+        request_message_id="123e4567-e89b-12d3-a456-426614174001",
+    )
+    assert claimed is not None
+    assert claimed.id == outcomes[1].id
+    assert claimed.status == "incremental_claimed"
+    assert repository.claim_singleton_market_engine_incremental_fill(
+        ids["group"],
+        "gen-partial",
+        request_message_id="123e4567-e89b-12d3-a456-426614174002",
+    ) is None
+    with pytest.raises(StateConflict, match="incremental acknowledgement"):
+        repository.mark_market_engine_incremental_fill_applied(
+            claimed.id,
+            request_message_id="wrong-request",
+            candidate_id="cand-partial",
+            intent_id=f"intent:{prepared_value.intent_id}",
+            outcome_identity=claimed.outcome_identity,
+            post_position_version=3,
+            post_state_version=3,
+        )
+    applied = repository.mark_market_engine_incremental_fill_applied(
+        claimed.id,
+        request_message_id="123e4567-e89b-12d3-a456-426614174001",
+        candidate_id="cand-partial",
+        intent_id=f"intent:{prepared_value.intent_id}",
+        outcome_identity=claimed.outcome_identity,
+        post_position_version=3,
+        post_state_version=3,
+    )
+    assert applied.status == "incremental_applied"
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        assert order.average_fill_price == Decimal("104")
+        assert session.get(StrategyRun, ids["BTC_USDT:run"]).version == 3
+        assert session.get(StrategyGroup, ids["group"]).version == 3
+        assert session.scalar(
+            select(func.count()).select_from(
+                MarketEngineRecoveryOutcomeRecord
+            )
+        ) == 2
+
+
+def test_direct_partial_same_cumulative_terminal_is_a_distinct_idempotent_outcome(
+    tmp_path,
+) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    with database.session() as session:
+        first = session.get(VirtualBatch, ids["BTC_USDT:batch:1"])
+        second = session.get(VirtualBatch, ids["BTC_USDT:batch:2"])
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id
+                == ids["BTC_USDT:cycle"]
+            )
+        )
+        first.original_quantity = first.remaining_quantity = Decimal("10")
+        second.original_quantity = second.remaining_quantity = Decimal("10")
+        runtime.rolling_base_batch_id = first.id
+        runtime.rolling_base_reference_quantity = Decimal("10")
+        runtime.rolling_base_reference_average_price = first.average_price
+        audit = session.scalar(
+            select(PositionAuditSnapshot)
+            .where(PositionAuditSnapshot.run_id == ids["BTC_USDT:run"])
+            .order_by(PositionAuditSnapshot.id.desc())
+        )
+        audit.local_long_size = audit.gate_long_size = Decimal("20")
+        audit.local_long_average_price = audit.gate_long_entry_price = Decimal(
+            "101.5"
+        )
+        session.commit()
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-direct-same-cumulative",
+        candidate(
+            candidate_id="cand-direct-same-cumulative",
+            trigger_identity="trigger-direct-same-cumulative",
+            purpose="take_profit",
+            contract="BTC_USDT",
+            side="sell",
+            quantity="15.000000000000000000",
+            reduce_only=True,
+            layer_no=1,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+            calculation_evidence=replace(
+                candidate().calculation_evidence,
+                batch_ids=(
+                    str(ids["BTC_USDT:batch:1"]),
+                    str(ids["BTC_USDT:batch:2"]),
+                ),
+            ),
+        ),
+        holder_id="order-worker",
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.status = "submitted"
+        order.gate_order_id = "880003"
+        order.gate_order_id_format_version = 1
+        order.version += 1
+        intent.status = "submitted"
+        intent.gate_order_id = "880003"
+        intent.gate_order_id_format_version = 1
+        intent.version += 1
+        session.commit()
+        order_version = order.version
+    repository.apply_ordinary_order_lifecycle_snapshot(
+        prepared_value.managed_order_id,
+        expected_version=order_version,
+        gate_order_id="880003",
+        order_status="partially_filled",
+        cumulative_filled_quantity=Decimal("3"),
+    )
+    repository.record_fill(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        "880031",
+        1,
+        Decimal("3"),
+        Decimal("103"),
+        Decimal("0"),
+        occurred_at=NOW,
+    )
+    repository.allocate_executable_batch_exit(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        Decimal("3"),
+        size_step=Decimal("1"),
+        allow_partial_market_engine=True,
+    )
+    with database.session() as session:
+        first_version = session.get(
+            ManagedOrder, prepared_value.managed_order_id
+        ).version
+    repository.apply_ordinary_order_lifecycle_snapshot(
+        prepared_value.managed_order_id,
+        expected_version=first_version,
+        gate_order_id="880003",
+        order_status="canceled",
+        cumulative_filled_quantity=Decimal("3"),
+    )
+    repository.allocate_executable_batch_exit(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        Decimal("3"),
+        size_step=Decimal("1"),
+        allow_partial_market_engine=True,
+    )
+    repository.allocate_executable_batch_exit(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        Decimal("3"),
+        size_step=Decimal("1"),
+        allow_partial_market_engine=True,
+    )
+
+    outcomes = repository.pending_market_engine_recovery_outcomes(
+        ids["group"], "gen-direct-same-cumulative"
+    )
+    assert [(item.cumulative_quantity, item.terminal) for item in outcomes] == [
+        (Decimal("3"), False),
+        (Decimal("3"), True),
+    ]
+    assert len({item.outcome_identity for item in outcomes}) == 2
+    assert [item.post_position_version for item in outcomes] == [2, 3]
+    assert [item.post_state_version for item in outcomes] == [2, 3]
 
 
 def test_repository_aggregate_preparation_freezes_rows_and_duplicate_ids(
@@ -1195,6 +1885,67 @@ def test_repository_claims_canceled_zero_market_engine_order_once(tmp_path) -> N
     assert replay == ()
 
 
+def test_repository_emergency_close_persists_atomic_direct_recovery_outcome_once(
+    tmp_path,
+) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-emergency-close",
+        candidate(
+            candidate_id="cand-emergency-close",
+            trigger_identity="trigger-emergency-close",
+            purpose="emergency_close",
+            contract="BTC_USDT",
+            side="sell",
+            quantity="3.000000000000000000",
+            reduce_only=True,
+            layer_no=1,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+        ),
+        holder_id="order-worker",
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.status = "filled"
+        order.gate_order_id = "8601"
+        order.gate_order_id_format_version = 1
+        order.filled_quantity = order.requested_quantity
+        order.terminal_fill_quantity = order.requested_quantity
+        order.average_fill_price = Decimal("103")
+        intent.status = "confirmed"
+        intent.gate_order_id = "8601"
+        intent.gate_order_id_format_version = 1
+        session.commit()
+
+    first = repository.allocate_emergency_close(
+        ids["BTC_USDT:cycle"], prepared_value.managed_order_id
+    )
+    duplicate = repository.allocate_emergency_close(
+        ids["BTC_USDT:cycle"], prepared_value.managed_order_id
+    )
+
+    assert first.cycle.status == duplicate.cycle.status == "complete"
+    outcomes = repository.pending_market_engine_recovery_outcomes(
+        ids["group"], "gen-emergency-close"
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0].outcome_kind == "fill"
+    assert outcomes[0].terminal is True
+    assert outcomes[0].aggregate_kind is None
+    assert outcomes[0].post_position_version == 2
+    assert outcomes[0].post_state_version == 2
+    assert outcomes[0].receipt_payload_json is not None
+    with database.session() as session:
+        assert session.get(StrategyRun, ids["BTC_USDT:run"]).version == 2
+        assert session.get(StrategyGroup, ids["group"]).version == 2
+
+
 def test_repository_finalizes_same_symbol_fill_with_exact_terminal_proof(
     tmp_path,
 ) -> None:
@@ -1352,16 +2103,15 @@ def test_repository_finalizes_same_symbol_fill_with_exact_terminal_proof(
         aggregate_receipts=((prepared_value.intent_id, receipt),),
     )
 
-    assert len(payloads) == 1
-    transition = payloads[0]["aggregate_transition"]
-    assert transition["kind"] == "same_symbol"
-    assert transition["leg"] == "initiator"
-    assert transition["leg_fill"] is None
-    assert transition["quantity_lock_fill"] is None
-    assert transition["allocation_fills"][0]["leg_id"] is None
-    assert transition["batch_fills"][0]["after"]["outcome"] == "consumed"
-    assert payloads[0]["same_symbol_aggregate_groups"] == []
-    assert payloads[0]["cross_symbol_aggregate_groups"] == []
+    assert payloads == ()
+    outcomes = repository.pending_market_engine_recovery_outcomes(
+        ids["group"], "gen-1"
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0].aggregate_kind == "same_symbol"
+    assert outcomes[0].aggregate_group_id == group_id
+    assert outcomes[0].post_position_version == 2
+    assert outcomes[0].post_state_version == 2
 
 
 def test_repository_finalizes_cross_symbol_fill_with_exact_active_proof(
@@ -1424,6 +2174,8 @@ def test_repository_finalizes_cross_symbol_fill_with_exact_active_proof(
         ),
         expected_group_version=group.version,
         source_namespace="me:cross:root-1",
+        candidate_intent_id=prepared_value.intent_id,
+        managed_order_id=prepared_value.managed_order_id,
     )
     assert receipt is not None and receipt.terminal is False
     with database.session() as session:
@@ -1459,16 +2211,16 @@ def test_repository_finalizes_cross_symbol_fill_with_exact_active_proof(
         aggregate_receipts=((prepared_value.intent_id, receipt),),
     )
 
-    assert len(payloads) == 1
-    transition = payloads[0]["aggregate_transition"]
-    assert transition["kind"] == "cross_symbol"
-    assert transition["leg"] == "source"
-    assert transition["leg_fill"]["leg_id"] == source_leg.id
-    assert transition["quantity_lock_fill"] is not None
-    assert transition["allocation_fills"][0]["leg_id"] == source_leg.id
-    assert len(payloads[0]["cross_symbol_aggregate_groups"]) == 1
-    assert len(payloads[0]["cross_symbol_legs"]) == 2
-    assert payloads[0]["same_symbol_aggregate_groups"] == []
+    assert payloads == ()
+    source_outcomes = repository.pending_market_engine_recovery_outcomes(
+        ids["group"], "gen-1"
+    )
+    assert len(source_outcomes) == 1
+    assert source_outcomes[0].aggregate_kind == "cross_symbol"
+    assert source_outcomes[0].aggregate_group_id == group.id
+    assert source_outcomes[0].run_id == ids["ETH_USDT:run"]
+    assert source_outcomes[0].post_position_version == 2
+    assert source_outcomes[0].post_state_version == 2
 
     target_receipt = aggregation.apply_prepared_leg_fill(
         target_leg.id,
@@ -1486,6 +2238,8 @@ def test_repository_finalizes_cross_symbol_fill_with_exact_active_proof(
         ),
         expected_group_version=group.version,
         source_namespace="me:cross:root-1",
+        candidate_intent_id=target_prepared.intent_id,
+        managed_order_id=target_prepared.managed_order_id,
     )
     assert target_receipt is not None and target_receipt.terminal is True
     with database.session() as session:
@@ -1521,13 +2275,276 @@ def test_repository_finalizes_cross_symbol_fill_with_exact_active_proof(
         aggregate_receipts=((target_prepared.intent_id, target_receipt),),
     )
 
-    assert len(target_payloads) == 1
-    target_transition = target_payloads[0]["aggregate_transition"]
-    assert target_transition["outcome"] == "terminal"
-    assert target_transition["expected_root_version"] == (
-        receipt.group_version_after_fill
+    assert target_payloads == ()
+    outcomes = repository.pending_market_engine_recovery_outcomes(
+        ids["group"], "gen-1"
     )
-    assert target_payloads[0]["cross_symbol_aggregate_groups"] == []
+    assert len(outcomes) == 2
+    source_outcome = next(
+        item for item in outcomes if item.run_id == ids["ETH_USDT:run"]
+    )
+    target_outcome = next(
+        item for item in outcomes if item.run_id == ids["BTC_USDT:run"]
+    )
+    assert source_outcome.post_position_version == 2
+    assert source_outcome.post_state_version == 2
+    assert target_outcome.aggregate_kind == "cross_symbol"
+    assert target_outcome.aggregate_group_id == group.id
+    assert target_outcome.post_position_version == 2
+    assert target_outcome.post_state_version == 3
+    with database.session() as session:
+        assert session.get(StrategyRun, ids["ETH_USDT:run"]).version == 2
+        assert session.get(StrategyRun, ids["BTC_USDT:run"]).version == 2
+        assert session.get(StrategyGroup, ids["group"]).version == 3
+
+
+def test_repository_same_symbol_partial_same_cumulative_terminal_persists_terminal_stage(
+    tmp_path,
+) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    with database.session() as session:
+        opposite = SideCycle(
+            run_id=ids["BTC_USDT:run"],
+            side="short",
+            cycle_no=1,
+            status="running",
+            next_layer=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(opposite)
+        session.flush()
+        session.add(
+            ExecutionCycleRuntime(
+                side_cycle_id=opposite.id,
+                rolling_base_reference_version=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        group = CrossAggregateGroup(
+            run_id=ids["BTC_USDT:run"],
+            initiator_cycle_id=ids["BTC_USDT:cycle"],
+            opposite_cycle_id=opposite.id,
+            initiator_side="long",
+            status="planned",
+            opposite_layer_count=1,
+            selection_share=Decimal("0.5"),
+            initiator_quantity=Decimal("3"),
+            aggregate_quantity=Decimal("2"),
+            net_quantity=Decimal("1"),
+            initiator_reference_price=Decimal("101"),
+            opposite_reference_price=Decimal("101"),
+            virtual_price=Decimal("101"),
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(group)
+        session.flush()
+        allocation = CrossAggregateAllocation(
+            group_id=group.id,
+            leg="initiator",
+            batch_id=ids["BTC_USDT:batch:2"],
+            planned_quantity=Decimal("2"),
+            applied_quantity=Decimal("0"),
+        )
+        session.add(allocation)
+        session.commit()
+        group_version = group.version
+        allocation_id = allocation.id
+    plan = AggregatePreparationPlan(
+        kind="same_symbol",
+        aggregate_group_id=group.id,
+        role="initiator",
+        cycle_id=ids["BTC_USDT:cycle"],
+        side="long",
+        leg_id=None,
+        allocations=(
+            AggregateAllocationDemand(
+                allocation_id=allocation_id,
+                installed_at_candidate=True,
+                batch_id=ids["BTC_USDT:batch:2"],
+                planned_quantity="2.000000000000000000",
+                applied_quantity="0.000000000000000000",
+            ),
+        ),
+    )
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-same-terminal-stage",
+        candidate(
+            candidate_id="cand-same-terminal-stage",
+            trigger_identity="trigger-same-terminal-stage",
+            purpose="cross_take_profit",
+            contract="BTC_USDT",
+            side="sell",
+            quantity="2.000000000000000000",
+            reduce_only=True,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=group_version,
+            aggregate_plan=plan,
+            calculation_evidence=replace(
+                candidate().calculation_evidence,
+                batch_ids=(str(ids["BTC_USDT:batch:2"]),),
+            ),
+        ),
+        holder_id="order-worker",
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.status = "partially_filled"
+        order.gate_order_id = "8301"
+        order.filled_quantity = Decimal("1")
+        order.average_fill_price = Decimal("103")
+        intent.status = "submitted"
+        intent.gate_order_id = "8301"
+        intent.gate_order_id_format_version = 1
+        session.commit()
+    frozen = (
+        FrozenSameSymbolAllocation(
+            allocation_id=allocation_id,
+            batch_id=ids["BTC_USDT:batch:2"],
+            planned_quantity=Decimal("2"),
+            applied_quantity=Decimal("0"),
+        ),
+    )
+    partial = repository.apply_prepared_same_symbol_fill(
+        prepared_value.managed_order_id,
+        Decimal("1"),
+        "order-partial-1",
+        expected_group_version=group_version,
+        frozen_allocations=frozen,
+        candidate_namespace="me:same:terminal-stage",
+    )
+    assert partial is not None and partial.terminal is False
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.status = "canceled"
+        order.terminal_fill_quantity = Decimal("1")
+        intent.status = "confirmed"
+        session.commit()
+    terminal = repository.apply_prepared_same_symbol_fill(
+        prepared_value.managed_order_id,
+        Decimal("0"),
+        "order-terminal-1",
+        expected_group_version=group_version,
+        frozen_allocations=frozen,
+        candidate_namespace="me:same:terminal-stage",
+    )
+    duplicate = repository.apply_prepared_same_symbol_fill(
+        prepared_value.managed_order_id,
+        Decimal("0"),
+        "order-terminal-1",
+        expected_group_version=group_version,
+        frozen_allocations=frozen,
+        candidate_namespace="me:same:terminal-stage",
+    )
+    assert terminal is duplicate is None
+    outcomes = repository.pending_market_engine_recovery_outcomes(
+        ids["group"], "gen-same-terminal-stage"
+    )
+    assert [(item.cumulative_quantity, item.terminal) for item in outcomes] == [
+        (Decimal("1"), False),
+        (Decimal("1"), True),
+    ]
+    assert len({item.outcome_identity for item in outcomes}) == 2
+    assert [item.post_position_version for item in outcomes] == [2, 3]
+    assert [item.post_state_version for item in outcomes] == [2, 3]
+
+
+def test_repository_cross_symbol_partial_same_cumulative_terminal_persists_terminal_stage(
+    tmp_path,
+) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    aggregation = GroupAggregationRepository(database)
+    group = aggregation.upsert_tracking_group(tracking_plan(ids))
+    group = aggregation.freeze_and_lock(group.id, expected_version=group.version)
+    source_leg = aggregation.leg(group.id, "source")
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-cross-terminal-stage",
+        cross_candidate(ids, group, source_leg),
+        holder_id="order-worker",
+    )
+    allocation = prepared_value.aggregate_allocations[0]
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.status = "partially_filled"
+        order.gate_order_id = "8401"
+        order.filled_quantity = Decimal("1")
+        order.average_fill_price = Decimal("103")
+        intent.status = "submitted"
+        intent.gate_order_id = "8401"
+        intent.gate_order_id_format_version = 1
+        session.commit()
+    frozen = (
+        FrozenCrossSymbolAllocation(
+            allocation_id=allocation.allocation_id,
+            batch_id=allocation.batch_id,
+            planned_quantity=Decimal("2"),
+            applied_quantity=Decimal("0"),
+        ),
+    )
+    partial = aggregation.apply_prepared_leg_fill(
+        source_leg.id,
+        fill_id="order-partial-1",
+        quantity=Decimal("1"),
+        price=Decimal("103"),
+        allocations=frozen,
+        expected_group_version=group.version,
+        source_namespace="me:cross:terminal-stage",
+        candidate_intent_id=prepared_value.intent_id,
+        managed_order_id=prepared_value.managed_order_id,
+    )
+    assert partial is not None and partial.terminal is False
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.status = "canceled"
+        order.terminal_fill_quantity = Decimal("1")
+        intent.status = "confirmed"
+        session.commit()
+    terminal = aggregation.apply_prepared_leg_fill(
+        source_leg.id,
+        fill_id="order-terminal-1",
+        quantity=Decimal("0"),
+        price=Decimal("103"),
+        allocations=frozen,
+        expected_group_version=group.version,
+        source_namespace="me:cross:terminal-stage",
+        candidate_intent_id=prepared_value.intent_id,
+        managed_order_id=prepared_value.managed_order_id,
+    )
+    duplicate = aggregation.apply_prepared_leg_fill(
+        source_leg.id,
+        fill_id="order-terminal-1",
+        quantity=Decimal("0"),
+        price=Decimal("103"),
+        allocations=frozen,
+        expected_group_version=group.version,
+        source_namespace="me:cross:terminal-stage",
+        candidate_intent_id=prepared_value.intent_id,
+        managed_order_id=prepared_value.managed_order_id,
+    )
+    assert terminal is duplicate is None
+    outcomes = repository.pending_market_engine_recovery_outcomes(
+        ids["group"], "gen-cross-terminal-stage"
+    )
+    assert [(item.cumulative_quantity, item.terminal) for item in outcomes] == [
+        (Decimal("1"), False),
+        (Decimal("1"), True),
+    ]
+    assert len({item.outcome_identity for item in outcomes}) == 2
+    assert [item.post_position_version for item in outcomes] == [2, 3]
+    assert [item.post_state_version for item in outcomes] == [2, 3]
 
 
 def test_repository_requires_resnapshot_for_two_unhandoff_direct_fills(

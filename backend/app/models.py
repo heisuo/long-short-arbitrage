@@ -2094,6 +2094,110 @@ class ExecutionIntent(Base, ExecutionTimestampMixin):
     run: Mapped[StrategyRun] = relationship(back_populates="intents")
 
 
+class MarketEngineRecoveryOutcomeRecord(Base, ExecutionTimestampMixin):
+    __tablename__ = "market_engine_recovery_outcomes"
+    __table_args__ = (
+        UniqueConstraint(
+            "outcome_identity", name="uq_market_engine_recovery_outcome_identity"
+        ),
+        CheckConstraint(
+            "length(source_engine_generation) BETWEEN 1 AND 128 "
+            "AND source_engine_generation NOT GLOB '*[^A-Za-z0-9_.:-]*'",
+            name="ck_market_engine_recovery_outcome_generation",
+        ),
+        CheckConstraint(
+            "outcome_kind IN ('fill', 'no_fill')",
+            name="ck_market_engine_recovery_outcome_kind",
+        ),
+        CheckConstraint(
+            "length(outcome_identity) BETWEEN 1 AND 160 "
+            "AND outcome_identity NOT GLOB '*[^A-Za-z0-9_.:-]*'",
+            name="ck_market_engine_recovery_outcome_identity",
+        ),
+        CheckConstraint(
+            "((outcome_kind = 'fill' AND "
+            + _positive_decimal_sql("cumulative_quantity")
+            + ") OR (outcome_kind = 'no_fill' AND cumulative_quantity = '"
+            + CANONICAL_DECIMAL_ZERO
+            + "'))",
+            name="ck_market_engine_recovery_outcome_quantity_kind",
+        ),
+        CheckConstraint(
+            _canonical_decimal_sql("cumulative_quantity"),
+            name="ck_market_engine_recovery_outcome_quantity_canonical",
+        ),
+        CheckConstraint(
+            "terminal IN (0, 1)",
+            name="ck_market_engine_recovery_outcome_terminal",
+        ),
+        CheckConstraint(
+            "((aggregate_kind IS NULL AND aggregate_group_id IS NULL) OR "
+            "(aggregate_kind IN ('same_symbol', 'cross_symbol') "
+            "AND aggregate_group_id IS NOT NULL AND aggregate_group_id >= 1))",
+            name="ck_market_engine_recovery_outcome_aggregate",
+        ),
+        CheckConstraint(
+            "post_position_version >= 1 AND post_state_version >= 1",
+            name="ck_market_engine_recovery_outcome_post_versions",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'incremental_claimed', 'incremental_applied', "
+            "'batch_claimed', 'snapshot_absorbed')",
+            name="ck_market_engine_recovery_outcome_status",
+        ),
+        CheckConstraint(
+            "incremental_request_message_id IS NULL OR "
+            "(length(incremental_request_message_id) = 36 "
+            "AND incremental_request_message_id NOT GLOB '*[^0-9A-Fa-f-]*')",
+            name="ck_market_engine_recovery_outcome_incremental_request",
+        ),
+        CheckConstraint(
+            "version >= 1", name="ck_market_engine_recovery_outcome_version"
+        ),
+        CheckConstraint(
+            _utc_timestamp_sql("created_at"),
+            name="ck_market_engine_recovery_outcome_created_utc",
+        ),
+        CheckConstraint(
+            _utc_timestamp_sql("updated_at"),
+            name="ck_market_engine_recovery_outcome_updated_utc",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    strategy_group_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_groups.id", ondelete="CASCADE"), index=True
+    )
+    source_engine_generation: Mapped[str] = mapped_column(String(128), index=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_runs.id", ondelete="CASCADE"), index=True
+    )
+    candidate_intent_id: Mapped[int] = mapped_column(
+        ForeignKey("execution_intents.id", ondelete="RESTRICT"), index=True
+    )
+    managed_order_id: Mapped[int] = mapped_column(
+        ForeignKey("managed_orders.id", ondelete="RESTRICT"), index=True
+    )
+    outcome_kind: Mapped[str] = mapped_column(String(16))
+    outcome_identity: Mapped[str] = mapped_column(String(160))
+    cumulative_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
+    terminal: Mapped[bool] = mapped_column(Boolean)
+    aggregate_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    aggregate_group_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    post_position_version: Mapped[int] = mapped_column(Integer)
+    post_state_version: Mapped[int] = mapped_column(Integer)
+    receipt_payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    incremental_request_message_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True
+    )
+    status: Mapped[str] = mapped_column(
+        String(24), default="pending", server_default=text("'pending'")
+    )
+    version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default=text("1")
+    )
+
+
 class MarketEngineRecoveryBatch(Base, ExecutionTimestampMixin):
     __tablename__ = "market_engine_recovery_batches"
     __table_args__ = (
@@ -2197,40 +2301,10 @@ class MarketEngineRecoveryItem(Base, ExecutionTimestampMixin):
     __tablename__ = "market_engine_recovery_items"
     __table_args__ = (
         UniqueConstraint(
-            "recovery_batch_id",
-            "outcome_identity",
-            name="uq_market_engine_recovery_item_outcome",
+            "recovery_batch_id", "outcome_id", name="uq_market_engine_recovery_item_pair"
         ),
-        CheckConstraint(
-            "outcome_kind IN ('fill', 'no_fill')",
-            name="ck_market_engine_recovery_item_kind",
-        ),
-        CheckConstraint(
-            "length(outcome_identity) BETWEEN 1 AND 160 "
-            "AND outcome_identity NOT GLOB '*[^A-Za-z0-9_.:-]*'",
-            name="ck_market_engine_recovery_item_identity",
-        ),
-        CheckConstraint(
-            "((outcome_kind = 'fill' AND "
-            + _positive_decimal_sql("cumulative_quantity")
-            + ") OR (outcome_kind = 'no_fill' AND cumulative_quantity = '"
-            + CANONICAL_DECIMAL_ZERO
-            + "'))",
-            name="ck_market_engine_recovery_item_quantity_kind",
-        ),
-        CheckConstraint(
-            _canonical_decimal_sql("cumulative_quantity"),
-            name="ck_market_engine_recovery_item_quantity_canonical",
-        ),
-        CheckConstraint(
-            "terminal IN (0, 1)",
-            name="ck_market_engine_recovery_item_terminal",
-        ),
-        CheckConstraint(
-            "((aggregate_kind IS NULL AND aggregate_group_id IS NULL) OR "
-            "(aggregate_kind IN ('same_symbol', 'cross_symbol') "
-            "AND aggregate_group_id IS NOT NULL AND aggregate_group_id >= 1))",
-            name="ck_market_engine_recovery_item_aggregate",
+        UniqueConstraint(
+            "outcome_id", name="uq_market_engine_recovery_item_outcome"
         ),
         CheckConstraint(
             "status IN ('pending', 'absorbed')",
@@ -2251,21 +2325,10 @@ class MarketEngineRecoveryItem(Base, ExecutionTimestampMixin):
         ForeignKey("market_engine_recovery_batches.id", ondelete="CASCADE"),
         index=True,
     )
-    run_id: Mapped[int] = mapped_column(
-        ForeignKey("strategy_runs.id", ondelete="CASCADE"), index=True
+    outcome_id: Mapped[int] = mapped_column(
+        ForeignKey("market_engine_recovery_outcomes.id", ondelete="RESTRICT"),
+        index=True,
     )
-    candidate_intent_id: Mapped[int] = mapped_column(
-        ForeignKey("execution_intents.id", ondelete="RESTRICT"), index=True
-    )
-    managed_order_id: Mapped[int] = mapped_column(
-        ForeignKey("managed_orders.id", ondelete="RESTRICT"), index=True
-    )
-    outcome_kind: Mapped[str] = mapped_column(String(16))
-    outcome_identity: Mapped[str] = mapped_column(String(160))
-    cumulative_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
-    terminal: Mapped[bool] = mapped_column(Boolean)
-    aggregate_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    aggregate_group_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(
         String(16), default="pending", server_default=text("'pending'")
     )

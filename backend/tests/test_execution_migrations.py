@@ -88,6 +88,7 @@ EXECUTION_TABLE_NAMES = {
     "execution_quantity_locks",
     "cross_symbol_batch_allocations",
     "cross_symbol_leg_fills",
+    "market_engine_recovery_outcomes",
     "market_engine_recovery_batches",
     "market_engine_recovery_items",
 }
@@ -2280,6 +2281,7 @@ def test_market_engine_recovery_revision_creates_durable_batch_items_and_round_t
         config.attributes["connection"] = connection
         command.upgrade(config, "20260829_22")
         assert not {
+            "market_engine_recovery_outcomes",
             "market_engine_recovery_batches",
             "market_engine_recovery_items",
         } & set(inspect(connection).get_table_names())
@@ -2289,6 +2291,7 @@ def test_market_engine_recovery_revision_creates_durable_batch_items_and_round_t
             "SELECT version_num FROM alembic_version"
         ).scalar_one() == "20260829_23"
         assert {
+            "market_engine_recovery_outcomes",
             "market_engine_recovery_batches",
             "market_engine_recovery_items",
         } <= set(inspect(connection).get_table_names())
@@ -2311,7 +2314,8 @@ def test_market_engine_recovery_revision_creates_durable_batch_items_and_round_t
             )
         }
         assert {
-            "recovery_batch_id",
+            "strategy_group_id",
+            "source_engine_generation",
             "run_id",
             "candidate_intent_id",
             "managed_order_id",
@@ -2321,20 +2325,108 @@ def test_market_engine_recovery_revision_creates_durable_batch_items_and_round_t
             "terminal",
             "aggregate_kind",
             "aggregate_group_id",
+            "post_position_version",
+            "post_state_version",
+            "receipt_payload_json",
+            "incremental_request_message_id",
             "status",
         } <= {
+            item["name"]
+            for item in inspect(connection).get_columns(
+                "market_engine_recovery_outcomes"
+            )
+        }
+        assert {"recovery_batch_id", "outcome_id", "status"} <= {
             item["name"]
             for item in inspect(connection).get_columns(
                 "market_engine_recovery_items"
             )
         }
+        outcome_uniques = {
+            tuple(item["column_names"])
+            for item in inspect(connection).get_unique_constraints(
+                "market_engine_recovery_outcomes"
+            )
+        }
+        item_uniques = {
+            tuple(item["column_names"])
+            for item in inspect(connection).get_unique_constraints(
+                "market_engine_recovery_items"
+            )
+        }
+        assert ("outcome_identity",) in outcome_uniques
+        assert ("outcome_id",) in item_uniques
 
         command.downgrade(config, "20260829_22")
         assert not {
+            "market_engine_recovery_outcomes",
             "market_engine_recovery_batches",
             "market_engine_recovery_items",
         } & set(inspect(connection).get_table_names())
 
+
+@pytest.mark.parametrize(
+    "blocked_state",
+    ("pending", "incremental_claimed", "batch_claimed", "pending_batch"),
+)
+def test_market_engine_recovery_downgrade_refuses_unabsorbed_work_without_ddl_change(
+    tmp_path,
+    blocked_state,
+) -> None:
+    database = Database(
+        f"sqlite:///{tmp_path / f'market-engine-recovery-{blocked_state}.db'}"
+    )
+    database.migrate()
+    config = _alembic_config(str(database.engine.url))
+    with database.engine.connect() as connection:
+        connection.commit()
+        raw_connection = connection.connection.driver_connection
+        raw_connection.execute("PRAGMA foreign_keys=OFF")
+        assert raw_connection.execute("PRAGMA foreign_keys").fetchone() == (0,)
+        if blocked_state == "pending_batch":
+            connection.exec_driver_sql(
+                "INSERT INTO market_engine_recovery_batches "
+                "(id, strategy_group_id, engine_generation, event_identity, "
+                "request_id, expected_config_version, expected_state_version, status) "
+                "VALUES (1, 1, 'gen-downgrade', 'event-downgrade', "
+                "'request-downgrade', 1, 1, 'pending')"
+            )
+        else:
+            connection.exec_driver_sql(
+                "INSERT INTO market_engine_recovery_outcomes "
+                "(id, strategy_group_id, source_engine_generation, run_id, "
+                "candidate_intent_id, managed_order_id, outcome_kind, "
+                "outcome_identity, cumulative_quantity, terminal, "
+                "post_position_version, post_state_version, status) "
+                "VALUES (1, 1, 'gen-downgrade', 1, 1, 1, 'fill', "
+                "'order:1:kind:fill:cumulative:1:terminal:1', ?, 1, 2, 2, ?)",
+                (_canonical_integral(1), blocked_state),
+            )
+        connection.commit()
+        config.attributes["connection"] = connection
+
+        with pytest.raises(
+            RuntimeError,
+            match="market-engine recovery work must be absorbed before downgrade",
+        ):
+            command.downgrade(config, "20260829_22")
+
+        assert connection.exec_driver_sql(
+            "SELECT version_num FROM alembic_version"
+        ).scalar_one() == "20260829_23"
+        assert {
+            "market_engine_recovery_outcomes",
+            "market_engine_recovery_batches",
+            "market_engine_recovery_items",
+        } <= set(inspect(connection).get_table_names())
+        if blocked_state == "pending_batch":
+            assert connection.exec_driver_sql(
+                "SELECT status FROM market_engine_recovery_batches WHERE id=1"
+            ).scalar_one() == "pending"
+        else:
+            assert connection.exec_driver_sql(
+                "SELECT status FROM market_engine_recovery_outcomes WHERE id=1"
+            ).scalar_one() == blocked_state
 
 def test_migrate_stamps_complete_legacy_database_and_preserves_data(tmp_path):
     database = Database(f"sqlite:///{tmp_path / 'legacy.db'}")

@@ -553,6 +553,7 @@ async fn next_message(stream: &mut UnixStream, wanted: &str) -> EngineFrame {
                         EngineMessage::CandidatePreparedAccepted(_),
                         "candidate_prepared_accepted"
                     )
+                    | (EngineMessage::FillAccepted(_), "fill_accepted")
             );
             if matches {
                 return frame;
@@ -650,6 +651,10 @@ async fn trigger_fill_version_gap(
     );
     let mut payload = serde_json::to_value(update).unwrap();
     payload.as_object_mut().unwrap().remove("engine_generation");
+    payload.as_object_mut().unwrap().insert(
+        "outcome_identity".to_owned(),
+        serde_json::json!("order:version-gap:cumulative:1:terminal:1"),
+    );
     write_frame(
         control,
         &ClientFrame {
@@ -734,6 +739,40 @@ async fn control_resnapshot_is_typed_before_short_interval_health_exposes_reason
     let request = trigger_fill_version_gap(&mut control, &mut gate).await;
     assert_eq!(request.reason, "version_gap");
     reason_health_after_typed_without_duplicate(&mut control, "version_gap").await;
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn fill_version_gap_never_acknowledges_the_durable_outcome() {
+    let path = socket_path("fill-version-gap-no-ack");
+    let mut gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", false)).await;
+    acknowledge_and_quote(&mut gate, "99", "100").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    let request = trigger_fill_version_gap(&mut control, &mut gate).await;
+    assert_eq!(request.reason, "version_gap");
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, read_frame(&mut control)).await {
+            Err(_) => break,
+            Ok(frame) => assert!(
+                !matches!(frame.message, EngineMessage::FillAccepted(_)),
+                "version-gap ApplyFill acknowledged an unapplied durable outcome"
+            ),
+        }
+    }
 
     drop(control);
     assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
@@ -1895,14 +1934,29 @@ async fn prepared_submitted_and_committed_fill_advance_the_engine_before_next_co
         .as_object_mut()
         .unwrap()
         .remove("engine_generation");
+    fill_payload.as_object_mut().unwrap().insert(
+        "outcome_identity".to_owned(),
+        serde_json::json!("order:51:cumulative:1"),
+    );
+    let fill_header = header(5);
     write_frame(
         &mut control,
         &ClientFrame {
-            header: header(5),
+            header: fill_header.clone(),
             message: ClientMessage::ApplyFill(fill_payload),
         },
     )
     .await;
+    let accepted = next_message(&mut control, "fill_accepted").await;
+    let EngineMessage::FillAccepted(accepted) = accepted.message else {
+        unreachable!();
+    };
+    assert_eq!(accepted.request_message_id, fill_header.message_id);
+    assert_eq!(accepted.candidate_id, candidate.candidate_id);
+    assert_eq!(accepted.intent_id, "intent-fill-1");
+    assert_eq!(accepted.outcome_identity, "order:51:cumulative:1");
+    assert_eq!(accepted.post_position_version, 2);
+    assert_eq!(accepted.post_state_version, 2);
 
     let mut replaced = filled;
     replaced.config_version = 2;

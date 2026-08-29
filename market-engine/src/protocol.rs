@@ -231,6 +231,32 @@ impl CandidatePreparedAccepted {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct FillAccepted {
+    pub request_message_id: String,
+    pub candidate_id: String,
+    pub intent_id: String,
+    pub outcome_identity: String,
+    pub post_position_version: u64,
+    pub post_state_version: u64,
+}
+
+impl FillAccepted {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if !valid_uuid(Some(&Value::String(self.request_message_id.clone())))
+            || !valid_identifier(&self.candidate_id)
+            || !valid_identifier(&self.intent_id)
+            || !valid_identifier(&self.outcome_identity)
+            || self.post_position_version == 0
+            || self.post_state_version == 0
+        {
+            return Err(ProtocolError::InvalidHeader);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PositionVersionExpectation {
     pub position_id: u64,
     pub position_version: u64,
@@ -643,6 +669,7 @@ pub enum EngineMessage {
     EngineHealth(Value),
     ResnapshotRequired(Box<ResnapshotRequest>),
     CandidatePreparedAccepted(CandidatePreparedAccepted),
+    FillAccepted(FillAccepted),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -751,6 +778,7 @@ fn validate_type_and_candidate(value: &Value) -> Result<(), ProtocolError> {
             | "engine_health"
             | "resnapshot_required"
             | "candidate_prepared_accepted"
+            | "fill_accepted"
     ) {
         return Err(ProtocolError::InvalidHeader);
     }
@@ -767,6 +795,15 @@ fn validate_type_and_candidate(value: &Value) -> Result<(), ProtocolError> {
         prepared.validate()?;
     } else if typ == "candidate_prepared_accepted" {
         let accepted: CandidatePreparedAccepted = serde_json::from_value(
+            object
+                .get("payload")
+                .ok_or(ProtocolError::InvalidHeader)?
+                .clone(),
+        )
+        .map_err(json_error)?;
+        accepted.validate()?;
+    } else if typ == "fill_accepted" {
+        let accepted: FillAccepted = serde_json::from_value(
             object
                 .get("payload")
                 .ok_or(ProtocolError::InvalidHeader)?

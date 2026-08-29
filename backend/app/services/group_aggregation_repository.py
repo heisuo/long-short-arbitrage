@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 from decimal import Context, Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
+import json
 import re
 
 from sqlalchemy import func, select
@@ -27,7 +28,9 @@ from app.models import (
     CrossSymbolLegFill,
     ExecutionCycleRuntime,
     ExecutionQuantityLock,
+    ExecutionIntent,
     GroupTargetSelection,
+    ManagedOrder,
     SideCycle,
     StrategyGroup,
     StrategyGroupSymbol,
@@ -1126,6 +1129,8 @@ class GroupAggregationRepository:
         allocations: tuple[FrozenCrossSymbolAllocation, ...],
         expected_group_version: int,
         source_namespace: str = "market-engine",
+        candidate_intent_id: int | None = None,
+        managed_order_id: int | None = None,
     ) -> CommittedCrossSymbolLegFill | None:
         """Consume only Rust-frozen allocation row IDs and return a committed proof."""
 
@@ -1143,13 +1148,31 @@ class GroupAggregationRepository:
             or any(not isinstance(item, FrozenCrossSymbolAllocation) for item in allocations)
             or type(expected_group_version) is not int
             or expected_group_version < 1
+            or (candidate_intent_id is None) != (managed_order_id is None)
+            or (
+                candidate_intent_id is not None
+                and (
+                    type(candidate_intent_id) is not int
+                    or candidate_intent_id < 1
+                    or type(managed_order_id) is not int
+                    or managed_order_id < 1
+                )
+            )
         ):
             raise GroupAggregationValidationError("prepared fill identity is invalid")
         try:
-            quantity = validated_execution_decimal("fill quantity", quantity)
+            quantity = (
+                ZERO
+                if isinstance(quantity, Decimal) and quantity == ZERO
+                else validated_execution_decimal("fill quantity", quantity)
+            )
             price = validated_execution_decimal("fill price", price)
         except (TypeError, ValueError) as error:
             raise GroupAggregationValidationError(str(error)) from error
+        if quantity == ZERO and candidate_intent_id is None:
+            raise GroupAggregationValidationError(
+                "zero fill quantity requires prepared terminal provenance"
+            )
         if len({item.allocation_id for item in allocations}) != len(allocations) or len(
             {item.batch_id for item in allocations}
         ) != len(allocations):
@@ -1187,6 +1210,80 @@ class GroupAggregationRepository:
                 if leg.filled_quantity + quantity > leg.planned_quantity:
                     raise GroupAggregationConflict("fill exceeds planned quantity")
                 cycle = session.get(SideCycle, leg.cycle_id)
+                intent = (
+                    None
+                    if candidate_intent_id is None
+                    else session.get(ExecutionIntent, candidate_intent_id)
+                )
+                order = (
+                    None
+                    if managed_order_id is None
+                    else session.get(ManagedOrder, managed_order_id)
+                )
+                if intent is not None or order is not None:
+                    from app.services.execution_repository import (
+                        ExecutionRepository,
+                        RepositoryValidationError,
+                        _market_engine_binding,
+                    )
+
+                    if intent is None or order is None:
+                        raise GroupAggregationConflict(
+                            "prepared fill order provenance is unavailable"
+                        )
+                    try:
+                        binding = _market_engine_binding(
+                            json.loads(intent.payload_json).get(
+                                "market_engine_binding"
+                            )
+                        )
+                    except (
+                        AttributeError,
+                        RepositoryValidationError,
+                        TypeError,
+                        ValueError,
+                    ) as error:
+                        raise GroupAggregationConflict(
+                            "prepared fill order provenance conflicts"
+                        ) from error
+                    plan = binding["aggregate_plan"]
+                    if (
+                        cycle is None
+                        or not isinstance(plan, dict)
+                        or plan["kind"] != "cross_symbol"
+                        or plan["aggregate_group_id"] != group.id
+                        or plan["leg_id"] != leg.id
+                        or plan["role"] != leg.role
+                        or plan["cycle_id"] != leg.cycle_id
+                        or plan["side"] != leg.side
+                        or binding["aggregate_group_version"]
+                        != expected_group_version
+                        or intent.managed_order_id != order.id
+                        or intent.run_id != order.run_id
+                        or intent.kind != "create_ordinary"
+                        or intent.status
+                        not in {"submitted", "confirmed"}
+                        or order.side_cycle_id != leg.cycle_id
+                        or order.run_id != cycle.run_id
+                        or order.side != leg.side
+                        or order.purpose != "take_profit"
+                        or not order.reduce_only
+                        or order.filled_quantity <= ZERO
+                        or order.average_fill_price is None
+                        or (
+                            quantity == ZERO
+                            and (
+                                order.status not in {"filled", "canceled"}
+                                or order.terminal_fill_quantity
+                                != order.filled_quantity
+                                or order.filled_quantity
+                                != leg.filled_quantity
+                            )
+                        )
+                    ):
+                        raise GroupAggregationConflict(
+                            "prepared fill order provenance conflicts"
+                        )
                 lock = session.scalar(
                     select(ExecutionQuantityLock).where(
                         ExecutionQuantityLock.aggregate_group_id == group.id,
@@ -1207,6 +1304,20 @@ class GroupAggregationRepository:
                     or lock.status != "active"
                 ):
                     raise GroupAggregationConflict("prepared fill lock is unavailable")
+                if quantity == ZERO:
+                    if intent is None or order is None:
+                        raise GroupAggregationConflict(
+                            "prepared fill order provenance is unavailable"
+                        )
+                    outcome_repository = ExecutionRepository(self._database)
+                    outcome_repository._persist_market_engine_recovery_outcome_in_session(
+                        session,
+                        intent=intent,
+                        order=order,
+                        outcome_kind="fill",
+                        terminal=True,
+                    )
+                    return None
 
                 rows: list[tuple[FrozenCrossSymbolAllocation, CrossSymbolBatchAllocation, VirtualBatch]] = []
                 total = ZERO
@@ -1414,6 +1525,19 @@ class GroupAggregationRepository:
                         item.version += 1
                     group.status = "completed"
                     group.version += 1
+                if intent is not None and order is not None:
+                    outcome_repository = ExecutionRepository(self._database)
+                    outcome_repository._persist_market_engine_recovery_outcome_in_session(
+                        session,
+                        intent=intent,
+                        order=order,
+                        outcome_kind="fill",
+                        terminal=(
+                            order.status in {"filled", "canceled"}
+                            and order.terminal_fill_quantity
+                            == order.filled_quantity
+                        ),
+                    )
                 session.flush()
             return receipt
         except IntegrityError as error:

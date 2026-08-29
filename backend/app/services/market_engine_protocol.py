@@ -28,6 +28,7 @@ _ENGINE_TYPES = frozenset(
         "engine_health",
         "resnapshot_required",
         "candidate_prepared_accepted",
+        "fill_accepted",
     }
 )
 _CLIENT_TYPES = frozenset(
@@ -151,6 +152,16 @@ class CandidatePreparedAccepted:
     trigger_identity: str
     intent_id: str
     aggregate_allocations: tuple[PreparedAggregateAllocationBinding, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FillAccepted:
+    request_message_id: str
+    candidate_id: str
+    intent_id: str
+    outcome_identity: str
+    post_position_version: int
+    post_state_version: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -821,6 +832,7 @@ class EngineFrame:
     order_candidate: OrderCandidate | None = None
     resnapshot_request: ResnapshotRequest | None = None
     candidate_prepared_accepted: CandidatePreparedAccepted | None = None
+    fill_accepted: FillAccepted | None = None
 
     @property
     def candidate_id(self) -> str:
@@ -882,6 +894,19 @@ def candidate_prepared_accepted(
         message_type="candidate_prepared_accepted",
         payload=payload,
         candidate_prepared_accepted=validated,
+    )
+
+
+def fill_accepted(
+    header: FrameHeader, accepted: FillAccepted
+) -> EngineFrame:
+    payload = _mapping(_snapshot_to_wire(accepted))
+    validated = _decode_fill_accepted(payload)
+    return EngineFrame(
+        header=header,
+        message_type="fill_accepted",
+        payload=payload,
+        fill_accepted=validated,
     )
 
 
@@ -1006,6 +1031,14 @@ def decode_engine_frame(payload: bytes) -> EngineFrame:
             payload=raw_payload,
             candidate_prepared_accepted=accepted,
         )
+    if message_type == "fill_accepted":
+        accepted = _decode_fill_accepted(raw_payload)
+        return EngineFrame(
+            header,
+            message_type,
+            payload=raw_payload,
+            fill_accepted=accepted,
+        )
     return EngineFrame(header, message_type, payload=raw_payload)
 
 
@@ -1049,6 +1082,15 @@ def _frame_to_wire(message: ClientFrame | EngineFrame) -> dict[str, object]:
             raise ValueError("candidate prepared accepted frame requires a typed payload")
         payload = _mapping(_snapshot_to_wire(message.candidate_prepared_accepted))
         _decode_candidate_prepared_accepted(payload)
+        wire["payload"] = payload
+    elif (
+        isinstance(message, EngineFrame)
+        and message.message_type == "fill_accepted"
+    ):
+        if message.fill_accepted is None:
+            raise ValueError("fill accepted frame requires a typed payload")
+        payload = _mapping(_snapshot_to_wire(message.fill_accepted))
+        _decode_fill_accepted(payload)
         wire["payload"] = payload
     else:
         wire["payload"] = dict(message.payload)
@@ -1189,6 +1231,24 @@ def _decode_candidate_prepared_accepted(
     )
 
 
+def _decode_fill_accepted(
+    payload: Mapping[str, object],
+) -> FillAccepted:
+    expected = {item.name for item in fields(FillAccepted)}
+    if set(payload) != expected:
+        raise ValueError("fill accepted schema is invalid")
+    return FillAccepted(
+        request_message_id=_uuid(payload.get("request_message_id")),
+        candidate_id=_identifier(payload.get("candidate_id")),
+        intent_id=_identifier(payload.get("intent_id")),
+        outcome_identity=_identifier(payload.get("outcome_identity")),
+        post_position_version=_positive_int(
+            payload.get("post_position_version")
+        ),
+        post_state_version=_positive_int(payload.get("post_state_version")),
+    )
+
+
 def _evidence_to_wire(evidence: CalculationEvidence) -> dict[str, object]:
     values: dict[str, object] = {
         "trigger_price": evidence.trigger_price,
@@ -1256,6 +1316,8 @@ def _validate_wire(wire: Mapping[str, object], allowed_types: frozenset[str]) ->
         _validate_candidate_prepared_payload(_mapping(wire.get("payload")))
     elif message_type == "candidate_prepared_accepted":
         _decode_candidate_prepared_accepted(_mapping(wire.get("payload")))
+    elif message_type == "fill_accepted":
+        _decode_fill_accepted(_mapping(wire.get("payload")))
     elif message_type == "recovery_required":
         required = _decode_recovery_required(_mapping(wire.get("payload")))
         if (

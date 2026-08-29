@@ -300,8 +300,31 @@ class LiveGroupExecutionWorker:
                 self._group_id, generation
             )
             await client.install_snapshot(snapshot)
+            unbatched = self._repository.pending_market_engine_recovery_outcomes(
+                self._group_id, None
+            )
+            if unbatched:
+                startup_material = "|".join(
+                    item.outcome_identity for item in unbatched
+                )
+                startup_identity = "event:startup:" + hashlib.sha256(
+                    startup_material.encode("utf-8")
+                ).hexdigest()
+                self._repository.prepare_market_engine_recovery_batch(
+                    self._group_id,
+                    generation,
+                    startup_identity,
+                    expected_config_version=snapshot.config_version,
+                    expected_state_version=snapshot.state_version,
+                )
             stale_batches = self._repository.pending_market_engine_recovery_batches(
                 self._group_id, None
+            )
+            position_versions = tuple(
+                sorted(
+                    (item.id, item.position_version)
+                    for item in snapshot.positions
+                )
             )
             for batch in stale_batches:
                 if (
@@ -317,6 +340,7 @@ class LiveGroupExecutionWorker:
                     snapshot_engine_generation=generation,
                     snapshot_config_version=snapshot.config_version,
                     snapshot_state_version=snapshot.state_version,
+                    snapshot_position_versions=position_versions,
                 )
             return client
         except asyncio.CancelledError:
@@ -542,12 +566,41 @@ class LiveGroupExecutionWorker:
             or not generation
         ):
             raise MarketEngineClientFailure("MARKET_ENGINE_PRIVATE_STAGE")
-        run_ids = tuple(sorted(item.run_id for item in typed))
-        outcomes = self._repository.collect_market_engine_recovery_outcomes(
-            self._group_id,
-            generation,
-            run_ids,
+        outcomes = self._repository.pending_market_engine_recovery_outcomes(
+            self._group_id, None
         )
+        if outcomes:
+            request_message_id = str(uuid4())
+            incremental = (
+                self._repository.claim_singleton_market_engine_incremental_fill(
+                    self._group_id,
+                    generation,
+                    request_message_id=request_message_id,
+                )
+            )
+            if incremental is not None:
+                try:
+                    payload = json.loads(incremental.receipt_payload_json)
+                except (TypeError, ValueError):
+                    raise MarketEngineClientFailure(
+                        "MARKET_ENGINE_PRIVATE_RECOVERY_RECEIPT"
+                    ) from None
+                accepted = await client.apply_fill_accepted(
+                    payload,
+                    request_message_id=request_message_id,
+                )
+                self._repository.mark_market_engine_incremental_fill_applied(
+                    incremental.id,
+                    request_message_id=accepted.request_message_id,
+                    candidate_id=accepted.candidate_id,
+                    intent_id=accepted.intent_id,
+                    outcome_identity=accepted.outcome_identity,
+                    post_position_version=accepted.post_position_version,
+                    post_state_version=accepted.post_state_version,
+                )
+                for stage in typed:
+                    stage.worker.invalidate_group_market_state()
+                return
         if outcomes:
             floor = client.snapshot_floor
             event_material = json.dumps(
@@ -572,7 +625,6 @@ class LiveGroupExecutionWorker:
                 event_identity,
                 expected_config_version=floor[0],
                 expected_state_version=floor[1],
-                outcomes=outcomes,
             )
         pending = self._repository.pending_market_engine_recovery_batches(
             self._group_id,
@@ -599,12 +651,19 @@ class LiveGroupExecutionWorker:
                     "MARKET_ENGINE_PRIVATE_RECOVERY_SNAPSHOT"
                 )
             await client.install_snapshot(snapshot)
+            position_versions = tuple(
+                sorted(
+                    (item.id, item.position_version)
+                    for item in snapshot.positions
+                )
+            )
             for item in pending:
                 self._repository.mark_market_engine_recovery_absorbed(
                     item.id,
                     engine_generation=generation,
                     snapshot_config_version=snapshot.config_version,
                     snapshot_state_version=snapshot.state_version,
+                    snapshot_position_versions=position_versions,
                 )
         elif outcomes:
             raise MarketEngineClientFailure("MARKET_ENGINE_PRIVATE_RECOVERY_LOST")

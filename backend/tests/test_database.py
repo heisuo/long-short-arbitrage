@@ -30,6 +30,7 @@ def test_database_creates_all_approved_tables(tmp_path):
         "managed_orders",
         "market_engine_recovery_batches",
         "market_engine_recovery_items",
+        "market_engine_recovery_outcomes",
         "group_target_selections",
         "notification_outbox",
         "notification_settings",

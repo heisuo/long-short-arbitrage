@@ -45,8 +45,9 @@ use crate::{
     market::{BboEvent, MICRO_BATCH_PERIOD, MarketFault, MicroBatchBuffer},
     protocol::{
         CandidatePreparedAccepted, ClientFrame, ClientMessage, EngineFrame, EngineMessage,
-        FrameHeader, FrameTracker, MAX_CONTROL_FRAME_BYTES, OrderCandidate, PROTOCOL_VERSION,
-        ProtocolError, RecoveryRequired, ResnapshotRequest, decode_frame, encode_frame,
+        FillAccepted, FrameHeader, FrameTracker, MAX_CONTROL_FRAME_BYTES, OrderCandidate,
+        PROTOCOL_VERSION, ProtocolError, RecoveryRequired, ResnapshotRequest, decode_frame,
+        encode_frame,
     },
     state::{
         AggregateDependencySnapshot, CrossSymbolAggregateSnapshot, CrossSymbolAllocationSnapshot,
@@ -691,6 +692,8 @@ struct DispatchPayload {
 struct FillPayload {
     candidate_id: String,
     intent_id: String,
+    #[serde(default)]
+    outcome_identity: Option<String>,
     position_id: u64,
     position_version: u64,
     state_version: u64,
@@ -710,6 +713,22 @@ struct FillPayload {
 }
 
 impl FillPayload {
+    fn acceptance(&self, request_message_id: &str) -> Result<Option<FillAccepted>, ServerFault> {
+        let Some(outcome_identity) = &self.outcome_identity else {
+            return Ok(None);
+        };
+        let accepted = FillAccepted {
+            request_message_id: request_message_id.to_owned(),
+            candidate_id: self.candidate_id.clone(),
+            intent_id: self.intent_id.clone(),
+            outcome_identity: outcome_identity.clone(),
+            post_position_version: self.position_version,
+            post_state_version: self.state_version,
+        };
+        accepted.validate().map_err(protocol_fault)?;
+        Ok(Some(accepted))
+    }
+
     fn into_update(self, engine_generation: String) -> FillUpdate {
         FillUpdate {
             engine_generation,
@@ -1057,11 +1076,18 @@ async fn control_handler(
                 }
                 ClientMessage::ApplyFill(payload) => {
                     require_running_identity(&mut state, &frame.header)?;
-                    let update = strict_payload::<FillPayload>(payload)?
-                        .into_update(frame.header.engine_generation.clone());
-                    apply_engine_update(&mut state, |engine| engine.apply_fill(update))?;
+                    let payload = strict_payload::<FillPayload>(payload)?;
+                    let accepted = payload.acceptance(&frame.header.message_id)?;
+                    let update = payload.into_update(frame.header.engine_generation.clone());
+                    let fill_applied =
+                        apply_engine_update(&mut state, |engine| engine.apply_fill(update))?;
                     capture_and_publish_resnapshot(&mut state, &outbound)?;
-                    commit_frame_tracker = state.resnapshot.is_none();
+                    commit_frame_tracker = fill_applied && state.resnapshot.is_none();
+                    if commit_frame_tracker && let Some(accepted) = accepted {
+                        let accepted_frame =
+                            state.outbound(EngineMessage::FillAccepted(accepted))?;
+                        outbound.publish_critical(accepted_frame)?;
+                    }
                 }
                 ClientMessage::CandidatePrepared(prepared) => {
                     require_running_identity(&mut state, &frame.header)?;
@@ -1154,12 +1180,12 @@ fn require_running_header_identity(
 fn apply_engine_update(
     state: &mut Runtime,
     update: impl FnOnce(&mut StrategyEngine) -> Result<(), EngineFault>,
-) -> Result<(), ServerFault> {
+) -> Result<bool, ServerFault> {
     match update(&mut state.engine) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(_) if state.engine.requires_resnapshot() => {
             state.capture_engine_resnapshot()?;
-            Ok(())
+            Ok(false)
         }
         Err(_) => {
             state.ready = false;
@@ -1976,6 +2002,7 @@ mod socket_publication_tests {
             EngineMessage::EngineHealth(_) => "engine_health",
             EngineMessage::ResnapshotRequired(_) => "resnapshot_required",
             EngineMessage::CandidatePreparedAccepted(_) => "candidate_prepared_accepted",
+            EngineMessage::FillAccepted(_) => "fill_accepted",
         }
     }
 

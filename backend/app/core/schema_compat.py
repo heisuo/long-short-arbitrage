@@ -2757,12 +2757,13 @@ def market_engine_recovery_schema_mismatch(
     from app.models import Base
 
     for table_name in (
+        "market_engine_recovery_outcomes",
         "market_engine_recovery_batches",
         "market_engine_recovery_items",
     ):
         Base.metadata.tables[table_name].to_metadata(metadata)
     for column in metadata.tables[
-        "market_engine_recovery_items"
+        "market_engine_recovery_outcomes"
     ].columns:
         if isinstance(column.type, CanonicalDecimal):
             column.type = String(38)

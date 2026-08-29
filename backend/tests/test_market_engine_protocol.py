@@ -20,6 +20,7 @@ from app.services.market_engine_protocol import (
     CalculationEvidence,
     CrossSymbolTransitionRequest,
     FrameHeader,
+    FillAccepted,
     OrderCandidate,
     PositionVersionExpectation,
     PreparedAggregateAllocationBinding,
@@ -32,6 +33,7 @@ from app.services.market_engine_protocol import (
     candidate_prepared_accepted,
     decode_client_frame,
     encode_frame,
+    fill_accepted,
     order_candidate,
     recovery_required,
     resnapshot_required,
@@ -378,6 +380,41 @@ def test_candidate_prepared_accepted_echoes_the_exact_ordered_request_binding() 
         candidate_prepared_accepted(
             frame.header,
             replace(accepted, request_message_id="not-a-uuid"),
+        )
+
+
+def test_fill_accepted_echoes_exact_request_outcome_and_committed_versions() -> None:
+    accepted = FillAccepted(
+        request_message_id="123e4567-e89b-12d3-a456-426614174000",
+        candidate_id="cand-7",
+        intent_id="intent-7",
+        outcome_identity="order:51:cumulative:3",
+        post_position_version=9,
+        post_state_version=10,
+    )
+    frame = fill_accepted(
+        FrameHeader(
+            protocol_version=1,
+            engine_generation="gen-1",
+            strategy_group_id=7,
+            message_id="123e4567-e89b-12d3-a456-426614174002",
+            sent_at=1_786_330_923_125,
+        ),
+        accepted,
+    )
+
+    decoded = decode_engine_frame(encode_frame(frame)[4:])
+
+    assert decoded.fill_accepted == accepted
+    with pytest.raises(ValueError):
+        fill_accepted(
+            frame.header,
+            replace(accepted, request_message_id="not-a-uuid"),
+        )
+    with pytest.raises(ValueError):
+        fill_accepted(
+            frame.header,
+            replace(accepted, post_position_version=0),
         )
 
 
