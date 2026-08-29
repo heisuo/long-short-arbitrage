@@ -495,7 +495,7 @@ def _cross_symbol_aggregate_response(
         target_contract=aggregate.target_contract,
         target_side=aggregate.target_side,
         target_loss_layers=aggregate.target_loss_layers,
-        target_layer_count=aggregate.target_active_layers,
+        target_layer_count=aggregate.target_loss_layers,
         selection_share=_plain(aggregate.selection_share),
         target_quantity=_plain(aggregate.target_quantity),
         projected_source_pnl_usdt=_plain(aggregate.source_projected_pnl_usdt),

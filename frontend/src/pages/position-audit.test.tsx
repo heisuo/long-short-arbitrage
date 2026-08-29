@@ -264,8 +264,8 @@ test('position audit shows cross-symbol profit without a virtual cross-symbol pr
       target_contract: 'BTC_USDT',
       target_side: 'long',
       target_loss_layers: 9,
-      target_layer_count: 10,
-      selection_share: '0.05',
+      target_layer_count: 2,
+      selection_share: '0.25',
       target_quantity: '1',
       projected_source_pnl_usdt: '2',
       projected_target_pnl_usdt: '-0.75',
@@ -294,7 +294,7 @@ test('position audit shows cross-symbol profit without a virtual cross-symbol pr
 
   render(<App />)
 
-  expect(await screen.findByText('目标 BTC_USDT 多仓 · 参考10层 · 比例5.00% · 聚合1张')).toBeInTheDocument()
+  expect(await screen.findByText('目标 BTC_USDT 多仓 · 参考2层 · 比例25.00% · 聚合1张')).toBeInTheDocument()
   expect(screen.getByText('跨币种聚合盈亏 1.25%')).toBeInTheDocument()
   expect(screen.queryByText(/虚拟聚合价/)).not.toBeInTheDocument()
 })

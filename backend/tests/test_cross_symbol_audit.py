@@ -32,8 +32,8 @@ def test_cross_symbol_audit_uses_target_layers_and_has_no_virtual_price(tmp_path
 
     assert payload["owner_contract"] == "ETH_USDT"
     assert payload["target_contract"] == "BTC_USDT"
-    assert payload["target_layer_count"] == 10
-    assert payload["selection_share"] == "0.05"
+    assert payload["target_layer_count"] == 2
+    assert payload["selection_share"] == "0.25"
     assert payload["target_quantity"] == "2"
     assert payload["projected_combined_pnl_usdt"] == "1.25"
     assert payload["current_profit_rate"] == "1.25"
