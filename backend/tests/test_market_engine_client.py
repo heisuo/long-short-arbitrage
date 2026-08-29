@@ -14,6 +14,7 @@ from app.services.market_engine_client import (
     MarketEngineClient,
     MarketEngineClientFailure,
 )
+from app.services.live_group_runtime import LiveGroupExecutionWorker
 from app.services.market_engine_protocol import (
     CalculationEvidence,
     ClientFrame,
@@ -246,6 +247,34 @@ def _fill(candidate_id: str = "cand-7") -> dict[str, object]:
         "aggregate_dependencies": [],
         "aggregate_transition": None,
     }
+
+
+def _candidate(
+    candidate_id: str = "cand-claim-1",
+    *,
+    config_version: int = 4,
+    quote_received_at: int = 1_786_330_923_100,
+) -> OrderCandidate:
+    return OrderCandidate(
+        candidate_id=candidate_id,
+        trigger_identity=f"trigger-{candidate_id}",
+        purpose="entry",
+        contract="BTC_USDT",
+        side="buy",
+        quantity="1.000000000000000000",
+        reduce_only=False,
+        layer_no=1,
+        quote_sequence=1,
+        quote_received_at=quote_received_at,
+        config_version=config_version,
+        position_version=8,
+        aggregate_group_version=3,
+        calculation_evidence=CalculationEvidence(
+            trigger_price="101.000000000000000000",
+            bid="100.000000000000000000",
+            ask="101.000000000000000000",
+        ),
+    )
 
 
 async def _connected_client(
@@ -511,6 +540,184 @@ async def test_candidates_from_distinct_positions_do_not_share_version_tracker()
 
 
 @pytest.mark.asyncio
+async def test_candidate_claim_requires_exact_frame_and_is_consumed_once() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    reader.feed_data(
+        encode_frame(
+            order_candidate(
+                _header("123e4567-e89b-12d3-a456-426614174050"),
+                _candidate(),
+            )
+        )
+    )
+    event = await anext(client.events())
+    wrong_frame = replace(
+        event,
+        header=replace(
+            event.header,
+            message_id="123e4567-e89b-12d3-a456-426614174051",
+        ),
+    )
+
+    assert client.consume_candidate_claim(wrong_frame) is False
+    assert client.consume_candidate_claim(event) is True
+    assert client.consume_candidate_claim(event) is False
+    fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_successful_reload_drops_candidate_waiting_inside_worker_barrier() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    runtime = object.__new__(LiveGroupExecutionWorker)
+    handled: list[object] = []
+    runtime._market_engine_shadow_observer = None
+    runtime._market_engine_candidate_handler = handled.append
+    private_ready = asyncio.Event()
+    private_ready.set()
+    local_stop = asyncio.Event()
+    barrier = asyncio.Lock()
+    await barrier.acquire()
+    candidate_waiting = asyncio.Event()
+    candidate_checked = asyncio.Event()
+
+    async def candidate_guard(callback):
+        candidate_waiting.set()
+        async with barrier:
+            await callback()
+        candidate_checked.set()
+
+    consume = asyncio.create_task(
+        runtime._consume_market_engine(
+            client=client,
+            mode="rust",
+            local_stop=local_stop,
+            execution_fence=fence,
+            candidate_guard=candidate_guard,
+            private_execution_ready=private_ready,
+            stop_events=(local_stop,),
+        )
+    )
+    reader.feed_data(
+        encode_frame(
+            order_candidate(
+                _header("123e4567-e89b-12d3-a456-426614174052"),
+                _candidate("cand-before-reload"),
+            )
+        )
+    )
+    await candidate_waiting.wait()
+
+    replacement = replace(_snapshot(), config_version=5, state_version=10)
+    reload_task = asyncio.create_task(client.replace_config(replacement))
+    await asyncio.sleep(0)
+    reader.feed_data(
+        _ready(
+            message_id="123e4567-e89b-12d3-a456-426614174053",
+            sent_at=1_786_330_923_130,
+            config_version=5,
+            state_version=10,
+        )
+    )
+    await reload_task
+    barrier.release()
+    await candidate_checked.wait()
+    local_stop.set()
+    await consume
+
+    assert handled == []
+    fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_same_config_resnapshot_invalidates_accepted_candidate_claim() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    events = client.events()
+    reader.feed_data(
+        encode_frame(
+            order_candidate(
+                _header("123e4567-e89b-12d3-a456-426614174054"),
+                _candidate("cand-before-resnapshot"),
+            )
+        )
+    )
+    candidate = await anext(events)
+    request = ResnapshotRequest(
+        request_id="rs:same-config:1",
+        reason="public_ws_reconnect",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=None,
+        transition=None,
+    )
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174055",
+                    sent_at=1_786_330_923_131,
+                ),
+                request,
+            )
+        )
+    )
+    assert (await anext(events)).resnapshot_request == request
+    install = asyncio.create_task(client.install_snapshot(_snapshot()))
+    await asyncio.sleep(0)
+    reader.feed_data(
+        _ready(
+            message_id="123e4567-e89b-12d3-a456-426614174056",
+            sent_at=1_786_330_923_132,
+        )
+    )
+    await install
+
+    assert client.consume_candidate_claim(candidate) is False
+    fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_shadow_runtime_consumes_candidate_claim_after_observation() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    runtime = object.__new__(LiveGroupExecutionWorker)
+    observed: list[object] = []
+    local_stop = asyncio.Event()
+
+    def observe(event: object) -> None:
+        observed.append(event)
+        local_stop.set()
+
+    runtime._market_engine_shadow_observer = observe
+    runtime._market_engine_candidate_handler = None
+    consume = asyncio.create_task(
+        runtime._consume_market_engine(
+            client=client,
+            mode="shadow",
+            local_stop=local_stop,
+            execution_fence=fence,
+        )
+    )
+    reader.feed_data(
+        encode_frame(
+            order_candidate(
+                _header("123e4567-e89b-12d3-a456-426614174057"),
+                _candidate("cand-shadow"),
+            )
+        )
+    )
+    await consume
+
+    assert len(observed) == 1
+    assert client.consume_candidate_claim(observed[0]) is False
+    fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_typed_resnapshot_latches_then_reopens_on_matching_full_snapshot() -> None:
     client, reader, writer, fence = await _connected_client()
     request = ResnapshotRequest(
@@ -663,6 +870,24 @@ async def test_ready_health_requires_exact_nonzero_ws_generation(
             ws_generation=health_ws_generation,
             message_id="123e4567-e89b-12d3-a456-426614174042",
             sent_at=1_786_330_923_162,
+        )
+    )
+
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_RUST_FAULT"):
+        await anext(client.events())
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_RUST_FAULT"):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_ready_health_requires_positive_plan_epochs() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    reader.feed_data(
+        _health(
+            plan_epoch=0,
+            gate_plan_epoch=0,
+            message_id="123e4567-e89b-12d3-a456-426614174058",
+            sent_at=1_786_330_923_165,
         )
     )
 
@@ -1025,6 +1250,81 @@ async def test_replace_config_hands_typed_resnapshot_to_config_owner() -> None:
         "replace_config",
         "state_snapshot",
     ]
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_queued_replace_config_survives_prior_resnapshot_and_folds_floor() -> None:
+    writer = _HangingWriter(block_on_drain=3)
+    client, reader, _writer, fence = await _connected_client(
+        writer=writer,
+        write_queue_capacity=2,
+    )
+    replacement = replace(_snapshot(), config_version=5, state_version=10)
+    request = ResnapshotRequest(
+        request_id="rs:queued-replace:1",
+        reason="version_gap",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=None,
+        transition=None,
+    )
+
+    apply_task = asyncio.create_task(client.apply_fill(_fill("cand-version-gap")))
+    await writer.drain_entered.wait()
+    replace_task = asyncio.create_task(client.replace_config(replacement))
+    await asyncio.sleep(0)
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174059",
+                    sent_at=1_786_330_923_166,
+                ),
+                request,
+            )
+        )
+    )
+    await asyncio.sleep(0)
+    assert client._events.empty()
+    writer.release.set()
+
+    await apply_task
+    assert await replace_task == request
+    assert [item["type"] for item in _frames(bytes(writer.data))] == [
+        "hello",
+        "state_snapshot",
+        "apply_fill",
+        "replace_config",
+    ]
+    with pytest.raises(ValueError, match="behind requested versions"):
+        await client.install_snapshot(_snapshot())
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_CONFIG_RELOAD"):
+        fence.assert_open()
+
+    install_task = asyncio.create_task(client.install_snapshot(replacement))
+    await asyncio.sleep(0)
+    reader.feed_data(
+        _ready(
+            message_id="123e4567-e89b-12d3-a456-426614174060",
+            sent_at=1_786_330_923_167,
+            config_version=5,
+            state_version=10,
+        )
+    )
+    await install_task
+
+    assert client._events.empty()
+    assert [item["type"] for item in _frames(bytes(writer.data))] == [
+        "hello",
+        "state_snapshot",
+        "apply_fill",
+        "replace_config",
+        "state_snapshot",
+    ]
+    fence.assert_open()
     await client.aclose()
 
 

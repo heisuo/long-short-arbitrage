@@ -464,6 +464,9 @@ class _EngineClient:
         yield SimpleNamespace(message_type="order_candidate")
         await asyncio.Event().wait()
 
+    def consume_candidate_claim(self, _event):
+        return True
+
     async def aclose(self):
         self.closed = True
 
@@ -477,6 +480,9 @@ class _CandidateThenWaitClient:
             self.before_candidate()
         yield SimpleNamespace(message_type="order_candidate")
         await asyncio.Event().wait()
+
+    def consume_candidate_claim(self, _event):
+        return True
 
 
 class _ResnapshotClient:

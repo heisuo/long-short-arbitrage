@@ -559,6 +559,58 @@ async fn next_message(stream: &mut UnixStream, wanted: &str) -> EngineFrame {
     .expect("wanted engine frame was not emitted")
 }
 
+async fn trigger_fill_version_gap(
+    control: &mut UnixStream,
+    gate: &mut FakeGate,
+) -> market_engine::protocol::ResnapshotRequest {
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("100", "101", 2)))
+        .await
+        .unwrap();
+    let candidate = next_message(control, "order_candidate")
+        .await
+        .order_candidate()
+        .clone();
+    write_frame(
+        control,
+        &ClientFrame {
+            header: header(3),
+            message: ClientMessage::CandidatePrepared(CandidatePrepared {
+                candidate_id: candidate.candidate_id.clone(),
+                trigger_identity: candidate.trigger_identity,
+                intent_id: "intent-version-gap".to_owned(),
+                aggregate_allocations: vec![],
+            }),
+        },
+    )
+    .await;
+    let update = FillUpdate::version_only(
+        "gen-1",
+        &candidate.candidate_id,
+        "intent-version-gap",
+        101,
+        3,
+        2,
+        true,
+    );
+    let mut payload = serde_json::to_value(update).unwrap();
+    payload.as_object_mut().unwrap().remove("engine_generation");
+    write_frame(
+        control,
+        &ClientFrame {
+            header: header(4),
+            message: ClientMessage::ApplyFill(payload),
+        },
+    )
+    .await;
+    let frame = next_message(control, "resnapshot_required").await;
+    let EngineMessage::ResnapshotRequired(request) = frame.message else {
+        unreachable!();
+    };
+    assert_eq!(request.reason, "version_gap");
+    *request
+}
+
 async fn assert_no_candidate_for(stream: &mut UnixStream, duration: Duration) {
     let deadline = tokio::time::Instant::now() + duration;
     loop {
@@ -1033,6 +1085,112 @@ async fn skipped_config_version_emits_resnapshot_and_matching_full_snapshot_rest
 
     drop(control);
     assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn pending_resnapshot_folds_fifo_replace_config_before_full_recovery_snapshot() {
+    let path = socket_path("pending-resnapshot-replace");
+    let mut gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", false)).await;
+    acknowledge_and_quote(&mut gate, "99", "100").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    let request = trigger_fill_version_gap(&mut control, &mut gate).await;
+    assert_eq!(request.expected_config_version, 1);
+    assert_eq!(request.expected_state_version, 1);
+    let mut replacement = snapshot("gen-1", false);
+    replacement.config_version = 2;
+    replacement.state_version = 3;
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(5),
+            message: ClientMessage::ReplaceConfig(serde_json::to_value(&replacement).unwrap()),
+        },
+    )
+    .await;
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(6),
+            message: ClientMessage::StateSnapshot(Box::new(replacement)),
+        },
+    )
+    .await;
+
+    loop {
+        match read_frame(&mut control).await.message {
+            EngineMessage::ResnapshotRequired(_) => {
+                panic!("folded replace emitted a duplicate resnapshot request")
+            }
+            EngineMessage::EngineHealth(payload)
+                if payload["resnapshot_reason"].is_null()
+                    && payload["gate_plan_epoch"] == payload["plan_epoch"] =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 3)))
+        .await
+        .unwrap();
+    let ready = next_message(&mut control, "engine_ready").await;
+    let EngineMessage::EngineReady(payload) = ready.message else {
+        unreachable!();
+    };
+    assert_eq!(payload["config_version"], 2);
+    assert_eq!(payload["state_version"], 3);
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn pending_resnapshot_rejects_full_snapshot_below_folded_replace_floor() {
+    let path = socket_path("pending-stale-floor");
+    let mut gate = fake_gate();
+    let task = tokio::spawn(run_with_connector(
+        config(&path),
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", false)).await;
+    acknowledge_and_quote(&mut gate, "99", "100").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    let _ = trigger_fill_version_gap(&mut control, &mut gate).await;
+    let mut replacement = snapshot("gen-1", false);
+    replacement.config_version = 2;
+    replacement.state_version = 3;
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(5),
+            message: ClientMessage::ReplaceConfig(serde_json::to_value(replacement).unwrap()),
+        },
+    )
+    .await;
+    let mut stale = snapshot("gen-1", false);
+    stale.config_version = 2;
+    stale.state_version = 2;
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(6),
+            message: ClientMessage::StateSnapshot(Box::new(stale)),
+        },
+    )
+    .await;
+
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlState));
+    assert!(!path.exists());
 }
 
 #[tokio::test]

@@ -11,7 +11,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from app.services.execution_fence import ExecutionFence
+from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
 from app.services.market_engine_protocol import (
     MAX_CONTROL_FRAME_BYTES,
     PROTOCOL_VERSION,
@@ -101,7 +101,14 @@ class _WriteRequest:
     frame: ClientFrame
     encoded: bytes
     authorization_token: object | None
+    pending_resnapshot_authorized: bool
     completion: asyncio.Future[None]
+
+
+@dataclass(frozen=True, slots=True)
+class _CandidateClaim:
+    frame: EngineFrame
+    control_epoch: int
 
 
 async def _open_unix_connection(path: str) -> tuple[Any, Any]:
@@ -225,6 +232,7 @@ class MarketEngineClient:
         self._snapshot_expected: tuple[int, int] | None = None
         self._desired_contracts_expected: tuple[str, ...] | None = None
         self._pending_resnapshot: ResnapshotRequest | None = None
+        self._pending_snapshot_floor: tuple[int, int] | None = None
         self._availability_token: object | None = None
         self._connected = False
         self._snapshot_sent = False
@@ -237,6 +245,9 @@ class MarketEngineClient:
         self._last_sent_at = 0
         self._last_health_at: float | None = None
         self._last_candidate_quote_sequence = 0
+        self._candidate_claim_capacity = event_queue_capacity
+        self._candidate_control_epoch = 0
+        self._candidate_claims: dict[str, _CandidateClaim] = {}
         self._ready_ws_generation: int | None = None
         self._last_ws_generation = 0
         self._last_plan_epoch = 0
@@ -288,9 +299,10 @@ class MarketEngineClient:
                 "a full snapshot requires a typed Rust resnapshot request",
             )
         request = self._pending_resnapshot
-        if request is not None and (
-            snapshot.config_version < request.expected_config_version
-            or snapshot.state_version < request.expected_state_version
+        floor = self._pending_snapshot_floor
+        if floor is not None and (
+            snapshot.config_version < floor[0]
+            or snapshot.state_version < floor[1]
         ):
             raise ValueError("market engine snapshot is behind requested versions")
         self._snapshot_expected = (snapshot.config_version, snapshot.state_version)
@@ -323,6 +335,7 @@ class MarketEngineClient:
     ) -> ResnapshotRequest | None:
         self._require_ready()
         self._validate_snapshot_identity(snapshot)
+        self._invalidate_candidate_claims()
         self._availability_token = self._fence.suspend(
             "MARKET_ENGINE_CONFIG_RELOAD"
         )
@@ -361,6 +374,31 @@ class MarketEngineClient:
             raise ValueError("market engine fill payload schema is invalid")
         await self._send("apply_fill", dict(payload))
 
+    def consume_candidate_claim(self, frame: EngineFrame) -> bool:
+        """Consume one exact, current candidate immediately before dispatch."""
+
+        if not isinstance(frame, EngineFrame) or frame.order_candidate is None:
+            return False
+        candidate_id = frame.order_candidate.candidate_id
+        claim = self._candidate_claims.get(candidate_id)
+        if claim is None or claim.frame != frame:
+            return False
+        del self._candidate_claims[candidate_id]
+        expected = self._snapshot_expected
+        if (
+            claim.control_epoch != self._candidate_control_epoch
+            or expected is None
+            or not self.ready
+            or frame.order_candidate.config_version != expected[0]
+        ):
+            return False
+        try:
+            self._fence.assert_open()
+        except ExecutionFenceClosed:
+            return False
+        age = self._now_ms() - frame.order_candidate.quote_received_at
+        return 0 <= age <= self._candidate_freshness_ms
+
     async def events(self) -> AsyncIterator[EngineFrame]:
         if self._events_claimed:
             raise MarketEngineClientFailure(
@@ -381,6 +419,7 @@ class MarketEngineClient:
             return
         self._closed = True
         self._ready = False
+        self._invalidate_candidate_claims()
         self._fence.poison("MARKET_ENGINE_CLIENT_CLOSED")
         tasks = tuple(
             task
@@ -459,6 +498,10 @@ class MarketEngineClient:
                 frame=frame,
                 encoded=encoded,
                 authorization_token=authorization_token,
+                pending_resnapshot_authorized=(
+                    frame.message_type == "replace_config"
+                    and self._pending_resnapshot is None
+                ),
                 completion=completion,
             )
             try:
@@ -568,7 +611,10 @@ class MarketEngineClient:
             if (
                 token is None
                 or token is not self._availability_token
-                or self._pending_resnapshot is not None
+                or (
+                    self._pending_resnapshot is not None
+                    and not request.pending_resnapshot_authorized
+                )
             ):
                 raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
             self._fence.assert_suspended_by(token)
@@ -669,6 +715,7 @@ class MarketEngineClient:
             raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
         if ws_generation < self._last_ws_generation:
             raise MarketEngineClientFailure("MARKET_ENGINE_RUST_FAULT")
+        self._invalidate_candidate_claims()
         self._ready_ws_generation = ws_generation
         self._last_ws_generation = ws_generation
         self._ready = True
@@ -684,10 +731,13 @@ class MarketEngineClient:
             config_resnapshot_waiter.cancel()
         self._config_resnapshot_waiter = None
         self._pending_resnapshot = None
+        self._pending_snapshot_floor = None
         self._resume_availability()
 
     def _accept_resnapshot(self, frame: EngineFrame) -> bool:
         request = frame.resnapshot_request
+        if request is not None:
+            self._invalidate_candidate_claims()
         config_waiter = self._config_resnapshot_waiter
         ready_waiter = self._ready_waiter
         if (
@@ -701,6 +751,17 @@ class MarketEngineClient:
             and not ready_waiter.done()
         ):
             self._pending_resnapshot = request
+            expected = self._snapshot_expected
+            self._pending_snapshot_floor = (
+                max(
+                    request.expected_config_version,
+                    0 if expected is None else expected[0],
+                ),
+                max(
+                    request.expected_state_version,
+                    0 if expected is None else expected[1],
+                ),
+            )
             ready_waiter.add_done_callback(_consume_future_error)
             config_waiter.set_result(request)
             return False
@@ -713,6 +774,17 @@ class MarketEngineClient:
             raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
         self._ready = False
         self._pending_resnapshot = request
+        expected = self._snapshot_expected
+        self._pending_snapshot_floor = (
+            max(
+                request.expected_config_version,
+                0 if expected is None else expected[0],
+            ),
+            max(
+                request.expected_state_version,
+                0 if expected is None else expected[1],
+            ),
+        )
         self._availability_token = self._fence.suspend(
             "MARKET_ENGINE_RESNAPSHOT_REQUIRED"
         )
@@ -793,6 +865,8 @@ class MarketEngineClient:
             not _positive_int(ws_generation)
             or ws_generation != self._ready_ws_generation
             or tuple(subscriptions) != self._desired_contracts_expected
+            or not _positive_int(plan_epoch)
+            or not _positive_int(gate_plan_epoch)
             or plan_epoch != gate_plan_epoch
         ):
             raise MarketEngineClientFailure("MARKET_ENGINE_RUST_FAULT")
@@ -816,6 +890,19 @@ class MarketEngineClient:
         age = self._now_ms() - candidate.quote_received_at
         if age < 0 or age > self._candidate_freshness_ms:
             raise MarketEngineClientFailure("MARKET_ENGINE_STALE_CANDIDATE")
+        if (
+            candidate.candidate_id in self._candidate_claims
+            or len(self._candidate_claims) >= self._candidate_claim_capacity
+        ):
+            raise MarketEngineClientFailure("MARKET_ENGINE_EVENT_BACKPRESSURE")
+        self._candidate_claims[candidate.candidate_id] = _CandidateClaim(
+            frame=frame,
+            control_epoch=self._candidate_control_epoch,
+        )
+
+    def _invalidate_candidate_claims(self) -> None:
+        self._candidate_control_epoch += 1
+        self._candidate_claims.clear()
 
     async def _health_watchdog(self) -> None:
         try:
@@ -843,6 +930,7 @@ class MarketEngineClient:
         self._fence.poison(failure.code)
         self._terminal_error = failure
         self._ready = False
+        self._invalidate_candidate_claims()
         waiter = self._ready_waiter
         if waiter is not None and not waiter.done():
             waiter.set_exception(failure)

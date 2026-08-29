@@ -476,6 +476,21 @@ impl Runtime {
         })
     }
 
+    fn fold_pending_replace_config(&mut self, snapshot: &StateSnapshot) -> Result<(), ServerFault> {
+        if self.phase != ControlPhase::Running || !self.identity_matches_snapshot(snapshot) {
+            return Err(ServerFault::ControlState);
+        }
+        snapshot.validate().map_err(|_| ServerFault::ControlState)?;
+        let request = self.resnapshot.as_mut().ok_or(ServerFault::ControlState)?;
+        request.expected_config_version =
+            request.expected_config_version.max(snapshot.config_version);
+        request.expected_state_version = request.expected_state_version.max(snapshot.state_version);
+        request.validate().map_err(|_| ServerFault::ControlState)?;
+        self.ready = false;
+        self.ready_announced = false;
+        Ok(())
+    }
+
     fn capture_engine_resnapshot(&mut self) -> Result<bool, ServerFault> {
         let Some(request) = self.engine.resnapshot_request().cloned() else {
             return Ok(false);
@@ -954,20 +969,27 @@ async fn control_handler(
                     next_plan = Some(plan);
                 }
                 ClientMessage::ReplaceConfig(payload) => {
-                    require_running_identity(&mut state, &frame.header)?;
+                    require_running_header_identity(&mut state, &frame.header)?;
                     let snapshot: StateSnapshot = strict_payload(payload)?;
-                    match state.replace_config(snapshot) {
-                        Ok(plan) => next_plan = Some(plan),
-                        Err(error) => {
-                            if let Some(request) = state.resnapshot.clone()
-                                && let Some(frame) = state.resnapshot_frame(request)?
-                            {
-                                frames.push(frame);
+                    if state.resnapshot.is_some() {
+                        state.fold_pending_replace_config(&snapshot)?;
+                        // The replacement contributes only a recovery floor;
+                        // the following full snapshot remains authoritative.
+                        commit_frame_tracker = false;
+                    } else {
+                        match state.replace_config(snapshot) {
+                            Ok(plan) => next_plan = Some(plan),
+                            Err(error) => {
+                                if let Some(request) = state.resnapshot.clone()
+                                    && let Some(frame) = state.resnapshot_frame(request)?
+                                {
+                                    frames.push(frame);
+                                }
+                                if frames.is_empty() {
+                                    return Err(error);
+                                }
+                                commit_frame_tracker = false;
                             }
-                            if frames.is_empty() {
-                                return Err(error);
-                            }
-                            commit_frame_tracker = false;
                         }
                     }
                     if next_plan.is_some() {
@@ -1035,10 +1057,19 @@ async fn control_handler(
 }
 
 fn require_running_identity(state: &mut Runtime, header: &FrameHeader) -> Result<(), ServerFault> {
-    if state.phase != ControlPhase::Running
-        || state.resnapshot.is_some()
-        || !state.identity_matches(header)
-    {
+    require_running_header_identity(state, header)?;
+    if state.resnapshot.is_some() {
+        state.ready = false;
+        return Err(ServerFault::UnexpectedControl);
+    }
+    Ok(())
+}
+
+fn require_running_header_identity(
+    state: &mut Runtime,
+    header: &FrameHeader,
+) -> Result<(), ServerFault> {
+    if state.phase != ControlPhase::Running || !state.identity_matches(header) {
         state.ready = false;
         return Err(ServerFault::UnexpectedControl);
     }
@@ -1066,8 +1097,8 @@ fn capture_resnapshot_frame(
     state: &mut Runtime,
     frames: &mut Vec<EngineFrame>,
 ) -> Result<(), ServerFault> {
-    if state.capture_engine_resnapshot()?
-        && let Some(request) = state.resnapshot.clone()
+    state.capture_engine_resnapshot()?;
+    if let Some(request) = state.resnapshot.clone()
         && let Some(frame) = state.resnapshot_frame(request)?
     {
         frames.push(frame);

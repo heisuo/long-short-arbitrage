@@ -375,6 +375,11 @@ class LiveGroupExecutionWorker:
                             )
                     continue
                 if mode == "shadow":
+                    if (
+                        getattr(event, "message_type", None) == "order_candidate"
+                        and not client.consume_candidate_claim(event)
+                    ):
+                        continue
                     if self._market_engine_shadow_observer is not None:
                         await self._invoke_market_engine_callback(
                             self._market_engine_shadow_observer, event
@@ -405,6 +410,8 @@ class LiveGroupExecutionWorker:
                             raise MarketEngineClientFailure(
                                 "MARKET_ENGINE_DISPATCH_UNAVAILABLE"
                             )
+                        if not client.consume_candidate_claim(event):
+                            return
                         await self._invoke_market_engine_callback(
                             self._market_engine_candidate_handler, event
                         )
