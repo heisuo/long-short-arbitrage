@@ -111,13 +111,13 @@ docker compose up -d --no-deps web
 
 | 项目 | 记录 |
 |---|---|
-| 部署 Git SHA | `85c0469`（2026-08-29 UTC，Python 模式待命部署） |
+| 部署 Git SHA | `633dede`（Rust 二进制 `85c0469`；2026-08-29 UTC，Python 模式待命部署） |
 | 回滚 Git SHA | `64f3647`；旧引擎镜像另存为 `gate-quant-market-engine:rollback-pre-85c0469` |
 | market-engine/api/worker/web 镜像 ID | engine `sha256:86880d32f433...`；api/worker `sha256:c978d050f9cb...`；web `sha256:b670c3...` |
 | 数据库/应用/.env 备份与 SHA-256 | `/opt/gate-quant-backups/rust-tls-20260829T192500Z-85c0469`；DB `06afa1c46e59...`，应用 `1ef987bf8467...`，env `3ecfcb1625e8...`；DB quick-check `ok`、revision `20260829_23` |
 | shadow 开始/结束 UTC | 未开始；SOXL 周末订阅成功但无新 BBO，按 fresh-quote 门槛保持 Python 模式 |
 | shadow mismatch/overflow/fault/restart | 待开盘观察；待命引擎、Worker、API 当前均零重启，部署后无新增服务故障通知 |
-| CPU、内存、batch p50/p99/high-water | 待命引擎约 2.88% / 772 KiB；Worker约 0.95% / 113.6 MiB；shadow batch 指标待开盘 |
+| CPU、内存、batch p50/p99/high-water | 将 socket 健康检查由 1 秒降至 10 秒后，待命引擎 5 次采样为 4 次 0.00%、1 次健康检查 2.32%，约 776 KiB；shadow batch 指标待开盘 |
 | SOXL 晋级 UTC 与 engine generation | 未晋级；必须在新 BBO 到达后完成 30 分钟 shadow 门槛 |
 | 受控生命周期或只读诊断证据 | 生产 SOXL 快照：WS generation 1、订阅确认、零 fault、因休市零 quote；真实 DB idle group：`EngineReady`、plan/gate epoch 1、连续健康帧 |
 | 最终 Gate/SQLite 对账 | 部署后直接只读 Gate 核对：long 251 = local 251、short 13 = local 13、普通单 0、条件单 0、dual 模式；run 12 与 Worker 均保持 running/observing，Python Worker 容器未重启 |
