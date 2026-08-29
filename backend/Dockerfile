@@ -11,7 +11,8 @@ COPY app ./app
 COPY alembic ./alembic
 RUN pip install --no-cache-dir .
 
-RUN useradd --create-home --uid 10001 appuser \
+RUN groupadd --gid 10001 appuser \
+    && useradd --create-home --uid 10001 --gid 10001 appuser \
     && mkdir -p /data \
     && chown appuser:appuser /data
 USER appuser

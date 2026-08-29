@@ -25,6 +25,7 @@
 - 同一 Gate 账户可建立多币种策略组：补仓/止盈参数共用，杠杆与首单保证金逐币种配置，币种可独立启动、仅退出、平仓和后续添加
 - 分组模式由一个账户级 WebSocket 汇集成交价、最优买卖价和私有成交；补仓与平仓在本地触发后仅提交 reduce-only/普通市价 IOC，不新建 Gate 条件平仓单
 - 跨币种首仓聚合：全组只选择实际浮亏层数最多的一侧，平局稳定随机；盈利币种执行器按目标侧层数计算份额并依次提交盈利尾仓与目标首仓减仓
+- 可选 Rust 公共行情策略引擎：逐 tick 保留 100 ms 区间路径与峰值，支持 Python、影子严格比对、Rust active 三种显式模式；真实 Gate 下单仍由 Python 的版本/仓位/幂等/成交账本安全边界控制
 
 默认补仓总量为 `105B`，不开仓加倍时单边为 `105B + 1B = 106B`；开启后多空两侧首单均由 `1B` 增至 `2B`，后续补仓倍数不变，因此单边最大为 `105B + 2B = 107B`。默认四档止盈为 `1.5%/15%`、`2.2%/10%`、`3.5%/10%`、`4%/10%`（激活收益率 / 峰值回撤比例）。
 
@@ -72,12 +73,18 @@ LIVE_RUNTIME_MODE=group_websocket
 LIVE_GROUP_ID=1
 # 同时设置 LIVE_MAX_LEVERAGE、LIVE_MAX_BASE_MARGIN_USDT、
 # LIVE_MAX_ORDER_CONTRACTS、LIVE_MAX_STRATEGY_MARGIN_USDT
-docker compose up --build -d api worker web
+docker compose up --build -d market-engine api worker web
 ```
 
 分组 Worker 启动后先核对连接身份、权限、合约白名单、杠杆和资金上限，再逐币种恢复普通订单、逐笔成交、本地批次、循环状态和未完成意图；启动边界若仍有活动的旧条件单会拒绝切换。任何身份不一致、未知订单、成交数量无法证明、仓位账本不一致、行情过期或唯一租约丢失都会停止写入，不会盲目重发不确定请求。
 
 首页 Worker 卡片区分未启用、离线、启动、恢复核对、运行、暂停和异常。在线状态同时要求数据库心跳新鲜且唯一租约未过期。仓位变化、身份/范围/模式异常、连续 REST 失败、订单冲突、连接恢复和租约丢失等事件会经过脱敏后进入 PushPlus 出站箱。
+
+### Rust 行情策略引擎
+
+Compose 的 `market-engine` 是 release-only、非 root 容器，只挂载独立 Unix socket 卷，不挂载 SQLite，也不接收 `APP_MASTER_KEY`、Gate API Key 或 Secret。Worker 对该卷为只读挂载；API/Web 不接触它。`.env` 通过 `MARKET_ENGINE_MODE=python|shadow|rust` 明确选择决策模式：`python` 保持原路径，`shadow` 仍由 Python 唯一下单并严格比对 Rust 候选，`rust` 才由 Rust 产生候选并经 Python 安全校验后提交。任何 Rust 断开、健康超时、代际/版本缺口或未知下单结果都会停写，不会自动回退到另一条决策路径。
+
+仓位审计沿用原有固定频率请求，不增加浏览器高频流；页面显示 Rust mode/status、WS generation、100 ms 批次统计、BBO、真实动态层级、补仓/止盈峰值与回调、同币种/跨币种组合 tracker 及最新候选证据。部署必须先进入 shadow 并连续观察至少 30 分钟，完整门槛、SOXL 晋级和回滚命令见 [Rust 行情策略引擎上线与回滚手册](docs/runbooks/rust-market-engine-rollout.md)。
 
 ## 跨方向首仓聚合
 
@@ -244,7 +251,7 @@ with database.engine.connect() as connection:
     revision = connection.exec_driver_sql(
         "SELECT version_num FROM alembic_version"
     ).scalar_one()
-if revision != "20260825_19":
+if revision != "20260829_23":
     raise SystemExit(f"unexpected database revision: {revision}")
 print(f"database revision: {revision}")
 PY
@@ -366,7 +373,7 @@ with database.engine.connect() as connection:
     revision = connection.exec_driver_sql(
         "SELECT version_num FROM alembic_version"
     ).scalar_one()
-if revision != "20260825_19":
+if revision != "20260829_23":
     raise SystemExit(f"unexpected database revision: {revision}")
 print(f"database revision: {revision}")
 PY
@@ -399,7 +406,7 @@ with database.engine.connect() as connection:
     revision = connection.exec_driver_sql(
         "SELECT version_num FROM alembic_version"
     ).scalar_one()
-if revision != "20260825_19":
+if revision != "20260829_23":
     raise SystemExit(f"post-start revision check failed: {revision}")
 print(f"post-start database revision: {revision}")
 PY
@@ -413,7 +420,7 @@ PY
 
 1. 记录当前 Git SHA、容器镜像 ID、Compose 状态、Worker 心跳、Gate 与本地多空持仓、普通委托、条件委托和状态未知的执行意图。
 2. 停止 `worker` 和所有会写数据库的 API 进程；完成 SQLite `integrity_check`、独立恢复演练和异地副本逐字节核对。
-3. 拉取指定已审核提交并构建镜像；使用应用 `Database.migrate()` 升级，确认唯一 Alembic 版本为 `20260825_19`，不要裸跑 Alembic。
+3. 拉取指定已审核提交并构建镜像；使用应用 `Database.migrate()` 升级，确认唯一 Alembic 版本为 `20260829_23`，不要裸跑 Alembic。
 4. 核对迁移生成的策略组及币种。先将 `LIVE_RUNTIME_MODE=group_shadow`、`LIVE_GROUP_ID=<目标组>`，保持旧 Worker 停止，启动新 Worker 进行只读 WS 演练；影子模式会记录目标选择与追踪计算，但不会建立执行通道或向 Gate 写订单。
 5. 对照 Gate 检查行情时效、浮亏层数、目标币种、目标层数、比例、张数和预计收益率。然后停止影子 Worker。
 6. 逐一证明旧条件单属于本策略，查询其子订单与成交后再撤销；任何归属或终态不明的订单都必须人工处理。确认数据库中没有活动的 `price_triggered` 委托，否则分组 Worker 会拒绝启动。

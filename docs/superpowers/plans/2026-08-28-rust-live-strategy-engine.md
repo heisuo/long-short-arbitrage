@@ -718,7 +718,7 @@ git commit -m "feat: show rust engine health in position audit"
 - Produces a non-root, release-only `gate-quant-market-engine` image.
 - Produces explicit `python`, `shadow`, and `rust` deployment modes and rollback commands.
 
-- [ ] **Step 1: Add a multi-stage image and shared runtime socket volume**
+- [x] **Step 1: Add a multi-stage image and shared runtime socket volume**
 
 Build with a pinned Rust image, copy only the release binary and CA certificates into a slim non-root runtime, mount no database or secrets, and share only `/run/gate-quant` with the worker.
 

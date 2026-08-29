@@ -111,3 +111,57 @@ def test_compose_worker_is_fail_closed_non_root_and_observer_only() -> None:
     assert "GATE_WS" not in compose
     assert "EXECUTION_WORKER_ENABLED=false" in example_env
     assert "USER appuser" in dockerfile
+
+
+def test_compose_market_engine_is_release_only_non_root_and_socket_isolated() -> None:
+    repository_root = Path(__file__).resolve().parents[2]
+    compose = (repository_root / "compose.yaml").read_text(encoding="utf-8")
+    example_env = (repository_root / ".env.example").read_text(encoding="utf-8")
+    dockerfile = (repository_root / "market-engine" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+
+    engine_section = compose.split("\n  market-engine:\n", 1)[1].split(
+        "\n  worker:\n", 1
+    )[0]
+    worker_section = compose.split("\n  worker:\n", 1)[1].split("\n  web:\n", 1)[0]
+    api_section = compose.split("\n  api:\n", 1)[1].split(
+        "\n  market-engine:\n", 1
+    )[0]
+    assert "context: ./market-engine" in engine_section
+    assert "image: gate-quant-market-engine:local" in engine_section
+    assert (
+        "MARKET_ENGINE_SOCKET_PATH: ${MARKET_ENGINE_SOCKET_PATH:-/run/gate-quant/market-engine.sock}"
+        in engine_section
+    )
+    assert "gate_quant_market_engine_runtime:/run/gate-quant" in engine_section
+    assert "read_only: true" in engine_section
+    assert (
+        'test: ["CMD-SHELL", "test -S \\"$${MARKET_ENGINE_SOCKET_PATH}\\""]'
+        in engine_section
+    )
+    assert "cap_drop:" in engine_section and '      - "ALL"' in engine_section
+    assert "APP_MASTER_KEY" not in engine_section
+    assert "DATABASE_URL" not in engine_section
+    assert "gate_quant_data" not in engine_section
+    assert "gate_quant_market_engine_runtime:/run/gate-quant:ro" in worker_section
+    assert "market-engine:\n        condition: service_healthy" in worker_section
+    assert "gate_quant_market_engine_runtime" not in api_section
+    assert "MARKET_ENGINE_MODE=python" in example_env
+    assert "MARKET_ENGINE_SOCKET_PATH=/run/gate-quant/market-engine.sock" in example_env
+    assert (
+        "FROM rust:1.89.0-bookworm@sha256:"
+        "948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff "
+        "AS builder"
+        in dockerfile
+    )
+    assert "cargo build --locked --release --bin market-engine" in dockerfile
+    assert (
+        "FROM debian:bookworm-slim@sha256:"
+        "88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 "
+        "AS runtime"
+        in dockerfile
+    )
+    assert "USER 10002:10001" in dockerfile
+    assert "COPY --from=builder /build/target/release/market-engine" in dockerfile
+    assert "backend" not in dockerfile.lower()

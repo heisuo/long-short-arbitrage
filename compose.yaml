@@ -49,6 +49,29 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  market-engine:
+    build:
+      context: ./market-engine
+    image: gate-quant-market-engine:local
+    environment:
+      MARKET_ENGINE_SOCKET_PATH: ${MARKET_ENGINE_SOCKET_PATH:-/run/gate-quant/market-engine.sock}
+    volumes:
+      - gate_quant_market_engine_runtime:/run/gate-quant
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - "ALL"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "test -S \"$${MARKET_ENGINE_SOCKET_PATH}\""]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+      start_period: 2s
+    restart: unless-stopped
+
   worker:
     build:
       context: ./backend
@@ -86,8 +109,11 @@ services:
       EXECUTION_WORKER_RECOVERY_POLL_SECONDS: ${EXECUTION_WORKER_RECOVERY_POLL_SECONDS:-5}
     volumes:
       - gate_quant_data:/data
+      - gate_quant_market_engine_runtime:/run/gate-quant:ro
     depends_on:
       api:
+        condition: service_healthy
+      market-engine:
         condition: service_healthy
     restart: "on-failure:5"
 
@@ -108,3 +134,4 @@ services:
 
 volumes:
   gate_quant_data:
+  gate_quant_market_engine_runtime:

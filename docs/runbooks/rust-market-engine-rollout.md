@@ -1,0 +1,123 @@
+# Rust 行情策略引擎上线与回滚手册
+
+本手册适用于 `/opt/gate-quant-console` 的单机 Docker Compose 实盘部署。Rust 容器只接收 Gate 公共 BBO、维护 100 ms 批次内的逐 tick 峰值/回调状态并产生候选；它不挂载数据库，不接收 Gate API Key，也不能绕过 Python 的版本、仓位、reduce-only、幂等意图和成交落账校验。
+
+## 三种模式
+
+- `MARKET_ENGINE_MODE=python`：Python 保留公共行情和策略决策权；Rust 容器可以运行，但 Worker 不连接它。
+- `MARKET_ENGINE_MODE=shadow`：Python 仍是唯一真实下单决策源；Rust 同时计算，逐候选严格比对并按 engine generation 记录推广证据。
+- `MARKET_ENGINE_MODE=rust`：Rust 产生策略候选，Python 只在安全校验、意图持久化和 Rust `CandidatePrepared` 确认后向 Gate 提交订单。Rust 断开、健康过期、版本缺口或未知下单结果都会关闭执行栅栏；不会静默回退到 Python 决策。
+
+所有模式都使用 `/run/gate-quant/market-engine.sock`。`market-engine` 对 socket 卷具有读写权，`worker` 只读挂载；`api`、`web` 不挂载该卷。
+
+## 上线前门槛
+
+在开发机和服务器都记录当前 Git SHA，并确保以下命令全部退出 0：
+
+```bash
+docker compose --env-file .env.example config --quiet
+docker compose build market-engine api worker web
+docker run --rm \
+  -v "$PWD:/repo" \
+  -v "$PWD/market-engine:/work" \
+  -v "$PWD/backend:/backend" \
+  -w /repo/market-engine rust:1.89 \
+  sh -c 'rustup component add rustfmt clippy >/dev/null && cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --release'
+backend/.venv/bin/python -m pytest backend/tests -q
+cd frontend && npm test -- --run && npm run build
+```
+
+部署前还必须完成：
+
+1. 停止任何新的配置变更，记录 Worker 容器 ID、镜像 ID、RestartCount、运行 phase 和当前 `.env` 的 SHA-256。
+2. 只读核对 Gate 双边仓位、活动普通单、本地活动批次、未完成意图和 SQLite 账本。任一不一致立即中止。
+3. 使用 SQLite online backup 备份命名卷数据库，执行 `PRAGMA integrity_check` 和独立恢复演练；备份 `/opt/gate-quant-console` 的已跟踪应用文件与 `.env`，不要输出凭据内容。
+4. 保存 `docker compose config --images`、四个旧镜像 ID和当前可回滚 Git SHA。禁止使用 `docker compose down -v`。
+
+## 部署影子模式
+
+先把 `.env` 中的模式明确设为 shadow；不要同时改交易授权、策略参数或币种：
+
+```bash
+cd /opt/gate-quant-console
+sed -i 's/^MARKET_ENGINE_MODE=.*/MARKET_ENGINE_MODE=shadow/' .env
+docker compose config --quiet
+docker compose build market-engine api worker web
+docker compose up -d --no-deps market-engine
+docker compose up -d --no-deps api
+docker compose up -d --no-deps --force-recreate worker
+docker compose up -d --no-deps web
+docker compose ps
+```
+
+启动后确认：
+
+- Python 仍是唯一订单来源，仓位审计显示 `Rust Shadow`；
+- Rust health 为新鲜 `healthy`，generation、订阅、BBO、100 ms 批次、峰值/回调和聚合 tracker 都有真实值；
+- `market-engine` 环境中没有 `APP_MASTER_KEY`、Gate 凭据或 `DATABASE_URL`，挂载中没有 `gate_quant_data`；
+- 所有容器 RestartCount 为 0，Gate/SQLite 对账一致，未出现部署诱发订单或 PushPlus 服务故障。
+
+## 30 分钟影子观察
+
+从 Rust 首次 `ready` 后计时至少 30 分钟，每分钟采集一次但不修改状态：
+
+```bash
+docker stats --no-stream
+docker compose ps
+docker compose logs --since 70s market-engine worker
+```
+
+同时从仓位审计/健康 checkpoint 记录：CPU、内存、WS generation/reconnect、batch p50/p99/max、buffer depth/high-water、faults、resnapshot、version gap、shadow matched/mismatched、持久化错误和 Gate/SQLite 对账结果。
+
+只有下列条件全部满足才能考虑晋级：连续 30 分钟零 mismatch、零 overflow、零 generation/version 错误、零服务故障通知、容器零重启、行情与健康持续新鲜、真实仓位对账一致。否则继续保持 shadow 或按下文回滚。
+
+## 晋级 SOXL
+
+晋级必须在可证明的安全边界进行。先暂停 Worker/关闭执行栅栏，重新做 Gate/SQLite/活动订单/未知意图核对，再把 `.env` 明确改为 `MARKET_ENGINE_MODE=rust` 并只保留已授权且通过观察的 SOXL；其他币种必须停止或留在另一个未晋级策略组，不能在同一 Worker 内自动混用决策模式。
+
+```bash
+cd /opt/gate-quant-console
+docker compose stop -t 30 worker
+# 在这里执行既有只读 Gate/SQLite 严格对账；失败时不得继续。
+sed -i 's/^MARKET_ENGINE_MODE=.*/MARKET_ENGINE_MODE=rust/' .env
+docker compose config --quiet
+docker compose up -d --no-deps market-engine
+docker compose up -d --no-deps --force-recreate worker
+```
+
+仅在新 generation 完成完整 snapshot 且出现 `EngineReady` 后才允许执行栅栏打开。验收一次动态配置刷新、一次受控 Worker 重启，以及一次自然订单生命周期；若观察期没有自然触发，则只验证不写 Gate 的诊断候选，禁止为了验收人为制造真实订单。
+
+## 回滚
+
+发生 mismatch、队列溢出、健康过期、代际错误、未知 Gate 结果、账实不一致、异常重启或服务故障时立即停止晋级：
+
+```bash
+cd /opt/gate-quant-console
+docker compose stop -t 30 worker
+sed -i 's/^MARKET_ENGINE_MODE=.*/MARKET_ENGINE_MODE=python/' .env
+# 恢复已记录的上一版应用、compose、.env 和镜像标签/ID。
+docker compose config --quiet
+# 执行 Gate/SQLite 恢复与严格对账；不得重发 unknown 候选。
+docker compose up -d --no-deps api
+docker compose up -d --no-deps --force-recreate worker
+docker compose up -d --no-deps web
+```
+
+数据库只有在迁移或写账事实确实需要恢复、且 Worker 与所有 writer 已停止时，才从已经验证的 online backup 恢复。不得手工伪造仓位/成交/意图状态，不得删除命名卷。
+
+## 本次部署证据
+
+以下字段由执行部署的人在验收时填写，不得包含密码、Token 或 API Secret：
+
+| 项目 | 记录 |
+|---|---|
+| 部署 Git SHA | 待部署 |
+| 回滚 Git SHA | 待部署 |
+| market-engine/api/worker/web 镜像 ID | 待部署 |
+| 数据库/应用/.env 备份与 SHA-256 | 待部署 |
+| shadow 开始/结束 UTC | 待部署 |
+| shadow mismatch/overflow/fault/restart | 待部署 |
+| CPU、内存、batch p50/p99/high-water | 待部署 |
+| SOXL 晋级 UTC 与 engine generation | 待部署 |
+| 受控生命周期或只读诊断证据 | 待部署 |
+| 最终 Gate/SQLite 对账 | 待部署 |
