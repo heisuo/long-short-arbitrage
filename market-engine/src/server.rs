@@ -44,9 +44,9 @@ use crate::{
     gate::{Contract, GateFault, GateInbound, GatePublicStream, SocketControl},
     market::{BboEvent, MICRO_BATCH_PERIOD, MarketFault, MicroBatchBuffer},
     protocol::{
-        ClientFrame, ClientMessage, EngineFrame, EngineMessage, FrameHeader, FrameTracker,
-        MAX_CONTROL_FRAME_BYTES, OrderCandidate, PROTOCOL_VERSION, ProtocolError,
-        ResnapshotRequest, decode_frame, encode_frame,
+        CandidatePreparedAccepted, ClientFrame, ClientMessage, EngineFrame, EngineMessage,
+        FrameHeader, FrameTracker, MAX_CONTROL_FRAME_BYTES, OrderCandidate, PROTOCOL_VERSION,
+        ProtocolError, ResnapshotRequest, decode_frame, encode_frame,
     },
     state::{
         AggregateDependencySnapshot, CrossSymbolAggregateSnapshot, CrossSymbolAllocationSnapshot,
@@ -1032,11 +1032,24 @@ async fn control_handler(
                 }
                 ClientMessage::CandidatePrepared(prepared) => {
                     require_running_identity(&mut state, &frame.header)?;
+                    let accepted = CandidatePreparedAccepted {
+                        request_message_id: frame.header.message_id.clone(),
+                        candidate_id: prepared.candidate_id.clone(),
+                        trigger_identity: prepared.trigger_identity.clone(),
+                        intent_id: prepared.intent_id.clone(),
+                        aggregate_allocations: prepared.aggregate_allocations.clone(),
+                    };
+                    accepted.validate().map_err(protocol_fault)?;
                     apply_engine_update(&mut state, |engine| {
                         engine.apply_candidate_prepared(&frame.header.engine_generation, prepared)
                     })?;
                     capture_and_publish_resnapshot(&mut state, &outbound)?;
                     commit_frame_tracker = state.resnapshot.is_none();
+                    if commit_frame_tracker {
+                        let accepted_frame =
+                            state.outbound(EngineMessage::CandidatePreparedAccepted(accepted))?;
+                        outbound.publish_critical(accepted_frame)?;
+                    }
                 }
                 ClientMessage::CandidateRejected(payload) => {
                     require_running_identity(&mut state, &frame.header)?;
@@ -1864,6 +1877,7 @@ mod socket_publication_tests {
             config_version: 1,
             position_version: 1,
             aggregate_group_version: 1,
+            aggregate_plan: None,
             calculation_evidence: CalculationEvidence {
                 trigger_price: Fixed18::parse("101").unwrap(),
                 bid: Fixed18::parse("100").unwrap(),
@@ -1922,7 +1936,24 @@ mod socket_publication_tests {
             EngineMessage::OrderCandidate(_) => "order_candidate",
             EngineMessage::EngineHealth(_) => "engine_health",
             EngineMessage::ResnapshotRequired(_) => "resnapshot_required",
+            EngineMessage::CandidatePreparedAccepted(_) => "candidate_prepared_accepted",
         }
+    }
+
+    #[test]
+    fn candidate_prepared_ack_has_critical_message_kind() {
+        let accepted = CandidatePreparedAccepted {
+            request_message_id: "123e4567-e89b-12d3-a456-426614174000".to_owned(),
+            candidate_id: "cand-1".to_owned(),
+            trigger_identity: "trigger-1".to_owned(),
+            intent_id: "intent:1".to_owned(),
+            aggregate_allocations: vec![],
+        };
+
+        assert_eq!(
+            message_kind(&EngineMessage::CandidatePreparedAccepted(accepted)),
+            "candidate_prepared_accepted"
+        );
     }
 
     async fn read_wire_frame(stream: &mut UnixStream) -> EngineFrame {

@@ -1684,7 +1684,22 @@ class CrossSymbolBatchAllocation(Base):
     __tablename__ = "cross_symbol_batch_allocations"
     __table_args__ = (
         UniqueConstraint("leg_id", "batch_id", name="uq_cross_symbol_batch_allocation"),
-        CheckConstraint(_positive_decimal_sql("applied_quantity"), name="ck_cross_symbol_batch_allocation_positive"),
+        CheckConstraint(
+            _positive_decimal_sql("planned_quantity"),
+            name="ck_cross_symbol_batch_allocation_planned_positive",
+        ),
+        CheckConstraint(
+            _nonnegative_decimal_sql("applied_quantity"),
+            name="ck_cross_symbol_batch_allocation_applied_nonnegative",
+        ),
+        CheckConstraint(
+            "applied_quantity <= planned_quantity",
+            name="ck_cross_symbol_batch_allocation_applied_bound",
+        ),
+        CheckConstraint(
+            _canonical_decimal_sql("planned_quantity"),
+            name="ck_cross_symbol_batch_allocation_planned_canonical",
+        ),
         CheckConstraint(_canonical_decimal_sql("applied_quantity"), name="ck_cross_symbol_batch_allocation_canonical"),
     )
 
@@ -1698,6 +1713,7 @@ class CrossSymbolBatchAllocation(Base):
     batch_id: Mapped[int] = mapped_column(
         ForeignKey("virtual_batches.id", ondelete="RESTRICT"), index=True
     )
+    planned_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
     applied_quantity: Mapped[Decimal] = mapped_column(CanonicalDecimal())
 
 

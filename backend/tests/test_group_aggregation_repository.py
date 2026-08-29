@@ -8,6 +8,8 @@ import pytest
 from sqlalchemy import select
 
 from app.models import (
+    CrossSymbolAggregateGroup,
+    CrossSymbolBatchAllocation,
     ExecutionCycleRuntime,
     ExecutionQuantityLock,
     GroupTargetSelection,
@@ -15,6 +17,7 @@ from app.models import (
     VirtualBatch,
 )
 from app.services.group_aggregation_repository import (
+    FrozenCrossSymbolAllocation,
     CrossSymbolTrackingPlan,
     GroupAggregationConflict,
     GroupAggregationRepository,
@@ -449,6 +452,393 @@ def test_target_fill_allocates_oldest_first_and_replay_is_idempotent(tmp_path) -
         assert first.remaining_quantity == Decimal("0")
         assert second.remaining_quantity == Decimal("1")
     assert repo.leg(group.id, "target").filled_quantity == Decimal("2")
+
+
+def test_legacy_partial_fills_extend_their_allocation_plan_for_retry(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids))
+    group = repo.freeze_and_lock(group.id, expected_version=group.version)
+    source_leg = repo.leg(group.id, "source")
+
+    repo.apply_leg_fill(
+        source_leg.id,
+        fill_id="source-partial-1",
+        quantity=Decimal("1"),
+        price=Decimal("99"),
+    )
+    repo.apply_leg_fill(
+        source_leg.id,
+        fill_id="source-partial-2",
+        quantity=Decimal("1"),
+        price=Decimal("100"),
+    )
+
+    with database.session() as session:
+        allocation = session.scalar(
+            select(CrossSymbolBatchAllocation).where(
+                CrossSymbolBatchAllocation.leg_id == source_leg.id,
+                CrossSymbolBatchAllocation.batch_id == ids["ETH_USDT:batch:2"],
+            )
+        )
+        assert allocation.planned_quantity == Decimal("2")
+        assert allocation.applied_quantity == Decimal("2")
+
+
+def test_target_fill_advances_a_prepared_allocation_without_growing_its_plan(
+    tmp_path,
+) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids))
+    group = repo.freeze_and_lock(group.id, expected_version=group.version)
+    target_leg = repo.leg(group.id, "target")
+    with database.session() as session:
+        session.add(
+            CrossSymbolBatchAllocation(
+                aggregate_group_id=group.id,
+                leg_id=target_leg.id,
+                batch_id=ids["BTC_USDT:batch:1"],
+                planned_quantity=Decimal("2"),
+                applied_quantity=Decimal("0"),
+            )
+        )
+        session.commit()
+
+    repo.apply_leg_fill(
+        target_leg.id,
+        fill_id="target-prepared-fill",
+        quantity=Decimal("1"),
+        price=Decimal("68000"),
+    )
+
+    with database.session() as session:
+        allocation = session.scalar(
+            select(CrossSymbolBatchAllocation).where(
+                CrossSymbolBatchAllocation.leg_id == target_leg.id,
+                CrossSymbolBatchAllocation.batch_id == ids["BTC_USDT:batch:1"],
+            )
+        )
+        assert allocation.planned_quantity == Decimal("2")
+        assert allocation.applied_quantity == Decimal("1")
+
+
+def test_rust_fill_consumes_only_frozen_allocation_ids_and_replay_emits_no_receipt(
+    tmp_path,
+) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids, target_quantity="1"))
+    group = repo.freeze_and_lock(group.id, expected_version=group.version)
+    target_leg = repo.leg(group.id, "target")
+    with database.session() as session:
+        first_before = session.get(
+            VirtualBatch, ids["BTC_USDT:batch:1"]
+        ).remaining_quantity
+        second_before = session.get(
+            VirtualBatch, ids["BTC_USDT:batch:2"]
+        ).remaining_quantity
+        frozen = CrossSymbolBatchAllocation(
+            aggregate_group_id=group.id,
+            leg_id=target_leg.id,
+            batch_id=ids["BTC_USDT:batch:2"],
+            planned_quantity=Decimal("1"),
+            applied_quantity=Decimal("0"),
+        )
+        session.add(frozen)
+        session.commit()
+        frozen_id = frozen.id
+
+    demand = FrozenCrossSymbolAllocation(
+        allocation_id=frozen_id,
+        batch_id=ids["BTC_USDT:batch:2"],
+        planned_quantity=Decimal("1"),
+        applied_quantity=Decimal("0"),
+    )
+    receipt = repo.apply_prepared_leg_fill(
+        target_leg.id,
+        fill_id="rust-target-fill",
+        quantity=Decimal("1"),
+        price=Decimal("68000"),
+        allocations=(demand,),
+        expected_group_version=group.version,
+    )
+    replay = repo.apply_prepared_leg_fill(
+        target_leg.id,
+        fill_id="rust-target-fill",
+        quantity=Decimal("1"),
+        price=Decimal("68000"),
+        allocations=(demand,),
+        expected_group_version=group.version,
+    )
+
+    assert receipt is not None
+    assert replay is None
+    assert receipt.allocation_fills[0].allocation_id == frozen_id
+    with database.session() as session:
+        assert (
+            session.get(VirtualBatch, ids["BTC_USDT:batch:1"]).remaining_quantity
+            == first_before
+        )
+        assert (
+            session.get(VirtualBatch, ids["BTC_USDT:batch:2"]).remaining_quantity
+            == second_before - Decimal("1")
+        )
+        allocations = list(
+            session.scalars(
+                select(CrossSymbolBatchAllocation).where(
+                    CrossSymbolBatchAllocation.leg_id == target_leg.id
+                )
+            )
+        )
+        assert [item.id for item in allocations] == [frozen_id]
+
+
+def test_rust_fill_rolls_back_when_frozen_batch_inventory_changed(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids, target_quantity="1"))
+    group = repo.freeze_and_lock(group.id, expected_version=group.version)
+    target_leg = repo.leg(group.id, "target")
+    with database.session() as session:
+        frozen = CrossSymbolBatchAllocation(
+            aggregate_group_id=group.id,
+            leg_id=target_leg.id,
+            batch_id=ids["BTC_USDT:batch:2"],
+            planned_quantity=Decimal("1"),
+            applied_quantity=Decimal("0"),
+        )
+        session.add(frozen)
+        session.flush()
+        frozen_id = frozen.id
+        session.get(
+            VirtualBatch, ids["BTC_USDT:batch:2"]
+        ).remaining_quantity = Decimal("0")
+        session.commit()
+
+    with pytest.raises(GroupAggregationConflict, match="frozen allocation"):
+        repo.apply_prepared_leg_fill(
+            target_leg.id,
+            fill_id="rust-stale-batch",
+            quantity=Decimal("1"),
+            price=Decimal("68000"),
+            allocations=(
+                FrozenCrossSymbolAllocation(
+                    allocation_id=frozen_id,
+                    batch_id=ids["BTC_USDT:batch:2"],
+                    planned_quantity=Decimal("1"),
+                    applied_quantity=Decimal("0"),
+                ),
+            ),
+            expected_group_version=group.version,
+        )
+
+    assert repo.leg(group.id, "target").filled_quantity == Decimal("0")
+
+
+def test_rust_partial_fills_continue_over_the_same_ordered_frozen_plan(
+    tmp_path,
+) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids, target_quantity="2"))
+    group = repo.freeze_and_lock(group.id, expected_version=group.version)
+    target_leg = repo.leg(group.id, "target")
+    with database.session() as session:
+        rows = (
+            CrossSymbolBatchAllocation(
+                aggregate_group_id=group.id,
+                leg_id=target_leg.id,
+                batch_id=ids["BTC_USDT:batch:1"],
+                planned_quantity=Decimal("1"),
+                applied_quantity=Decimal("0"),
+            ),
+            CrossSymbolBatchAllocation(
+                aggregate_group_id=group.id,
+                leg_id=target_leg.id,
+                batch_id=ids["BTC_USDT:batch:2"],
+                planned_quantity=Decimal("1"),
+                applied_quantity=Decimal("0"),
+            ),
+        )
+        session.add_all(rows)
+        session.commit()
+        demands = tuple(
+            FrozenCrossSymbolAllocation(
+                allocation_id=row.id,
+                batch_id=row.batch_id,
+                planned_quantity=row.planned_quantity,
+                applied_quantity=Decimal("0"),
+            )
+            for row in rows
+        )
+
+    first = repo.apply_prepared_leg_fill(
+        target_leg.id,
+        fill_id="rust-partial-1",
+        quantity=Decimal("1.5"),
+        price=Decimal("68000"),
+        allocations=demands,
+        expected_group_version=group.version,
+    )
+    second = repo.apply_prepared_leg_fill(
+        target_leg.id,
+        fill_id="rust-partial-2",
+        quantity=Decimal("0.5"),
+        price=Decimal("68100"),
+        allocations=demands,
+        expected_group_version=group.version,
+    )
+
+    assert first is not None and second is not None
+    assert [item.applied_quantity_after for item in first.allocation_fills] == [
+        Decimal("1"),
+        Decimal("0.5"),
+    ]
+    assert [item.applied_quantity_before for item in second.allocation_fills] == [
+        Decimal("0.5")
+    ]
+    assert [item.applied_quantity_after for item in second.allocation_fills] == [
+        Decimal("1")
+    ]
+    assert second.filled_quantity_after == Decimal("2")
+
+
+def test_rust_two_legs_with_one_frozen_root_advance_in_the_shared_namespace(
+    tmp_path,
+) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids, target_quantity="2"))
+    group = repo.freeze_and_lock(group.id, expected_version=group.version)
+    source_leg = repo.leg(group.id, "source")
+    target_leg = repo.leg(group.id, "target")
+    with database.session() as session:
+        rows = (
+            CrossSymbolBatchAllocation(
+                aggregate_group_id=group.id,
+                leg_id=source_leg.id,
+                batch_id=ids["ETH_USDT:batch:2"],
+                planned_quantity=Decimal("2"),
+                applied_quantity=Decimal("0"),
+            ),
+            CrossSymbolBatchAllocation(
+                aggregate_group_id=group.id,
+                leg_id=target_leg.id,
+                batch_id=ids["BTC_USDT:batch:1"],
+                planned_quantity=Decimal("1"),
+                applied_quantity=Decimal("0"),
+            ),
+            CrossSymbolBatchAllocation(
+                aggregate_group_id=group.id,
+                leg_id=target_leg.id,
+                batch_id=ids["BTC_USDT:batch:2"],
+                planned_quantity=Decimal("1"),
+                applied_quantity=Decimal("0"),
+            ),
+        )
+        session.add_all(rows)
+        session.commit()
+        source_demand = FrozenCrossSymbolAllocation(
+            allocation_id=rows[0].id,
+            batch_id=rows[0].batch_id,
+            planned_quantity=rows[0].planned_quantity,
+            applied_quantity=rows[0].applied_quantity,
+        )
+        target_demands = tuple(
+            FrozenCrossSymbolAllocation(
+                allocation_id=row.id,
+                batch_id=row.batch_id,
+                planned_quantity=row.planned_quantity,
+                applied_quantity=row.applied_quantity,
+            )
+            for row in rows[1:]
+        )
+
+    namespace = "market-engine:gen-1:group-root-1"
+    source = repo.apply_prepared_leg_fill(
+        source_leg.id,
+        fill_id="source-terminal",
+        quantity=Decimal("2"),
+        price=Decimal("102"),
+        allocations=(source_demand,),
+        expected_group_version=group.version,
+        source_namespace=namespace,
+    )
+    target = repo.apply_prepared_leg_fill(
+        target_leg.id,
+        fill_id="target-terminal",
+        quantity=Decimal("2"),
+        price=Decimal("101"),
+        allocations=target_demands,
+        expected_group_version=group.version,
+        source_namespace=namespace,
+    )
+
+    assert source is not None and source.terminal is False
+    assert target is not None and target.terminal is True
+    assert target.group_version_before == source.group_version_after_fill
+    with database.session() as session:
+        assert session.get(CrossSymbolAggregateGroup, group.id).status == "completed"
+
+
+def test_rust_partial_fill_average_uses_snapshot_half_even_decimal_semantics(
+    tmp_path,
+) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    group = repo.upsert_tracking_group(plan(ids, target_quantity="2"))
+    group = repo.freeze_and_lock(group.id, expected_version=group.version)
+    target_leg = repo.leg(group.id, "target")
+    with database.session() as session:
+        rows = (
+            CrossSymbolBatchAllocation(
+                aggregate_group_id=group.id,
+                leg_id=target_leg.id,
+                batch_id=ids["BTC_USDT:batch:1"],
+                planned_quantity=Decimal("1"),
+                applied_quantity=Decimal("0"),
+            ),
+            CrossSymbolBatchAllocation(
+                aggregate_group_id=group.id,
+                leg_id=target_leg.id,
+                batch_id=ids["BTC_USDT:batch:2"],
+                planned_quantity=Decimal("1"),
+                applied_quantity=Decimal("0"),
+            ),
+        )
+        session.add_all(rows)
+        session.commit()
+        demands = tuple(
+            FrozenCrossSymbolAllocation(
+                allocation_id=row.id,
+                batch_id=row.batch_id,
+                planned_quantity=row.planned_quantity,
+                applied_quantity=row.applied_quantity,
+            )
+            for row in rows
+        )
+
+    repo.apply_prepared_leg_fill(
+        target_leg.id,
+        fill_id="half-even-1",
+        quantity=Decimal("1"),
+        price=Decimal("0.000000000000000002"),
+        allocations=demands,
+        expected_group_version=group.version,
+    )
+    repo.apply_prepared_leg_fill(
+        target_leg.id,
+        fill_id="half-even-2",
+        quantity=Decimal("1"),
+        price=Decimal("0.000000000000000003"),
+        allocations=demands,
+        expected_group_version=group.version,
+    )
+
+    assert repo.leg(group.id, "target").average_fill_price == Decimal(
+        "0.000000000000000002"
+    )
 
 
 def test_target_fill_can_deplete_the_newest_final_layer_exactly(tmp_path) -> None:

@@ -9,10 +9,11 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_EVEN
 from fractions import Fraction
+import hashlib
 import json
 import math
 import re
@@ -47,16 +48,24 @@ from app.models import (
     AccountContractExecutionLease,
     ApiConnection,
     AuditLog,
+    ContractCache,
     CrossAggregateAllocation,
     CrossAggregateGroup,
+    CrossSymbolAggregateGroup,
+    CrossSymbolAggregateLeg,
+    CrossSymbolBatchAllocation,
     ExecutionFill,
+    ExecutionQuantityLock,
     ExecutionCycleRuntime,
     ExecutionIntent,
     ExecutionRunRuntime,
     FillWatermark,
     ManagedOrder,
+    PositionAuditSnapshot,
     SideCycle,
     StrategyConfig,
+    StrategyGroup,
+    StrategyGroupSymbol,
     StrategyRun,
     VirtualBatch,
     WorkerLease,
@@ -100,6 +109,7 @@ _HOLDER_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,120}\Z")
 _IDENTITY_HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
 _CONTRACT_RE = re.compile(r"[A-Z0-9]{2,20}_[A-Z0-9]{2,20}\Z")
 _CLIENT_TAG_RE = re.compile(r"t-[A-Za-z0-9_.-]{1,28}\Z")
+_MARKET_ENGINE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 _PROTECTED_RUN_STATUSES = frozenset(
     {"starting", "running", "paused", "reconciling", "error"}
 )
@@ -231,6 +241,51 @@ class ExecutableExitAllocation:
     cycle: SideCycle
     runtime: ExecutionCycleRuntime
     batches: tuple[VirtualBatch, ...]
+
+
+@dataclass(frozen=True)
+class FrozenSameSymbolAllocation:
+    allocation_id: int
+    batch_id: int
+    planned_quantity: Decimal
+    applied_quantity: Decimal
+
+
+@dataclass(frozen=True)
+class CommittedSameSymbolAllocationFill:
+    allocation_id: int
+    batch_id: int
+    applied_quantity_before: Decimal
+    applied_quantity_after: Decimal
+
+
+@dataclass(frozen=True)
+class CommittedSameSymbolBatchFill:
+    batch_id: int
+    cycle_id: int
+    sequence_no: int
+    remaining_quantity_before: Decimal
+    remaining_quantity_after: Decimal
+    average_price: Decimal
+
+
+@dataclass(frozen=True)
+class CommittedSameSymbolFill:
+    aggregate_group_id: int
+    frozen_group_version: int
+    candidate_namespace: str
+    group_version_before: int
+    terminal: bool
+    role: str
+    cycle_id: int
+    cycle_version_before: int
+    cycle_version_after: int
+    position_size_before: Decimal
+    position_size_after: Decimal
+    position_average_price_before: Decimal | None
+    position_average_price_after: Decimal | None
+    allocation_fills: tuple[CommittedSameSymbolAllocationFill, ...]
+    batch_fills: tuple[CommittedSameSymbolBatchFill, ...]
 
 
 # These capabilities prevent accidental or module-API-level authority bypasses in a
@@ -708,6 +763,10 @@ def _expected_specialized_intent_payload(
         "side": order.side,
         "source_namespace": _source_namespace(run.source_namespace),
     }
+    if "market_engine_binding" in payload:
+        common["market_engine_binding"] = _market_engine_binding(
+            payload["market_engine_binding"]
+        )
     allocation_mode = payload.get("allocation_mode")
     base_allocation_text = payload.get("base_allocation_quantity")
     if allocation_mode is not None or base_allocation_text is not None:
@@ -1718,6 +1777,147 @@ def _canonical_json_object(name: str, payload: object) -> str:
     if type(payload) is not dict:
         raise RepositoryValidationError(f"{name} must be a JSON object")
     return _canonical_json(payload)
+
+
+def _market_engine_binding(value: object) -> dict[str, object]:
+    """Validate the exact frozen candidate/allocation material carried by an intent."""
+
+    if type(value) is not dict:
+        raise RepositoryValidationError("market engine binding must be a JSON object")
+    expected = {
+        "protocol_version",
+        "engine_generation",
+        "strategy_group_id",
+        "candidate_id",
+        "trigger_identity",
+        "quote_sequence",
+        "quote_received_at",
+        "config_version",
+        "position_version",
+        "aggregate_group_version",
+        "aggregate_plan",
+        "resolved_allocations",
+    }
+    if set(value) != expected:
+        raise RepositoryValidationError("market engine binding shape conflicts")
+    if value.get("protocol_version") != 1:
+        raise RepositoryValidationError("market engine protocol version conflicts")
+    for name in (
+        "engine_generation",
+        "candidate_id",
+        "trigger_identity",
+    ):
+        item = value.get(name)
+        if not isinstance(item, str) or _MARKET_ENGINE_ID_RE.fullmatch(item) is None:
+            raise RepositoryValidationError(f"market engine {name} is invalid")
+    for name in (
+        "strategy_group_id",
+        "quote_sequence",
+        "quote_received_at",
+        "config_version",
+        "position_version",
+        "aggregate_group_version",
+    ):
+        _positive_int(name, value.get(name))
+
+    plan = value.get("aggregate_plan")
+    resolved = value.get("resolved_allocations")
+    if type(resolved) is not list:
+        raise RepositoryValidationError("market engine resolved allocations are invalid")
+    if plan is None:
+        if resolved:
+            raise RepositoryValidationError("direct candidate cannot resolve allocations")
+    else:
+        if type(plan) is not dict or set(plan) != {
+            "kind",
+            "aggregate_group_id",
+            "role",
+            "cycle_id",
+            "side",
+            "leg_id",
+            "allocations",
+        }:
+            raise RepositoryValidationError("market engine aggregate plan is invalid")
+        kind = plan.get("kind")
+        role = plan.get("role")
+        leg_id = plan.get("leg_id")
+        if (kind, role, leg_id is None) not in {
+            ("same_symbol", "initiator", True),
+            ("same_symbol", "opposite", True),
+            ("cross_symbol", "source", False),
+            ("cross_symbol", "target", False),
+        }:
+            raise RepositoryValidationError("market engine aggregate identity conflicts")
+        _positive_int("aggregate_group_id", plan.get("aggregate_group_id"))
+        _positive_int("aggregate_cycle_id", plan.get("cycle_id"))
+        if leg_id is not None:
+            _positive_int("aggregate_leg_id", leg_id)
+        if plan.get("side") not in {"long", "short"}:
+            raise RepositoryValidationError("market engine aggregate side is invalid")
+        demands = plan.get("allocations")
+        if type(demands) is not list or not demands or len(demands) != len(resolved):
+            raise RepositoryValidationError("market engine allocation count conflicts")
+        allocation_ids: set[int] = set()
+        batch_ids: set[int] = set()
+        for demand, binding in zip(demands, resolved, strict=True):
+            if type(demand) is not dict or set(demand) != {
+                "allocation_id",
+                "installed_at_candidate",
+                "batch_id",
+                "planned_quantity",
+                "applied_quantity",
+            }:
+                raise RepositoryValidationError("market engine allocation demand is invalid")
+            allocation_id = demand.get("allocation_id")
+            installed = demand.get("installed_at_candidate")
+            batch_id = _positive_int("aggregate_batch_id", demand.get("batch_id"))
+            if type(installed) is not bool or installed is not (allocation_id is not None):
+                raise RepositoryValidationError("market engine allocation install proof conflicts")
+            if allocation_id is not None:
+                allocation_id = _positive_int("aggregate_allocation_id", allocation_id)
+            try:
+                planned = _canonical_positive_decimal(
+                    "aggregate planned quantity",
+                    Decimal(demand.get("planned_quantity")),
+                )
+                applied = _canonical_nonnegative_decimal(
+                    "aggregate applied quantity",
+                    Decimal(demand.get("applied_quantity")),
+                )
+            except (ArithmeticError, TypeError, ValueError):
+                raise RepositoryValidationError(
+                    "market engine allocation quantity is invalid"
+                ) from None
+            if applied > planned or batch_id in batch_ids:
+                raise RepositoryValidationError("market engine allocation demand conflicts")
+            batch_ids.add(batch_id)
+            if allocation_id is not None:
+                if allocation_id in allocation_ids:
+                    raise RepositoryValidationError("market engine allocation ID conflicts")
+                allocation_ids.add(allocation_id)
+            if type(binding) is not dict or set(binding) != {
+                "allocation_id",
+                "kind",
+                "aggregate_group_id",
+                "role",
+                "batch_id",
+            }:
+                raise RepositoryValidationError("market engine allocation binding is invalid")
+            resolved_id = _positive_int(
+                "resolved_allocation_id", binding.get("allocation_id")
+            )
+            if (
+                binding.get("kind") != kind
+                or binding.get("aggregate_group_id") != plan.get("aggregate_group_id")
+                or binding.get("role") != role
+                or binding.get("batch_id") != batch_id
+                or (allocation_id is not None and resolved_id != allocation_id)
+            ):
+                raise RepositoryValidationError("market engine allocation binding conflicts")
+
+    # Copy through the repository's bounded canonical JSON encoder so callers cannot
+    # retain mutable nested objects after preparation.
+    return json.loads(_canonical_json_object("market engine binding", value))
 
 
 def _canonical_integer_leverage(name: str, value: object) -> str:
@@ -3341,6 +3541,52 @@ class ExecutionRepository:
         exact_fill_delta: Decimal,
         fingerprint: str,
     ) -> CrossAggregateGroup:
+        result = self._apply_cross_aggregate_fill(
+            order_id,
+            exact_fill_delta,
+            fingerprint,
+            expected_group_version=None,
+            frozen_allocations=(),
+            capture_receipt=False,
+        )
+        if not isinstance(result, CrossAggregateGroup):
+            raise StateConflict("cross aggregate fill result conflicts")
+        return result
+
+    def apply_prepared_same_symbol_fill(
+        self,
+        order_id: int,
+        exact_fill_delta: Decimal,
+        fingerprint: str,
+        *,
+        expected_group_version: int,
+        frozen_allocations: tuple[FrozenSameSymbolAllocation, ...],
+        candidate_namespace: str,
+    ) -> CommittedSameSymbolFill | None:
+        result = self._apply_cross_aggregate_fill(
+            order_id,
+            exact_fill_delta,
+            fingerprint,
+            expected_group_version=_expected_version(expected_group_version),
+            frozen_allocations=frozen_allocations,
+            capture_receipt=True,
+            candidate_namespace=candidate_namespace,
+        )
+        if result is not None and not isinstance(result, CommittedSameSymbolFill):
+            raise StateConflict("prepared same-symbol fill result conflicts")
+        return result
+
+    def _apply_cross_aggregate_fill(
+        self,
+        order_id: int,
+        exact_fill_delta: Decimal,
+        fingerprint: str,
+        *,
+        expected_group_version: int | None,
+        frozen_allocations: tuple[FrozenSameSymbolAllocation, ...],
+        capture_receipt: bool,
+        candidate_namespace: str | None = None,
+    ) -> CrossAggregateGroup | CommittedSameSymbolFill | None:
         """Apply one confirmed cross-leg fill to its reserved batches once."""
         order_id = _positive_int("order_id", order_id)
         delta = _canonical_positive_decimal(
@@ -3354,7 +3600,18 @@ class ExecutionRepository:
             raise RepositoryValidationError(
                 "cross aggregate fill fingerprint is invalid"
             )
-        receipt_key = f"repo-cross-fill:{fingerprint}"
+        if capture_receipt and (
+            not isinstance(candidate_namespace, str)
+            or _NAMESPACE_RE.fullmatch(candidate_namespace) is None
+        ):
+            raise RepositoryValidationError(
+                "same-symbol candidate namespace is invalid"
+            )
+        receipt_key = (
+            f"repo-cross-fill:{fingerprint}"
+            if candidate_namespace is None
+            else f"repo-cross-fill:{candidate_namespace}:{fingerprint}"
+        )
         now = self._now()
         with self._transaction() as session:
             order = session.get(ManagedOrder, order_id)
@@ -3396,7 +3653,20 @@ class ExecutionRepository:
                     or receipt.payload_json != payload
                 ):
                     raise StateConflict("cross aggregate fill replay conflicts")
+                if capture_receipt:
+                    return None
                 return self._detach(session, group)
+            if capture_receipt:
+                prior_candidate_fills = session.scalar(
+                    select(func.count(ExecutionIntent.id)).where(
+                        ExecutionIntent.kind == "apply_cross_aggregate_fill",
+                        ExecutionIntent.idempotency_key.like(
+                            f"repo-cross-fill:{candidate_namespace}:%"
+                        ),
+                    )
+                )
+                if group.version != expected_group_version + prior_candidate_fills:
+                    raise StateConflict("cross aggregate group version conflicts")
             allocations = list(
                 session.scalars(
                     select(CrossAggregateAllocation)
@@ -3412,6 +3682,73 @@ class ExecutionRepository:
                     .order_by(VirtualBatch.sequence_no, VirtualBatch.id)
                 ).all()
             )
+            if capture_receipt:
+                if (
+                    not isinstance(frozen_allocations, tuple)
+                    or not frozen_allocations
+                    or len(frozen_allocations) != len(allocations)
+                ):
+                    raise AllocationConflict(
+                        "frozen same-symbol allocations are incomplete"
+                    )
+                by_id = {item.id: item for item in allocations}
+                ordered = []
+                for demand in frozen_allocations:
+                    if not isinstance(demand, FrozenSameSymbolAllocation):
+                        raise AllocationConflict(
+                            "frozen same-symbol allocation conflicts"
+                        )
+                    allocation = by_id.get(demand.allocation_id)
+                    if (
+                        allocation is None
+                        or allocation.batch_id != demand.batch_id
+                        or allocation.planned_quantity
+                        != demand.planned_quantity
+                        or allocation.applied_quantity
+                        < demand.applied_quantity
+                        or allocation.applied_quantity
+                        > demand.planned_quantity
+                    ):
+                        raise AllocationConflict(
+                            "frozen same-symbol allocation conflicts"
+                        )
+                    ordered.append(allocation)
+                allocations = ordered
+            cycle_before = session.get(SideCycle, order.side_cycle_id)
+            if cycle_before is None:
+                raise RepositoryNotFound("cross aggregate cycle was not found")
+
+            def position_for_cycle() -> tuple[Decimal, Decimal | None]:
+                position_batches = list(
+                    session.scalars(
+                        select(VirtualBatch).where(
+                            VirtualBatch.side_cycle_id == cycle_before.id,
+                            VirtualBatch.remaining_quantity > ZERO,
+                        )
+                    )
+                )
+                size = sum(
+                    (item.remaining_quantity for item in position_batches), ZERO
+                )
+                if size == ZERO:
+                    return ZERO, None
+                value = sum(
+                    (
+                        item.remaining_quantity * item.average_price
+                        for item in position_batches
+                    ),
+                    ZERO,
+                )
+                return size, (value / size).quantize(
+                    Decimal("0.000000000000000001"),
+                    rounding=ROUND_HALF_EVEN,
+                )
+
+            group_version_before = group.version
+            cycle_version_before = cycle_before.version
+            position_size_before, position_average_before = position_for_cycle()
+            allocation_fill_proofs: list[CommittedSameSymbolAllocationFill] = []
+            batch_fill_proofs: list[CommittedSameSymbolBatchFill] = []
             allocation_cycle_ids = {
                 batch.side_cycle_id
                 for allocation in allocations
@@ -3451,8 +3788,29 @@ class ExecutionRepository:
                     raise AllocationConflict(
                         "cross aggregate reserved batch quantity is insufficient"
                     )
+                applied_before = allocation.applied_quantity
+                remaining_before = batch.remaining_quantity
                 batch.remaining_quantity -= applied
                 allocation.applied_quantity += applied
+                if capture_receipt and applied > ZERO:
+                    allocation_fill_proofs.append(
+                        CommittedSameSymbolAllocationFill(
+                            allocation_id=allocation.id,
+                            batch_id=batch.id,
+                            applied_quantity_before=applied_before,
+                            applied_quantity_after=allocation.applied_quantity,
+                        )
+                    )
+                    batch_fill_proofs.append(
+                        CommittedSameSymbolBatchFill(
+                            batch_id=batch.id,
+                            cycle_id=batch.side_cycle_id,
+                            sequence_no=batch.sequence_no,
+                            remaining_quantity_before=remaining_before,
+                            remaining_quantity_after=batch.remaining_quantity,
+                            average_price=batch.average_price,
+                        )
+                    )
                 affected_cycle_ids.add(batch.side_cycle_id)
                 remaining -= applied
                 if remaining == ZERO:
@@ -3592,6 +3950,27 @@ class ExecutionRepository:
                     updated_at=now,
                 )
             )
+            if capture_receipt:
+                session.flush()
+                cycle_after = session.get(SideCycle, cycle_before.id)
+                position_size_after, position_average_after = position_for_cycle()
+                return CommittedSameSymbolFill(
+                    aggregate_group_id=group.id,
+                    frozen_group_version=expected_group_version,
+                    candidate_namespace=candidate_namespace,
+                    group_version_before=group_version_before,
+                    terminal=completed,
+                    role=order.cross_aggregate_leg,
+                    cycle_id=cycle_before.id,
+                    cycle_version_before=cycle_version_before,
+                    cycle_version_after=cycle_after.version,
+                    position_size_before=position_size_before,
+                    position_size_after=position_size_after,
+                    position_average_price_before=position_average_before,
+                    position_average_price_after=position_average_after,
+                    allocation_fills=tuple(allocation_fill_proofs),
+                    batch_fills=tuple(batch_fill_proofs),
+                )
             return self._detach(session, group)
 
     def issue_run_command(
@@ -4385,6 +4764,7 @@ class ExecutionRepository:
         cross_aggregate_group_version: int | None = None,
         allocation_mode: str | None = None,
         base_allocation_quantity: Decimal | None = None,
+        market_engine_binding: object | None = None,
     ) -> PreparedOrdinaryOrder:
         """Atomically prepare one ordinary ManagedOrder and its create intent."""
 
@@ -4429,6 +4809,8 @@ class ExecutionRepository:
                 "layer_no must be null or an integer from 0 to 30"
             )
         attempt_no = _positive_int("attempt_no", attempt_no)
+        if market_engine_binding is not None:
+            market_engine_binding = _market_engine_binding(market_engine_binding)
         if allocation_mode is None:
             if base_allocation_quantity is not None:
                 raise RepositoryValidationError(
@@ -4594,6 +4976,8 @@ class ExecutionRepository:
                 payload["base_allocation_quantity"] = str(
                     base_allocation_quantity
                 )
+            if market_engine_binding is not None:
+                payload["market_engine_binding"] = market_engine_binding
             payload_json = _canonical_json_object("intent payload", payload)
             if existing_intent is None:
                 intent = ExecutionIntent(
@@ -4653,6 +5037,1163 @@ class ExecutionRepository:
             session.expunge(order)
             session.expunge(intent)
             return PreparedOrdinaryOrder(order=order, intent=intent)
+
+    def prepare_market_engine_candidate(
+        self,
+        strategy_group_id: int,
+        engine_generation: str,
+        candidate: object,
+        *,
+        holder_id: str,
+    ) -> object:
+        """Atomically freeze one Rust candidate into exact allocations and an intent."""
+
+        # Local imports keep the core repository usable without constructing the
+        # optional Rust runtime bridge and avoid a dispatcher/repository cycle.
+        from app.services.market_engine_dispatcher import (
+            CandidateSafetyRejected,
+            PreparedMarketEngineCandidate,
+        )
+        from app.services.market_engine_protocol import (
+            OrderCandidate,
+            PreparedAggregateAllocationBinding,
+        )
+
+        def reject(code: str) -> None:
+            raise CandidateSafetyRejected(code)
+
+        if not isinstance(candidate, OrderCandidate):
+            reject("candidate_type")
+        try:
+            strategy_group_id = _positive_int(
+                "strategy_group_id", strategy_group_id
+            )
+            engine_generation = _bounded_text(
+                "engine_generation", engine_generation, maximum=128
+            )
+            holder_id = _bounded_text("holder_id", holder_id, maximum=120)
+            quantity = _ordinary_quantity(Decimal(candidate.quantity))
+            config_version = _expected_version(candidate.config_version)
+            position_version = _expected_version(candidate.position_version)
+            aggregate_version = _expected_version(
+                candidate.aggregate_group_version
+            )
+            layer_no = _positive_int("layer_no", candidate.layer_no)
+            if layer_no > 30:
+                reject("layer_out_of_range")
+        except (ArithmeticError, RepositoryValidationError, ValueError):
+            reject("candidate_identity")
+
+        if candidate.purpose not in {
+            "initial",
+            "replenishment",
+            "base_refill",
+            "take_profit",
+            "cross_take_profit",
+            "emergency_close",
+        }:
+            reject("purpose_not_approved")
+        closes = candidate.purpose in {
+            "take_profit",
+            "cross_take_profit",
+            "emergency_close",
+        }
+        if candidate.reduce_only is not closes:
+            reject("purpose_reduce_only_conflict")
+        if candidate.side == "buy":
+            position_side = "short" if candidate.reduce_only else "long"
+        elif candidate.side == "sell":
+            position_side = "long" if candidate.reduce_only else "short"
+        else:
+            reject("candidate_side")
+        operation = {
+            ("long", False): "long_open",
+            ("short", False): "short_open",
+            ("long", True): "long_close",
+            ("short", True): "short_close",
+        }[(position_side, candidate.reduce_only)]
+        plan = candidate.aggregate_plan
+        if (plan is None) != (candidate.purpose != "cross_take_profit"):
+            reject("aggregate_purpose_conflict")
+
+        digest_material = "|".join(
+            (
+                engine_generation,
+                str(strategy_group_id),
+                candidate.candidate_id,
+                candidate.trigger_identity,
+            )
+        ).encode("utf-8")
+        digest = hashlib.sha256(digest_material).hexdigest()
+        client_tag = f"t-rust-{digest[:20]}"
+        idempotency_key = f"market-engine:{digest}"
+        now = self._now()
+
+        with self._transaction() as session:
+            group = session.get(StrategyGroup, strategy_group_id)
+            if (
+                group is None
+                or group.status != "running"
+                or group.config_version != config_version
+            ):
+                reject("stale_group")
+            connection = session.get(ApiConnection, group.api_connection_id)
+            if (
+                connection is None
+                or connection.status != "valid"
+                or connection.purpose != "trading"
+                or connection.account_identity is None
+            ):
+                reject("connection_not_trading")
+            try:
+                contract = _contract(candidate.contract)
+                _connection_allows_contract(connection, contract)
+                self._assert_execution_scope(
+                    environment=connection.environment,
+                    contract=contract,
+                )
+            except (ExecutionRepositoryError, RepositoryValidationError):
+                reject("contract_not_authorized")
+
+            symbols = list(
+                session.scalars(
+                    select(StrategyGroupSymbol)
+                    .where(
+                        StrategyGroupSymbol.group_id == group.id,
+                        StrategyGroupSymbol.contract == contract,
+                    )
+                    .limit(2)
+                )
+            )
+            if len(symbols) != 1:
+                reject("symbol_not_member")
+            symbol = symbols[0]
+            opens_allowed = symbol.lifecycle_state in {
+                "start_requested",
+                "running",
+            }
+            closes_allowed = symbol.lifecycle_state in {
+                "start_requested",
+                "running",
+                "exit_only_requested",
+                "exit_only",
+                "close_requested",
+                "isolated",
+            }
+            if (candidate.reduce_only and not closes_allowed) or (
+                not candidate.reduce_only and not opens_allowed
+            ):
+                reject("symbol_lifecycle")
+
+            runs = list(
+                session.scalars(
+                    select(StrategyRun)
+                    .where(
+                        StrategyRun.strategy_id == symbol.strategy_id,
+                        StrategyRun.api_connection_id == connection.id,
+                        StrategyRun.environment == connection.environment,
+                        StrategyRun.settle == "usdt",
+                        StrategyRun.contract == contract,
+                        StrategyRun.status == "running",
+                        StrategyRun.desired_state == "running",
+                    )
+                    .limit(2)
+                )
+            )
+            if len(runs) != 1:
+                reject("run_not_running")
+            run = runs[0]
+            if run.version != position_version:
+                reject("stale_position")
+
+            cycles = list(
+                session.scalars(
+                    select(SideCycle)
+                    .where(
+                        SideCycle.run_id == run.id,
+                        SideCycle.side == position_side,
+                        SideCycle.status.in_(("opening", "running", "paused")),
+                    )
+                    .order_by(SideCycle.cycle_no.desc())
+                    .limit(2)
+                )
+            )
+            if len(cycles) != 1:
+                reject("cycle_not_active")
+            cycle = cycles[0]
+            if plan is not None and (
+                plan.cycle_id != cycle.id or plan.side != position_side
+            ):
+                reject("aggregate_cycle")
+
+            lease = session.scalar(
+                select(AccountContractExecutionLease).where(
+                    AccountContractExecutionLease.environment
+                    == connection.environment,
+                    AccountContractExecutionLease.account_identity
+                    == connection.account_identity,
+                    AccountContractExecutionLease.settle == "usdt",
+                    AccountContractExecutionLease.contract == contract,
+                )
+            )
+            if (
+                lease is None
+                or lease.holder_id != holder_id
+                or lease.expires_at <= now
+            ):
+                reject("execution_lease")
+
+            metadata = session.scalar(
+                select(ContractCache).where(
+                    ContractCache.environment == connection.environment,
+                    ContractCache.settle == "usdt",
+                    ContractCache.symbol == contract,
+                )
+            )
+            if (
+                metadata is None
+                or metadata.status != "trading"
+                or quantity < metadata.order_size_min
+                or (
+                    metadata.order_size_max is not None
+                    and quantity > metadata.order_size_max
+                )
+                or metadata.order_size_step <= ZERO
+                or quantity % metadata.order_size_step != ZERO
+            ):
+                reject("contract_quantity")
+            authority = self._execution_authority
+            if (
+                connection.environment == "live"
+                and (
+                    authority is None
+                    or quantity > Decimal(authority.max_order_contracts)
+                )
+            ):
+                reject("live_quantity_authority")
+
+            if candidate.reduce_only:
+                audit = session.scalar(
+                    select(PositionAuditSnapshot)
+                    .where(PositionAuditSnapshot.run_id == run.id)
+                    .order_by(
+                        PositionAuditSnapshot.observed_at.desc(),
+                        PositionAuditSnapshot.id.desc(),
+                    )
+                    .limit(1)
+                )
+                local_size = (
+                    None
+                    if audit is None
+                    else (
+                        audit.local_long_size
+                        if position_side == "long"
+                        else audit.local_short_size
+                    )
+                )
+                gate_size = (
+                    None
+                    if audit is None
+                    else (
+                        audit.gate_long_size
+                        if position_side == "long"
+                        else audit.gate_short_size
+                    )
+                )
+                if (
+                    audit is None
+                    or audit.consistency_status != "matched"
+                    or audit.api_connection_id != connection.id
+                    or audit.environment != connection.environment
+                    or audit.settle != "usdt"
+                    or audit.contract != contract
+                    or local_size is None
+                    or gate_size is None
+                    or local_size < quantity
+                    or gate_size < quantity
+                ):
+                    reject("private_position")
+
+            existing_intent = session.scalar(
+                select(ExecutionIntent).where(
+                    ExecutionIntent.idempotency_key == idempotency_key
+                )
+            )
+            resolved_rows: list[
+                tuple[int, str, int, str, int]
+            ] = []
+            same_symbol_binding: tuple[int, str, int] | None = None
+
+            if plan is None:
+                if candidate.purpose == "base_refill":
+                    runtime = session.scalar(
+                        select(ExecutionCycleRuntime).where(
+                            ExecutionCycleRuntime.side_cycle_id == cycle.id
+                        )
+                    )
+                    if (
+                        runtime is None
+                        or runtime.rolling_base_reference_version
+                        != aggregate_version
+                    ):
+                        reject("stale_cycle_reference")
+                elif cycle.version != aggregate_version:
+                    reject("stale_cycle")
+            elif plan.kind == "same_symbol":
+                aggregate = session.get(
+                    CrossAggregateGroup, plan.aggregate_group_id
+                )
+                expected_cycle = (
+                    None
+                    if aggregate is None
+                    else (
+                        aggregate.initiator_cycle_id
+                        if plan.role == "initiator"
+                        else aggregate.opposite_cycle_id
+                    )
+                )
+                if (
+                    aggregate is None
+                    or aggregate.run_id != run.id
+                    or aggregate.version != aggregate_version
+                    or aggregate.status
+                    not in {"planned", "prepared", "active", "draining"}
+                    or expected_cycle != cycle.id
+                    or plan.leg_id is not None
+                ):
+                    reject("same_symbol_aggregate")
+                remaining = ZERO
+                for demand in plan.allocations:
+                    if (
+                        not demand.installed_at_candidate
+                        or demand.allocation_id is None
+                    ):
+                        reject("aggregate_allocation")
+                    try:
+                        planned = _canonical_positive_decimal(
+                            "aggregate planned quantity",
+                            Decimal(demand.planned_quantity),
+                        )
+                        applied = _canonical_nonnegative_decimal(
+                            "aggregate applied quantity",
+                            Decimal(demand.applied_quantity),
+                        )
+                    except (ArithmeticError, RepositoryValidationError, ValueError):
+                        reject("aggregate_allocation")
+                    row = session.get(
+                        CrossAggregateAllocation, demand.allocation_id
+                    )
+                    batch = session.get(VirtualBatch, demand.batch_id)
+                    if (
+                        row is None
+                        or row.group_id != aggregate.id
+                        or row.leg != plan.role
+                        or row.batch_id != demand.batch_id
+                        or row.planned_quantity != planned
+                        or row.applied_quantity != applied
+                        or batch is None
+                        or batch.side_cycle_id != cycle.id
+                        or planned - applied > batch.remaining_quantity
+                    ):
+                        reject("aggregate_allocation")
+                    remaining += planned - applied
+                    resolved_rows.append(
+                        (row.id, plan.kind, aggregate.id, plan.role, row.batch_id)
+                    )
+                if remaining != quantity:
+                    reject("aggregate_quantity")
+                same_symbol_binding = (
+                    aggregate.id,
+                    plan.role,
+                    aggregate.version,
+                )
+            elif plan.kind == "cross_symbol":
+                aggregate = session.get(
+                    CrossSymbolAggregateGroup, plan.aggregate_group_id
+                )
+                leg = (
+                    None
+                    if plan.leg_id is None
+                    else session.get(CrossSymbolAggregateLeg, plan.leg_id)
+                )
+                expected_contract = (
+                    None
+                    if aggregate is None
+                    else (
+                        aggregate.source_contract
+                        if plan.role == "source"
+                        else aggregate.target_contract
+                    )
+                )
+                expected_side = (
+                    None
+                    if aggregate is None
+                    else (
+                        aggregate.source_side
+                        if plan.role == "source"
+                        else aggregate.target_side
+                    )
+                )
+                if (
+                    aggregate is None
+                    or aggregate.strategy_group_id != group.id
+                    or aggregate.version != aggregate_version
+                    or aggregate.config_version != config_version
+                    or aggregate.status not in {"prepared", "submitting", "draining"}
+                    or leg is None
+                    or leg.aggregate_group_id != aggregate.id
+                    or leg.role != plan.role
+                    or leg.contract != contract
+                    or leg.side != position_side
+                    or leg.cycle_id != cycle.id
+                    or leg.status
+                    not in {"pending", "prepared", "submitted", "unknown", "partially_filled"}
+                    or leg.planned_quantity - leg.filled_quantity != quantity
+                    or expected_contract != contract
+                    or expected_side != position_side
+                ):
+                    reject("cross_symbol_aggregate")
+                quantity_lock = session.scalar(
+                    select(ExecutionQuantityLock).where(
+                        ExecutionQuantityLock.aggregate_group_id == aggregate.id,
+                        ExecutionQuantityLock.role == plan.role,
+                    )
+                )
+                if (
+                    quantity_lock is None
+                    or quantity_lock.strategy_group_id != group.id
+                    or quantity_lock.cycle_id != cycle.id
+                    or quantity_lock.contract != contract
+                    or quantity_lock.side != position_side
+                    or quantity_lock.status != "active"
+                    or quantity_lock.quantity
+                    - quantity_lock.consumed_quantity
+                    != quantity
+                ):
+                    reject("aggregate_quantity_lock")
+                remaining = ZERO
+                for demand in plan.allocations:
+                    try:
+                        planned = _canonical_positive_decimal(
+                            "aggregate planned quantity",
+                            Decimal(demand.planned_quantity),
+                        )
+                        applied = _canonical_nonnegative_decimal(
+                            "aggregate applied quantity",
+                            Decimal(demand.applied_quantity),
+                        )
+                    except (ArithmeticError, RepositoryValidationError, ValueError):
+                        reject("aggregate_allocation")
+                    if applied > planned:
+                        reject("aggregate_allocation")
+                    batch = session.get(VirtualBatch, demand.batch_id)
+                    if (
+                        batch is None
+                        or batch.side_cycle_id != cycle.id
+                        or planned - applied > batch.remaining_quantity
+                    ):
+                        reject("aggregate_allocation")
+                    row = (
+                        session.get(
+                            CrossSymbolBatchAllocation, demand.allocation_id
+                        )
+                        if demand.allocation_id is not None
+                        else session.scalar(
+                            select(CrossSymbolBatchAllocation).where(
+                                CrossSymbolBatchAllocation.leg_id == leg.id,
+                                CrossSymbolBatchAllocation.batch_id
+                                == demand.batch_id,
+                            )
+                        )
+                    )
+                    if row is None:
+                        if (
+                            demand.installed_at_candidate
+                            or demand.allocation_id is not None
+                            or applied != ZERO
+                            or existing_intent is not None
+                        ):
+                            reject("aggregate_allocation")
+                        row = CrossSymbolBatchAllocation(
+                            aggregate_group_id=aggregate.id,
+                            leg_id=leg.id,
+                            batch_id=demand.batch_id,
+                            planned_quantity=planned,
+                            applied_quantity=ZERO,
+                        )
+                        session.add(row)
+                        session.flush()
+                    else:
+                        if (
+                            row.aggregate_group_id != aggregate.id
+                            or row.leg_id != leg.id
+                            or row.batch_id != demand.batch_id
+                            or row.applied_quantity != applied
+                            or demand.installed_at_candidate
+                            is not (demand.allocation_id is not None)
+                            or (
+                                demand.allocation_id is not None
+                                and row.id != demand.allocation_id
+                            )
+                        ):
+                            reject("aggregate_allocation")
+                        if row.planned_quantity != planned:
+                            if (
+                                existing_intent is not None
+                                or demand.allocation_id is None
+                                or planned < row.planned_quantity
+                            ):
+                                reject("aggregate_allocation")
+                            row.planned_quantity = planned
+                    remaining += planned - applied
+                    resolved_rows.append(
+                        (row.id, plan.kind, aggregate.id, plan.role, row.batch_id)
+                    )
+                if remaining != quantity:
+                    reject("aggregate_quantity")
+            else:
+                reject("aggregate_kind")
+
+            plan_wire = None
+            if plan is not None:
+                plan_wire = {
+                    "kind": plan.kind,
+                    "aggregate_group_id": plan.aggregate_group_id,
+                    "role": plan.role,
+                    "cycle_id": plan.cycle_id,
+                    "side": plan.side,
+                    "leg_id": plan.leg_id,
+                    "allocations": [
+                        {
+                            "allocation_id": item.allocation_id,
+                            "installed_at_candidate": item.installed_at_candidate,
+                            "batch_id": item.batch_id,
+                            "planned_quantity": item.planned_quantity,
+                            "applied_quantity": item.applied_quantity,
+                        }
+                        for item in plan.allocations
+                    ],
+                }
+            binding = {
+                "protocol_version": 1,
+                "engine_generation": engine_generation,
+                "strategy_group_id": group.id,
+                "candidate_id": candidate.candidate_id,
+                "trigger_identity": candidate.trigger_identity,
+                "quote_sequence": candidate.quote_sequence,
+                "quote_received_at": candidate.quote_received_at,
+                "config_version": candidate.config_version,
+                "position_version": candidate.position_version,
+                "aggregate_group_version": candidate.aggregate_group_version,
+                "aggregate_plan": plan_wire,
+                "resolved_allocations": [
+                    {
+                        "allocation_id": row_id,
+                        "kind": kind,
+                        "aggregate_group_id": aggregate_id,
+                        "role": role,
+                        "batch_id": batch_id,
+                    }
+                    for row_id, kind, aggregate_id, role, batch_id in resolved_rows
+                ],
+            }
+            try:
+                prepared = self.prepare_ordinary_order_create(
+                    run.id,
+                    cycle.id,
+                    expected_run_version=run.version,
+                    operation=operation,
+                    purpose=(
+                        "cross_take_profit"
+                        if same_symbol_binding is not None
+                        else (
+                            "take_profit"
+                            if candidate.purpose == "cross_take_profit"
+                            else candidate.purpose
+                        )
+                    ),
+                    client_tag=client_tag,
+                    requested_quantity=quantity,
+                    reduce_only=candidate.reduce_only,
+                    idempotency_key=idempotency_key,
+                    layer_no=layer_no,
+                    cross_aggregate_group_id=(
+                        None
+                        if same_symbol_binding is None
+                        else same_symbol_binding[0]
+                    ),
+                    cross_aggregate_leg=(
+                        None
+                        if same_symbol_binding is None
+                        else same_symbol_binding[1]
+                    ),
+                    cross_aggregate_group_version=(
+                        None
+                        if same_symbol_binding is None
+                        else same_symbol_binding[2]
+                    ),
+                    market_engine_binding=binding,
+                )
+            except (IdempotencyConflict, RepositoryValidationError, StateConflict):
+                reject("candidate_idempotency")
+            intent_identity = f"intent:{prepared.intent.id}"
+            protocol_bindings = tuple(
+                PreparedAggregateAllocationBinding(
+                    allocation_id=row_id,
+                    kind=kind,
+                    aggregate_group_id=aggregate_id,
+                    candidate_id=candidate.candidate_id,
+                    trigger_identity=candidate.trigger_identity,
+                    role=role,
+                    batch_id=batch_id,
+                    intent_id=intent_identity,
+                )
+                for row_id, kind, aggregate_id, role, batch_id in resolved_rows
+            )
+            return PreparedMarketEngineCandidate(
+                intent_id=prepared.intent.id,
+                managed_order_id=prepared.order.id,
+                intent_version=prepared.intent.version,
+                managed_order_version=prepared.order.version,
+                intent_status=prepared.intent.status,
+                aggregate_allocations=protocol_bindings,
+            )
+
+    def committed_market_engine_fills(
+        self,
+        strategy_group_id: int,
+        engine_generation: str,
+        run_id: int,
+        *,
+        aggregate_receipts: tuple[tuple[int, object], ...] = (),
+    ) -> tuple[dict[str, object], ...]:
+        """Finalize direct Rust fills once and capture their exact committed slice."""
+
+        strategy_group_id = _positive_int(
+            "strategy_group_id", strategy_group_id
+        )
+        run_id = _positive_int("run_id", run_id)
+        if (
+            not isinstance(engine_generation, str)
+            or _MARKET_ENGINE_ID_RE.fullmatch(engine_generation) is None
+        ):
+            raise RepositoryValidationError("market engine generation is invalid")
+        now = self._now()
+        payloads: list[dict[str, object]] = []
+        receipt_by_intent = {intent_id: receipt for intent_id, receipt in aggregate_receipts}
+        if len(receipt_by_intent) != len(aggregate_receipts):
+            raise RepositoryValidationError("market engine aggregate receipt is duplicated")
+        if len(aggregate_receipts) > 1:
+            raise StateConflict(
+                "multiple market engine aggregate fills require a full resnapshot"
+            )
+        with self._transaction() as session:
+            group = session.get(StrategyGroup, strategy_group_id)
+            run = session.get(StrategyRun, run_id)
+            symbol = session.scalar(
+                select(StrategyGroupSymbol).where(
+                    StrategyGroupSymbol.group_id == strategy_group_id,
+                    StrategyGroupSymbol.strategy_id == (
+                        -1 if run is None else run.strategy_id
+                    ),
+                    StrategyGroupSymbol.contract == (
+                        "" if run is None else run.contract
+                    ),
+                )
+            )
+            if group is None or run is None or symbol is None:
+                raise StateConflict("market engine fill runtime ownership conflicts")
+            intents = list(
+                session.scalars(
+                    select(ExecutionIntent)
+                    .where(
+                        ExecutionIntent.run_id == run.id,
+                        ExecutionIntent.kind == "create_ordinary",
+                        ExecutionIntent.managed_order_id.is_not(None),
+                    )
+                    .order_by(ExecutionIntent.id)
+                )
+            )
+
+            def ledger_receipt_kind(order: ManagedOrder) -> str | None:
+                return {
+                    "initial": "apply_entry_completion",
+                    "replenishment": "apply_entry_completion",
+                    "base_refill": "apply_base_refill",
+                    "take_profit": "allocate_executable_batch_exit",
+                    "cross_take_profit": "apply_cross_aggregate_fill",
+                    "emergency_close": "allocate_emergency_close",
+                }.get(order.purpose)
+
+            def has_direct_ledger_receipt(order: ManagedOrder, kind: str) -> bool:
+                receipts = session.scalars(
+                    select(ExecutionIntent).where(
+                        ExecutionIntent.run_id == run.id,
+                        ExecutionIntent.kind == kind,
+                        ExecutionIntent.status == "confirmed",
+                    )
+                )
+                for ledger_receipt in receipts:
+                    try:
+                        material = json.loads(ledger_receipt.payload_json)
+                    except (TypeError, ValueError):
+                        continue
+                    if material.get(
+                        "managed_order_id", material.get("order_id")
+                    ) == order.id:
+                        return True
+                return False
+
+            unhandoff_committed = 0
+            for candidate_intent in intents:
+                try:
+                    candidate_payload = json.loads(candidate_intent.payload_json)
+                    candidate_binding = _market_engine_binding(
+                        candidate_payload.get("market_engine_binding")
+                    )
+                except (
+                    AttributeError,
+                    RepositoryValidationError,
+                    TypeError,
+                    ValueError,
+                ):
+                    continue
+                if (
+                    candidate_binding["engine_generation"] != engine_generation
+                    or candidate_binding["strategy_group_id"] != group.id
+                ):
+                    continue
+                candidate_order = session.get(
+                    ManagedOrder, candidate_intent.managed_order_id
+                )
+                if (
+                    candidate_order is None
+                    or candidate_order.run_id != run.id
+                    or candidate_order.status != "filled"
+                    or candidate_order.filled_quantity
+                    != candidate_order.requested_quantity
+                    or candidate_order.terminal_fill_quantity
+                    != candidate_order.requested_quantity
+                    or candidate_intent.status != "confirmed"
+                    or session.scalar(
+                        select(ExecutionIntent.id).where(
+                            ExecutionIntent.idempotency_key
+                            == f"repo-market-engine-fill:{candidate_intent.id}"
+                        )
+                    )
+                    is not None
+                ):
+                    continue
+                candidate_plan = candidate_binding["aggregate_plan"]
+                if candidate_plan is not None:
+                    committed = candidate_intent.id in receipt_by_intent
+                else:
+                    candidate_kind = ledger_receipt_kind(candidate_order)
+                    committed = candidate_kind is not None and has_direct_ledger_receipt(
+                        candidate_order, candidate_kind
+                    )
+                if committed:
+                    unhandoff_committed += 1
+            if unhandoff_committed > 1:
+                raise StateConflict(
+                    "multiple market engine fills require a full resnapshot"
+                )
+
+            for intent in intents:
+                try:
+                    intent_payload = json.loads(intent.payload_json)
+                    raw_binding = intent_payload.get("market_engine_binding")
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                if raw_binding is None:
+                    continue
+                binding = _market_engine_binding(raw_binding)
+                if (
+                    binding["engine_generation"] != engine_generation
+                    or binding["strategy_group_id"] != group.id
+                ):
+                    continue
+                plan = binding["aggregate_plan"]
+                order = session.get(ManagedOrder, intent.managed_order_id)
+                if (
+                    order is None
+                    or order.run_id != run.id
+                    or order.status != "filled"
+                    or order.filled_quantity != order.requested_quantity
+                    or order.terminal_fill_quantity != order.requested_quantity
+                    or intent.status != "confirmed"
+                ):
+                    continue
+                if plan is not None:
+                    if plan.get("kind") not in {"same_symbol", "cross_symbol"}:
+                        continue
+                    receipt = receipt_by_intent.get(intent.id)
+                    if receipt is None:
+                        continue
+                    from app.services.group_aggregation_repository import (
+                        CommittedCrossSymbolLegFill,
+                    )
+
+                    expected_receipt_type = (
+                        CommittedSameSymbolFill
+                        if plan.get("kind") == "same_symbol"
+                        else CommittedCrossSymbolLegFill
+                    )
+                    if (
+                        not isinstance(receipt, expected_receipt_type)
+                        or receipt.aggregate_group_id
+                        != plan.get("aggregate_group_id")
+                        or receipt.role != plan.get("role")
+                        or receipt.cycle_id != plan.get("cycle_id")
+                        or receipt.frozen_group_version
+                        != binding["aggregate_group_version"]
+                        or receipt.group_version_before
+                        < receipt.frozen_group_version
+                        or (
+                            plan.get("kind") == "cross_symbol"
+                            and receipt.leg_id != plan.get("leg_id")
+                        )
+                    ):
+                        raise StateConflict(
+                            "market engine aggregate fill receipt conflicts"
+                        )
+                handoff_key = f"repo-market-engine-fill:{intent.id}"
+                existing = session.scalar(
+                    select(ExecutionIntent).where(
+                        ExecutionIntent.idempotency_key == handoff_key
+                    )
+                )
+                if existing is not None:
+                    if (
+                        existing.run_id != run.id
+                        or existing.side != order.side
+                        or existing.kind != "market_engine_fill_handoff"
+                        or existing.status != "confirmed"
+                    ):
+                        raise StateConflict("market engine fill handoff conflicts")
+                    continue
+                receipt_kind = ledger_receipt_kind(order)
+                if receipt_kind is None:
+                    raise StateConflict("market engine fill purpose conflicts")
+                if plan is None:
+                    if not has_direct_ledger_receipt(order, receipt_kind):
+                        continue
+                if run.version != binding["position_version"]:
+                    raise StateConflict("market engine fill position version conflicts")
+                run.version += 1
+                run.updated_at = now
+                group.version += 1
+                group.updated_at = now
+                receipt_payload = _canonical_json_object(
+                    "market engine fill handoff",
+                    {
+                        "candidate_id": binding["candidate_id"],
+                        "intent_id": f"intent:{intent.id}",
+                        "managed_order_id": order.id,
+                        "position_version": run.version,
+                        "state_version": group.version,
+                    },
+                )
+                session.add(
+                    ExecutionIntent(
+                        run_id=run.id,
+                        side=order.side,
+                        kind="market_engine_fill_handoff",
+                        idempotency_key=handoff_key,
+                        payload_json=receipt_payload,
+                        status="confirmed",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                session.flush()
+                from app.services.market_engine_snapshot import (
+                    MarketEngineSnapshotBuilder,
+                )
+
+                snapshot = MarketEngineSnapshotBuilder(
+                    self._database
+                )._build_in_transaction(session, group.id, engine_generation)
+                position = next(
+                    (item for item in snapshot.positions if item.id == run.id),
+                    None,
+                )
+                cycles = tuple(
+                    item for item in snapshot.cycles if item.run_id == run.id
+                )
+                cycle_ids = {item.id for item in cycles}
+                if position is None or position.position_version != run.version:
+                    raise StateConflict("market engine fill position snapshot conflicts")
+                aggregate_transition = None
+                same_groups: list[dict[str, object]] = []
+                same_allocations: list[dict[str, object]] = []
+                cross_groups: list[dict[str, object]] = []
+                cross_legs: list[dict[str, object]] = []
+                cross_allocations: list[dict[str, object]] = []
+                quantity_locks: list[dict[str, object]] = []
+                dependencies: list[dict[str, object]] = []
+                if plan is not None:
+                    from app.services.market_engine_protocol import (
+                        AggregateAllocationFillProof,
+                        AggregateBatchActivePostProof,
+                        AggregateBatchConsumedPostProof,
+                        AggregateBatchFillProof,
+                        AggregateFillTransitionProof,
+                        AggregateLegFillProof,
+                        AggregateQuantityLockFillProof,
+                        canonical_decimal_text,
+                        validate_aggregate_fill_transition_proof,
+                    )
+
+                    post_batch_ids = {item.id for item in snapshot.virtual_batches}
+                    batch_fill_proofs = []
+                    for item in receipt.batch_fills:
+                        if item.batch_id in post_batch_ids:
+                            after = AggregateBatchActivePostProof(
+                                outcome="active",
+                                average_price_after=canonical_decimal_text(
+                                    item.average_price
+                                ),
+                            )
+                        elif receipt.terminal and item.remaining_quantity_after == ZERO:
+                            after = AggregateBatchConsumedPostProof(
+                                outcome="consumed", average_price_after=None
+                            )
+                        else:
+                            raise StateConflict(
+                                "market engine aggregate batch post-state conflicts"
+                            )
+                        batch_fill_proofs.append(
+                            AggregateBatchFillProof(
+                                batch_id=item.batch_id,
+                                cycle_id=item.cycle_id,
+                                sequence_no=item.sequence_no,
+                                remaining_quantity_before=canonical_decimal_text(
+                                    item.remaining_quantity_before
+                                ),
+                                remaining_quantity_after=canonical_decimal_text(
+                                    item.remaining_quantity_after
+                                ),
+                                average_price_before=canonical_decimal_text(
+                                    item.average_price
+                                ),
+                                after=after,
+                            )
+                        )
+                    if plan["kind"] == "same_symbol":
+                        actual_fill_quantity = sum(
+                            (
+                                item.applied_quantity_after
+                                - item.applied_quantity_before
+                                for item in receipt.allocation_fills
+                            ),
+                            ZERO,
+                        )
+                        leg_fill = None
+                        quantity_lock_fill = None
+                        allocation_leg_id = None
+                    else:
+                        actual_fill_quantity = (
+                            receipt.filled_quantity_after
+                            - receipt.filled_quantity_before
+                        )
+                        leg_fill = AggregateLegFillProof(
+                            leg_id=receipt.leg_id,
+                            version_before=receipt.leg_version_before,
+                            version_after=receipt.leg_version_after,
+                            planned_quantity=canonical_decimal_text(
+                                receipt.planned_quantity
+                            ),
+                            filled_quantity_before=canonical_decimal_text(
+                                receipt.filled_quantity_before
+                            ),
+                            filled_quantity_after=canonical_decimal_text(
+                                receipt.filled_quantity_after
+                            ),
+                        )
+                        quantity_lock_fill = AggregateQuantityLockFillProof(
+                            lock_id=receipt.lock_id,
+                            version_before=receipt.lock_version_before,
+                            version_after=receipt.lock_version_after,
+                            quantity=canonical_decimal_text(receipt.lock_quantity),
+                            consumed_quantity_before=canonical_decimal_text(
+                                receipt.consumed_quantity_before
+                            ),
+                            consumed_quantity_after=canonical_decimal_text(
+                                receipt.consumed_quantity_after
+                            ),
+                        )
+                        allocation_leg_id = receipt.leg_id
+                    snapshot_size = Decimal(
+                        getattr(position, f"local_{plan['side']}_size")
+                    )
+                    snapshot_average_text = getattr(
+                        position, f"local_{plan['side']}_average_price"
+                    )
+                    snapshot_average = (
+                        None
+                        if snapshot_average_text is None
+                        else Decimal(snapshot_average_text)
+                    )
+                    snapshot_cycle = next(
+                        (item for item in cycles if item.id == receipt.cycle_id),
+                        None,
+                    )
+                    if (
+                        actual_fill_quantity <= ZERO
+                        or snapshot_size != receipt.position_size_after
+                        or snapshot_average != receipt.position_average_price_after
+                        or snapshot_cycle is None
+                        or snapshot_cycle.version != receipt.cycle_version_after
+                    ):
+                        raise StateConflict(
+                            "market engine aggregate fill snapshot conflicts"
+                        )
+                    aggregate_transition = AggregateFillTransitionProof(
+                        kind=plan["kind"],
+                        aggregate_group_id=receipt.aggregate_group_id,
+                        expected_root_version=receipt.group_version_before,
+                        outcome="terminal" if receipt.terminal else "active",
+                        leg=receipt.role,
+                        cycle_id=receipt.cycle_id,
+                        cycle_version_before=receipt.cycle_version_before,
+                        cycle_version=receipt.cycle_version_after,
+                        position_id=run.id,
+                        position_version_before=binding["position_version"],
+                        position_version=run.version,
+                        position_size_before=canonical_decimal_text(
+                            receipt.position_size_before
+                        ),
+                        position_size_after=canonical_decimal_text(
+                            receipt.position_size_after
+                        ),
+                        position_average_price_before=(
+                            None
+                            if receipt.position_average_price_before is None
+                            else canonical_decimal_text(
+                                receipt.position_average_price_before
+                            )
+                        ),
+                        position_average_price_after=(
+                            None
+                            if receipt.position_average_price_after is None
+                            else canonical_decimal_text(
+                                receipt.position_average_price_after
+                            )
+                        ),
+                        actual_fill_quantity=canonical_decimal_text(
+                            actual_fill_quantity
+                        ),
+                        leg_fill=leg_fill,
+                        allocation_fills=tuple(
+                            AggregateAllocationFillProof(
+                                allocation_id=item.allocation_id,
+                                leg_id=allocation_leg_id,
+                                batch_id=item.batch_id,
+                                applied_quantity_before=canonical_decimal_text(
+                                    item.applied_quantity_before
+                                ),
+                                applied_quantity_after=canonical_decimal_text(
+                                    item.applied_quantity_after
+                                ),
+                            )
+                            for item in receipt.allocation_fills
+                        ),
+                        quantity_lock_fill=quantity_lock_fill,
+                        batch_fills=tuple(batch_fill_proofs),
+                    )
+                    validate_aggregate_fill_transition_proof(aggregate_transition)
+                    if not receipt.terminal:
+                        aggregate_id = receipt.aggregate_group_id
+                        if plan["kind"] == "same_symbol":
+                            same_groups = [
+                                asdict(item)
+                                for item in snapshot.same_symbol_aggregate_groups
+                                if item.id == aggregate_id
+                            ]
+                            same_allocations = [
+                                asdict(item)
+                                for item in snapshot.same_symbol_allocations
+                                if item.aggregate_group_id == aggregate_id
+                            ]
+                        else:
+                            cross_groups = [
+                                asdict(item)
+                                for item in snapshot.cross_symbol_aggregate_groups
+                                if item.id == aggregate_id
+                            ]
+                            cross_legs = [
+                                asdict(item)
+                                for item in snapshot.cross_symbol_legs
+                                if item.aggregate_group_id == aggregate_id
+                            ]
+                            cross_allocations = [
+                                asdict(item)
+                                for item in snapshot.cross_symbol_allocations
+                                if item.aggregate_group_id == aggregate_id
+                            ]
+                            quantity_locks = [
+                                asdict(item)
+                                for item in snapshot.quantity_locks
+                                if item.aggregate_group_id == aggregate_id
+                            ]
+                        dependencies = [
+                            asdict(item)
+                            for item in snapshot.aggregate_dependencies
+                            if item.kind == plan["kind"] and item.id == aggregate_id
+                        ]
+                        if (
+                            (
+                                plan["kind"] == "same_symbol"
+                                and len(same_groups) != 1
+                            )
+                            or (
+                                plan["kind"] == "cross_symbol"
+                                and (
+                                    len(cross_groups) != 1
+                                    or len(cross_legs) != 2
+                                )
+                            )
+                            or len(dependencies) != 1
+                        ):
+                            raise StateConflict(
+                                "market engine aggregate post snapshot conflicts"
+                            )
+                payloads.append(
+                    {
+                        "candidate_id": binding["candidate_id"],
+                        "intent_id": f"intent:{intent.id}",
+                        "position_id": run.id,
+                        "position_version": run.version,
+                        "state_version": group.version,
+                        "terminal": True,
+                        "position": asdict(position),
+                        "cycles": [asdict(item) for item in cycles],
+                        "cycle_trackers": [
+                            asdict(item)
+                            for item in snapshot.cycle_trackers
+                            if item.cycle_id in cycle_ids
+                        ],
+                        "virtual_batches": [
+                            asdict(item)
+                            for item in snapshot.virtual_batches
+                            if item.cycle_id in cycle_ids
+                        ],
+                        "same_symbol_aggregate_groups": same_groups,
+                        "same_symbol_allocations": same_allocations,
+                        "cross_symbol_aggregate_groups": cross_groups,
+                        "cross_symbol_legs": cross_legs,
+                        "cross_symbol_allocations": cross_allocations,
+                        "quantity_locks": quantity_locks,
+                        "aggregate_dependencies": dependencies,
+                        "aggregate_transition": (
+                            None
+                            if aggregate_transition is None
+                            else asdict(aggregate_transition)
+                        ),
+                    }
+                )
+        return tuple(payloads)
 
     def prepare_cross_price_order_pair(
         self,

@@ -297,6 +297,7 @@ snapshot_record!(CrossSymbolAllocationSnapshot {
     aggregate_group_id: u64,
     leg_id: u64,
     batch_id: u64,
+    planned_quantity: Fixed18,
     applied_quantity: Fixed18,
 });
 
@@ -1257,8 +1258,10 @@ impl StateSnapshot {
                 || batch.cycle_id != leg.cycle_id
                 || !owned_batch
                 || !cross_allocation_keys.insert((allocation.leg_id, allocation.batch_id))
-                || !positive(allocation.applied_quantity)
-                || allocation.applied_quantity > leg.planned_quantity
+                || !positive(allocation.planned_quantity)
+                || !nonnegative(allocation.applied_quantity)
+                || allocation.applied_quantity > allocation.planned_quantity
+                || allocation.planned_quantity > leg.planned_quantity
             {
                 return Err(StateError::InvalidRelation);
             }

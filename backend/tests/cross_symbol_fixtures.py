@@ -18,6 +18,7 @@ from app.models import (
     StrategyRun,
     VirtualBatch,
 )
+from app.services.connections import execution_source_namespace
 
 
 NOW = datetime(2026, 8, 25, tzinfo=timezone.utc)
@@ -42,12 +43,17 @@ def cross_symbol_context(
     environment: str = "testnet",
     allowed_contracts_json: str = '["BTC_USDT","ETH_USDT"]',
     source_contract: str = "ETH_USDT",
+    canonical_namespace: bool = False,
 ):
     database = Database(f"sqlite:///{tmp_path / 'cross-symbol.db'}")
     database.migrate()
     namespace = (
-        f"{environment}:"
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:usdt"
+        execution_source_namespace(environment, "a" * 64, "usdt")
+        if canonical_namespace
+        else (
+            f"{environment}:"
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:usdt"
+        )
     )
     with database.session() as session:
         connection = ApiConnection(

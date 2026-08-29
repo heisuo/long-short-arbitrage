@@ -51,6 +51,7 @@ from app.services.market_engine_client import (
     MarketEngineClient,
     MarketEngineClientFailure,
 )
+from app.services.market_engine_dispatcher import MarketEngineDispatcher
 from app.services.market_engine_snapshot import MarketEngineSnapshotBuilder
 from app.services.notifications import NotificationEvent, enqueue_notification
 from app.services.strategy_groups import strategy_group_state_signature
@@ -309,6 +310,7 @@ class LiveGroupExecutionWorker:
         resnapshot_guard: Callable[[Callable[[], object]], object] | None = None,
         candidate_guard: Callable[[Callable[[], object]], object] | None = None,
         private_execution_ready: asyncio.Event | None = None,
+        candidate_handler: Callable[[object], object] | None = None,
         stop_events: tuple[asyncio.Event, ...] = (),
     ) -> None:
         stops = (local_stop, *tuple(item for item in stop_events if item is not local_stop))
@@ -406,14 +408,17 @@ class LiveGroupExecutionWorker:
                             and not private_execution_ready.is_set()
                         ):
                             return
-                        if self._market_engine_candidate_handler is None:
+                        selected_handler = (
+                            candidate_handler or self._market_engine_candidate_handler
+                        )
+                        if selected_handler is None:
                             raise MarketEngineClientFailure(
                                 "MARKET_ENGINE_DISPATCH_UNAVAILABLE"
                             )
                         if not client.consume_candidate_claim(event):
                             return
                         await self._invoke_market_engine_callback(
-                            self._market_engine_candidate_handler, event
+                            selected_handler, event
                         )
 
                     if candidate_guard is None:
@@ -459,6 +464,71 @@ class LiveGroupExecutionWorker:
             self._group_id, generation
         )
 
+    def _build_market_engine_candidate_handler(
+        self,
+        *,
+        lanes: tuple[_Lane, ...],
+        client,
+        generation: str,
+        execution_fence: ExecutionFence,
+        private_execution_ready: asyncio.Event,
+    ) -> Callable[[object], object]:
+        """Bind one current running contract to exactly one lane dispatcher."""
+
+        if not isinstance(generation, str) or not generation:
+            raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ROUTE")
+        routes: dict[str, MarketEngineDispatcher] = {}
+        for lane in lanes:
+            if lane.lifecycle_state != "running":
+                continue
+            contract = lane.contract
+            if (
+                not isinstance(contract, str)
+                or not contract
+                or contract in routes
+            ):
+                raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ROUTE")
+            dependencies = lane.worker.market_engine_dispatch_dependencies()
+            if not isinstance(dependencies, tuple) or len(dependencies) != 3:
+                raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ROUTE")
+            repository, coordinator, holder_id = dependencies
+            dispatcher = MarketEngineDispatcher(
+                strategy_group_id=self._group_id,
+                engine_generation=generation,
+                holder_id=holder_id,
+                repository=repository,
+                market_engine_client=client,
+                ordinary_coordinator=coordinator,
+                execution_fence=execution_fence,
+                private_execution_ready=private_execution_ready.is_set,
+                wall_clock_ms=lambda: int(
+                    datetime.now(timezone.utc).timestamp() * 1000
+                ),
+            )
+            lane.worker.bind_market_engine_dispatcher(
+                dispatcher,
+                strategy_group_id=self._group_id,
+                engine_generation=generation,
+            )
+            routes[contract] = dispatcher
+        if not routes:
+            raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ROUTE")
+
+        async def handle(frame) -> None:
+            header = getattr(frame, "header", None)
+            candidate = getattr(frame, "order_candidate", None)
+            contract = getattr(candidate, "contract", None)
+            if (
+                getattr(header, "strategy_group_id", None) != self._group_id
+                or getattr(header, "engine_generation", None) != generation
+                or not isinstance(contract, str)
+                or contract not in routes
+            ):
+                raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ROUTE")
+            await routes[contract].handle(frame)
+
+        return handle
+
     async def _run_group_with_market_engine(
         self,
         *,
@@ -469,6 +539,7 @@ class LiveGroupExecutionWorker:
         execution_fence: ExecutionFence,
         private_execution_ready: asyncio.Event,
         stop_events: tuple[asyncio.Event, ...],
+        candidate_handler: Callable[[object], object] | None = None,
     ) -> None:
         group_task = asyncio.create_task(worker.run(local_stop))
         engine_task = asyncio.create_task(
@@ -480,6 +551,7 @@ class LiveGroupExecutionWorker:
                 resnapshot_guard=worker.synchronize_market_engine,
                 candidate_guard=worker.synchronize_market_engine,
                 private_execution_ready=private_execution_ready,
+                candidate_handler=candidate_handler,
                 stop_events=stop_events,
             )
         )
@@ -1317,6 +1389,20 @@ class LiveGroupExecutionWorker:
                                 generation=generation,
                             )
                             market_engine_control["client"] = market_engine_client
+                            candidate_handler = self._market_engine_candidate_handler
+                            if (
+                                self._settings.market_engine_mode == "rust"
+                                and candidate_handler is None
+                            ):
+                                candidate_handler = (
+                                    self._build_market_engine_candidate_handler(
+                                        lanes=lanes,
+                                        client=market_engine_client,
+                                        generation=generation,
+                                        execution_fence=execution_fence,
+                                        private_execution_ready=stream_ready,
+                                    )
+                                )
                             await self._run_group_with_market_engine(
                                 worker=worker,
                                 client=market_engine_client,
@@ -1324,6 +1410,7 @@ class LiveGroupExecutionWorker:
                                 local_stop=local_stop,
                                 execution_fence=execution_fence,
                                 private_execution_ready=stream_ready,
+                                candidate_handler=candidate_handler,
                                 stop_events=(stop, lost, lane_lease_failed),
                             )
                         if lane_lease_failed.is_set():

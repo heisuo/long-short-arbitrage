@@ -236,7 +236,7 @@ def test_execution_head_migrates_empty_database_with_frozen_schema_and_metadata_
         BASELINE_TABLE_NAMES | EXECUTION_TABLE_NAMES | {"alembic_version"}
     )
     with database.engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "20260829_21"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "20260829_22"
         assert connection.exec_driver_sql(
             "SELECT count(*) FROM strategy_configs "
             "WHERE cross_first_order_aggregate_enabled <> 0"
@@ -630,7 +630,7 @@ def test_terminal_fill_guard_upgrade_accepts_revision_03_without_terminal_histor
         command.upgrade(config, "head")
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-            ).scalar_one() == "20260829_21"
+            ).scalar_one() == "20260829_22"
         assert "terminal_fill_guard" in {
             row[1]
             for row in connection.exec_driver_sql("PRAGMA table_info(managed_orders)")
@@ -2176,6 +2176,7 @@ def test_sqlite_migration_failure_rolls_back_all_ddl_and_retries(tmp_path):
         "20260825_19_cross_symbol_aggregates.py",
         "20260828_20_target_selection_seed.py",
         "20260829_21_target_selection_material.py",
+        "20260829_22_cross_symbol_allocation_plans.py",
     ],
 )
 def test_execution_revision_is_self_contained_and_does_not_import_application_schema(revision_name):
@@ -2185,6 +2186,86 @@ def test_execution_revision_is_self_contained_and_does_not_import_application_sc
     assert "app.core.schema_compat" not in contents
     assert "app.models" not in contents
     assert "op." in contents
+
+
+def test_cross_symbol_allocation_plan_revision_backfills_and_round_trips(tmp_path):
+    database = Database(f"sqlite:///{tmp_path / 'allocation-plan-roundtrip.db'}")
+    database.migrate()
+    config = _alembic_config(str(database.engine.url))
+    applied = _canonical_integral(2)
+    with database.engine.connect() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "20260829_21")
+        connection.commit()
+        raw_connection = connection.connection.driver_connection
+        raw_connection.execute("PRAGMA foreign_keys=OFF")
+        assert raw_connection.execute("PRAGMA foreign_keys").fetchone() == (0,)
+        connection.exec_driver_sql(
+            "INSERT INTO cross_symbol_batch_allocations "
+            "(id, aggregate_group_id, leg_id, batch_id, applied_quantity) "
+            "VALUES (1, 11, 12, 13, ?)",
+            (applied,),
+        )
+        connection.commit()
+
+        command.upgrade(config, "20260829_22")
+        assert connection.exec_driver_sql(
+            "SELECT planned_quantity, applied_quantity "
+            "FROM cross_symbol_batch_allocations WHERE id=1"
+        ).one() == (applied, applied)
+        connection.commit()
+
+        command.downgrade(config, "20260829_21")
+        assert "planned_quantity" not in {
+            item["name"]
+            for item in inspect(connection).get_columns(
+                "cross_symbol_batch_allocations"
+            )
+        }
+        assert connection.exec_driver_sql(
+            "SELECT applied_quantity FROM cross_symbol_batch_allocations WHERE id=1"
+        ).scalar_one() == applied
+
+
+def test_cross_symbol_allocation_plan_downgrade_refuses_unapplied_plan(tmp_path):
+    database = Database(f"sqlite:///{tmp_path / 'allocation-plan-blocked.db'}")
+    database.migrate()
+    config = _alembic_config(str(database.engine.url))
+    planned = _canonical_integral(2)
+    applied = _canonical_integral(0)
+    with database.engine.connect() as connection:
+        connection.commit()
+        raw_connection = connection.connection.driver_connection
+        raw_connection.execute("PRAGMA foreign_keys=OFF")
+        assert raw_connection.execute("PRAGMA foreign_keys").fetchone() == (0,)
+        connection.exec_driver_sql(
+            "INSERT INTO cross_symbol_batch_allocations "
+            "(id, aggregate_group_id, leg_id, batch_id, planned_quantity, applied_quantity) "
+            "VALUES (1, 11, 12, 13, ?, ?)",
+            (planned, applied),
+        )
+        connection.commit()
+        config.attributes["connection"] = connection
+
+        with pytest.raises(
+            RuntimeError,
+            match="allocation plans must be fully applied before downgrade",
+        ):
+            command.downgrade(config, "20260829_21")
+
+        assert connection.exec_driver_sql(
+            "SELECT version_num FROM alembic_version"
+        ).scalar_one() == "20260829_22"
+        assert "planned_quantity" in {
+            item["name"]
+            for item in inspect(connection).get_columns(
+                "cross_symbol_batch_allocations"
+            )
+        }
+        assert connection.exec_driver_sql(
+            "SELECT planned_quantity, applied_quantity "
+            "FROM cross_symbol_batch_allocations WHERE id=1"
+        ).one() == (planned, applied)
 
 
 def test_migrate_stamps_complete_legacy_database_and_preserves_data(tmp_path):
@@ -2257,7 +2338,7 @@ def test_documented_settings_migration_command_upgrades_unversioned_legacy_datab
     with database.engine.connect() as connection:
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-        ).scalar_one() == "20260829_21"
+        ).scalar_one() == "20260829_22"
 
 
 def test_sqlite_online_backup_captures_committed_uncheckpointed_wal(tmp_path):
@@ -2395,7 +2476,7 @@ def test_migrate_is_idempotent(tmp_path):
 
     with database.engine.connect() as connection:
         revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-    assert revision == "20260829_21"
+    assert revision == "20260829_22"
 
 
 def test_migrate_rejects_versioned_database_with_a_missing_baseline_table(tmp_path):
@@ -2605,7 +2686,7 @@ def test_alembic_cli_uses_database_url_from_an_arbitrary_working_directory(tmp_p
     )
 
     assert upgrade.returncode == 0
-    assert "20260829_21" in current.stdout
+    assert "20260829_22" in current.stdout
     assert "No new upgrade operations detected." in check.stdout
 
 

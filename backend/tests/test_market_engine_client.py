@@ -16,6 +16,8 @@ from app.services.market_engine_client import (
 )
 from app.services.live_group_runtime import LiveGroupExecutionWorker
 from app.services.market_engine_protocol import (
+    CandidatePrepared,
+    CandidatePreparedAccepted,
     CalculationEvidence,
     ClientFrame,
     EngineFrame,
@@ -25,6 +27,7 @@ from app.services.market_engine_protocol import (
     StateSnapshot,
     encode_frame,
     order_candidate,
+    candidate_prepared_accepted,
     resnapshot_required,
 )
 
@@ -562,6 +565,288 @@ async def test_candidate_claim_requires_exact_frame_and_is_consumed_once() -> No
     assert client.consume_candidate_claim(wrong_frame) is False
     assert client.consume_candidate_claim(event) is True
     assert client.consume_candidate_claim(event) is False
+    fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_candidate_prepared_waits_for_exact_ack_not_socket_drain() -> None:
+    client, reader, writer, fence = await _connected_client()
+    prepared = CandidatePrepared(
+        candidate_id="cand-7",
+        trigger_identity="trigger-7",
+        intent_id="intent-7",
+        aggregate_allocations=(),
+    )
+
+    wait_for_ack = asyncio.create_task(client.prepare_candidate(prepared))
+    for _ in range(20):
+        await asyncio.sleep(0)
+        frames = _frames(bytes(writer.data))
+        requests = [item for item in frames if item["type"] == "candidate_prepared"]
+        if requests:
+            break
+    assert len(requests) == 1
+    assert wait_for_ack.done() is False
+    request_message_id = requests[0]["message_id"]
+
+    reader.feed_data(
+        encode_frame(
+            candidate_prepared_accepted(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174058",
+                    sent_at=1_786_330_923_133,
+                ),
+                CandidatePreparedAccepted(
+                    request_message_id=request_message_id,
+                    candidate_id="cand-7",
+                    trigger_identity="trigger-7",
+                    intent_id="intent-7",
+                    aggregate_allocations=(),
+                ),
+            )
+        )
+    )
+
+    await wait_for_ack
+    assert client.ready is True
+    fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_mismatched_candidate_prepared_ack_fails_closed() -> None:
+    client, reader, writer, fence = await _connected_client()
+    prepared = CandidatePrepared(
+        candidate_id="cand-7",
+        trigger_identity="trigger-7",
+        intent_id="intent-7",
+        aggregate_allocations=(),
+    )
+    wait_for_ack = asyncio.create_task(client.prepare_candidate(prepared))
+    for _ in range(20):
+        await asyncio.sleep(0)
+        requests = [
+            item
+            for item in _frames(bytes(writer.data))
+            if item["type"] == "candidate_prepared"
+        ]
+        if requests:
+            break
+    request_message_id = requests[0]["message_id"]
+    reader.feed_data(
+        encode_frame(
+            candidate_prepared_accepted(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174059",
+                    sent_at=1_786_330_923_134,
+                ),
+                CandidatePreparedAccepted(
+                    request_message_id=request_message_id,
+                    candidate_id="cand-other",
+                    trigger_identity="trigger-7",
+                    intent_id="intent-7",
+                    aggregate_allocations=(),
+                ),
+            )
+        )
+    )
+
+    with pytest.raises(
+        MarketEngineClientFailure, match="MARKET_ENGINE_CANDIDATE_ACK_MISMATCH"
+    ):
+        await wait_for_ack
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_CANDIDATE_ACK_MISMATCH"):
+        fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_missing_candidate_prepared_ack_times_out_and_poisons_generation() -> None:
+    client, _reader, writer, fence = await _connected_client(
+        handshake_timeout=0.02
+    )
+    prepared = CandidatePrepared(
+        candidate_id="cand-timeout",
+        trigger_identity="trigger-timeout",
+        intent_id="intent-timeout",
+        aggregate_allocations=(),
+    )
+
+    with pytest.raises(
+        MarketEngineClientFailure, match="MARKET_ENGINE_CANDIDATE_ACK_TIMEOUT"
+    ):
+        await client.prepare_candidate(prepared)
+
+    assert any(
+        item["type"] == "candidate_prepared"
+        for item in _frames(bytes(writer.data))
+    )
+    with pytest.raises(
+        ExecutionFenceClosed, match="MARKET_ENGINE_CANDIDATE_ACK_TIMEOUT"
+    ):
+        fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_socket_loss_while_waiting_for_candidate_ack_never_accepts() -> None:
+    client, reader, writer, fence = await _connected_client()
+    task = asyncio.create_task(
+        client.prepare_candidate(
+            CandidatePrepared(
+                candidate_id="cand-loss",
+                trigger_identity="trigger-loss",
+                intent_id="intent-loss",
+                aggregate_allocations=(),
+            )
+        )
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if any(
+            item["type"] == "candidate_prepared"
+            for item in _frames(bytes(writer.data))
+        ):
+            break
+    reader.feed_eof()
+
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_EOF"):
+        await task
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_EOF"):
+        fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_unsolicited_candidate_ack_is_not_an_event_and_fails_closed() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    reader.feed_data(
+        encode_frame(
+            candidate_prepared_accepted(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174060",
+                    sent_at=1_786_330_923_135,
+                ),
+                CandidatePreparedAccepted(
+                    request_message_id="123e4567-e89b-12d3-a456-426614174061",
+                    candidate_id="cand-unsolicited",
+                    trigger_identity="trigger-unsolicited",
+                    intent_id="intent-unsolicited",
+                    aggregate_allocations=(),
+                ),
+            )
+        )
+    )
+
+    with pytest.raises(
+        MarketEngineClientFailure,
+        match="MARKET_ENGINE_CANDIDATE_ACK_UNSOLICITED",
+    ):
+        await anext(client.events())
+    with pytest.raises(
+        ExecutionFenceClosed,
+        match="MARKET_ENGINE_CANDIDATE_ACK_UNSOLICITED",
+    ):
+        fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_candidate_ack_after_acceptance_fails_generation() -> None:
+    client, reader, writer, fence = await _connected_client()
+    prepared = CandidatePrepared(
+        candidate_id="cand-duplicate",
+        trigger_identity="trigger-duplicate",
+        intent_id="intent-duplicate",
+        aggregate_allocations=(),
+    )
+    task = asyncio.create_task(client.prepare_candidate(prepared))
+    for _ in range(20):
+        await asyncio.sleep(0)
+        requests = [
+            item
+            for item in _frames(bytes(writer.data))
+            if item["type"] == "candidate_prepared"
+        ]
+        if requests:
+            break
+    accepted = CandidatePreparedAccepted(
+        request_message_id=requests[0]["message_id"],
+        candidate_id=prepared.candidate_id,
+        trigger_identity=prepared.trigger_identity,
+        intent_id=prepared.intent_id,
+        aggregate_allocations=(),
+    )
+    reader.feed_data(
+        encode_frame(
+            candidate_prepared_accepted(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174062",
+                    sent_at=1_786_330_923_136,
+                ),
+                accepted,
+            )
+        )
+    )
+    await task
+    reader.feed_data(
+        encode_frame(
+            candidate_prepared_accepted(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174063",
+                    sent_at=1_786_330_923_137,
+                ),
+                accepted,
+            )
+        )
+    )
+
+    with pytest.raises(
+        MarketEngineClientFailure,
+        match="MARKET_ENGINE_CANDIDATE_ACK_DUPLICATE",
+    ):
+        await anext(client.events())
+    with pytest.raises(
+        ExecutionFenceClosed,
+        match="MARKET_ENGINE_CANDIDATE_ACK_DUPLICATE",
+    ):
+        fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_control_results_are_typed_and_ordered() -> None:
+    client, _reader, writer, fence = await _connected_client()
+
+    await client.reject_candidate("cand-rejected")
+    await client.report_dispatch_result(
+        "cand-7", "intent:41", "unknown"
+    )
+
+    for _ in range(20):
+        await asyncio.sleep(0)
+        frames = _frames(bytes(writer.data))
+        controls = [
+            item
+            for item in frames
+            if item["type"] in {"candidate_rejected", "order_dispatch_result"}
+        ]
+        if len(controls) == 2:
+            break
+    assert [item["type"] for item in controls] == [
+        "candidate_rejected",
+        "order_dispatch_result",
+    ]
+    assert controls[0]["payload"] == {
+        "candidate_id": "cand-rejected",
+        "intent_id": None,
+    }
+    assert controls[1]["payload"] == {
+        "candidate_id": "cand-7",
+        "intent_id": "intent:41",
+        "outcome": "unknown",
+    }
     fence.assert_open()
     await client.aclose()
 

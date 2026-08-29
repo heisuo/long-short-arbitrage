@@ -73,6 +73,65 @@ pub struct CalculationEvidence {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateAllocationDemand {
+    pub allocation_id: Option<u64>,
+    pub installed_at_candidate: bool,
+    pub batch_id: u64,
+    pub planned_quantity: Fixed18,
+    pub applied_quantity: Fixed18,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregatePreparationPlan {
+    pub kind: String,
+    pub aggregate_group_id: u64,
+    pub role: String,
+    pub cycle_id: u64,
+    pub side: String,
+    pub leg_id: Option<u64>,
+    pub allocations: Vec<AggregateAllocationDemand>,
+}
+
+impl AggregatePreparationPlan {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        let identity_is_valid = matches!(
+            (self.kind.as_str(), self.role.as_str(), self.leg_id),
+            ("same_symbol", "initiator" | "opposite", None)
+                | ("cross_symbol", "source" | "target", Some(1..))
+        );
+        if !identity_is_valid
+            || self.aggregate_group_id == 0
+            || self.cycle_id == 0
+            || !matches!(self.side.as_str(), "long" | "short")
+            || self.allocations.is_empty()
+        {
+            return Err(ProtocolError::InvalidHeader);
+        }
+        let zero = Fixed18::from_scaled(0);
+        let mut allocation_ids = BTreeSet::new();
+        let mut batch_ids = BTreeSet::new();
+        for item in &self.allocations {
+            if item.batch_id == 0
+                || item.installed_at_candidate != item.allocation_id.is_some()
+                || item
+                    .allocation_id
+                    .is_some_and(|id| id == 0 || !allocation_ids.insert(id))
+                || !batch_ids.insert(item.batch_id)
+                || item.planned_quantity <= zero
+                || item.applied_quantity < zero
+                || item.applied_quantity > item.planned_quantity
+            {
+                return Err(ProtocolError::InvalidHeader);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OrderCandidate {
     pub candidate_id: String,
     pub trigger_identity: String,
@@ -87,6 +146,7 @@ pub struct OrderCandidate {
     pub config_version: u64,
     pub position_version: u64,
     pub aggregate_group_version: u64,
+    pub aggregate_plan: Option<AggregatePreparationPlan>,
     pub calculation_evidence: CalculationEvidence,
 }
 
@@ -141,6 +201,31 @@ impl CandidatePrepared {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidatePreparedAccepted {
+    pub request_message_id: String,
+    pub candidate_id: String,
+    pub trigger_identity: String,
+    pub intent_id: String,
+    pub aggregate_allocations: Vec<PreparedAggregateAllocationBinding>,
+}
+
+impl CandidatePreparedAccepted {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if !valid_uuid(Some(&Value::String(self.request_message_id.clone()))) {
+            return Err(ProtocolError::InvalidHeader);
+        }
+        CandidatePrepared {
+            candidate_id: self.candidate_id.clone(),
+            trigger_identity: self.trigger_identity.clone(),
+            intent_id: self.intent_id.clone(),
+            aggregate_allocations: self.aggregate_allocations.clone(),
+        }
+        .validate()
     }
 }
 
@@ -529,6 +614,7 @@ pub enum EngineMessage {
     OrderCandidate(Box<OrderCandidate>),
     EngineHealth(Value),
     ResnapshotRequired(Box<ResnapshotRequest>),
+    CandidatePreparedAccepted(CandidatePreparedAccepted),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -635,6 +721,7 @@ fn validate_type_and_candidate(value: &Value) -> Result<(), ProtocolError> {
             | "order_candidate"
             | "engine_health"
             | "resnapshot_required"
+            | "candidate_prepared_accepted"
     ) {
         return Err(ProtocolError::InvalidHeader);
     }
@@ -649,6 +736,15 @@ fn validate_type_and_candidate(value: &Value) -> Result<(), ProtocolError> {
         )
         .map_err(json_error)?;
         prepared.validate()?;
+    } else if typ == "candidate_prepared_accepted" {
+        let accepted: CandidatePreparedAccepted = serde_json::from_value(
+            object
+                .get("payload")
+                .ok_or(ProtocolError::InvalidHeader)?
+                .clone(),
+        )
+        .map_err(json_error)?;
+        accepted.validate()?;
     } else if typ == "resnapshot_required" {
         let request: ResnapshotRequest = serde_json::from_value(
             object
@@ -797,6 +893,18 @@ fn validate_candidate(value: &Value) -> Result<(), ProtocolError> {
         .is_some_and(|ids| ids.iter().all(|v| v.as_str().is_some_and(valid_identifier)))
     {
         return Err(ProtocolError::InvalidHeader);
+    }
+    let candidate: OrderCandidate = serde_json::from_value(value.clone()).map_err(json_error)?;
+    if let Some(plan) = &candidate.aggregate_plan {
+        plan.validate()?;
+        let batches = plan
+            .allocations
+            .iter()
+            .map(|item| item.batch_id.to_string())
+            .collect::<Vec<_>>();
+        if batches != candidate.calculation_evidence.batch_ids {
+            return Err(ProtocolError::InvalidHeader);
+        }
     }
     Ok(())
 }

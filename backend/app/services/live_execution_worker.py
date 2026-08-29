@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 import json
+import hashlib
 import secrets
 from typing import Callable
 
@@ -40,6 +41,7 @@ from app.services.execution_engine import ExecutionEngine
 from app.services.execution_engine import CreateOrdinaryAction, ExecutionDecision
 from app.services.execution_projection import ExecutionProjectionLoader
 from app.services.execution_repository import (
+    FrozenSameSymbolAllocation,
     PRICE_PARENT_FAILED_UNTRIGGERED_ERROR,
     ExecutionRepository,
     StateConflict,
@@ -67,7 +69,15 @@ from app.services.position_audit import AuditedGateSide, PositionAuditService
 from app.services.live_market_hub import ExecutableQuote
 from app.services.local_trigger_engine import LocalTriggerEngine
 from app.services.cross_symbol_executor import ReconciledCrossSymbolDispatcher
+from app.services.group_aggregation_repository import (
+    FrozenCrossSymbolAllocation,
+    GroupAggregationRepository,
+)
 from app.services.gate_stream_protocol import GateStreamEvent
+from app.services.market_engine_dispatcher import (
+    CommittedMarketEngineFill,
+    MarketEngineDispatcher,
+)
 
 
 _GLOBAL_LEASE = "execution-observer"
@@ -298,6 +308,11 @@ class LiveStrategyWorker:
             audit_event=self._record_position_event,
             completed_fill_recovery=self._recover_completed_order_fill,
         )
+        self._market_engine_dispatcher: MarketEngineDispatcher | None = None
+        self._market_engine_group_id: int | None = None
+        self._market_engine_generation: str | None = None
+        self._group_aggregation = GroupAggregationRepository(database)
+        self._market_engine_cross_fill_receipts: list[tuple[int, object]] = []
 
     def _connection_id(self) -> int:
         with self._database.session() as session:
@@ -308,6 +323,34 @@ class LiveStrategyWorker:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    def market_engine_dispatch_dependencies(self):
+        """Expose the existing one-shot ordinary dispatch authority to group Rust mode."""
+
+        if self._runtime_mode != "group_websocket":
+            raise LiveExecutionError("market_engine_lane_runtime_conflicts")
+        return self._repository, self._ordinary, self._holder
+
+    def bind_market_engine_dispatcher(
+        self,
+        dispatcher: MarketEngineDispatcher,
+        *,
+        strategy_group_id: int,
+        engine_generation: str,
+    ) -> None:
+        if (
+            self._runtime_mode != "group_websocket"
+            or not isinstance(dispatcher, MarketEngineDispatcher)
+            or type(strategy_group_id) is not int
+            or strategy_group_id < 1
+            or not isinstance(engine_generation, str)
+            or not engine_generation
+            or self._market_engine_dispatcher is not None
+        ):
+            raise LiveExecutionError("market_engine_dispatch_binding_conflicts")
+        self._market_engine_dispatcher = dispatcher
+        self._market_engine_group_id = strategy_group_id
+        self._market_engine_generation = engine_generation
 
     async def run(self, stop: asyncio.Event) -> None:
         if not self._repository.acquire_lease(
@@ -1482,6 +1525,25 @@ class LiveStrategyWorker:
             )
         await self._process_completed_orders(run.id)
         await self._assert_position_ledger_match(run.id)
+        dispatcher = getattr(self, "_market_engine_dispatcher", None)
+        if dispatcher is not None:
+            if (
+                self._market_engine_group_id is None
+                or self._market_engine_generation is None
+            ):
+                raise LiveExecutionError("market_engine_dispatch_binding_conflicts")
+            aggregate_receipts = tuple(self._market_engine_cross_fill_receipts)
+            committed = self._repository.committed_market_engine_fills(
+                self._market_engine_group_id,
+                self._market_engine_generation,
+                run.id,
+                aggregate_receipts=aggregate_receipts,
+            )
+            for payload in committed:
+                await dispatcher.apply_committed_fill(
+                    CommittedMarketEngineFill(payload=payload)
+                )
+            self._market_engine_cross_fill_receipts.clear()
         self.invalidate_group_market_state()
 
     async def _step(self, run: StrategyRun) -> None:
@@ -2059,6 +2121,113 @@ class LiveStrategyWorker:
             expected_quantity,
         )
 
+    async def _apply_market_engine_cross_symbol_order(
+        self,
+        run_id: int,
+        order: ManagedOrder,
+        intent: ExecutionIntent,
+        binding: dict[str, object],
+    ) -> bool:
+        plan = binding.get("aggregate_plan")
+        if not isinstance(plan, dict) or plan.get("kind") != "cross_symbol":
+            return False
+        if (
+            order.purpose != "take_profit"
+            or not order.reduce_only
+            or order.status != "filled"
+            or order.filled_quantity != order.requested_quantity
+            or order.average_fill_price is None
+            or intent.status != "confirmed"
+            or intent.managed_order_id != order.id
+        ):
+            raise LiveExecutionError("market_engine_cross_fill_evidence_conflicts")
+        raw_demands = plan.get("allocations")
+        resolved = binding.get("resolved_allocations")
+        leg_id = plan.get("leg_id")
+        expected_group_version = binding.get("aggregate_group_version")
+        if (
+            not isinstance(raw_demands, list)
+            or not isinstance(resolved, list)
+            or len(raw_demands) != len(resolved)
+            or type(leg_id) is not int
+            or leg_id < 1
+            or type(expected_group_version) is not int
+            or expected_group_version < 1
+        ):
+            raise LiveExecutionError("market_engine_cross_fill_binding_conflicts")
+        allocations = []
+        for demand, row in zip(raw_demands, resolved, strict=True):
+            if (
+                not isinstance(demand, dict)
+                or not isinstance(row, dict)
+                or row.get("kind") != "cross_symbol"
+                or row.get("aggregate_group_id") != plan.get("aggregate_group_id")
+                or row.get("role") != plan.get("role")
+                or row.get("batch_id") != demand.get("batch_id")
+                or type(row.get("allocation_id")) is not int
+            ):
+                raise LiveExecutionError(
+                    "market_engine_cross_fill_binding_conflicts"
+                )
+            try:
+                allocations.append(
+                    FrozenCrossSymbolAllocation(
+                        allocation_id=row["allocation_id"],
+                        batch_id=row["batch_id"],
+                        planned_quantity=Decimal(demand["planned_quantity"]),
+                        applied_quantity=Decimal(demand["applied_quantity"]),
+                    )
+                )
+            except (KeyError, TypeError, ValueError):
+                raise LiveExecutionError(
+                    "market_engine_cross_fill_binding_conflicts"
+                ) from None
+        with self._database.session() as session:
+            confirmed = list(
+                session.scalars(
+                    select(ExecutionFill)
+                    .where(ExecutionFill.managed_order_id == order.id)
+                    .order_by(ExecutionFill.id)
+                )
+            )
+        if (
+            not confirmed
+            or sum((item.quantity for item in confirmed), Decimal("0"))
+            != order.filled_quantity
+        ):
+            raise LiveExecutionError("market_engine_cross_fill_quantity_conflicts")
+        candidate_namespace = (
+            "me:"
+            + hashlib.sha256(
+                (
+                    f"{binding['engine_generation']}:"
+                    f"{plan['aggregate_group_id']}:"
+                    f"{expected_group_version}"
+                ).encode("ascii")
+            ).hexdigest()
+        )
+        receipt = self._group_aggregation.apply_prepared_leg_fill(
+            leg_id,
+            fill_id=f"order:{order.id}:terminal",
+            quantity=order.filled_quantity,
+            price=order.average_fill_price,
+            allocations=tuple(allocations),
+            expected_group_version=expected_group_version,
+            source_namespace=candidate_namespace,
+        )
+        if receipt is not None:
+            self._market_engine_cross_fill_receipts.append(
+                (intent.id, receipt)
+            )
+        recorded = await self._record_position_event(
+            run_id,
+            reason="cross_take_profit_fill",
+            event_key=f"order:{order.id}:ledger:cross_symbol_market_engine",
+        )
+        if recorded:
+            self._notify_position_change(order.id)
+        return True
+
     async def _process_completed_orders(self, run_id: int) -> None:
         # The child snapshot is committed before exact fills are fetched.  A
         # crash in that gap leaves a terminal child outside the active-price
@@ -2164,32 +2333,127 @@ class LiveStrategyWorker:
                     .order_by(ExecutionFill.id)
                 ).all()
             )
+        cross_by_order: dict[int, tuple[ManagedOrder, list[ExecutionFill]]] = {}
         for fill, order in cross_fills:
-            group = self._repository.apply_confirmed_cross_aggregate_fill(
-                order.id,
-                fill.quantity,
-                f"execution-fill:{fill.id}",
+            cross_by_order.setdefault(order.id, (order, []))[1].append(fill)
+        for order, fills in cross_by_order.values():
+            with self._database.session() as session:
+                create_intent = session.scalar(
+                    select(ExecutionIntent).where(
+                        ExecutionIntent.managed_order_id == order.id,
+                        ExecutionIntent.kind == "create_ordinary",
+                    )
+                )
+            binding = None
+            if create_intent is not None:
+                try:
+                    binding = json.loads(create_intent.payload_json).get(
+                        "market_engine_binding"
+                    )
+                except (AttributeError, TypeError, ValueError):
+                    binding = None
+            plan = (
+                binding.get("aggregate_plan")
+                if isinstance(binding, dict)
+                else None
             )
+            if isinstance(plan, dict) and plan.get("kind") == "same_symbol":
+                if (
+                    order.status != "filled"
+                    or order.filled_quantity != order.requested_quantity
+                ):
+                    continue
+                raw_demands = plan.get("allocations")
+                resolved = binding.get("resolved_allocations")
+                if (
+                    not isinstance(raw_demands, list)
+                    or not isinstance(resolved, list)
+                    or len(raw_demands) != len(resolved)
+                ):
+                    raise LiveExecutionError(
+                        "market_engine_same_fill_binding_conflicts"
+                    )
+                frozen = []
+                for demand, row in zip(raw_demands, resolved, strict=True):
+                    if (
+                        not isinstance(demand, dict)
+                        or not isinstance(row, dict)
+                        or row.get("kind") != "same_symbol"
+                        or row.get("aggregate_group_id")
+                        != plan.get("aggregate_group_id")
+                        or row.get("role") != plan.get("role")
+                        or row.get("batch_id") != demand.get("batch_id")
+                    ):
+                        raise LiveExecutionError(
+                            "market_engine_same_fill_binding_conflicts"
+                        )
+                    frozen.append(
+                        FrozenSameSymbolAllocation(
+                            allocation_id=row["allocation_id"],
+                            batch_id=row["batch_id"],
+                            planned_quantity=Decimal(
+                                demand["planned_quantity"]
+                            ),
+                            applied_quantity=Decimal(
+                                demand["applied_quantity"]
+                            ),
+                        )
+                    )
+                namespace = "me:" + hashlib.sha256(
+                    (
+                        f"{binding['engine_generation']}:"
+                        f"{plan['aggregate_group_id']}:"
+                        f"{binding['aggregate_group_version']}"
+                    ).encode("ascii")
+                ).hexdigest()
+                group = self._repository.apply_prepared_same_symbol_fill(
+                    order.id,
+                    order.filled_quantity,
+                    f"order-{order.id}-terminal",
+                    expected_group_version=binding["aggregate_group_version"],
+                    frozen_allocations=tuple(frozen),
+                    candidate_namespace=namespace,
+                )
+                if group is not None:
+                    self._market_engine_cross_fill_receipts.append(
+                        (create_intent.id, group)
+                    )
+            else:
+                group = None
+                for fill in fills:
+                    group = self._repository.apply_confirmed_cross_aggregate_fill(
+                        order.id,
+                        fill.quantity,
+                        f"execution-fill:{fill.id}",
+                    )
             recorded = await self._record_position_event(
                 run_id,
                 reason="cross_take_profit_fill",
                 event_key=(
-                    f"fill:{fill.source_namespace}:{fill.gate_trade_id}:"
-                    "ledger:cross_take_profit"
+                    f"order:{order.id}:ledger:cross_take_profit"
                 ),
             )
             if recorded:
                 self._notify_position_change(
                     order.id,
-                    event_code=f"position_change_fill_{fill.id}",
-                    fill_quantity=fill.quantity,
-                    fill_price=fill.price,
+                    event_code=f"position_change_order_{order.id}",
+                    fill_quantity=order.filled_quantity,
+                    fill_price=order.average_fill_price,
                 )
-            if getattr(group, "status", None) == "completed":
+            if getattr(group, "status", None) == "completed" or getattr(
+                group, "terminal", False
+            ):
+                aggregate_group_id = getattr(
+                    group, "aggregate_group_id", getattr(group, "id", None)
+                )
+                if type(aggregate_group_id) is not int or aggregate_group_id < 1:
+                    raise LiveExecutionError(
+                        "completed_cross_aggregate_identity_conflicts"
+                    )
                 await self._record_position_event(
                     run_id,
                     reason="cross_aggregate_completed",
-                    event_key=f"cross-group:{group.id}:completed",
+                    event_key=f"cross-group:{aggregate_group_id}:completed",
                 )
         with self._database.session() as session:
             run = session.get(StrategyRun, run_id)
@@ -2205,6 +2469,28 @@ class LiveStrategyWorker:
                     .order_by(ManagedOrder.id)
                 ).all()
             )
+            market_engine_intents = {
+                item.managed_order_id: item
+                for item in session.scalars(
+                    select(ExecutionIntent).where(
+                        ExecutionIntent.managed_order_id.in_(
+                            tuple(order.id for order in orders)
+                        ),
+                        ExecutionIntent.kind == "create_ordinary",
+                    )
+                )
+                if item.managed_order_id is not None
+                and isinstance(
+                    (payload := json.loads(item.payload_json)), dict
+                )
+                and payload.get("market_engine_binding") is not None
+            }
+            market_engine_bindings = {
+                order_id: json.loads(intent.payload_json)[
+                    "market_engine_binding"
+                ]
+                for order_id, intent in market_engine_intents.items()
+            }
             cross_symbol_tag_prefixes = tuple(
                 session.scalars(
                     select(CrossSymbolAggregateLeg.client_tag)
@@ -2250,6 +2536,14 @@ class LiveStrategyWorker:
             if reason is None:
                 continue
             if order.purpose in {"base_refill", "cross_take_profit"}:
+                continue
+            market_engine_intent = market_engine_intents.get(order.id)
+            if market_engine_intent is not None and await self._apply_market_engine_cross_symbol_order(
+                run_id,
+                order,
+                market_engine_intent,
+                market_engine_bindings[order.id],
+            ):
                 continue
             event_key = f"order:{order.id}:ledger:{order.purpose}"
             if self._audit.event_exists(

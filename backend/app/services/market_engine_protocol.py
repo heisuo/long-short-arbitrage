@@ -22,7 +22,13 @@ _UUID_RE = re.compile(
 _IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 _CONTRACT_RE = re.compile(r"[A-Z0-9]{2,20}_[A-Z0-9]{2,20}\Z")
 _ENGINE_TYPES = frozenset(
-    {"engine_ready", "order_candidate", "engine_health", "resnapshot_required"}
+    {
+        "engine_ready",
+        "order_candidate",
+        "engine_health",
+        "resnapshot_required",
+        "candidate_prepared_accepted",
+    }
 )
 _CLIENT_TYPES = frozenset(
     {
@@ -79,6 +85,26 @@ class CalculationEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class AggregateAllocationDemand:
+    allocation_id: int | None
+    installed_at_candidate: bool
+    batch_id: int
+    planned_quantity: str
+    applied_quantity: str
+
+
+@dataclass(frozen=True, slots=True)
+class AggregatePreparationPlan:
+    kind: Literal["same_symbol", "cross_symbol"]
+    aggregate_group_id: int
+    role: Literal["initiator", "opposite", "source", "target"]
+    cycle_id: int
+    side: Literal["long", "short"]
+    leg_id: int | None
+    allocations: tuple[AggregateAllocationDemand, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class OrderCandidate:
     candidate_id: str
     trigger_identity: str
@@ -94,6 +120,7 @@ class OrderCandidate:
     position_version: int
     aggregate_group_version: int
     calculation_evidence: CalculationEvidence
+    aggregate_plan: AggregatePreparationPlan | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +137,15 @@ class PreparedAggregateAllocationBinding:
 
 @dataclass(frozen=True, slots=True)
 class CandidatePrepared:
+    candidate_id: str
+    trigger_identity: str
+    intent_id: str
+    aggregate_allocations: tuple[PreparedAggregateAllocationBinding, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CandidatePreparedAccepted:
+    request_message_id: str
     candidate_id: str
     trigger_identity: str
     intent_id: str
@@ -692,6 +728,7 @@ class CrossSymbolAllocationSnapshot:
     aggregate_group_id: int
     leg_id: int
     batch_id: int
+    planned_quantity: str
     applied_quantity: str
 
 
@@ -772,6 +809,7 @@ class EngineFrame:
     payload: Mapping[str, object] = field(default_factory=dict)
     order_candidate: OrderCandidate | None = None
     resnapshot_request: ResnapshotRequest | None = None
+    candidate_prepared_accepted: CandidatePreparedAccepted | None = None
 
     @property
     def candidate_id(self) -> str:
@@ -820,6 +858,19 @@ def candidate_prepared(
         header=header,
         message_type="candidate_prepared",
         payload=payload,
+    )
+
+
+def candidate_prepared_accepted(
+    header: FrameHeader, accepted: CandidatePreparedAccepted
+) -> EngineFrame:
+    payload = _mapping(_snapshot_to_wire(accepted))
+    validated = _decode_candidate_prepared_accepted(payload)
+    return EngineFrame(
+        header=header,
+        message_type="candidate_prepared_accepted",
+        payload=payload,
+        candidate_prepared_accepted=validated,
     )
 
 
@@ -919,6 +970,14 @@ def decode_engine_frame(payload: bytes) -> EngineFrame:
             payload=raw_payload,
             resnapshot_request=request,
         )
+    if message_type == "candidate_prepared_accepted":
+        accepted = _decode_candidate_prepared_accepted(raw_payload)
+        return EngineFrame(
+            header,
+            message_type,
+            payload=raw_payload,
+            candidate_prepared_accepted=accepted,
+        )
     return EngineFrame(header, message_type, payload=raw_payload)
 
 
@@ -954,6 +1013,15 @@ def _frame_to_wire(message: ClientFrame | EngineFrame) -> dict[str, object]:
         ):
             raise ValueError("resnapshot request frame identity conflicts")
         wire["payload"] = payload
+    elif (
+        isinstance(message, EngineFrame)
+        and message.message_type == "candidate_prepared_accepted"
+    ):
+        if message.candidate_prepared_accepted is None:
+            raise ValueError("candidate prepared accepted frame requires a typed payload")
+        payload = _mapping(_snapshot_to_wire(message.candidate_prepared_accepted))
+        _decode_candidate_prepared_accepted(payload)
+        wire["payload"] = payload
     else:
         wire["payload"] = dict(message.payload)
     if message.message_type == "state_snapshot":
@@ -983,7 +1051,35 @@ def _candidate_to_wire(candidate: OrderCandidate) -> dict[str, object]:
         "config_version": candidate.config_version,
         "position_version": candidate.position_version,
         "aggregate_group_version": candidate.aggregate_group_version,
+        "aggregate_plan": (
+            None
+            if candidate.aggregate_plan is None
+            else _aggregate_preparation_plan_to_wire(candidate.aggregate_plan)
+        ),
         "calculation_evidence": _evidence_to_wire(candidate.calculation_evidence),
+    }
+
+
+def _aggregate_preparation_plan_to_wire(
+    plan: AggregatePreparationPlan,
+) -> dict[str, object]:
+    return {
+        "kind": plan.kind,
+        "aggregate_group_id": plan.aggregate_group_id,
+        "role": plan.role,
+        "cycle_id": plan.cycle_id,
+        "side": plan.side,
+        "leg_id": plan.leg_id,
+        "allocations": [
+            {
+                "allocation_id": item.allocation_id,
+                "installed_at_candidate": item.installed_at_candidate,
+                "batch_id": item.batch_id,
+                "planned_quantity": item.planned_quantity,
+                "applied_quantity": item.applied_quantity,
+            }
+            for item in plan.allocations
+        ],
     }
 
 
@@ -1021,6 +1117,48 @@ def _validate_candidate_prepared_payload(payload: Mapping[str, object]) -> None:
             raise ValueError("prepared aggregate allocation identity is invalid")
         allocation_ids.add(allocation_id)
         batches.add(batch_id)
+
+
+def _decode_prepared_allocation_bindings(
+    payload: Mapping[str, object],
+) -> tuple[PreparedAggregateAllocationBinding, ...]:
+    _validate_candidate_prepared_payload(payload)
+    return tuple(
+        PreparedAggregateAllocationBinding(
+            allocation_id=_positive_int(binding.get("allocation_id")),
+            kind=binding["kind"],
+            aggregate_group_id=_positive_int(binding.get("aggregate_group_id")),
+            candidate_id=_identifier(binding.get("candidate_id")),
+            trigger_identity=_identifier(binding.get("trigger_identity")),
+            role=binding["role"],
+            batch_id=_positive_int(binding.get("batch_id")),
+            intent_id=_identifier(binding.get("intent_id")),
+        )
+        for binding in (_mapping(raw) for raw in _list(payload.get("aggregate_allocations")))
+    )
+
+
+def _decode_candidate_prepared_accepted(
+    payload: Mapping[str, object],
+) -> CandidatePreparedAccepted:
+    expected = {item.name for item in fields(CandidatePreparedAccepted)}
+    if set(payload) != expected:
+        raise ValueError("candidate prepared accepted schema is invalid")
+    request_message_id = _uuid(payload.get("request_message_id"))
+    prepared_payload = {
+        "candidate_id": payload.get("candidate_id"),
+        "trigger_identity": payload.get("trigger_identity"),
+        "intent_id": payload.get("intent_id"),
+        "aggregate_allocations": payload.get("aggregate_allocations"),
+    }
+    bindings = _decode_prepared_allocation_bindings(prepared_payload)
+    return CandidatePreparedAccepted(
+        request_message_id=request_message_id,
+        candidate_id=_identifier(payload.get("candidate_id")),
+        trigger_identity=_identifier(payload.get("trigger_identity")),
+        intent_id=_identifier(payload.get("intent_id")),
+        aggregate_allocations=bindings,
+    )
 
 
 def _evidence_to_wire(evidence: CalculationEvidence) -> dict[str, object]:
@@ -1088,6 +1226,8 @@ def _validate_wire(wire: Mapping[str, object], allowed_types: frozenset[str]) ->
             raise ValueError("state snapshot frame identity conflicts")
     elif message_type == "candidate_prepared":
         _validate_candidate_prepared_payload(_mapping(wire.get("payload")))
+    elif message_type == "candidate_prepared_accepted":
+        _decode_candidate_prepared_accepted(_mapping(wire.get("payload")))
     _validate_versions(wire)
 
 
@@ -1105,6 +1245,25 @@ def _decode_header(wire: Mapping[str, object]) -> FrameHeader:
 
 
 def _decode_order_candidate(payload: Mapping[str, object]) -> OrderCandidate:
+    expected = {
+        "candidate_id",
+        "trigger_identity",
+        "purpose",
+        "contract",
+        "side",
+        "quantity",
+        "reduce_only",
+        "layer_no",
+        "quote_sequence",
+        "quote_received_at",
+        "config_version",
+        "position_version",
+        "aggregate_group_version",
+        "aggregate_plan",
+        "calculation_evidence",
+    }
+    if set(payload) != expected:
+        raise ValueError("order candidate schema is invalid")
     evidence_payload = _mapping(payload.get("calculation_evidence"))
     evidence = CalculationEvidence(
         trigger_price=_decimal(evidence_payload.get("trigger_price")),
@@ -1127,6 +1286,13 @@ def _decode_order_candidate(payload: Mapping[str, object]) -> OrderCandidate:
         raise ValueError("invalid reduce_only")
     if not _CONTRACT_RE.fullmatch(_text(payload.get("contract"))):
         raise ValueError("invalid contract")
+    aggregate_plan = _decode_aggregate_preparation_plan(payload.get("aggregate_plan"))
+    if aggregate_plan is not None and not {
+        str(item.batch_id) for item in aggregate_plan.allocations
+    }.issubset(set(evidence.batch_ids)):
+        # Calculation evidence names the complete conflict scope shared by both
+        # legs; the frozen preparation plan intentionally contains this leg only.
+        raise ValueError("aggregate plan batch evidence conflicts")
     return OrderCandidate(
         candidate_id=_identifier(payload.get("candidate_id")),
         trigger_identity=_identifier(payload.get("trigger_identity")),
@@ -1142,6 +1308,96 @@ def _decode_order_candidate(payload: Mapping[str, object]) -> OrderCandidate:
         position_version=_positive_int(payload.get("position_version")),
         aggregate_group_version=_positive_int(payload.get("aggregate_group_version")),
         calculation_evidence=evidence,
+        aggregate_plan=aggregate_plan,
+    )
+
+
+def _decode_aggregate_preparation_plan(
+    value: object,
+) -> AggregatePreparationPlan | None:
+    if value is None:
+        return None
+    payload = _mapping(value)
+    expected = {
+        "kind",
+        "aggregate_group_id",
+        "role",
+        "cycle_id",
+        "side",
+        "leg_id",
+        "allocations",
+    }
+    if set(payload) != expected:
+        raise ValueError("aggregate preparation plan schema is invalid")
+    kind = payload.get("kind")
+    role = payload.get("role")
+    side = payload.get("side")
+    leg_id = payload.get("leg_id")
+    if (
+        (kind == "same_symbol" and role in {"initiator", "opposite"} and leg_id is None)
+        or (
+            kind == "cross_symbol"
+            and role in {"source", "target"}
+            and _positive_int(leg_id) > 0
+        )
+    ) is not True or side not in {"long", "short"}:
+        raise ValueError("aggregate preparation plan identity is invalid")
+    rows = _list(payload.get("allocations"))
+    if not rows:
+        raise ValueError("aggregate preparation plan allocations are empty")
+    allocations: list[AggregateAllocationDemand] = []
+    allocation_ids: set[int] = set()
+    batch_ids: set[int] = set()
+    for raw in rows:
+        item = _mapping(raw)
+        if set(item) != {
+            "allocation_id",
+            "installed_at_candidate",
+            "batch_id",
+            "planned_quantity",
+            "applied_quantity",
+        }:
+            raise ValueError("aggregate allocation demand schema is invalid")
+        installed = item.get("installed_at_candidate")
+        if type(installed) is not bool:
+            raise ValueError("aggregate allocation installed marker is invalid")
+        allocation_id = (
+            None
+            if item.get("allocation_id") is None
+            else _positive_int(item.get("allocation_id"))
+        )
+        batch_id = _positive_int(item.get("batch_id"))
+        planned = _decimal(item.get("planned_quantity"))
+        applied = _decimal(item.get("applied_quantity"))
+        if (
+            installed is not (allocation_id is not None)
+            or (allocation_id is not None and allocation_id in allocation_ids)
+            or batch_id in batch_ids
+            or Decimal(planned) <= 0
+            or Decimal(applied) < 0
+            or Decimal(applied) > Decimal(planned)
+        ):
+            raise ValueError("aggregate allocation demand is invalid")
+        if allocation_id is not None:
+            allocation_ids.add(allocation_id)
+        batch_ids.add(batch_id)
+        allocations.append(
+            AggregateAllocationDemand(
+                allocation_id=allocation_id,
+                installed_at_candidate=installed,
+                batch_id=batch_id,
+                planned_quantity=planned,
+                applied_quantity=applied,
+            )
+        )
+    return AggregatePreparationPlan(
+        kind=kind,
+        aggregate_group_id=_positive_int(payload.get("aggregate_group_id")),
+        role=role,
+        cycle_id=_positive_int(payload.get("cycle_id")),
+        side=side,
+        leg_id=leg_id,
+        allocations=tuple(allocations),
     )
 
 
@@ -2016,6 +2272,11 @@ def _validate_snapshot_record_relations(
         _identifier(record["client_tag"])
         if Decimal(record["filled_quantity"]) > Decimal(record["planned_quantity"]):
             raise ValueError(f"{path} leg quantity bounds are invalid")
+    elif record_type is CrossSymbolAllocationSnapshot:
+        if Decimal(record["applied_quantity"]) > Decimal(
+            record["planned_quantity"]
+        ):
+            raise ValueError(f"{path} allocation quantity bounds are invalid")
     elif record_type is QuantityLockSnapshot:
         if Decimal(record["consumed_quantity"]) > Decimal(record["quantity"]):
             raise ValueError(f"{path} lock quantity bounds are invalid")

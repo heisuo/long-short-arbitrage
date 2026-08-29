@@ -2523,7 +2523,10 @@ def strategy_group_schema_mismatch(connection: Connection) -> str | None:
 
 
 def _cross_symbol_aggregate_metadata(
-    *, include_selection_seed: bool, include_candidate_material: bool = False
+    *,
+    include_selection_seed: bool,
+    include_candidate_material: bool = False,
+    include_allocation_plans: bool = False,
 ) -> MetaData:
     metadata = MetaData()
     for table in STRATEGY_GROUP_METADATA.tables.values():
@@ -2537,7 +2540,62 @@ def _cross_symbol_aggregate_metadata(
         "cross_symbol_batch_allocations",
         "cross_symbol_leg_fills",
     ):
+        if (
+            table_name == "cross_symbol_batch_allocations"
+            and not include_allocation_plans
+        ):
+            continue
         Base.metadata.tables[table_name].to_metadata(metadata)
+    if not include_allocation_plans:
+        allocation = Table(
+            "cross_symbol_batch_allocations",
+            metadata,
+            Column("id", Integer(), primary_key=True),
+            Column(
+                "aggregate_group_id",
+                Integer(),
+                ForeignKey("cross_symbol_aggregate_groups.id", ondelete="CASCADE"),
+                nullable=False,
+            ),
+            Column(
+                "leg_id",
+                Integer(),
+                ForeignKey("cross_symbol_aggregate_legs.id", ondelete="CASCADE"),
+                nullable=False,
+            ),
+            Column(
+                "batch_id",
+                Integer(),
+                ForeignKey("virtual_batches.id", ondelete="RESTRICT"),
+                nullable=False,
+            ),
+            Column("applied_quantity", String(38), nullable=False),
+            UniqueConstraint(
+                "leg_id", "batch_id", name="uq_cross_symbol_batch_allocation"
+            ),
+            CheckConstraint(
+                "substr(applied_quantity, 1, 1) = '1' AND "
+                "applied_quantity <> "
+                "'1000000000000000000.000000000000000000'",
+                name="ck_cross_symbol_batch_allocation_positive",
+            ),
+            CheckConstraint(
+                "length(applied_quantity) = 38 "
+                "AND substr(applied_quantity, 1, 1) IN ('0', '1') "
+                "AND substr(applied_quantity, 20, 1) = '.' "
+                "AND substr(applied_quantity, 2, 18) NOT GLOB '*[^0-9]*' "
+                "AND substr(applied_quantity, 21, 18) NOT GLOB '*[^0-9]*' "
+                "AND (substr(applied_quantity, 1, 1) = '1' OR "
+                "substr(applied_quantity, 2) <> "
+                "'999999999999999999.999999999999999999')",
+                name="ck_cross_symbol_batch_allocation_canonical",
+            ),
+        )
+        for column in ("aggregate_group_id", "leg_id", "batch_id"):
+            Index(
+                f"ix_cross_symbol_batch_allocations_{column}",
+                allocation.c[column],
+            )
     if include_candidate_material:
         Base.metadata.tables["group_target_selections"].to_metadata(metadata)
     else:
@@ -2672,7 +2730,22 @@ def target_selection_material_schema_mismatch(connection: Connection) -> str | N
     )
 
 
-trading_connection_schema_mismatch = target_selection_material_schema_mismatch
+def cross_symbol_allocation_plan_schema_mismatch(
+    connection: Connection,
+) -> str | None:
+    return _frozen_schema_mismatch(
+        connection,
+        _cross_symbol_aggregate_metadata(
+            include_selection_seed=True,
+            include_candidate_material=True,
+            include_allocation_plans=True,
+        ),
+        versioned=True,
+        sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
+    )
+
+
+trading_connection_schema_mismatch = cross_symbol_allocation_plan_schema_mismatch
 
 
 SchemaValidator = Callable[[Connection], str | None]
@@ -2700,4 +2773,5 @@ REVISION_SCHEMA_VALIDATORS: dict[str, SchemaValidator] = {
     "20260825_19": cross_symbol_aggregate_schema_mismatch,
     "20260828_20": target_selection_seed_schema_mismatch,
     "20260829_21": target_selection_material_schema_mismatch,
+    "20260829_22": cross_symbol_allocation_plan_schema_mismatch,
 }

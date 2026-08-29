@@ -11,7 +11,7 @@ from dataclasses import dataclass, fields
 from decimal import Context, Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
 import re
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -148,6 +148,64 @@ class CrossSymbolTrackingPlan:
             raise GroupAggregationValidationError(
                 "selection share must be derived from target real loss layers"
             )
+
+
+@dataclass(frozen=True)
+class FrozenCrossSymbolAllocation:
+    allocation_id: int
+    batch_id: int
+    planned_quantity: Decimal
+    applied_quantity: Decimal
+
+
+@dataclass(frozen=True)
+class CommittedCrossSymbolAllocationFill:
+    allocation_id: int
+    batch_id: int
+    applied_quantity_before: Decimal
+    applied_quantity_after: Decimal
+
+
+@dataclass(frozen=True)
+class CommittedCrossSymbolBatchFill:
+    batch_id: int
+    cycle_id: int
+    sequence_no: int
+    remaining_quantity_before: Decimal
+    remaining_quantity_after: Decimal
+    average_price: Decimal
+
+
+@dataclass(frozen=True)
+class CommittedCrossSymbolLegFill:
+    aggregate_group_id: int
+    frozen_group_version: int
+    candidate_namespace: str
+    group_version_before: int
+    group_version_after_fill: int
+    terminal: bool
+    leg_id: int
+    role: str
+    cycle_id: int
+    cycle_version_before: int
+    cycle_version_after: int
+    leg_version_before: int
+    leg_version_after: int
+    planned_quantity: Decimal
+    filled_quantity_before: Decimal
+    filled_quantity_after: Decimal
+    lock_id: int
+    lock_version_before: int
+    lock_version_after: int
+    lock_quantity: Decimal
+    consumed_quantity_before: Decimal
+    consumed_quantity_after: Decimal
+    position_size_before: Decimal
+    position_size_after: Decimal
+    position_average_price_before: Decimal | None
+    position_average_price_after: Decimal | None
+    allocation_fills: tuple[CommittedCrossSymbolAllocationFill, ...]
+    batch_fills: tuple[CommittedCrossSymbolBatchFill, ...]
 
 
 class GroupAggregationRepository:
@@ -951,11 +1009,16 @@ class GroupAggregationRepository:
                     aggregate_group_id=group.id,
                     leg_id=leg.id,
                     batch_id=batch.id,
+                    planned_quantity=applied,
                     applied_quantity=applied,
                 )
                 session.add(allocation)
             else:
-                allocation.applied_quantity += applied
+                applied_quantity = allocation.applied_quantity + applied
+                allocation.planned_quantity = max(
+                    allocation.planned_quantity, applied_quantity
+                )
+                allocation.applied_quantity = applied_quantity
             batch.remaining_quantity -= applied
             remaining -= applied
         if remaining != ZERO:
@@ -1052,6 +1115,309 @@ class GroupAggregationRepository:
                 return leg
         except IntegrityError as error:
             raise GroupAggregationConflict("aggregate fill conflicts") from error
+
+    def apply_prepared_leg_fill(
+        self,
+        leg_id: int,
+        *,
+        fill_id: str,
+        quantity: Decimal,
+        price: Decimal,
+        allocations: tuple[FrozenCrossSymbolAllocation, ...],
+        expected_group_version: int,
+        source_namespace: str = "market-engine",
+    ) -> CommittedCrossSymbolLegFill | None:
+        """Consume only Rust-frozen allocation row IDs and return a committed proof."""
+
+        if (
+            type(leg_id) is not int
+            or leg_id < 1
+            or not isinstance(fill_id, str)
+            or not 1 <= len(fill_id) <= 80
+            or not fill_id.isascii()
+            or not isinstance(source_namespace, str)
+            or not 1 <= len(source_namespace) <= 80
+            or not source_namespace.isascii()
+            or not isinstance(allocations, tuple)
+            or not allocations
+            or any(not isinstance(item, FrozenCrossSymbolAllocation) for item in allocations)
+            or type(expected_group_version) is not int
+            or expected_group_version < 1
+        ):
+            raise GroupAggregationValidationError("prepared fill identity is invalid")
+        try:
+            quantity = validated_execution_decimal("fill quantity", quantity)
+            price = validated_execution_decimal("fill price", price)
+        except (TypeError, ValueError) as error:
+            raise GroupAggregationValidationError(str(error)) from error
+        if len({item.allocation_id for item in allocations}) != len(allocations) or len(
+            {item.batch_id for item in allocations}
+        ) != len(allocations):
+            raise GroupAggregationValidationError("frozen allocation identity is duplicated")
+        try:
+            with self._database.immediate_session() as session:
+                leg = self._leg(session, leg_id)
+                group = self._group(session, leg.aggregate_group_id)
+                replay = session.scalar(
+                    select(CrossSymbolLegFill).where(
+                        CrossSymbolLegFill.source_namespace == source_namespace,
+                        CrossSymbolLegFill.fill_id == fill_id,
+                    )
+                )
+                if replay is not None:
+                    if (
+                        replay.leg_id != leg.id
+                        or replay.quantity != quantity
+                        or replay.price != price
+                    ):
+                        raise GroupAggregationConflict("fill identity was reused")
+                    return None
+                prior_candidate_fills = session.scalar(
+                    select(func.count(CrossSymbolLegFill.id)).where(
+                        CrossSymbolLegFill.aggregate_group_id == group.id,
+                        CrossSymbolLegFill.source_namespace == source_namespace,
+                    )
+                )
+                if group.version != expected_group_version + prior_candidate_fills:
+                    raise GroupAggregationConflict(
+                        "aggregate group version conflicts with frozen fill"
+                    )
+                if group.status not in {"prepared", "submitting", "draining"}:
+                    raise GroupAggregationConflict("aggregate group does not accept fills")
+                if leg.filled_quantity + quantity > leg.planned_quantity:
+                    raise GroupAggregationConflict("fill exceeds planned quantity")
+                cycle = session.get(SideCycle, leg.cycle_id)
+                lock = session.scalar(
+                    select(ExecutionQuantityLock).where(
+                        ExecutionQuantityLock.aggregate_group_id == group.id,
+                        ExecutionQuantityLock.role == leg.role,
+                    )
+                )
+                if (
+                    cycle is None
+                    or lock is None
+                    or lock.aggregate_group_id != group.id
+                    or lock.role != leg.role
+                    or lock.cycle_id != leg.cycle_id
+                    or lock.contract != leg.contract
+                    or lock.side != leg.side
+                    or lock.quantity != leg.planned_quantity
+                    or lock.consumed_quantity != leg.filled_quantity
+                    or lock.consumed_quantity + quantity > lock.quantity
+                    or lock.status != "active"
+                ):
+                    raise GroupAggregationConflict("prepared fill lock is unavailable")
+
+                rows: list[tuple[FrozenCrossSymbolAllocation, CrossSymbolBatchAllocation, VirtualBatch]] = []
+                total = ZERO
+                for demand in allocations:
+                    try:
+                        planned = validated_execution_decimal(
+                            "planned quantity", demand.planned_quantity
+                        )
+                        applied = demand.applied_quantity
+                        if applied != ZERO:
+                            applied = validated_execution_decimal(
+                                "applied quantity", applied
+                            )
+                        elif not isinstance(applied, Decimal):
+                            raise TypeError("applied quantity must be a Decimal")
+                    except (TypeError, ValueError) as error:
+                        raise GroupAggregationValidationError(str(error)) from error
+                    row = session.get(CrossSymbolBatchAllocation, demand.allocation_id)
+                    batch = session.get(VirtualBatch, demand.batch_id)
+                    pending = planned - row.applied_quantity if row is not None else ZERO
+                    if (
+                        row is None
+                        or batch is None
+                        or row.aggregate_group_id != group.id
+                        or row.leg_id != leg.id
+                        or row.batch_id != demand.batch_id
+                        or row.planned_quantity != planned
+                        or row.applied_quantity < applied
+                        or row.applied_quantity > planned
+                        or batch.side_cycle_id != leg.cycle_id
+                    ):
+                        raise GroupAggregationConflict(
+                            "frozen allocation state conflicts"
+                        )
+                    total += pending
+                    rows.append((demand, row, batch))
+                if total < quantity:
+                    raise GroupAggregationConflict(
+                        "frozen allocation quantity is insufficient for fill"
+                    )
+
+                def position() -> tuple[Decimal, Decimal | None]:
+                    batches = list(
+                        session.scalars(
+                            select(VirtualBatch).where(
+                                VirtualBatch.side_cycle_id == leg.cycle_id,
+                                VirtualBatch.remaining_quantity > ZERO,
+                            )
+                        )
+                    )
+                    size = sum(
+                        (item.remaining_quantity for item in batches), ZERO
+                    )
+                    if size == ZERO:
+                        return ZERO, None
+                    value = sum(
+                        (
+                            item.remaining_quantity * item.average_price
+                            for item in batches
+                        ),
+                        ZERO,
+                    )
+                    return size, (value / size).quantize(
+                        _PRICE_QUANTUM, rounding=ROUND_HALF_EVEN
+                    )
+
+                position_before, average_before = position()
+                group_version_before = group.version
+                leg_version_before = leg.version
+                filled_before = leg.filled_quantity
+                lock_version_before = lock.version
+                consumed_before = lock.consumed_quantity
+                allocation_fills = []
+                batch_fills = []
+                remaining_fill = quantity
+                for demand, row, batch in rows:
+                    pending = min(
+                        row.planned_quantity - row.applied_quantity,
+                        remaining_fill,
+                    )
+                    if pending <= ZERO:
+                        continue
+                    if batch.remaining_quantity < pending:
+                        raise GroupAggregationConflict(
+                            "frozen allocation state conflicts"
+                        )
+                    applied_before = row.applied_quantity
+                    remaining_before = batch.remaining_quantity
+                    row.applied_quantity += pending
+                    batch.remaining_quantity -= pending
+                    allocation_fills.append(
+                        CommittedCrossSymbolAllocationFill(
+                            allocation_id=row.id,
+                            batch_id=batch.id,
+                            applied_quantity_before=applied_before,
+                            applied_quantity_after=row.applied_quantity,
+                        )
+                    )
+                    batch_fills.append(
+                        CommittedCrossSymbolBatchFill(
+                            batch_id=batch.id,
+                            cycle_id=batch.side_cycle_id,
+                            sequence_no=batch.sequence_no,
+                            remaining_quantity_before=remaining_before,
+                            remaining_quantity_after=batch.remaining_quantity,
+                            average_price=batch.average_price,
+                        )
+                    )
+                    remaining_fill -= pending
+                    if remaining_fill == ZERO:
+                        break
+                if remaining_fill != ZERO:
+                    raise GroupAggregationConflict(
+                        "frozen allocation quantity is insufficient for fill"
+                    )
+                leg.filled_quantity += quantity
+                prior_value = (
+                    ZERO
+                    if leg.average_fill_price is None
+                    else filled_before * leg.average_fill_price
+                )
+                leg.average_fill_price = (
+                    (prior_value + quantity * price) / leg.filled_quantity
+                ).quantize(_PRICE_QUANTUM, rounding=ROUND_HALF_EVEN)
+                leg.status = (
+                    "filled"
+                    if leg.filled_quantity == leg.planned_quantity
+                    else "partially_filled"
+                )
+                leg.version += 1
+                group.status = "draining"
+                group.version += 1
+                lock.consumed_quantity += quantity
+                lock.version += 1
+                session.add(
+                    CrossSymbolLegFill(
+                        aggregate_group_id=group.id,
+                        leg_id=leg.id,
+                        source_namespace=source_namespace,
+                        fill_id=fill_id,
+                        quantity=quantity,
+                        price=price,
+                    )
+                )
+                session.flush()
+                position_after, average_after = position()
+                all_legs = list(
+                    session.scalars(
+                        select(CrossSymbolAggregateLeg).where(
+                            CrossSymbolAggregateLeg.aggregate_group_id == group.id
+                        )
+                    )
+                )
+                terminal = len(all_legs) == 2 and all(
+                    item.status == "filled"
+                    and item.filled_quantity == item.planned_quantity
+                    for item in all_legs
+                )
+                receipt = CommittedCrossSymbolLegFill(
+                    aggregate_group_id=group.id,
+                    frozen_group_version=expected_group_version,
+                    candidate_namespace=source_namespace,
+                    group_version_before=group_version_before,
+                    group_version_after_fill=group_version_before + 1,
+                    terminal=terminal,
+                    leg_id=leg.id,
+                    role=leg.role,
+                    cycle_id=cycle.id,
+                    cycle_version_before=cycle.version,
+                    cycle_version_after=cycle.version,
+                    leg_version_before=leg_version_before,
+                    leg_version_after=leg.version,
+                    planned_quantity=leg.planned_quantity,
+                    filled_quantity_before=filled_before,
+                    filled_quantity_after=leg.filled_quantity,
+                    lock_id=lock.id,
+                    lock_version_before=lock_version_before,
+                    lock_version_after=lock.version,
+                    lock_quantity=lock.quantity,
+                    consumed_quantity_before=consumed_before,
+                    consumed_quantity_after=lock.consumed_quantity,
+                    position_size_before=position_before,
+                    position_size_after=position_after,
+                    position_average_price_before=average_before,
+                    position_average_price_after=average_after,
+                    allocation_fills=tuple(allocation_fills),
+                    batch_fills=tuple(batch_fills),
+                )
+                if terminal:
+                    locks = list(
+                        session.scalars(
+                            select(ExecutionQuantityLock).where(
+                                ExecutionQuantityLock.aggregate_group_id == group.id
+                            )
+                        )
+                    )
+                    if len(locks) != 2 or any(
+                        item.consumed_quantity != item.quantity for item in locks
+                    ):
+                        raise GroupAggregationConflict(
+                            "aggregate quantity locks are inconsistent"
+                        )
+                    for item in locks:
+                        item.status = "released"
+                        item.version += 1
+                    group.status = "completed"
+                    group.version += 1
+                session.flush()
+            return receipt
+        except IntegrityError as error:
+            raise GroupAggregationConflict("prepared aggregate fill conflicts") from error
 
     def complete_group(self, group_id: int) -> CrossSymbolAggregateGroup:
         with self._database.immediate_session() as session:

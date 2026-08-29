@@ -28,10 +28,10 @@ use crate::{
     },
     market::BboEvent,
     protocol::{
-        AggregateBatchPostStateProof, AggregateFillTransitionProof, AggregateRootExpectation,
-        CalculationEvidence, CandidatePrepared, CrossSymbolTransitionRequest, OrderCandidate,
-        PositionVersionExpectation, ResnapshotRequest, TransitionSourceIdentity,
-        TransitionTargetIdentity,
+        AggregateAllocationDemand, AggregateBatchPostStateProof, AggregateFillTransitionProof,
+        AggregatePreparationPlan, AggregateRootExpectation, CalculationEvidence, CandidatePrepared,
+        CrossSymbolTransitionRequest, OrderCandidate, PositionVersionExpectation,
+        ResnapshotRequest, TransitionSourceIdentity, TransitionTargetIdentity,
     },
     state::{
         AggregateDependencySnapshot, CrossSymbolAggregateSnapshot, CrossSymbolAllocationSnapshot,
@@ -1817,6 +1817,7 @@ impl StrategyEngine {
                                     && old.aggregate_group_id == id.id
                                     && Some(old.leg_id) == binding.leg_id
                                     && old.batch_id == expected.batch_id
+                                    && old.planned_quantity == expected.planned_quantity
                                     && old.applied_quantity == expected.applied_quantity
                             })
                         }
@@ -1989,7 +1990,7 @@ impl StrategyEngine {
                                 allocation_id: Some(allocation.id),
                                 installed_at_candidate: true,
                                 batch_id: allocation.batch_id,
-                                planned_quantity: allocation.applied_quantity,
+                                planned_quantity: allocation.planned_quantity,
                                 applied_quantity: allocation.applied_quantity,
                             })
                             .collect::<Vec<_>>();
@@ -3530,8 +3531,37 @@ impl StrategyEngine {
             layer_no,
         );
         let trigger_identity = format!("trg:{}", digest(&trigger_material));
+        let aggregate_plan = aggregate_binding
+            .as_ref()
+            .map(|binding| AggregatePreparationPlan {
+                kind: aggregate_kind_name(binding.aggregate.kind).to_owned(),
+                aggregate_group_id: binding.aggregate.id,
+                role: binding.role.clone(),
+                cycle_id: binding.cycle_id,
+                side: match binding.side {
+                    Side::Long => "long".to_owned(),
+                    Side::Short => "short".to_owned(),
+                },
+                leg_id: binding.leg_id,
+                allocations: binding
+                    .allocations
+                    .iter()
+                    .map(|item| AggregateAllocationDemand {
+                        allocation_id: item.allocation_id,
+                        installed_at_candidate: item.installed_at_candidate,
+                        batch_id: item.batch_id,
+                        planned_quantity: item.planned_quantity,
+                        applied_quantity: item.applied_quantity,
+                    })
+                    .collect(),
+            });
+        if let Some(plan) = &aggregate_plan {
+            plan.validate().map_err(|_| EngineFault::Domain)?;
+        }
+        let plan_material =
+            serde_json::to_string(&aggregate_plan).map_err(|_| EngineFault::Domain)?;
         let candidate_material = format!(
-            "{trigger_identity}|{contract}|{order_side}|{quantity}|{reduce_only}|{position_version}"
+            "{trigger_identity}|{contract}|{order_side}|{quantity}|{reduce_only}|{position_version}|{plan_material}"
         );
         let candidate_id = format!("cand:{}", digest(&candidate_material));
         let scope =
@@ -3555,6 +3585,7 @@ impl StrategyEngine {
                 config_version: state.snapshot.config_version,
                 position_version,
                 aggregate_group_version: aggregate_version,
+                aggregate_plan,
                 calculation_evidence,
             },
             scope,
@@ -3795,7 +3826,7 @@ impl StrategyEngine {
                 allocation_id: Some(allocation.id),
                 installed_at_candidate: true,
                 batch_id: allocation.batch_id,
-                planned_quantity: allocation.applied_quantity,
+                planned_quantity: allocation.planned_quantity,
                 applied_quantity: allocation.applied_quantity,
             })
             .collect::<Vec<_>>();
@@ -4364,6 +4395,13 @@ fn validate_transition_post_state(
                 if allocation.aggregate_group_id != aggregate.id
                     || allocation.leg_id != old_leg.id
                     || allocation.batch_id != proof.batch_id
+                    || allocation.planned_quantity
+                        != binding
+                            .allocations
+                            .iter()
+                            .find(|expected| expected.allocation_id == Some(proof.allocation_id))
+                            .map(|expected| expected.planned_quantity)
+                            .ok_or(EngineFault::CandidateConflict)?
                     || before_applied != proof.applied_quantity_before
                     || allocation.applied_quantity != proof.applied_quantity_after
                 {

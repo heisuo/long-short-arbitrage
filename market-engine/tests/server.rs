@@ -549,6 +549,10 @@ async fn next_message(stream: &mut UnixStream, wanted: &str) -> EngineFrame {
                     | (EngineMessage::OrderCandidate(_), "order_candidate")
                     | (EngineMessage::EngineHealth(_), "engine_health")
                     | (EngineMessage::ResnapshotRequired(_), "resnapshot_required")
+                    | (
+                        EngineMessage::CandidatePreparedAccepted(_),
+                        "candidate_prepared_accepted"
+                    )
             );
             if matches {
                 return frame;
@@ -1732,10 +1736,11 @@ async fn prepared_submitted_and_committed_fill_advance_the_engine_before_next_co
         .order_candidate()
         .clone();
 
+    let prepared_header = header(3);
     write_frame(
         &mut control,
         &ClientFrame {
-            header: header(3),
+            header: prepared_header.clone(),
             message: ClientMessage::CandidatePrepared(CandidatePrepared {
                 candidate_id: candidate.candidate_id.clone(),
                 trigger_identity: candidate.trigger_identity.clone(),
@@ -1745,6 +1750,15 @@ async fn prepared_submitted_and_committed_fill_advance_the_engine_before_next_co
         },
     )
     .await;
+    let accepted = next_message(&mut control, "candidate_prepared_accepted").await;
+    let EngineMessage::CandidatePreparedAccepted(accepted) = accepted.message else {
+        unreachable!();
+    };
+    assert_eq!(accepted.request_message_id, prepared_header.message_id);
+    assert_eq!(accepted.candidate_id, candidate.candidate_id);
+    assert_eq!(accepted.trigger_identity, candidate.trigger_identity);
+    assert_eq!(accepted.intent_id, "intent-fill-1");
+    assert!(accepted.aggregate_allocations.is_empty());
     write_frame(
         &mut control,
         &ClientFrame {

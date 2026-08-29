@@ -5,6 +5,8 @@ import pytest
 import json
 
 from app.services.market_engine_protocol import (
+    AggregateAllocationDemand,
+    AggregatePreparationPlan,
     AggregateAllocationFillProof,
     AggregateBatchActivePostProof,
     AggregateBatchFillProof,
@@ -14,6 +16,7 @@ from app.services.market_engine_protocol import (
     AggregateQuantityLockFillProof,
     AggregateRootExpectation,
     CandidatePrepared,
+    CandidatePreparedAccepted,
     CalculationEvidence,
     CrossSymbolTransitionRequest,
     FrameHeader,
@@ -25,6 +28,7 @@ from app.services.market_engine_protocol import (
     TransitionTargetIdentity,
     decode_engine_frame,
     candidate_prepared,
+    candidate_prepared_accepted,
     decode_client_frame,
     encode_frame,
     order_candidate,
@@ -43,6 +47,7 @@ PYTHON_ORDER_CANDIDATE_BODY = (
     b'"quantity":"1.250000000000000000","reduce_only":false,'
     b'"layer_no":2,"quote_sequence":17,"quote_received_at":1786330923123,'
     b'"config_version":4,"position_version":8,"aggregate_group_version":3,'
+    b'"aggregate_plan":null,'
     b'"calculation_evidence":{"trigger_price":"101.000000000000000000",'
     b'"bid":"100.000000000000000000","ask":"101.000000000000000000",'
     b'"batch_ids":["batch-1"]}}}'
@@ -145,6 +150,189 @@ def test_candidate_prepared_binds_persisted_allocation_and_matches_rust() -> Non
                     ),
                 ),
             ),
+        )
+
+
+def test_order_candidate_round_trips_rust_frozen_aggregate_preparation_plan() -> None:
+    plan = AggregatePreparationPlan(
+        kind="cross_symbol",
+        aggregate_group_id=31,
+        role="source",
+        cycle_id=201,
+        side="long",
+        leg_id=301,
+        allocations=(
+            AggregateAllocationDemand(
+                allocation_id=None,
+                installed_at_candidate=False,
+                batch_id=401,
+                planned_quantity="2.000000000000000000",
+                applied_quantity="0.000000000000000000",
+            ),
+            AggregateAllocationDemand(
+                allocation_id=1002,
+                installed_at_candidate=True,
+                batch_id=402,
+                planned_quantity="1.000000000000000000",
+                applied_quantity="0.250000000000000000",
+            ),
+        ),
+    )
+    candidate = OrderCandidate(
+        candidate_id="cand-aggregate",
+        trigger_identity="trigger-aggregate",
+        purpose="cross_take_profit",
+        contract="BTC_USDT",
+        side="sell",
+        quantity="2.750000000000000000",
+        reduce_only=True,
+        layer_no=2,
+        quote_sequence=17,
+        quote_received_at=1_786_330_923_123,
+        config_version=4,
+        position_version=8,
+        aggregate_group_version=3,
+        calculation_evidence=CalculationEvidence(
+            trigger_price="101.000000000000000000",
+            bid="100.000000000000000000",
+            ask="101.000000000000000000",
+            batch_ids=("401", "402"),
+        ),
+        aggregate_plan=plan,
+    )
+
+    decoded = decode_engine_frame(
+        encode_frame(
+            order_candidate(
+                FrameHeader(
+                    protocol_version=1,
+                    engine_generation="gen-1",
+                    strategy_group_id=7,
+                    message_id="123e4567-e89b-12d3-a456-426614174010",
+                    sent_at=1_786_330_923_123,
+                ),
+                candidate,
+            )
+        )[4:]
+    )
+
+    assert decoded.order_candidate == candidate
+    with pytest.raises(ValueError):
+        encode_frame(
+            order_candidate(
+                decoded.header,
+                replace(
+                    candidate,
+                    aggregate_plan=replace(
+                        plan,
+                        allocations=(
+                            replace(
+                                plan.allocations[0],
+                                installed_at_candidate=True,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        )
+
+
+def test_aggregate_plan_may_bind_one_leg_while_evidence_names_full_scope() -> None:
+    plan = AggregatePreparationPlan(
+        kind="cross_symbol",
+        aggregate_group_id=31,
+        role="source",
+        cycle_id=201,
+        side="short",
+        leg_id=301,
+        allocations=(
+            AggregateAllocationDemand(
+                allocation_id=None,
+                installed_at_candidate=False,
+                batch_id=401,
+                planned_quantity="2.000000000000000000",
+                applied_quantity="0.000000000000000000",
+            ),
+        ),
+    )
+    candidate = OrderCandidate(
+        candidate_id="cand-full-scope",
+        trigger_identity="trigger-full-scope",
+        purpose="cross_take_profit",
+        contract="ETH_USDT",
+        side="buy",
+        quantity="2.000000000000000000",
+        reduce_only=True,
+        layer_no=2,
+        quote_sequence=17,
+        quote_received_at=1_786_330_923_123,
+        config_version=4,
+        position_version=8,
+        aggregate_group_version=3,
+        calculation_evidence=CalculationEvidence(
+            trigger_price="101.000000000000000000",
+            bid="100.000000000000000000",
+            ask="101.000000000000000000",
+            batch_ids=("401", "402", "403"),
+        ),
+        aggregate_plan=plan,
+    )
+
+    decoded = decode_engine_frame(
+        encode_frame(
+            order_candidate(
+                FrameHeader(
+                    protocol_version=1,
+                    engine_generation="gen-1",
+                    strategy_group_id=7,
+                    message_id="123e4567-e89b-12d3-a456-426614174011",
+                    sent_at=1_786_330_923_123,
+                ),
+                candidate,
+            )
+        )[4:]
+    )
+
+    assert decoded.order_candidate == candidate
+
+
+def test_candidate_prepared_accepted_echoes_the_exact_ordered_request_binding() -> None:
+    allocation = PreparedAggregateAllocationBinding(
+        allocation_id=1001,
+        kind="cross_symbol",
+        aggregate_group_id=31,
+        candidate_id="cand-7",
+        trigger_identity="trigger-7",
+        role="source",
+        batch_id=401,
+        intent_id="intent-7",
+    )
+    accepted = CandidatePreparedAccepted(
+        request_message_id="123e4567-e89b-12d3-a456-426614174000",
+        candidate_id="cand-7",
+        trigger_identity="trigger-7",
+        intent_id="intent-7",
+        aggregate_allocations=(allocation,),
+    )
+    frame = candidate_prepared_accepted(
+        FrameHeader(
+            protocol_version=1,
+            engine_generation="gen-1",
+            strategy_group_id=7,
+            message_id="123e4567-e89b-12d3-a456-426614174001",
+            sent_at=1_786_330_923_124,
+        ),
+        accepted,
+    )
+
+    decoded = decode_engine_frame(encode_frame(frame)[4:])
+
+    assert decoded.candidate_prepared_accepted == accepted
+    assert decoded.payload["aggregate_allocations"][0]["allocation_id"] == 1001
+    with pytest.raises(ValueError):
+        candidate_prepared_accepted(
+            frame.header,
+            replace(accepted, request_message_id="not-a-uuid"),
         )
 
 

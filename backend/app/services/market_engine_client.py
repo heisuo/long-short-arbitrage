@@ -13,6 +13,8 @@ from uuid import uuid4
 
 from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
 from app.services.market_engine_protocol import (
+    CandidatePrepared,
+    CandidatePreparedAccepted,
     MAX_CONTROL_FRAME_BYTES,
     PROTOCOL_VERSION,
     ClientFrame,
@@ -21,6 +23,7 @@ from app.services.market_engine_protocol import (
     FrameTracker,
     ResnapshotRequest,
     StateSnapshot,
+    candidate_prepared,
     decode_engine_frame,
     encode_frame,
     state_snapshot_frame,
@@ -28,6 +31,10 @@ from app.services.market_engine_protocol import (
 
 
 _CONTRACT_RE = re.compile(r"[A-Z0-9]{2,20}_[A-Z0-9]{2,20}\Z")
+_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+_DISPATCH_OUTCOMES = frozenset(
+    {"prepared", "definitive_failure", "submitted", "unknown", "reconciled_no_fill"}
+)
 _HEALTH_FIELDS = frozenset(
     {
         "ws_generation",
@@ -109,6 +116,12 @@ class _WriteRequest:
 class _CandidateClaim:
     frame: EngineFrame
     control_epoch: int
+
+
+@dataclass(slots=True)
+class _PreparedAckWaiter:
+    expected: CandidatePreparedAccepted
+    completion: asyncio.Future[None]
 
 
 async def _open_unix_connection(path: str) -> tuple[Any, Any]:
@@ -248,6 +261,8 @@ class MarketEngineClient:
         self._candidate_claim_capacity = event_queue_capacity
         self._candidate_control_epoch = 0
         self._candidate_claims: dict[str, _CandidateClaim] = {}
+        self._prepared_ack_waiters: dict[str, _PreparedAckWaiter] = {}
+        self._consumed_prepared_ack_ids: set[str] = set()
         self._ready_ws_generation: int | None = None
         self._last_ws_generation = 0
         self._last_plan_epoch = 0
@@ -374,6 +389,100 @@ class MarketEngineClient:
             raise ValueError("market engine fill payload schema is invalid")
         await self._send("apply_fill", dict(payload))
 
+    async def prepare_candidate(self, prepared: CandidatePrepared) -> None:
+        """Send one frozen binding and wait for Rust to process that exact frame."""
+
+        self._require_ready()
+        if not isinstance(prepared, CandidatePrepared):
+            raise ValueError("market engine candidate prepared payload is invalid")
+        header = self._header()
+        frame = candidate_prepared(header, prepared)
+        completion = asyncio.get_running_loop().create_future()
+        completion.add_done_callback(_consume_future_error)
+        expected = CandidatePreparedAccepted(
+            request_message_id=header.message_id,
+            candidate_id=prepared.candidate_id,
+            trigger_identity=prepared.trigger_identity,
+            intent_id=prepared.intent_id,
+            aggregate_allocations=prepared.aggregate_allocations,
+        )
+        if header.message_id in self._prepared_ack_waiters:
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        self._prepared_ack_waiters[header.message_id] = _PreparedAckWaiter(
+            expected=expected,
+            completion=completion,
+        )
+        try:
+            await self._send_frame(frame)
+            await asyncio.wait_for(
+                asyncio.shield(completion), timeout=self._handshake_timeout
+            )
+        except asyncio.TimeoutError:
+            failure = MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ACK_TIMEOUT")
+            await self._fail(failure)
+            raise failure from None
+        except asyncio.CancelledError:
+            await self._fail(
+                MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ACK_CANCELLED")
+            )
+            raise
+        finally:
+            self._prepared_ack_waiters.pop(header.message_id, None)
+
+    async def reject_candidate(
+        self, candidate_id: str, intent_id: str | None = None
+    ) -> None:
+        """Release one hard-rejected Rust candidate without exchange effects."""
+
+        self._require_ready()
+        if (
+            not isinstance(candidate_id, str)
+            or _IDENTIFIER_RE.fullmatch(candidate_id) is None
+            or (
+                intent_id is not None
+                and (
+                    not isinstance(intent_id, str)
+                    or _IDENTIFIER_RE.fullmatch(intent_id) is None
+                )
+            )
+        ):
+            raise ValueError("market engine candidate rejection identity is invalid")
+        await self._send(
+            "candidate_rejected",
+            {"candidate_id": candidate_id, "intent_id": intent_id},
+        )
+
+    async def report_dispatch_result(
+        self,
+        candidate_id: str,
+        intent_id: str | None,
+        outcome: str,
+    ) -> None:
+        """Send one typed durable dispatch outcome after its database transition."""
+
+        self._require_ready()
+        if (
+            not isinstance(candidate_id, str)
+            or _IDENTIFIER_RE.fullmatch(candidate_id) is None
+            or (
+                intent_id is not None
+                and (
+                    not isinstance(intent_id, str)
+                    or _IDENTIFIER_RE.fullmatch(intent_id) is None
+                )
+            )
+            or outcome not in _DISPATCH_OUTCOMES
+        ):
+            raise ValueError("market engine dispatch result is invalid")
+        await self._send(
+            "order_dispatch_result",
+            {
+                "candidate_id": candidate_id,
+                "intent_id": intent_id,
+                "outcome": outcome,
+            },
+        )
+
     def consume_candidate_claim(self, frame: EngineFrame) -> bool:
         """Consume one exact, current candidate immediately before dispatch."""
 
@@ -427,6 +536,9 @@ class MarketEngineClient:
             if task is not None and task is not asyncio.current_task()
         )
         self._fail_pending_writes(
+            MarketEngineClientFailure("MARKET_ENGINE_CLIENT_CLOSED")
+        )
+        self._fail_prepared_ack_waiters(
             MarketEngineClientFailure("MARKET_ENGINE_CLIENT_CLOSED")
         )
         for task in tasks:
@@ -638,6 +750,9 @@ class MarketEngineClient:
                 if frame.message_type == "resnapshot_required":
                     if self._accept_resnapshot(frame):
                         self._put_event(frame)
+                    continue
+                if frame.message_type == "candidate_prepared_accepted":
+                    self._accept_prepared_ack(frame)
                     continue
                 if frame.message_type == "order_candidate":
                     self._accept_candidate(frame)
@@ -900,6 +1015,26 @@ class MarketEngineClient:
             control_epoch=self._candidate_control_epoch,
         )
 
+    def _accept_prepared_ack(self, frame: EngineFrame) -> None:
+        accepted = frame.candidate_prepared_accepted
+        if accepted is None:
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        request_id = accepted.request_message_id
+        waiter = self._prepared_ack_waiters.get(request_id)
+        if waiter is None:
+            code = (
+                "MARKET_ENGINE_CANDIDATE_ACK_DUPLICATE"
+                if request_id in self._consumed_prepared_ack_ids
+                else "MARKET_ENGINE_CANDIDATE_ACK_UNSOLICITED"
+            )
+            raise MarketEngineClientFailure(code)
+        if waiter.expected != accepted:
+            raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ACK_MISMATCH")
+        if waiter.completion.done():
+            raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ACK_DUPLICATE")
+        self._consumed_prepared_ack_ids.add(request_id)
+        waiter.completion.set_result(None)
+
     def _invalidate_candidate_claims(self) -> None:
         self._candidate_control_epoch += 1
         self._candidate_claims.clear()
@@ -935,6 +1070,7 @@ class MarketEngineClient:
         if waiter is not None and not waiter.done():
             waiter.set_exception(failure)
         self._fail_pending_writes(failure)
+        self._fail_prepared_ack_waiters(failure)
         current = asyncio.current_task()
         tasks = tuple(
             task
@@ -966,6 +1102,15 @@ class MarketEngineClient:
                 return
             self._fail_write(request, failure)
             self._write_queue.task_done()
+
+    def _fail_prepared_ack_waiters(
+        self, failure: MarketEngineClientFailure
+    ) -> None:
+        waiters = tuple(self._prepared_ack_waiters.values())
+        self._prepared_ack_waiters.clear()
+        for waiter in waiters:
+            if not waiter.completion.done():
+                waiter.completion.set_exception(failure)
 
     def _put_event(self, item: _EventItem) -> None:
         try:

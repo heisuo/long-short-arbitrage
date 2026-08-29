@@ -492,6 +492,7 @@ class MarketEngineSnapshotBuilder:
                     CrossSymbolBatchAllocation.aggregate_group_id,
                     CrossSymbolBatchAllocation.leg_id,
                     CrossSymbolBatchAllocation.batch_id,
+                    CrossSymbolBatchAllocation.planned_quantity,
                     CrossSymbolBatchAllocation.applied_quantity,
                 )
             )
@@ -688,7 +689,7 @@ class MarketEngineSnapshotBuilder:
             allocation.batch_id
             for group_row in same_symbol_groups
             for allocation in group_row.allocations
-        } | {item.batch_id for item in cross_allocations} | {
+        } | {item.batch_id for item in cross_allocations.values()} | {
             item.source_batch_id for item in cross_symbol_groups
         }
         relevant_batches = sorted(
@@ -893,6 +894,10 @@ class MarketEngineSnapshotBuilder:
                     aggregate_group_id=item.aggregate_group_id,
                     leg_id=item.leg_id,
                     batch_id=item.batch_id,
+                    planned_quantity=self._required_decimal(
+                        item.planned_quantity,
+                        "cross-symbol allocation planned quantity",
+                    ),
                     applied_quantity=self._required_decimal(
                         item.applied_quantity, "cross-symbol allocation quantity"
                     ),

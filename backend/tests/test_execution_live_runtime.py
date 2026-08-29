@@ -127,6 +127,275 @@ async def test_group_private_manual_order_is_rejected_before_recovery(tmp_path) 
 
 
 @pytest.mark.asyncio
+async def test_group_private_fill_handoff_uses_only_repository_post_commit_receipt() -> None:
+    events: list[str] = []
+    payload = {"candidate_id": "cand-fill", "intent_id": "intent:41"}
+    worker = object.__new__(LiveStrategyWorker)
+    worker._runtime_mode = "group_websocket"
+    worker._market_engine_dispatcher = SimpleNamespace()
+    worker._market_engine_group_id = 7
+    worker._market_engine_generation = "gen-fill"
+    worker._assert_group_private_order_identity = lambda *_args: None
+
+    class Reconciler:
+        async def recover_fills(self, _request):
+            return CoordinationResult("completed", "recover_fills", None)
+
+    class Repository:
+        def committed_market_engine_fills(
+            self, group_id, generation, run_id, *, aggregate_receipts
+        ):
+            events.append("repository_after_commit")
+            assert (group_id, generation, run_id) == (7, "gen-fill", 11)
+            assert aggregate_receipts == ()
+            return (payload,)
+
+    class Dispatcher:
+        async def apply_committed_fill(self, fill):
+            events.append("send_apply_fill")
+            assert fill.payload is payload
+
+    async def process(_run_id):
+        events.append("ledger_committed")
+
+    async def audit(_run_id):
+        events.append("gate_ledger_matched")
+
+    worker._reconciler = Reconciler()
+    worker._repository = Repository()
+    worker._market_engine_dispatcher = Dispatcher()
+    worker._market_engine_cross_fill_receipts = []
+    worker._process_completed_orders = process
+    worker._assert_position_ledger_match = audit
+    worker.invalidate_group_market_state = lambda: events.append("invalidate")
+    event = GateStreamEvent(
+        kind="private",
+        channel="futures.usertrades",
+        event="update",
+        occurred_at=NOW,
+        contract="BTC_USDT",
+        identifier="trade-1",
+    )
+
+    await worker.apply_group_private_event(
+        StrategyRun(id=11, contract="BTC_USDT"), event
+    )
+
+    assert events == [
+        "ledger_committed",
+        "gate_ledger_matched",
+        "repository_after_commit",
+        "send_apply_fill",
+        "invalidate",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_group_private_fill_delivery_failure_retains_aggregate_receipt_for_resnapshot() -> None:
+    receipt = object()
+    worker = object.__new__(LiveStrategyWorker)
+    worker._runtime_mode = "group_websocket"
+    worker._market_engine_dispatcher = SimpleNamespace()
+    worker._market_engine_group_id = 7
+    worker._market_engine_generation = "gen-fill"
+    worker._assert_group_private_order_identity = lambda *_args: None
+
+    class Reconciler:
+        async def recover_fills(self, _request):
+            return CoordinationResult("completed", "recover_fills", None)
+
+    class Repository:
+        def committed_market_engine_fills(
+            self, group_id, generation, run_id, *, aggregate_receipts
+        ):
+            assert aggregate_receipts == ((41, receipt),)
+            return ({"candidate_id": "cand-fill", "intent_id": "intent:41"},)
+
+    class Dispatcher:
+        async def apply_committed_fill(self, _fill):
+            raise RuntimeError("delivery failed")
+
+    worker._reconciler = Reconciler()
+    worker._repository = Repository()
+    worker._market_engine_dispatcher = Dispatcher()
+    worker._market_engine_cross_fill_receipts = [(41, receipt)]
+    worker._process_completed_orders = lambda _run_id: asyncio.sleep(0)
+    worker._assert_position_ledger_match = lambda _run_id: asyncio.sleep(0)
+    worker.invalidate_group_market_state = lambda: pytest.fail(
+        "failed fill delivery cannot resume the current generation"
+    )
+    event = GateStreamEvent(
+        kind="private",
+        channel="futures.usertrades",
+        event="update",
+        occurred_at=NOW,
+        contract="BTC_USDT",
+        identifier="trade-1",
+    )
+
+    with pytest.raises(RuntimeError, match="delivery failed"):
+        await worker.apply_group_private_event(
+            StrategyRun(id=11, contract="BTC_USDT"), event
+        )
+
+    assert worker._market_engine_cross_fill_receipts == [(41, receipt)]
+
+
+def test_same_symbol_market_engine_terminal_fill_uses_exact_strict_ledger_before_audit(
+    tmp_path,
+) -> None:
+    database, _repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
+    with database.session() as session:
+        aggregate = CrossAggregateGroup(
+            run_id=run_id,
+            initiator_cycle_id=cycles["long"],
+            opposite_cycle_id=cycles["short"],
+            initiator_side="long",
+            status="planned",
+            opposite_layer_count=1,
+            selection_share=Decimal("0.5"),
+            initiator_quantity=Decimal("2"),
+            aggregate_quantity=Decimal("1"),
+            net_quantity=Decimal("1"),
+            initiator_reference_price=Decimal("101"),
+            opposite_reference_price=Decimal("101"),
+            virtual_price=Decimal("101"),
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(aggregate)
+        session.flush()
+        aggregate_id = aggregate.id
+        order = ManagedOrder(
+            run_id=run_id,
+            side_cycle_id=cycles["long"],
+            side="long",
+            source_namespace=namespace,
+            purpose="cross_take_profit",
+            kind="ordinary",
+            client_tag="t-market-engine-same-terminal",
+            gate_order_id="99001",
+            status="filled",
+            requested_quantity=Decimal("1"),
+            filled_quantity=Decimal("1"),
+            terminal_fill_quantity=Decimal("1"),
+            average_fill_price=Decimal("103"),
+            reduce_only=True,
+            layer_no=0,
+            cross_aggregate_group_id=aggregate_id,
+            cross_aggregate_leg="initiator",
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(order)
+        session.flush()
+        binding = {
+            "engine_generation": "gen-same",
+            "aggregate_group_version": 4,
+            "aggregate_plan": {
+                "kind": "same_symbol",
+                "aggregate_group_id": aggregate_id,
+                "role": "initiator",
+                "cycle_id": cycles["long"],
+                "side": "long",
+                "leg_id": None,
+                "allocations": [
+                    {
+                        "allocation_id": 901,
+                        "installed_at_candidate": True,
+                        "batch_id": 501,
+                        "planned_quantity": "1.000000000000000000",
+                        "applied_quantity": "0.000000000000000000",
+                    }
+                ],
+            },
+            "resolved_allocations": [
+                {
+                    "allocation_id": 901,
+                    "kind": "same_symbol",
+                    "aggregate_group_id": aggregate_id,
+                    "role": "initiator",
+                    "batch_id": 501,
+                }
+            ],
+        }
+        session.add_all(
+            (
+                ExecutionIntent(
+                    run_id=run_id,
+                    managed_order_id=order.id,
+                    side="long",
+                    kind="create_ordinary",
+                    idempotency_key="market-engine-same-terminal",
+                    payload_json=json.dumps(
+                        {"market_engine_binding": binding}, separators=(",", ":")
+                    ),
+                    status="confirmed",
+                    gate_order_id="99001",
+                    gate_order_id_format_version=1,
+                    created_at=NOW,
+                    updated_at=NOW,
+                ),
+                ExecutionFill(
+                    managed_order_id=order.id,
+                    source_namespace=namespace,
+                    gate_trade_id="9900101",
+                    quantity=Decimal("1"),
+                    price=Decimal("103"),
+                    fee=Decimal("0"),
+                    occurred_at=NOW,
+                    created_at=NOW,
+                ),
+            )
+        )
+        session.commit()
+        order_id = order.id
+
+    events = []
+    terminal_receipt = SimpleNamespace(
+        terminal=True,
+        aggregate_group_id=aggregate_id,
+    )
+
+    class Repository:
+        def apply_prepared_same_symbol_fill(self, *args, **kwargs):
+            events.append(("strict", args, kwargs))
+            return terminal_receipt
+
+        def allocate_executable_batch_exit(self, *_args, **_kwargs):
+            pytest.fail("ordinary take-profit allocator cannot own a Rust aggregate fill")
+
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    worker._repository = Repository()
+    worker._market_engine_cross_fill_receipts = []
+
+    async def record(_run_id, *, reason, event_key):
+        events.append(("audit", reason, event_key))
+        return True
+
+    worker._record_position_event = record
+    worker._notify_position_change = lambda *_args, **_kwargs: None
+
+    asyncio.run(worker._process_completed_orders(run_id))
+
+    assert events[0][0] == "strict"
+    assert events[0][1][:2] == (order_id, Decimal("1"))
+    assert events[1] == (
+        "audit",
+        "cross_take_profit_fill",
+        f"order:{order_id}:ledger:cross_take_profit",
+    )
+    assert events[2] == (
+        "audit",
+        "cross_aggregate_completed",
+        f"cross-group:{aggregate_id}:completed",
+    )
+    assert len(worker._market_engine_cross_fill_receipts) == 1
+    assert worker._market_engine_cross_fill_receipts[0][1] is terminal_receipt
+
+
+@pytest.mark.asyncio
 async def test_group_quote_can_pause_replenishment_without_blocking_initial() -> None:
     worker = object.__new__(LiveStrategyWorker)
     worker._runtime_mode = "group_websocket"

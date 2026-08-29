@@ -1,0 +1,301 @@
+"""Fail-closed bridge from frozen Rust candidates to one-shot Gate writes."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from typing import Callable, Literal, Mapping
+
+from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
+from app.services.gate_client import GateApiError, GateOutcomeUnknown
+from app.services.market_engine_protocol import (
+    CandidatePrepared,
+    EngineFrame,
+    OrderCandidate,
+    PreparedAggregateAllocationBinding,
+)
+
+
+_APPROVED_PURPOSES = frozenset(
+    {
+        "initial",
+        "replenishment",
+        "base_refill",
+        "take_profit",
+        "cross_take_profit",
+        "emergency_close",
+    }
+)
+_CLOSE_PURPOSES = frozenset(
+    {"take_profit", "cross_take_profit", "emergency_close"}
+)
+_MAX_QUOTE_AGE_MS = 200
+
+
+class CandidateSafetyRejected(RuntimeError):
+    """One candidate failed a hard safety check before exchange authority."""
+
+    def __init__(self, code: str) -> None:
+        if not isinstance(code, str) or not code:
+            raise ValueError("candidate rejection code is invalid")
+        self.code = code
+        super().__init__(code)
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedMarketEngineCandidate:
+    """Committed intent plus exact authoritative allocation row bindings."""
+
+    intent_id: int
+    managed_order_id: int
+    intent_version: int
+    managed_order_version: int
+    intent_status: str
+    aggregate_allocations: tuple[PreparedAggregateAllocationBinding, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MarketEngineDispatchOutcome:
+    status: Literal[
+        "rejected", "submitted", "unknown", "definitive_failure"
+    ]
+    intent_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CommittedMarketEngineFill:
+    """Fill payload built only from a transaction that has already committed."""
+
+    payload: Mapping[str, object]
+
+
+def _decimal(value: object) -> Decimal:
+    if not isinstance(value, str):
+        raise CandidateSafetyRejected("invalid_decimal_evidence")
+    try:
+        parsed = Decimal(value)
+    except (InvalidOperation, ValueError):
+        raise CandidateSafetyRejected("invalid_decimal_evidence") from None
+    if not parsed.is_finite():
+        raise CandidateSafetyRejected("invalid_decimal_evidence")
+    return parsed
+
+
+class MarketEngineDispatcher:
+    """Validate frozen candidates without repeating any strategy calculation."""
+
+    def __init__(
+        self,
+        *,
+        strategy_group_id: int,
+        engine_generation: str,
+        holder_id: str,
+        repository,
+        market_engine_client,
+        ordinary_coordinator,
+        execution_fence: ExecutionFence,
+        private_execution_ready: Callable[[], bool],
+        wall_clock_ms: Callable[[], int],
+    ) -> None:
+        if type(strategy_group_id) is not int or strategy_group_id <= 0:
+            raise ValueError("strategy group id is invalid")
+        if not isinstance(engine_generation, str) or not engine_generation:
+            raise ValueError("engine generation is invalid")
+        if not isinstance(holder_id, str) or not holder_id:
+            raise ValueError("dispatch holder is invalid")
+        if not isinstance(execution_fence, ExecutionFence):
+            raise ValueError("execution fence is invalid")
+        if not callable(private_execution_ready) or not callable(wall_clock_ms):
+            raise ValueError("dispatcher readiness or clock is invalid")
+        for owner, method in (
+            (repository, "prepare_market_engine_candidate"),
+            (repository, "begin_intent_dispatch"),
+            (market_engine_client, "prepare_candidate"),
+            (market_engine_client, "reject_candidate"),
+            (market_engine_client, "report_dispatch_result"),
+            (market_engine_client, "apply_fill"),
+            (ordinary_coordinator, "create_ordinary_order"),
+        ):
+            if not callable(getattr(owner, method, None)):
+                raise ValueError(f"dispatcher dependency {method} is unavailable")
+        self._strategy_group_id = strategy_group_id
+        self._engine_generation = engine_generation
+        self._holder_id = holder_id
+        self._repository = repository
+        self._client = market_engine_client
+        self._coordinator = ordinary_coordinator
+        self._fence = execution_fence
+        self._private_ready = private_execution_ready
+        self._wall_clock_ms = wall_clock_ms
+
+    def _prevalidate(self, frame: EngineFrame) -> OrderCandidate:
+        if (
+            not isinstance(frame, EngineFrame)
+            or frame.message_type != "order_candidate"
+            or frame.order_candidate is None
+            or frame.header.engine_generation != self._engine_generation
+            or frame.header.strategy_group_id != self._strategy_group_id
+        ):
+            raise CandidateSafetyRejected("runtime_identity_conflict")
+        self._fence.assert_open()
+        if self._private_ready() is not True:
+            raise CandidateSafetyRejected("private_stream_not_ready")
+        now_ms = self._wall_clock_ms()
+        if type(now_ms) is not int or now_ms <= 0:
+            raise CandidateSafetyRejected("invalid_dispatch_clock")
+        candidate = frame.order_candidate
+        age = now_ms - candidate.quote_received_at
+        if age < 0 or age > _MAX_QUOTE_AGE_MS:
+            raise CandidateSafetyRejected("stale_quote")
+        if candidate.purpose not in _APPROVED_PURPOSES:
+            raise CandidateSafetyRejected("purpose_not_approved")
+        if (candidate.purpose in _CLOSE_PURPOSES) is not candidate.reduce_only:
+            raise CandidateSafetyRejected("purpose_reduce_only_conflict")
+        quantity = _decimal(candidate.quantity)
+        bid = _decimal(candidate.calculation_evidence.bid)
+        ask = _decimal(candidate.calculation_evidence.ask)
+        trigger = _decimal(candidate.calculation_evidence.trigger_price)
+        if (
+            quantity <= 0
+            or quantity != quantity.to_integral_value()
+            or bid <= 0
+            or ask <= 0
+            or trigger <= 0
+            or bid > ask
+            or type(candidate.quote_sequence) is not int
+            or candidate.quote_sequence <= 0
+        ):
+            raise CandidateSafetyRejected("invalid_candidate_evidence")
+        if candidate.aggregate_plan is not None and not {
+            str(item.batch_id) for item in candidate.aggregate_plan.allocations
+        }.issubset(set(candidate.calculation_evidence.batch_ids)):
+            raise CandidateSafetyRejected("aggregate_evidence_conflict")
+        return candidate
+
+    async def _reject(
+        self, candidate_id: str | None, intent_id: str | None = None
+    ) -> MarketEngineDispatchOutcome:
+        if candidate_id is not None:
+            try:
+                await self._client.reject_candidate(candidate_id, intent_id)
+            except Exception:
+                # A generation already unable to accept control messages has no
+                # remaining exchange authority; preserve the original rejection.
+                pass
+        return MarketEngineDispatchOutcome("rejected", intent_id)
+
+    async def handle(self, frame: EngineFrame) -> MarketEngineDispatchOutcome:
+        candidate_id = (
+            frame.order_candidate.candidate_id
+            if isinstance(frame, EngineFrame) and frame.order_candidate is not None
+            else None
+        )
+        try:
+            candidate = self._prevalidate(frame)
+        except (CandidateSafetyRejected, ExecutionFenceClosed):
+            if (
+                isinstance(frame, EngineFrame)
+                and frame.order_candidate is not None
+                and frame.header.engine_generation == self._engine_generation
+                and frame.header.strategy_group_id == self._strategy_group_id
+            ):
+                return await self._reject(candidate_id)
+            return MarketEngineDispatchOutcome("rejected")
+        try:
+            prepared = self._repository.prepare_market_engine_candidate(
+                self._strategy_group_id,
+                self._engine_generation,
+                candidate,
+                holder_id=self._holder_id,
+            )
+        except CandidateSafetyRejected:
+            return await self._reject(candidate.candidate_id)
+        if not isinstance(prepared, PreparedMarketEngineCandidate):
+            self._fence.poison("MARKET_ENGINE_PREPARATION_INVALID")
+            raise RuntimeError("market engine repository preparation is invalid")
+        intent_identity = f"intent:{prepared.intent_id}"
+        allocations = prepared.aggregate_allocations
+        if (candidate.aggregate_plan is None) != (len(allocations) == 0):
+            self._fence.poison("MARKET_ENGINE_ALLOCATION_BINDING_INVALID")
+            raise RuntimeError("market engine aggregate allocation binding conflicts")
+        frozen = CandidatePrepared(
+            candidate_id=candidate.candidate_id,
+            trigger_identity=candidate.trigger_identity,
+            intent_id=intent_identity,
+            aggregate_allocations=allocations,
+        )
+        # This call returns only for an exact Rust processing acknowledgement.
+        await self._client.prepare_candidate(frozen)
+
+        prior = {
+            "dispatching": "unknown",
+            "submitted": "submitted",
+            "confirmed": "submitted",
+            "unknown": "unknown",
+            "failed": "definitive_failure",
+        }.get(prepared.intent_status)
+        if prior is not None:
+            await self._client.report_dispatch_result(
+                candidate.candidate_id, intent_identity, prior
+            )
+            return MarketEngineDispatchOutcome(prior, intent_identity)
+        if prepared.intent_status != "prepared":
+            self._fence.poison("MARKET_ENGINE_INTENT_STATE_INVALID")
+            raise RuntimeError("market engine intent status is invalid")
+        try:
+            self._fence.assert_open()
+            if self._private_ready() is not True:
+                raise CandidateSafetyRejected("private_stream_not_ready_after_ack")
+        except (CandidateSafetyRejected, ExecutionFenceClosed):
+            await self._client.report_dispatch_result(
+                candidate.candidate_id, intent_identity, "definitive_failure"
+            )
+            return MarketEngineDispatchOutcome(
+                "definitive_failure", intent_identity
+            )
+        permit = self._repository.begin_intent_dispatch(
+            prepared.intent_id,
+            prepared.managed_order_id,
+            self._holder_id,
+            expected_intent_version=prepared.intent_version,
+            expected_order_version=prepared.managed_order_version,
+        )
+        try:
+            await self._coordinator.create_ordinary_order(permit)
+        except GateOutcomeUnknown:
+            await self._client.report_dispatch_result(
+                candidate.candidate_id, intent_identity, "unknown"
+            )
+            return MarketEngineDispatchOutcome("unknown", intent_identity)
+        except GateApiError:
+            await self._client.report_dispatch_result(
+                candidate.candidate_id,
+                intent_identity,
+                "definitive_failure",
+            )
+            return MarketEngineDispatchOutcome(
+                "definitive_failure", intent_identity
+            )
+        await self._client.report_dispatch_result(
+            candidate.candidate_id, intent_identity, "submitted"
+        )
+        return MarketEngineDispatchOutcome("submitted", intent_identity)
+
+    async def apply_committed_fill(self, fill: CommittedMarketEngineFill) -> None:
+        if not isinstance(fill, CommittedMarketEngineFill):
+            raise ValueError("committed market-engine fill is invalid")
+        self._fence.assert_open()
+        try:
+            await self._client.apply_fill(fill.payload)
+        except Exception:
+            self._fence.poison("MARKET_ENGINE_FILL_DELIVERY_FAILED")
+            raise
+
+
+__all__ = [
+    "CandidateSafetyRejected",
+    "CommittedMarketEngineFill",
+    "MarketEngineDispatcher",
+    "MarketEngineDispatchOutcome",
+    "PreparedMarketEngineCandidate",
+]

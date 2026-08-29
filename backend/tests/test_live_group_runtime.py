@@ -28,6 +28,7 @@ from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
 from app.services.gate_stream_client import GateStreamFailure
 from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.live_group_runtime import LiveGroupExecutionWorker
+from app.services.market_engine_client import MarketEngineClientFailure
 from app.services.live_market_hub import LiveMarketHub
 from tests.cross_symbol_fixtures import cross_symbol_context
 import app.services.live_group_runtime as live_group_runtime_module
@@ -483,6 +484,138 @@ class _CandidateThenWaitClient:
 
     def consume_candidate_claim(self, _event):
         return True
+
+
+class _RoutedLaneWorker:
+    def __init__(self, name: str):
+        self.name = name
+        self.repository = SimpleNamespace(name=f"repo-{name}")
+        self.coordinator = SimpleNamespace(name=f"ordinary-{name}")
+
+    def market_engine_dispatch_dependencies(self):
+        return self.repository, self.coordinator, f"holder-{self.name}"
+
+    def bind_market_engine_dispatcher(
+        self, dispatcher, *, strategy_group_id, engine_generation
+    ):
+        self.bound = (dispatcher, strategy_group_id, engine_generation)
+
+
+class _RoutedDispatcher:
+    instances = []
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.frames = []
+        type(self).instances.append(self)
+
+    async def handle(self, frame):
+        self.frames.append(frame)
+
+
+@pytest.mark.asyncio
+async def test_production_candidate_router_uses_only_exact_current_running_contract(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        live_group_runtime_module, "MarketEngineDispatcher", _RoutedDispatcher
+    )
+    _RoutedDispatcher.instances = []
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._group_id = 7
+    lanes = (
+        SimpleNamespace(
+            contract="BTC_USDT",
+            lifecycle_state="running",
+            worker=_RoutedLaneWorker("btc"),
+        ),
+        SimpleNamespace(
+            contract="ETH_USDT",
+            lifecycle_state="exit_only",
+            worker=_RoutedLaneWorker("eth"),
+        ),
+    )
+    client = SimpleNamespace()
+    fence = ExecutionFence()
+    ready = asyncio.Event()
+    ready.set()
+
+    handler = worker._build_market_engine_candidate_handler(
+        lanes=lanes,
+        client=client,
+        generation="gen-route",
+        execution_fence=fence,
+        private_execution_ready=ready,
+    )
+    frame = SimpleNamespace(
+        header=SimpleNamespace(
+            strategy_group_id=7,
+            engine_generation="gen-route",
+        ),
+        order_candidate=SimpleNamespace(contract="BTC_USDT"),
+    )
+    await handler(frame)
+
+    assert len(_RoutedDispatcher.instances) == 1
+    routed = _RoutedDispatcher.instances[0]
+    assert routed.kwargs["repository"].name == "repo-btc"
+    assert routed.kwargs["ordinary_coordinator"].name == "ordinary-btc"
+    assert routed.kwargs["holder_id"] == "holder-btc"
+    assert routed.frames == [frame]
+
+    for rejected in (
+        SimpleNamespace(
+            header=frame.header,
+            order_candidate=SimpleNamespace(contract="ETH_USDT"),
+        ),
+        SimpleNamespace(
+            header=frame.header,
+            order_candidate=SimpleNamespace(contract="SOL_USDT"),
+        ),
+        SimpleNamespace(
+            order_candidate=frame.order_candidate,
+            header=SimpleNamespace(
+                strategy_group_id=8,
+                engine_generation="gen-route",
+            ),
+        ),
+        SimpleNamespace(
+            order_candidate=frame.order_candidate,
+            header=SimpleNamespace(
+                strategy_group_id=7,
+                engine_generation="gen-stale",
+            ),
+        ),
+    ):
+        with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_CANDIDATE_ROUTE"):
+            await handler(rejected)
+
+
+def test_production_candidate_router_rejects_duplicate_running_contract(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        live_group_runtime_module, "MarketEngineDispatcher", _RoutedDispatcher
+    )
+    worker = object.__new__(LiveGroupExecutionWorker)
+    worker._group_id = 7
+    lanes = tuple(
+        SimpleNamespace(
+            contract="BTC_USDT",
+            lifecycle_state="running",
+            worker=_RoutedLaneWorker(str(index)),
+        )
+        for index in range(2)
+    )
+
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_CANDIDATE_ROUTE"):
+        worker._build_market_engine_candidate_handler(
+            lanes=lanes,
+            client=SimpleNamespace(),
+            generation="gen-route",
+            execution_fence=ExecutionFence(),
+            private_execution_ready=asyncio.Event(),
+        )
 
 
 class _ResnapshotClient:

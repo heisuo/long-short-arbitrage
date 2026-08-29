@@ -575,6 +575,7 @@ fn terminal_cross_symbol_snapshot() -> StateSnapshot {
             aggregate_group_id: 7,
             leg_id: 802,
             batch_id: 402,
+            planned_quantity: fixed("25"),
             applied_quantity: fixed("25"),
         });
     snapshot.quantity_locks.extend([
@@ -1461,6 +1462,7 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
             aggregate_group_id: 7,
             leg_id: 801,
             batch_id: 403,
+            planned_quantity: fixed("0.5"),
             applied_quantity: fixed("0.5"),
         });
     assert_eq!(
@@ -1481,6 +1483,7 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
                 aggregate_group_id: 7,
                 leg_id: 801,
                 batch_id: 401,
+                planned_quantity: fixed("0.6"),
                 applied_quantity: fixed("0.6"),
             },
             CrossSymbolAllocationSnapshot {
@@ -1488,6 +1491,7 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
                 aggregate_group_id: 7,
                 leg_id: 801,
                 batch_id: 401,
+                planned_quantity: fixed("0.6"),
                 applied_quantity: fixed("0.6"),
             },
         ]);
@@ -1586,6 +1590,7 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
             aggregate_group_id: 7,
             leg_id: 801,
             batch_id: 401,
+            planned_quantity: fixed("1"),
             applied_quantity: fixed("1"),
         });
     partial_recovery.quantity_locks.extend([
