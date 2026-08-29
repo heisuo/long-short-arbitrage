@@ -78,6 +78,7 @@ _ACTIVE_CROSS_SYMBOL_AGGREGATE_STATUSES = frozenset(
     {"tracking", "prepared", "submitting", "draining"}
 )
 _ACTIVE_QUANTITY_LOCK_STATUSES = frozenset({"active", "error"})
+_CONFIRMED_TERMINAL_ORDER_STATUSES = frozenset({"filled", "canceled"})
 _QUANTIZER = Decimal("0.000000000000000001")
 
 
@@ -117,6 +118,92 @@ def _weighted_position(
             / total
         ).quantize(_QUANTIZER, rounding=ROUND_HALF_EVEN)
     return total, average
+
+
+def _intent_keeps_order_pending(
+    order: ManagedOrder, intent: ExecutionIntent
+) -> bool:
+    if intent.status not in _UNRESOLVED_INTENT_STATUSES:
+        return False
+    # A submitted request is only the durable acknowledgement that Gate accepted
+    # the create/cancel call.  Once the managed order itself is filled or canceled,
+    # that parent lifecycle is authoritative and the historical intent is no lock.
+    return not (
+        intent.status == "submitted"
+        and order.status in _CONFIRMED_TERMINAL_ORDER_STATUSES
+    )
+
+
+def _position_is_authoritatively_matched(
+    local: dict[str, tuple[Decimal, Decimal | None]],
+    audit: PositionAuditSnapshot | None,
+) -> bool:
+    if (
+        audit is None
+        or audit.consistency_status != "matched"
+        or audit.gate_long_size is None
+        or audit.gate_short_size is None
+    ):
+        return False
+    long_size = local["long"][0]
+    short_size = local["short"][0]
+    return (
+        long_size == audit.gate_long_size == audit.local_long_size
+        and short_size == audit.gate_short_size == audit.local_short_size
+    )
+
+
+def _superseded_stopped_run_ids(
+    runs: list[StrategyRun],
+    local_positions: dict[int, dict[str, tuple[Decimal, Decimal | None]]],
+    latest_audit: dict[int, PositionAuditSnapshot],
+    dependency_run_ids: set[int],
+) -> set[int]:
+    protected_by_identity: dict[
+        tuple[int, int, str, str | None, str | None], list[StrategyRun]
+    ] = defaultdict(list)
+    for run in runs:
+        if run.status in _PROTECTED_RUN_STATUSES:
+            protected_by_identity[
+                (
+                    run.strategy_id,
+                    run.api_connection_id,
+                    run.environment,
+                    run.settle,
+                    run.contract,
+                )
+            ].append(run)
+
+    superseded: set[int] = set()
+    for run in runs:
+        if (
+            run.status != "stopped"
+            or run.desired_state != "stopped"
+            or run.stopped_at is None
+            or run.id in dependency_run_ids
+        ):
+            continue
+        identity = (
+            run.strategy_id,
+            run.api_connection_id,
+            run.environment,
+            run.settle,
+            run.contract,
+        )
+        successors = protected_by_identity.get(identity, [])
+        if len(successors) != 1:
+            continue
+        successor = successors[0]
+        if (
+            successor.started_at <= run.started_at
+            or successor.started_at < run.stopped_at
+            or not _position_is_authoritatively_matched(
+                local_positions[successor.id], latest_audit.get(successor.id)
+            )
+        ):
+            continue
+        superseded.add(run.id)
+    return superseded
 
 
 class MarketEngineSnapshotBuilder:
@@ -226,6 +313,8 @@ class MarketEngineSnapshotBuilder:
                         StrategyRun.contract,
                         StrategyRun.status,
                         StrategyRun.desired_state,
+                        StrategyRun.started_at,
+                        StrategyRun.stopped_at,
                         StrategyRun.version,
                     ),
                     selectinload(StrategyRun.side_cycles).load_only(
@@ -562,7 +651,7 @@ class MarketEngineSnapshotBuilder:
             for order in run.orders:
                 intents = intents_by_order.get(order.id, [])
                 if order.status in _UNRESOLVED_ORDER_STATUSES or any(
-                    item.status in _UNRESOLVED_INTENT_STATUSES for item in intents
+                    _intent_keeps_order_pending(order, item) for item in intents
                 ):
                     pending_orders.append(order)
         pending_orders.sort(key=lambda item: item.id)
@@ -630,16 +719,25 @@ class MarketEngineSnapshotBuilder:
                 if item.cycle_id in cycle_run_id_by_id
             }
         )
+        superseded_run_ids = _superseded_stopped_run_ids(
+            runs,
+            local_positions,
+            latest_audit,
+            pending_run_ids | aggregate_run_ids,
+        )
         protected_run_ids = {
             item.id for item in runs if item.status in _PROTECTED_RUN_STATUSES
         }
         relevant_run_ids = (
-            protected_run_ids
-            | nonzero_batch_run_ids
-            | gate_position_run_ids
-            | uncertain_gate_position_run_ids
-            | pending_run_ids
-            | aggregate_run_ids
+            (
+                protected_run_ids
+                | nonzero_batch_run_ids
+                | gate_position_run_ids
+                | uncertain_gate_position_run_ids
+                | pending_run_ids
+                | aggregate_run_ids
+            )
+            - superseded_run_ids
         )
         relevant_runs = [item for item in runs if item.id in relevant_run_ids]
         relevant_run_id_set = {item.id for item in relevant_runs}

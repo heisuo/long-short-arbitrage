@@ -605,6 +605,7 @@ class LiveGroupExecutionWorker:
         )
         try:
             await client.connect()
+            self._aggregation.repair_legacy_target_selection(self._group_id)
             snapshot = self._market_engine_snapshot_builder.build(
                 self._group_id, generation
             )

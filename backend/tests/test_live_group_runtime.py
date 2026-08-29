@@ -575,6 +575,7 @@ async def test_connect_installs_identical_snapshot_into_rust_and_shadow_runtime(
     database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
     settings = settings.model_copy(update={"market_engine_mode": "shadow"})
     installed: list[tuple[str, object]] = []
+    startup: list[str] = []
     snapshot = SimpleNamespace(
         strategy_group_id=ids["group"],
         engine_generation="gen-exact",
@@ -606,8 +607,11 @@ async def test_connect_installs_identical_snapshot_into_rust_and_shadow_runtime(
         authority=build_execution_authority(settings),
         market_engine_client_factory=lambda **_kwargs: Client(),
         market_engine_snapshot_builder=SimpleNamespace(
-            build=lambda _group, _generation: snapshot
+            build=lambda _group, _generation: (startup.append("build"), snapshot)[1]
         ),
+    )
+    worker._aggregation = SimpleNamespace(
+        repair_legacy_target_selection=lambda _group: startup.append("repair")
     )
     worker._market_engine_shadow_runtime = ShadowRuntime()
     worker._repository = SimpleNamespace(
@@ -621,6 +625,7 @@ async def test_connect_installs_identical_snapshot_into_rust_and_shadow_runtime(
 
     assert installed == [("rust", snapshot), ("shadow", snapshot)]
     assert installed[0][1] is installed[1][1]
+    assert startup == ["repair", "build"]
 
 
 @pytest.mark.asyncio

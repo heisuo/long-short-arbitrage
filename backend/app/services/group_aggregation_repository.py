@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 from decimal import Context, Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
+import hashlib
 import json
 import re
 
@@ -323,6 +324,42 @@ class GroupAggregationRepository:
                     GroupTargetSelection.strategy_group_id == strategy_group_id
                 )
             )
+
+    def repair_legacy_target_selection(
+        self, strategy_group_id: int
+    ) -> GroupTargetSelection | None:
+        """Make one migrated selection self-describing without retargeting it."""
+
+        if type(strategy_group_id) is not int or strategy_group_id < 1:
+            raise GroupAggregationValidationError("strategy group id is invalid")
+        with self._database.immediate_session() as session:
+            selection = session.scalar(
+                select(GroupTargetSelection).where(
+                    GroupTargetSelection.strategy_group_id == strategy_group_id
+                )
+            )
+            if selection is None or selection.candidate_material is not None:
+                return selection
+            material = f"{selection.selected_contract}:{selection.selected_side}"
+            digest = hashlib.sha256(material.encode("ascii")).hexdigest()
+            try:
+                validate_target_selection_material(
+                    material=material,
+                    digest=digest,
+                    selection_seed=0,
+                    selected_contract=selection.selected_contract,
+                    selected_side=Side(selection.selected_side),
+                )
+            except (TypeError, ValueError) as error:
+                raise GroupAggregationConflict(
+                    "legacy target selection repair conflicts"
+                ) from error
+            selection.candidate_digest = digest
+            selection.selection_seed = 0
+            selection.candidate_material = material
+            selection.version += 1
+            session.flush()
+            return selection
 
     @staticmethod
     def _signed_decimal(name: str, value: Decimal) -> Decimal:

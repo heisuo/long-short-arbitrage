@@ -259,6 +259,35 @@ def test_target_selection_snapshot_is_versioned_and_stable(tmp_path) -> None:
     assert restored.candidate_digest == digest
 
 
+def test_legacy_target_selection_repair_freezes_selected_identity(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    repo = GroupAggregationRepository(database)
+    with database.session() as session:
+        selection = session.scalar(
+            select(GroupTargetSelection).where(
+                GroupTargetSelection.strategy_group_id == ids["group"]
+            )
+        )
+        selection.candidate_material = None
+        selection.candidate_digest = "f" * 64
+        selection.selection_seed = 41
+        before_version = selection.version
+        session.commit()
+
+    repaired = repo.repair_legacy_target_selection(ids["group"])
+
+    assert repaired is not None
+    assert repaired.selected_contract == "BTC_USDT"
+    assert repaired.selected_side == "long"
+    assert repaired.selection_seed == 0
+    assert repaired.candidate_material == "BTC_USDT:long"
+    assert repaired.candidate_digest == hashlib.sha256(
+        b"BTC_USDT:long"
+    ).hexdigest()
+    assert repaired.version == before_version + 1
+    assert repo.repair_legacy_target_selection(ids["group"]).version == repaired.version
+
+
 @pytest.mark.parametrize("selection_seed", (-1, 2_147_483_648, True))
 def test_target_selection_seed_is_db_safe_and_bounded(tmp_path, selection_seed) -> None:
     database, ids = cross_symbol_context(tmp_path)
