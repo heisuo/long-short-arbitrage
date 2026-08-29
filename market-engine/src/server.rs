@@ -2199,6 +2199,8 @@ where
             ServerFault::SocketIo
         }
     })?;
+    fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o660))
+        .map_err(|_| ServerFault::SocketIo)?;
     publication_hook(PublicationStage::AfterBind, &temp_path);
     let listener_identity = listener_identity(&listener, &temp_path)?;
     let temp_identity = path_socket_identity(&temp_path)?;
@@ -2663,6 +2665,22 @@ mod socket_publication_tests {
         fs::create_dir(&parent).unwrap();
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
         parent.join("market-engine.sock")
+    }
+
+    #[tokio::test]
+    async fn published_socket_is_private_and_group_connectable() {
+        let path = private_test_path("shared-group-mode");
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o750)).unwrap();
+
+        let (listener, lease) = bind_owned_listener_with_hook(&path, |_, _| {}).unwrap();
+
+        let mode = fs::symlink_metadata(&path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o660);
+
+        drop(listener);
+        drop(lease);
+        assert!(!path.exists());
+        fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]
