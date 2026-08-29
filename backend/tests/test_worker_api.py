@@ -140,6 +140,8 @@ def test_compose_market_engine_is_release_only_non_root_and_socket_isolated() ->
         'test: ["CMD-SHELL", "test -S \\"$${MARKET_ENGINE_SOCKET_PATH}\\""]'
         in engine_section
     )
+    assert "interval: 10s" in engine_section
+    assert "retries: 3" in engine_section
     assert "cap_drop:" in engine_section and '      - "ALL"' in engine_section
     assert "APP_MASTER_KEY" not in engine_section
     assert "DATABASE_URL" not in engine_section

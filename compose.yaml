@@ -66,9 +66,9 @@ services:
       - no-new-privileges:true
     healthcheck:
       test: ["CMD-SHELL", "test -S \"$${MARKET_ENGINE_SOCKET_PATH}\""]
-      interval: 1s
+      interval: 10s
       timeout: 1s
-      retries: 30
+      retries: 3
       start_period: 2s
     restart: unless-stopped
 
