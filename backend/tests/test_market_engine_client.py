@@ -883,9 +883,11 @@ async def test_mismatched_candidate_prepared_ack_fails_closed() -> None:
 
 @pytest.mark.asyncio
 async def test_missing_candidate_prepared_ack_times_out_and_poisons_generation() -> None:
-    client, _reader, writer, fence = await _connected_client(
-        handshake_timeout=0.02
-    )
+    client, _reader, writer, fence = await _connected_client()
+    # Keep the deliberately tiny timeout scoped to the missing candidate ack.
+    # Reusing it for the setup snapshot makes this test depend on scheduler
+    # latency before it reaches the behavior under test.
+    client._handshake_timeout = 0.02
     prepared = CandidatePrepared(
         candidate_id="cand-timeout",
         trigger_identity="trigger-timeout",
