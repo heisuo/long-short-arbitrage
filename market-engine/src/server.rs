@@ -1059,6 +1059,33 @@ impl Runtime {
     }
 
     fn health_frame(&self, buffer: &MicroBatchBuffer) -> Result<EngineFrame, ServerFault> {
+        let is_subscribed = |contract: &str| {
+            self.subscribed
+                .iter()
+                .any(|subscribed| subscribed.as_str() == contract)
+        };
+        let symbol_quotes = self
+            .engine
+            .quote_audits()
+            .into_iter()
+            .filter(|audit| is_subscribed(&audit.contract))
+            .collect::<Vec<_>>();
+        let strategy_audits = self
+            .engine
+            .strategy_audits()
+            .map_err(|_| ServerFault::ControlState)?
+            .into_iter()
+            .filter(|audit| is_subscribed(&audit.contract))
+            .collect::<Vec<_>>();
+        let aggregate_audits = self
+            .engine
+            .aggregate_audits()
+            .map_err(|_| ServerFault::ControlState)?
+            .into_iter()
+            .filter(|audit| {
+                is_subscribed(&audit.source_contract) && is_subscribed(&audit.target_contract)
+            })
+            .collect::<Vec<_>>();
         self.outbound(EngineMessage::EngineHealth(json!({
             "ws_generation": self.ws_generation,
             "plan_epoch": self.plan_epoch,
@@ -1084,11 +1111,9 @@ impl Runtime {
                 .filter(|value| self.emitted_resnapshot_id.as_deref() == Some(value.request_id.as_str()))
                 .map(|value| value.reason.as_str()),
             "faults": self.faults,
-            "symbol_quotes": self.engine.quote_audits(),
-            "strategy_audits": self.engine.strategy_audits()
-                .map_err(|_| ServerFault::ControlState)?,
-            "aggregate_audits": self.engine.aggregate_audits()
-                .map_err(|_| ServerFault::ControlState)?,
+            "symbol_quotes": symbol_quotes,
+            "strategy_audits": strategy_audits,
+            "aggregate_audits": aggregate_audits,
         })))
     }
 }

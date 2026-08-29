@@ -1606,6 +1606,37 @@ async fn health_reports_batch_and_buffer_counters_without_tick_level_socket_writ
 }
 
 #[tokio::test]
+async fn pre_subscription_health_omits_contract_scoped_audits() {
+    let path = socket_path("health-before-subscription");
+    let mut gate = fake_gate();
+    let mut server_config = config(&path);
+    server_config.health_interval = Duration::from_millis(10);
+    let task = tokio::spawn(run_with_connector(
+        server_config,
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", true)).await;
+    let _subscription_request = gate.outbound.recv().await.unwrap();
+
+    loop {
+        let frame = next_message(&mut control, "engine_health").await;
+        let EngineMessage::EngineHealth(payload) = frame.message else {
+            unreachable!();
+        };
+        if payload["plan_epoch"] == 1 {
+            assert_eq!(payload["subscriptions"], serde_json::json!([]));
+            assert_eq!(payload["strategy_audits"], serde_json::json!([]));
+            assert_eq!(payload["aggregate_audits"], serde_json::json!([]));
+            break;
+        }
+    }
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
 async fn websocket_ping_updates_public_socket_activity_without_quote_freshness_side_effects() {
     let path = socket_path("ping-health");
     let mut gate = fake_gate();
