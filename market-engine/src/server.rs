@@ -349,6 +349,23 @@ impl ExecutionLatch {
     }
 }
 
+#[derive(Clone)]
+struct ControlOutbound {
+    critical: mpsc::Sender<EngineFrame>,
+    health: watch::Sender<Option<EngineFrame>>,
+}
+
+impl ControlOutbound {
+    fn publish_critical(&self, frame: EngineFrame) -> Result<(), ServerFault> {
+        self.health.send_replace(None);
+        emit(&self.critical, frame)
+    }
+
+    fn publish_health(&self, frame: EngineFrame) {
+        self.health.send_replace(Some(frame));
+    }
+}
+
 impl Runtime {
     fn new() -> Self {
         Self {
@@ -575,10 +592,7 @@ impl Runtime {
             .map(Some)
     }
 
-    fn publish_resnapshot(
-        &mut self,
-        outbound: &mpsc::Sender<EngineFrame>,
-    ) -> Result<bool, ServerFault> {
+    fn publish_resnapshot(&mut self, outbound: &ControlOutbound) -> Result<bool, ServerFault> {
         let Some(request) = self.resnapshot.clone() else {
             return Ok(false);
         };
@@ -586,7 +600,7 @@ impl Runtime {
         let Some(frame) = self.resnapshot_frame(request)? else {
             return Ok(false);
         };
-        emit(outbound, frame)?;
+        outbound.publish_critical(frame)?;
         self.emitted_resnapshot_id = Some(request_id);
         Ok(true)
     }
@@ -759,11 +773,14 @@ async fn supervise(
     let cancellation = latch.cancellation.clone();
     let buffer = Arc::new(MicroBatchBuffer::new(config.market_buffer_capacity));
     let (outbound_tx, outbound_rx) = mpsc::channel(config.candidate_queue_capacity);
-    let outbound_guard = outbound_tx.clone();
+    let (health_tx, health_rx) = watch::channel(None);
+    let outbound = ControlOutbound {
+        critical: outbound_tx,
+        health: health_tx,
+    };
+    let outbound_guard = outbound.clone();
     let (control_tx, control_rx) = mpsc::channel(config.control_queue_capacity);
     let control_guard = control_tx.clone();
-    let (health_tx, health_rx) = watch::channel(None);
-    let health_guard = health_tx.clone();
     let (plan_tx, plan_rx) = watch::channel(SubscriptionPlan {
         epoch: 0,
         desired: BTreeSet::new(),
@@ -783,7 +800,7 @@ async fn supervise(
             control_rx,
             Arc::clone(&runtime),
             Arc::clone(&buffer),
-            outbound_tx.clone(),
+            outbound.clone(),
             plan_tx,
             cancellation.clone(),
         ),
@@ -801,7 +818,7 @@ async fn supervise(
             plan_rx,
             Arc::clone(&runtime),
             Arc::clone(&buffer),
-            outbound_tx.clone(),
+            outbound.clone(),
             config.ping_interval,
             config.ping_timeout,
             cancellation.clone(),
@@ -814,7 +831,7 @@ async fn supervise(
         batch_loop(
             Arc::clone(&runtime),
             Arc::clone(&buffer),
-            outbound_tx.clone(),
+            outbound.clone(),
             cancellation.clone(),
             latch.clone(),
         ),
@@ -825,7 +842,7 @@ async fn supervise(
         health_loop(
             Arc::clone(&runtime),
             buffer,
-            health_tx,
+            outbound,
             config.health_interval,
             cancellation.clone(),
         ),
@@ -844,7 +861,6 @@ async fn supervise(
     if joined.is_none() {
         drop(control_guard);
         drop(outbound_guard);
-        drop(health_guard);
         drop(plan_guard);
         let drain = async { while tasks.join_next().await.is_some() {} };
         let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
@@ -853,7 +869,6 @@ async fn supervise(
     let joined = joined.flatten();
     drop(control_guard);
     drop(outbound_guard);
-    drop(health_guard);
     drop(plan_guard);
     let fallback = match joined {
         Some(Ok(Err(error))) => error,
@@ -918,7 +933,7 @@ async fn control_handler(
     mut inbound: mpsc::Receiver<Vec<u8>>,
     runtime: Arc<Mutex<Runtime>>,
     buffer: Arc<MicroBatchBuffer>,
-    outbound: mpsc::Sender<EngineFrame>,
+    outbound: ControlOutbound,
     plan_tx: watch::Sender<SubscriptionPlan>,
     cancellation: CancellationToken,
 ) -> Result<(), ServerFault> {
@@ -1103,7 +1118,7 @@ fn apply_engine_update(
 
 fn capture_and_publish_resnapshot(
     state: &mut Runtime,
-    outbound: &mpsc::Sender<EngineFrame>,
+    outbound: &ControlOutbound,
 ) -> Result<(), ServerFault> {
     state.capture_engine_resnapshot()?;
     state.publish_resnapshot(outbound)?;
@@ -1143,7 +1158,7 @@ async fn gate_loop(
     mut plan_rx: watch::Receiver<SubscriptionPlan>,
     runtime: Arc<Mutex<Runtime>>,
     buffer: Arc<MicroBatchBuffer>,
-    outbound: mpsc::Sender<EngineFrame>,
+    outbound: ControlOutbound,
     ping_interval: Duration,
     ping_timeout: Duration,
     cancellation: CancellationToken,
@@ -1350,7 +1365,7 @@ async fn send_requests(
 async fn update_subscriptions_and_ready(
     runtime: &Arc<Mutex<Runtime>>,
     gate: &GatePublicStream,
-    outbound: &mpsc::Sender<EngineFrame>,
+    outbound: &ControlOutbound,
     latch: &ExecutionLatch,
 ) -> Result<(), ServerFault> {
     {
@@ -1375,7 +1390,7 @@ async fn update_subscriptions_and_ready(
                 .seed_quotes(quotes)
                 .map_err(|_| ServerFault::ControlState)?;
             let frame = state.ready_frame()?;
-            emit(outbound, frame)?;
+            outbound.publish_critical(frame)?;
             state.ready = true;
             state.ready_announced = true;
             state.seed_quotes.clear();
@@ -1387,7 +1402,7 @@ async fn update_subscriptions_and_ready(
 async fn batch_loop(
     runtime: Arc<Mutex<Runtime>>,
     buffer: Arc<MicroBatchBuffer>,
-    outbound: mpsc::Sender<EngineFrame>,
+    outbound: ControlOutbound,
     cancellation: CancellationToken,
     latch: ExecutionLatch,
 ) -> Result<(), ServerFault> {
@@ -1436,7 +1451,7 @@ async fn batch_loop(
 fn finish_batch(
     state: &mut Runtime,
     latch: &ExecutionLatch,
-    outbound: &mpsc::Sender<EngineFrame>,
+    outbound: &ControlOutbound,
     candidates: Vec<OrderCandidate>,
     event_count: usize,
     elapsed: Duration,
@@ -1452,7 +1467,7 @@ fn finish_batch(
             break;
         }
         let frame = state.outbound(EngineMessage::OrderCandidate(Box::new(candidate)))?;
-        emit(outbound, frame)?;
+        outbound.publish_critical(frame)?;
         state.candidate_count = state.candidate_count.saturating_add(1);
     }
     Ok(())
@@ -1461,7 +1476,7 @@ fn finish_batch(
 async fn health_loop(
     runtime: Arc<Mutex<Runtime>>,
     buffer: Arc<MicroBatchBuffer>,
-    health: watch::Sender<Option<EngineFrame>>,
+    outbound: ControlOutbound,
     period: Duration,
     cancellation: CancellationToken,
 ) -> Result<(), ServerFault> {
@@ -1472,14 +1487,12 @@ async fn health_loop(
         tokio::select! {
             _ = cancellation.cancelled() => return Ok(()),
             _ = interval.tick() => {
-                let frame = {
-                    let state = runtime.lock().await;
-                    if state.phase != ControlPhase::Running {
-                        continue;
-                    }
-                    state.health_frame(&buffer)?
-                };
-                health.send_replace(Some(frame));
+                let state = runtime.lock().await;
+                if state.phase != ControlPhase::Running {
+                    continue;
+                }
+                let frame = state.health_frame(&buffer)?;
+                outbound.publish_health(frame);
             }
         }
     }
@@ -1850,7 +1863,7 @@ mod socket_publication_tests {
             quote_received_at: 1,
             config_version: 1,
             position_version: 1,
-            aggregate_group_version: 0,
+            aggregate_group_version: 1,
             calculation_evidence: CalculationEvidence {
                 trigger_price: Fixed18::parse("101").unwrap(),
                 bid: Fixed18::parse("100").unwrap(),
@@ -1903,6 +1916,172 @@ mod socket_publication_tests {
         payload["resnapshot_reason"].clone()
     }
 
+    fn message_kind(message: &EngineMessage) -> &'static str {
+        match message {
+            EngineMessage::EngineReady(_) => "engine_ready",
+            EngineMessage::OrderCandidate(_) => "order_candidate",
+            EngineMessage::EngineHealth(_) => "engine_health",
+            EngineMessage::ResnapshotRequired(_) => "resnapshot_required",
+        }
+    }
+
+    async fn read_wire_frame(stream: &mut UnixStream) -> EngineFrame {
+        let length = stream.read_u32().await.unwrap() as usize;
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        decode_frame(&body).unwrap()
+    }
+
+    async fn assert_preloaded_health_does_not_follow_critical(
+        mut old_health: EngineFrame,
+        mut critical: EngineFrame,
+        expected_kind: &str,
+    ) {
+        let same_millisecond = 1_786_330_923_223_u64;
+        old_health.header.sent_at = same_millisecond;
+        critical.header.sent_at = same_millisecond;
+        let (critical_tx, critical_rx) = mpsc::channel(2);
+        let (health_tx, health_rx) = watch::channel(None);
+        let outbound = ControlOutbound {
+            critical: critical_tx,
+            health: health_tx,
+        };
+        outbound.publish_health(old_health);
+        outbound.publish_critical(critical).unwrap();
+        let (mut client, engine) = UnixStream::pair().unwrap();
+        let (_, writer) = tokio::io::split(engine);
+        let cancellation = CancellationToken::new();
+        let task = tokio::spawn(control_writer(
+            writer,
+            critical_rx,
+            health_rx,
+            cancellation.clone(),
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(1), read_wire_frame(&mut client))
+            .await
+            .expect("critical frame was not written");
+        assert_eq!(message_kind(&first.message), expected_kind);
+        let stale = tokio::time::timeout(Duration::from_millis(50), read_wire_frame(&mut client))
+            .await
+            .ok();
+        cancellation.cancel();
+        assert_eq!(task.await.unwrap(), Ok(()));
+        if let Some(stale) = stale {
+            panic!("{} followed {expected_kind}", message_kind(&stale.message));
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_resnapshot_invalidates_same_millisecond_pretransition_health() {
+        let mut runtime = runtime_with_unpublished_resnapshot("version_gap");
+        runtime.ready = true;
+        let old_health = runtime.health_frame(&MicroBatchBuffer::new(1)).unwrap();
+        let request = runtime.resnapshot.clone().unwrap();
+        let critical = runtime.resnapshot_frame(request).unwrap().unwrap();
+
+        assert_preloaded_health_does_not_follow_critical(
+            old_health,
+            critical,
+            "resnapshot_required",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn engine_ready_invalidates_same_millisecond_pretransition_health() {
+        let mut runtime = runtime_with_unpublished_resnapshot("placeholder");
+        runtime.resnapshot = None;
+        let old_health = runtime.health_frame(&MicroBatchBuffer::new(1)).unwrap();
+        let critical = runtime.ready_frame().unwrap();
+
+        assert_preloaded_health_does_not_follow_critical(old_health, critical, "engine_ready")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn order_candidate_invalidates_same_millisecond_pretransition_health() {
+        let mut runtime = runtime_with_unpublished_resnapshot("placeholder");
+        runtime.resnapshot = None;
+        runtime.ready = true;
+        let old_health = runtime.health_frame(&MicroBatchBuffer::new(1)).unwrap();
+        let critical = runtime
+            .outbound(EngineMessage::OrderCandidate(Box::new(candidate())))
+            .unwrap();
+
+        assert_preloaded_health_does_not_follow_critical(old_health, critical, "order_candidate")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn health_captured_before_transition_cannot_be_published_after_critical() {
+        let mut runtime = runtime_with_unpublished_resnapshot("version_gap");
+        runtime.ready = true;
+        let runtime = Arc::new(Mutex::new(runtime));
+        let buffer = Arc::new(MicroBatchBuffer::new(1));
+        let same_millisecond = 1_786_330_923_223_u64;
+        let (critical_tx, critical_rx) = mpsc::channel(2);
+        let (health_tx, health_rx) = watch::channel(None);
+        let outbound = ControlOutbound {
+            critical: critical_tx,
+            health: health_tx,
+        };
+        let captured = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let transition_attempted = Arc::new(tokio::sync::Notify::new());
+        let health_task = tokio::spawn({
+            let runtime = Arc::clone(&runtime);
+            let buffer = Arc::clone(&buffer);
+            let outbound = outbound.clone();
+            let captured = Arc::clone(&captured);
+            let release = Arc::clone(&release);
+            async move {
+                let state = runtime.lock().await;
+                let mut frame = state.health_frame(&buffer).unwrap();
+                frame.header.sent_at = same_millisecond;
+                captured.notify_one();
+                release.notified().await;
+                outbound.publish_health(frame);
+            }
+        });
+        captured.notified().await;
+        let transition_task = tokio::spawn({
+            let runtime = Arc::clone(&runtime);
+            let outbound = outbound.clone();
+            let transition_attempted = Arc::clone(&transition_attempted);
+            async move {
+                transition_attempted.notify_one();
+                let mut state = runtime.lock().await;
+                state.publish_resnapshot(&outbound).unwrap();
+            }
+        });
+        transition_attempted.notified().await;
+        release.notify_one();
+        health_task.await.unwrap();
+        transition_task.await.unwrap();
+        let (mut client, engine) = UnixStream::pair().unwrap();
+        let (_, writer) = tokio::io::split(engine);
+        let cancellation = CancellationToken::new();
+        let task = tokio::spawn(control_writer(
+            writer,
+            critical_rx,
+            health_rx,
+            cancellation.clone(),
+        ));
+
+        let first = read_wire_frame(&mut client).await;
+        assert_eq!(message_kind(&first.message), "resnapshot_required");
+        let stale = tokio::time::timeout(Duration::from_millis(50), read_wire_frame(&mut client))
+            .await
+            .ok();
+        cancellation.cancel();
+        assert_eq!(task.await.unwrap(), Ok(()));
+        assert!(
+            stale.is_none(),
+            "delayed stale health followed the critical frame"
+        );
+    }
+
     #[test]
     fn health_hides_unpublished_control_resnapshot() {
         let runtime = runtime_with_unpublished_resnapshot("version_gap");
@@ -1931,11 +2110,15 @@ mod socket_publication_tests {
     #[test]
     fn failed_resnapshot_enqueue_does_not_leave_a_published_marker() {
         let mut runtime = runtime_with_unpublished_resnapshot("version_gap");
-        let (outbound, _received) = mpsc::channel(1);
+        let old_health = runtime.health_frame(&MicroBatchBuffer::new(1)).unwrap();
+        let (critical, _received) = mpsc::channel(1);
+        let (health, health_rx) = watch::channel(None);
+        let outbound = ControlOutbound { critical, health };
+        outbound.publish_health(old_health);
         let filler = runtime
             .outbound(EngineMessage::EngineHealth(serde_json::json!({})))
             .unwrap();
-        outbound.try_send(filler).unwrap();
+        outbound.critical.try_send(filler).unwrap();
 
         assert_eq!(
             runtime.publish_resnapshot(&outbound),
@@ -1943,6 +2126,7 @@ mod socket_publication_tests {
         );
         assert_eq!(runtime.emitted_resnapshot_id, None);
         assert!(health_resnapshot_reason(&runtime).is_null());
+        assert!(health_rx.borrow().is_none());
     }
 
     fn private_test_path(label: &str) -> PathBuf {
@@ -2240,7 +2424,9 @@ mod socket_publication_tests {
         runtime.ready = true;
         runtime.ready_announced = true;
         let latch = ExecutionLatch::new();
-        let (outbound, mut received) = mpsc::channel(1);
+        let (critical, mut received) = mpsc::channel(1);
+        let (health, _health_rx) = watch::channel(None);
+        let outbound = ControlOutbound { critical, health };
         let overrun = MICRO_BATCH_PERIOD + Duration::from_millis(1);
 
         for _ in 0..2 {

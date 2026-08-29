@@ -594,9 +594,12 @@ async fn reason_health_after_typed_without_duplicate(
                     "duplicate typed resnapshot request {} for {expected_reason}",
                     request.request_id
                 ),
-                EngineMessage::EngineHealth(payload)
-                    if payload["resnapshot_reason"].as_str() == Some(expected_reason) =>
-                {
+                EngineMessage::EngineHealth(payload) => {
+                    assert_eq!(
+                        payload["resnapshot_reason"].as_str(),
+                        Some(expected_reason),
+                        "stale health followed the typed resnapshot request"
+                    );
                     return;
                 }
                 _ => {}
