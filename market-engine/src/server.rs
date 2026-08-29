@@ -29,7 +29,7 @@ use tokio::{
     task::JoinSet,
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{
         Message,
         client::IntoClientRequest,
@@ -567,6 +567,23 @@ pub trait GateConnector: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RealGateConnector;
 
+const GATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+static GATE_TLS_PROTOCOL_VERSIONS: &[&rustls::SupportedProtocolVersion] =
+    &[&rustls::version::TLS12];
+
+fn gate_tls_protocol_versions() -> &'static [&'static rustls::SupportedProtocolVersion] {
+    GATE_TLS_PROTOCOL_VERSIONS
+}
+
+fn gate_tls_connector() -> Connector {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder_with_protocol_versions(gate_tls_protocol_versions())
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Connector::Rustls(Arc::new(config))
+}
+
 struct RealGateConnection {
     socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
 }
@@ -585,8 +602,13 @@ impl GateConnector for RealGateConnector {
                 HeaderValue::from_str(value).map_err(|_| ServerFault::GateProtocol)?,
             );
         }
-        let (socket, _) = connect_async(request)
+        // Gate's futures endpoint currently closes TLS 1.3 ClientHello messages;
+        // use its negotiated TLS 1.2 path and bound reconnect latency.
+        let connect =
+            connect_async_tls_with_config(request, None, false, Some(gate_tls_connector()));
+        let (socket, _) = tokio::time::timeout(GATE_CONNECT_TIMEOUT, connect)
             .await
+            .map_err(|_| ServerFault::GateDisconnected)?
             .map_err(|_| ServerFault::GateDisconnected)?;
         Ok(Box::new(RealGateConnection { socket }))
     }
@@ -2713,6 +2735,14 @@ mod socket_publication_tests {
         let builder = std::panic::catch_unwind(rustls::ClientConfig::builder);
 
         assert!(builder.is_ok());
+    }
+
+    #[test]
+    fn gate_tls_protocols_are_limited_to_gate_compatible_tls12() {
+        let versions = gate_tls_protocol_versions();
+
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, rustls::ProtocolVersion::TLSv1_2);
     }
 
     #[tokio::test]

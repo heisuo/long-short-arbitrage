@@ -256,6 +256,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "uuid",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
