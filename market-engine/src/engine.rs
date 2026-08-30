@@ -16,11 +16,12 @@ use crate::{
         DomainError, Side,
         cross_symbol::{
             AggregationMode, BatchQuote, CombinedPnlFormula, CrossSymbolPlanSnapshot,
-            TargetAllocation, TargetAllocationBatch, TargetCandidate, TargetIdentity,
-            TargetSelection, aggregation_mode, allocate_target_contracts,
-            calculation_evidence as cross_calculation_evidence, executable_close,
-            floating_loss_layers, parse_target_identity_material, select_target,
-            source_notional_value, target_contracts,
+            PriceDepthInput, PriceDepthRule, TargetAllocation, TargetAllocationBatch,
+            TargetCandidate, TargetIdentity, TargetSelection, aggregation_mode,
+            allocate_target_contracts, calculation_evidence as cross_calculation_evidence,
+            current_price_depth, executable_close, parse_target_identity_material,
+            select_target, source_notional_value,
+            target_contracts,
         },
         ledger::{VirtualBatch, effective_aggregate_tail_layer, select_aggregate_slice},
         pricing::{contracts_for_margin, round_half_up_to_step},
@@ -1281,13 +1282,13 @@ impl StrategyEngine {
                 .cycles
                 .get(&cycle.id)
                 .ok_or(EngineFault::InvalidSnapshot)?;
-            let symbol_share = state
+            let symbol = state
                 .snapshot
                 .symbols
                 .iter()
                 .find(|symbol| symbol.id == run.symbol_id)
-                .map(|symbol| symbol.first_order_share)
                 .ok_or(EngineFault::InvalidSnapshot)?;
+            let symbol_share = symbol.first_order_share;
             let cycle_side = side(&cycle.side)?;
             let batches = self.active_batches(cycle.id)?;
             let dynamic_layer = match state.quotes.get(&run.contract).copied() {
@@ -1301,7 +1302,24 @@ impl StrategyEngine {
                             average_price: batch.average_price,
                         })
                         .collect::<Vec<_>>();
-                    Some(floating_loss_layers(&batch_quotes, cycle_side, close)?)
+                    let depth_rules = state
+                        .snapshot
+                        .replenishment_rules
+                        .iter()
+                        .map(|rule| PriceDepthRule {
+                            layer_no: rule.layer_no,
+                            gap_rate: rule.price_gap_rate,
+                        })
+                        .collect::<Vec<_>>();
+                    Some(current_price_depth(&PriceDepthInput {
+                        side: cycle_side,
+                        close_price: close,
+                        batches: &batch_quotes,
+                        last_fill_price: cycle.last_fill_price,
+                        next_layer: cycle.next_layer,
+                        rules: &depth_rules,
+                        max_layers: symbol.max_layers,
+                    })?)
                 }
                 Some(_) => Some(0),
                 None => None,
@@ -2744,8 +2762,10 @@ impl StrategyEngine {
             .map(|quote| quote.received_at)
             .ok_or(EngineFault::UnknownContract)?;
         let fallback_mode = match mode {
-            AggregationMode::CrossSymbol => "cross_symbol",
-            AggregationMode::SameSymbolFallback => "same_symbol",
+            AggregationMode::CrossContract => "cross_symbol",
+            AggregationMode::SameDirection | AggregationMode::SameContractCrossSide => {
+                "same_symbol"
+            }
             AggregationMode::Ordinary => return Err(EngineFault::Domain),
         };
         let material = format!(
@@ -3602,8 +3622,12 @@ impl StrategyEngine {
             .get(&group.id)
             .cloned()
             .ok_or(EngineFault::InvalidSnapshot)?;
-        if aggregation_mode(&group.source_contract, &group.target_contract)?
-            == AggregationMode::SameSymbolFallback
+        if aggregation_mode(
+            &group.source_contract,
+            source_side,
+            &group.target_contract,
+            side(&group.target_side)?,
+        )? != AggregationMode::CrossContract
         {
             let target_tracker = state
                 .snapshot
@@ -3623,7 +3647,12 @@ impl StrategyEngine {
                 group.target_cycle_id,
                 &target_tracker,
                 &fingerprint,
-                AggregationMode::SameSymbolFallback,
+                aggregation_mode(
+                    &group.source_contract,
+                    source_side,
+                    &group.target_contract,
+                    side(&group.target_side)?,
+                )?,
                 event,
             )?;
             return Ok(Vec::new());
@@ -3651,7 +3680,12 @@ impl StrategyEngine {
             || selected.candidate_digest != prior.candidate_digest
             || selected.selection_seed != prior.selection_seed
             || selected.candidate_material != prior.candidate_material;
-        let mode = aggregation_mode(&group.source_contract, &selected.contract)?;
+        let mode = aggregation_mode(
+            &group.source_contract,
+            source_side,
+            &selected.contract,
+            selected.side,
+        )?;
         let target_side = selected.side;
         let target_cycle_id = self.target_cycle(&selected.contract, target_side)?;
         let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
@@ -3765,7 +3799,7 @@ impl StrategyEngine {
             .and_then(|state| state.aggregates.get_mut(&id))
             .ok_or(EngineFault::InvalidSnapshot)?
             .clone_from(&tracker);
-        if plan_changed || mode == AggregationMode::SameSymbolFallback {
+        if plan_changed || mode != AggregationMode::CrossContract {
             self.latch_cross_symbol_transition(
                 &group,
                 &selected,
@@ -4373,10 +4407,27 @@ impl StrategyEngine {
                     let active_layers =
                         u8::try_from(batches.len()).map_err(|_| EngineFault::Domain)?;
                     let close = executable_close(cycle_side, quote.bid, quote.ask)?;
+                    let depth_rules = state
+                        .snapshot
+                        .replenishment_rules
+                        .iter()
+                        .map(|rule| PriceDepthRule {
+                            layer_no: rule.layer_no,
+                            gap_rate: rule.price_gap_rate,
+                        })
+                        .collect::<Vec<_>>();
                     let candidate = TargetCandidate {
                         contract: symbol.contract.clone(),
                         side: cycle_side,
-                        loss_layers: floating_loss_layers(&batches, cycle_side, close)?,
+                        loss_layers: current_price_depth(&PriceDepthInput {
+                            side: cycle_side,
+                            close_price: close,
+                            batches: &batches,
+                            last_fill_price: cycle.last_fill_price,
+                            next_layer: cycle.next_layer,
+                            rules: &depth_rules,
+                            max_layers: symbol.max_layers,
+                        })?,
                         active_layers,
                     };
                     if candidates

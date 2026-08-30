@@ -13,13 +13,13 @@ from app.core.database import Database
 from app.domain.execution.group_aggregation import (
     AggregationMode,
     aggregation_mode,
-    floating_loss_layer_count,
     minimum_target_contract_is_safe,
     plan_cross_symbol_quantity,
     select_group_target,
     target_candidate_digest,
     target_candidate_material,
 )
+from app.domain.execution.price_depth import PriceDepthRule, current_price_depth
 from app.domain.execution.types import (
     BatchQuote,
     Side,
@@ -32,8 +32,10 @@ from app.models import (
     ExecutionCycleRuntime,
     SideCycle,
     StrategyGroup,
+    StrategyGroupReplenishmentRule,
     StrategyGroupSymbol,
     StrategyRun,
+    StrategyConfig,
     VirtualBatch,
 )
 from app.services.group_aggregation_repository import (
@@ -71,6 +73,10 @@ class _SideContext:
     reference_price: Decimal
     multiplier: Decimal
     size_step: Decimal
+    last_fill_price: Decimal | None
+    next_layer: int
+    max_layers: int
+    depth_rules: tuple[PriceDepthRule, ...]
 
     @property
     def active_layers(self) -> int:
@@ -136,6 +142,17 @@ class GroupCrossSymbolCoordinator:
                     .order_by(StrategyGroupSymbol.id)
                 ).all()
             )
+            depth_rules = tuple(
+                PriceDepthRule(
+                    layer_no=item.layer_no,
+                    gap_rate=item.price_gap_rate,
+                )
+                for item in session.scalars(
+                    select(StrategyGroupReplenishmentRule)
+                    .where(StrategyGroupReplenishmentRule.group_id == group.id)
+                    .order_by(StrategyGroupReplenishmentRule.layer_no)
+                )
+            )
             for symbol in symbols:
                 run = session.scalar(
                     select(StrategyRun)
@@ -157,7 +174,13 @@ class GroupCrossSymbolCoordinator:
                     .order_by(ContractCache.synced_at.desc())
                     .limit(1)
                 )
-                if run is None or rule is None or rule.status != "trading":
+                strategy = session.get(StrategyConfig, symbol.strategy_id)
+                if (
+                    run is None
+                    or rule is None
+                    or rule.status != "trading"
+                    or strategy is None
+                ):
                     continue
                 cycles = list(
                     session.scalars(
@@ -224,6 +247,10 @@ class GroupCrossSymbolCoordinator:
                             reference_price=runtime.rolling_base_reference_average_price,
                             multiplier=rule.quanto_multiplier,
                             size_step=rule.order_size_step,
+                            last_fill_price=cycle.last_fill_price,
+                            next_layer=cycle.next_layer,
+                            max_layers=strategy.max_layers,
+                            depth_rules=depth_rules,
                         )
                     )
             session.expunge(group)
@@ -241,10 +268,14 @@ class GroupCrossSymbolCoordinator:
             if not context.target_enabled:
                 continue
             quote = quotes[context.contract]
-            losses = floating_loss_layer_count(
-                context.batches,
+            losses = current_price_depth(
                 side=Side(context.side),
                 close_price=self._close_price(context, quote),
+                batches=context.batches,
+                last_fill_price=context.last_fill_price,
+                next_layer=context.next_layer,
+                rules=context.depth_rules,
+                max_layers=context.max_layers,
             )
             candidates.append(
                 (
@@ -476,8 +507,13 @@ class GroupCrossSymbolCoordinator:
                 ):
                     continue
                 if (
-                    aggregation_mode(source.contract, target.contract)
-                    is AggregationMode.SAME_SYMBOL_FALLBACK
+                    aggregation_mode(
+                        source.contract,
+                        Side(source.side),
+                        target.contract,
+                        Side(target.side),
+                    )
+                    is not AggregationMode.CROSS_CONTRACT
                 ):
                     continue
                 quote = quotes[source.contract]

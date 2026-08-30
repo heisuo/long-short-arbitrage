@@ -31,6 +31,7 @@ from app.domain.execution.pricing import (
     round_half_up_to_step,
     round_trigger_price,
 )
+from app.domain.execution.price_depth import PriceDepthRule, current_price_depth
 from app.domain.execution.replenishment import advance_replenishment
 from app.domain.execution.take_profit import (
     DEFAULT_TIERS,
@@ -395,6 +396,36 @@ def _run_cross_symbol_floating_layers(value: dict[str, Any]) -> int:
     )
 
 
+def _run_cross_symbol_price_depth(value: dict[str, Any]) -> int:
+    batches = tuple(
+        BatchQuote(
+            batch_id=item["id"],
+            remaining_quantity=Decimal(item["remaining_quantity"]),
+            average_price=Decimal(item["average_price"]),
+        )
+        for item in value["batches"]
+    )
+    return current_price_depth(
+        side=_side(value["side"]),
+        close_price=Decimal(value["close_price"]),
+        batches=batches,
+        last_fill_price=(
+            None
+            if value["last_fill_price"] is None
+            else Decimal(value["last_fill_price"])
+        ),
+        next_layer=value["next_layer"],
+        rules=tuple(
+            PriceDepthRule(
+                layer_no=item["layer_no"],
+                gap_rate=Decimal(item["gap_rate"]),
+            )
+            for item in value["rules"]
+        ),
+        max_layers=value["max_layers"],
+    )
+
+
 def _run_cross_symbol_plan(value: dict[str, Any]) -> dict[str, Any]:
     source_close_price = CrossSymbolExecutor._close_price(
         value["source_side"],
@@ -493,7 +524,10 @@ def _run_cross_symbol_mode(value: dict[str, Any]) -> dict[str, Any]:
         return {"mode": "ordinary", "selection": None}
     return {
         "mode": aggregation_mode(
-            value["source_contract"], selected["symbol"]
+            value["source_contract"],
+            _side(value["source_side"]),
+            selected["symbol"],
+            _side(selected["side"]),
         ).value,
         "selection": selected,
     }
@@ -515,6 +549,7 @@ RUNNERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "ledger_allocate": _run_ledger_allocate,
     "cross_symbol_select": _run_cross_symbol_select,
     "cross_symbol_floating_layers": _run_cross_symbol_floating_layers,
+    "cross_symbol_price_depth": _run_cross_symbol_price_depth,
     "cross_symbol_plan": _run_cross_symbol_plan,
     "cross_symbol_allocation": _run_cross_symbol_allocation,
     "cross_symbol_mode": _run_cross_symbol_mode,
@@ -649,6 +684,44 @@ def _cross_symbol_case_definitions() -> list[tuple[str, str, str, dict[str, Any]
         for index in range(1, 8)
     ]
     return [
+        (
+            "cross_symbol.price_depth.short_unfilled_boundaries",
+            "cross_symbol_price_depth",
+            "current_price_depth",
+            {
+                "side": "short",
+                "close_price": "106.2",
+                "batches": [_cross_batch(1, 1, "1", "1", "100")],
+                "last_fill_price": "100",
+                "next_layer": 1,
+                "rules": [
+                    {"layer_no": layer, "gap_rate": "2"}
+                    for layer in range(1, 4)
+                ],
+                "max_layers": 3,
+            },
+        ),
+        (
+            "cross_symbol.price_depth.rebound_real_losses",
+            "cross_symbol_price_depth",
+            "current_price_depth",
+            {
+                "side": "long",
+                "close_price": "99",
+                "batches": [
+                    _cross_batch(1, 1, "1", "1", "100"),
+                    _cross_batch(2, 2, "1", "1", "98"),
+                    _cross_batch(3, 3, "1", "1", "96"),
+                ],
+                "last_fill_price": "96",
+                "next_layer": 3,
+                "rules": [
+                    {"layer_no": layer, "gap_rate": "2"}
+                    for layer in range(1, 5)
+                ],
+                "max_layers": 4,
+            },
+        ),
         (
             "cross_symbol.layers.long_boundary_five",
             "cross_symbol_floating_layers",
@@ -867,6 +940,7 @@ def _cross_symbol_case_definitions() -> list[tuple[str, str, str, dict[str, Any]
             "select_group_target",
             {
                 "source_contract": "SOXL_USDT",
+                "source_side": "long",
                 "selection_seed": 0,
                 "candidates": [
                     {"symbol": "SOXL_USDT", "side": "long", "loss_layers": 6, "active_layers": 8},

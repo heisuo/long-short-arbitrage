@@ -10,9 +10,11 @@ from app.domain.execution.group_aggregation import (
     floating_loss_layer_count,
     minimum_target_contract_is_safe,
     plan_cross_symbol_quantity,
+    plan_reference_target_quantity,
     select_group_target,
     target_candidate_identities,
 )
+from app.domain.execution.price_depth import PriceDepthRule, current_price_depth
 from app.domain.execution.types import (
     BatchQuote,
     PnlLeg,
@@ -50,6 +52,92 @@ def test_floating_loss_count_uses_executable_close_price_for_each_side():
 
     assert floating_loss_layer_count(batches, side=Side.LONG, close_price=D("95")) == 1
     assert floating_loss_layer_count(batches, side=Side.SHORT, close_price=D("95")) == 1
+
+
+def depth_rules(*gaps: str) -> tuple[PriceDepthRule, ...]:
+    return tuple(
+        PriceDepthRule(layer_no=index, gap_rate=D(gap))
+        for index, gap in enumerate(gaps, start=1)
+    )
+
+
+def test_price_depth_counts_short_base_and_crossed_unfilled_boundaries():
+    assert current_price_depth(
+        side=Side.SHORT,
+        close_price=D("106.2"),
+        batches=(BatchQuote(1, D("1"), D("100")),),
+        last_fill_price=D("100"),
+        next_layer=1,
+        rules=depth_rules("2", "2", "2"),
+        max_layers=3,
+    ) == 4
+
+
+def test_price_depth_mirrors_unfilled_boundaries_for_long_side():
+    assert current_price_depth(
+        side=Side.LONG,
+        close_price=D("93.8"),
+        batches=(BatchQuote(1, D("1"), D("100")),),
+        last_fill_price=D("100"),
+        next_layer=1,
+        rules=depth_rules("2", "2", "2"),
+        max_layers=3,
+    ) == 4
+
+
+def test_price_depth_rebound_counts_only_currently_losing_real_batches():
+    assert current_price_depth(
+        side=Side.LONG,
+        close_price=D("99"),
+        batches=(
+            BatchQuote(1, D("1"), D("100")),
+            BatchQuote(2, D("1"), D("98")),
+            BatchQuote(3, D("1"), D("96")),
+        ),
+        last_fill_price=D("96"),
+        next_layer=3,
+        rules=depth_rules("2", "2", "2", "2"),
+        max_layers=4,
+    ) == 1
+
+
+def test_price_depth_adds_virtual_boundaries_after_real_losing_batches():
+    assert current_price_depth(
+        side=Side.SHORT,
+        close_price=D("106.2"),
+        batches=(
+            BatchQuote(1, D("1"), D("100")),
+            BatchQuote(2, D("1"), D("102")),
+        ),
+        last_fill_price=D("102"),
+        next_layer=2,
+        rules=depth_rules("2", "2", "2"),
+        max_layers=3,
+    ) == 4
+
+
+def test_price_depth_stops_at_a_missing_future_rule():
+    assert current_price_depth(
+        side=Side.SHORT,
+        close_price=D("110"),
+        batches=(BatchQuote(1, D("1"), D("100")),),
+        last_fill_price=D("100"),
+        next_layer=1,
+        rules=depth_rules("2"),
+        max_layers=3,
+    ) == 2
+
+
+def test_price_depth_caps_the_base_plus_replenishments_at_thirty_one():
+    assert current_price_depth(
+        side=Side.SHORT,
+        close_price=D("200"),
+        batches=(BatchQuote(1, D("1"), D("100")),),
+        last_fill_price=D("100"),
+        next_layer=1,
+        rules=depth_rules(*("1" for _ in range(30))),
+        max_layers=30,
+    ) == 31
 
 
 def test_target_selection_uses_floating_loss_layers_not_total_layers():
@@ -236,9 +324,42 @@ def test_selection_index_factory_must_return_a_bounded_integer():
             )
 
 
-def test_same_contract_is_classified_as_fallback_without_second_best_target():
-    assert aggregation_mode("SOXL_USDT", "SOXL_USDT") is AggregationMode.SAME_SYMBOL_FALLBACK
-    assert aggregation_mode("ETH_USDT", "BTC_USDT") is AggregationMode.CROSS_SYMBOL
+def test_one_target_is_classified_into_exactly_three_execution_modes():
+    assert (
+        aggregation_mode(
+            "SOXL_USDT", Side.LONG, "SOXL_USDT", Side.LONG
+        )
+        is AggregationMode.SAME_DIRECTION
+    )
+    assert (
+        aggregation_mode(
+            "SOXL_USDT", Side.LONG, "SOXL_USDT", Side.SHORT
+        )
+        is AggregationMode.SAME_CONTRACT_CROSS_SIDE
+    )
+    assert (
+        aggregation_mode("ETH_USDT", Side.SHORT, "BTC_USDT", Side.LONG)
+        is AggregationMode.CROSS_CONTRACT
+    )
+
+
+def test_same_contract_modes_size_from_frozen_full_target_reference():
+    plan = plan_reference_target_quantity(
+        target_reference_quantity=D("8"),
+        target_loss_layers=4,
+        size_step=D("1"),
+    )
+    midpoint = plan_reference_target_quantity(
+        target_reference_quantity=D("5"),
+        target_loss_layers=1,
+        size_step=D("1"),
+    )
+
+    assert plan.selection_share == D("0.125")
+    assert plan.raw_target_quantity == D("1")
+    assert plan.target_quantity == D("1")
+    assert midpoint.raw_target_quantity == D("2.5")
+    assert midpoint.target_quantity == D("3")
 
 
 def test_target_quantity_uses_source_tail_entry_notional_and_target_contract_value():
@@ -355,14 +476,15 @@ def test_target_loss_layers_are_bounded_integers(target_loss_layers):
         )
 
 
-def test_target_candidate_rejects_loss_layers_above_active_layers():
-    with pytest.raises(ValueError, match="loss_layers"):
-        TargetCandidate(
-            symbol="BTC_USDT",
-            side=Side.LONG,
-            loss_layers=11,
-            active_layers=10,
-        )
+def test_target_candidate_accepts_theoretical_depth_above_active_layers():
+    value = TargetCandidate(
+        symbol="BTC_USDT",
+        side=Side.LONG,
+        loss_layers=11,
+        active_layers=10,
+    )
+
+    assert value.loss_layers == 11
 
 
 def test_layer_thirty_one_is_valid_for_selection_and_sizing():

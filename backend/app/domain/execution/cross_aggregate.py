@@ -91,8 +91,8 @@ def plan_cross_aggregate(
         raise TypeError("initiator_side must be a Side")
     if type(target_layer_count) is not int:
         raise TypeError("target_layer_count must be an integer")
-    if not 2 <= target_layer_count <= 31:
-        raise ValueError("target_layer_count must be from 2 to 31")
+    if not 1 <= target_layer_count <= 31:
+        raise ValueError("target_layer_count must be from 1 to 31")
 
     reference = validated_execution_decimal(
         "initiator_reference_quantity", initiator_reference_quantity

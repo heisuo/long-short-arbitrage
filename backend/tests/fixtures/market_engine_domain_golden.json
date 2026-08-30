@@ -1477,6 +1477,100 @@
   "cross_symbol_cases": [
     {
       "expected": {
+        "ok": 4
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "100",
+            "id": 1,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 1
+          }
+        ],
+        "close_price": "106.2",
+        "last_fill_price": "100",
+        "max_layers": 3,
+        "next_layer": 1,
+        "rules": [
+          {
+            "gap_rate": "2",
+            "layer_no": 1
+          },
+          {
+            "gap_rate": "2",
+            "layer_no": 2
+          },
+          {
+            "gap_rate": "2",
+            "layer_no": 3
+          }
+        ],
+        "side": "short"
+      },
+      "name": "cross_symbol.price_depth.short_unfilled_boundaries",
+      "operation": "cross_symbol_price_depth",
+      "source": "current_price_depth"
+    },
+    {
+      "expected": {
+        "ok": 1
+      },
+      "input": {
+        "batches": [
+          {
+            "average_price": "100",
+            "id": 1,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 1
+          },
+          {
+            "average_price": "98",
+            "id": 2,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 2
+          },
+          {
+            "average_price": "96",
+            "id": 3,
+            "original_quantity": "1",
+            "remaining_quantity": "1",
+            "sequence_no": 3
+          }
+        ],
+        "close_price": "99",
+        "last_fill_price": "96",
+        "max_layers": 4,
+        "next_layer": 3,
+        "rules": [
+          {
+            "gap_rate": "2",
+            "layer_no": 1
+          },
+          {
+            "gap_rate": "2",
+            "layer_no": 2
+          },
+          {
+            "gap_rate": "2",
+            "layer_no": 3
+          },
+          {
+            "gap_rate": "2",
+            "layer_no": 4
+          }
+        ],
+        "side": "long"
+      },
+      "name": "cross_symbol.price_depth.rebound_real_losses",
+      "operation": "cross_symbol_price_depth",
+      "source": "current_price_depth"
+    },
+    {
+      "expected": {
         "ok": 5
       },
       "input": {
@@ -2314,7 +2408,7 @@
     {
       "expected": {
         "ok": {
-          "mode": "same_symbol_fallback",
+          "mode": "same_direction",
           "selection": {
             "candidate_digest": "1c7760efc5c2d7c327829e22d35409f91686645c0b4eb1fd147063048b341d55",
             "loss_layers": 6,
@@ -2340,7 +2434,8 @@
           }
         ],
         "selection_seed": 0,
-        "source_contract": "SOXL_USDT"
+        "source_contract": "SOXL_USDT",
+        "source_side": "long"
       },
       "name": "cross_symbol.mode.same_contract_falls_back_without_second_best",
       "operation": "cross_symbol_mode",

@@ -27,8 +27,9 @@ _CONTRACT_RE = re.compile(r"[A-Z0-9]{2,20}_[A-Z0-9]{2,20}\Z")
 
 
 class AggregationMode(str, Enum):
-    SAME_SYMBOL_FALLBACK = "same_symbol_fallback"
-    CROSS_SYMBOL = "cross_symbol"
+    SAME_DIRECTION = "same_direction"
+    SAME_CONTRACT_CROSS_SIDE = "same_contract_cross_side"
+    CROSS_CONTRACT = "cross_contract"
 
 
 def floating_loss_layer_count(
@@ -179,8 +180,13 @@ def select_group_target(
     )
 
 
-def aggregation_mode(source_contract: str, target_contract: str) -> AggregationMode:
-    """Classify a selected target without searching for a second-best target."""
+def aggregation_mode(
+    source_contract: str,
+    source_side: Side,
+    target_contract: str,
+    target_side: Side,
+) -> AggregationMode:
+    """Classify the one selected target without searching for another target."""
     if (
         not isinstance(source_contract, str)
         or _CONTRACT_RE.fullmatch(source_contract) is None
@@ -188,9 +194,15 @@ def aggregation_mode(source_contract: str, target_contract: str) -> AggregationM
         or _CONTRACT_RE.fullmatch(target_contract) is None
     ):
         raise ValueError("aggregate contract is invalid")
+    if not isinstance(source_side, Side) or not isinstance(target_side, Side):
+        raise TypeError("aggregate side must be a Side")
     if source_contract == target_contract:
-        return AggregationMode.SAME_SYMBOL_FALLBACK
-    return AggregationMode.CROSS_SYMBOL
+        return (
+            AggregationMode.SAME_DIRECTION
+            if source_side is target_side
+            else AggregationMode.SAME_CONTRACT_CROSS_SIDE
+        )
+    return AggregationMode.CROSS_CONTRACT
 
 
 def _fraction_decimal(value: Fraction) -> Decimal:
@@ -255,6 +267,36 @@ def plan_cross_symbol_quantity(
     minimum_steps = _ceil_steps(ONE, step)
     target = Fraction(step) * max(rounded_steps, minimum_steps)
 
+    return CrossSymbolQuantityPlan(
+        real_target_layer=target_loss_layers,
+        selection_share=_fraction_decimal(share),
+        raw_target_quantity=_fraction_decimal(raw),
+        target_quantity=validated_execution_decimal(
+            "target_quantity", _fraction_decimal(target)
+        ),
+    )
+
+
+def plan_reference_target_quantity(
+    *,
+    target_reference_quantity: Decimal,
+    target_loss_layers: int,
+    size_step: Decimal,
+) -> CrossSymbolQuantityPlan:
+    """Size same-contract target inventory from its frozen full reference."""
+    if type(target_loss_layers) is not int:
+        raise TypeError("target_loss_layers must be an integer")
+    if not 1 <= target_loss_layers <= 31:
+        raise ValueError("target_loss_layers must be from 1 to 31")
+    reference = validated_execution_decimal(
+        "target_reference_quantity", target_reference_quantity
+    )
+    step = validated_execution_decimal("size_step", size_step)
+    share = Fraction(1, 2 * target_loss_layers)
+    raw = Fraction(reference) * share
+    rounded_steps = _half_up_steps(raw, step)
+    minimum_steps = _ceil_steps(ONE, step)
+    target = Fraction(step) * max(rounded_steps, minimum_steps)
     return CrossSymbolQuantityPlan(
         real_target_layer=target_loss_layers,
         selection_share=_fraction_decimal(share),

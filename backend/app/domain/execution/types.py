@@ -187,9 +187,9 @@ class TargetCandidate:
             raise ValueError("active_layers must be from 1 to 31")
         if (
             type(self.loss_layers) is not int
-            or not 0 <= self.loss_layers <= self.active_layers
+            or not 0 <= self.loss_layers <= 31
         ):
-            raise ValueError("loss_layers must be from 0 to active_layers")
+            raise ValueError("loss_layers must be from 0 to 31")
 
 
 @dataclass(frozen=True)

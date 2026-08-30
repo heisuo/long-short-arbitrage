@@ -1080,7 +1080,11 @@ fn strategy_audit_exposes_live_dynamic_layer_and_trigger_trackers() {
     let audit = replenishment.strategy_audits().unwrap().remove(0);
     assert_eq!(audit.contract, "SOXL_USDT");
     assert_eq!(audit.side, "long");
-    assert_eq!(audit.dynamic_layer, Some(1));
+    assert_eq!(
+        audit.dynamic_layer,
+        Some(2),
+        "the losing base plus the crossed, unfilled layer-two boundary"
+    );
     assert!(audit.replenishment_armed);
     assert_eq!(audit.replenishment_peak, Some(fixed("94")));
     assert_eq!(audit.replenishment_callback_price, Some(fixed("94.94")));

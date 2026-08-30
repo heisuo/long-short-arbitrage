@@ -22,6 +22,23 @@ pub struct BatchQuote {
     pub average_price: Fixed18,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PriceDepthRule {
+    pub layer_no: u8,
+    pub gap_rate: Fixed18,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PriceDepthInput<'a> {
+    pub side: Side,
+    pub close_price: Fixed18,
+    pub batches: &'a [BatchQuote],
+    pub last_fill_price: Option<Fixed18>,
+    pub next_layer: u8,
+    pub rules: &'a [PriceDepthRule],
+    pub max_layers: u8,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TargetCandidate {
     pub contract: String,
@@ -49,8 +66,9 @@ pub struct TargetSelection {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AggregationMode {
     Ordinary,
-    SameSymbolFallback,
-    CrossSymbol,
+    SameDirection,
+    SameContractCrossSide,
+    CrossContract,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -297,6 +315,69 @@ pub fn floating_loss_layers(
     Ok(losses)
 }
 
+pub fn current_price_depth(input: &PriceDepthInput<'_>) -> DomainResult<u8> {
+    validate_execution(input.close_price, false)?;
+    if !(1..=31).contains(&input.next_layer) || !(1..=30).contains(&input.max_layers) {
+        return Err(DomainError::InvalidInput(
+            "price depth layer bounds are invalid",
+        ));
+    }
+    if let Some(last_fill_price) = input.last_fill_price {
+        validate_execution(last_fill_price, false)?;
+    }
+    let zero = Fixed18::parse("0").map_err(DomainError::from)?;
+    let hundred = Fixed18::parse("100").map_err(DomainError::from)?;
+    let one = Fixed18::parse("1").map_err(DomainError::from)?;
+    let mut previous_layer = 0_u8;
+    for rule in input.rules {
+        if !(1..=30).contains(&rule.layer_no)
+            || rule.layer_no <= previous_layer
+            || rule.gap_rate <= zero
+            || rule.gap_rate >= hundred
+        {
+            return Err(DomainError::InvalidInput(
+                "price depth rules are invalid",
+            ));
+        }
+        validate_execution(rule.gap_rate, false)?;
+        previous_layer = rule.layer_no;
+    }
+
+    let real_losses = floating_loss_layers(input.batches, input.side, input.close_price)?;
+    if real_losses == 0 {
+        return Ok(0);
+    }
+    let capacity = input.max_layers.saturating_add(1).min(MAX_LAYERS);
+    let mut depth = real_losses.min(capacity);
+    let Some(mut anchor) = input.last_fill_price else {
+        return Ok(depth);
+    };
+    let mut layer = input.next_layer;
+    while layer <= input.max_layers && depth < capacity {
+        let Some(rule) = input.rules.iter().find(|rule| rule.layer_no == layer) else {
+            break;
+        };
+        let ratio = rule.gap_rate.checked_div(hundred)?;
+        let factor = match input.side {
+            Side::Long => one.checked_sub(ratio)?,
+            Side::Short => one.checked_add(ratio)?,
+        };
+        let boundary = anchor.checked_mul(factor)?;
+        validate_execution(boundary, false)?;
+        let crossed = match input.side {
+            Side::Long => input.close_price <= boundary,
+            Side::Short => input.close_price >= boundary,
+        };
+        if !crossed {
+            break;
+        }
+        depth = depth.checked_add(1).ok_or(DomainError::Overflow)?;
+        anchor = boundary;
+        layer = layer.checked_add(1).ok_or(DomainError::Overflow)?;
+    }
+    Ok(depth)
+}
+
 pub fn select_target(
     candidates: &[TargetCandidate],
     prior: Option<&TargetSelection>,
@@ -307,7 +388,7 @@ pub fn select_target(
         if !valid_contract(&candidate.contract)
             || candidate.active_layers == 0
             || candidate.active_layers > MAX_LAYERS
-            || candidate.loss_layers > candidate.active_layers
+            || candidate.loss_layers > MAX_LAYERS
             || !keys.insert(format!(
                 "{}:{}",
                 candidate.contract,
@@ -476,15 +557,21 @@ pub fn validate_selection_material(selection: &TargetSelection) -> DomainResult<
 
 pub fn aggregation_mode(
     source_contract: &str,
+    source_side: Side,
     target_contract: &str,
+    target_side: Side,
 ) -> DomainResult<AggregationMode> {
     if !valid_contract(source_contract) || !valid_contract(target_contract) {
         return Err(DomainError::InvalidInput("aggregate contract is invalid"));
     }
     if source_contract == target_contract {
-        Ok(AggregationMode::SameSymbolFallback)
+        Ok(if source_side == target_side {
+            AggregationMode::SameDirection
+        } else {
+            AggregationMode::SameContractCrossSide
+        })
     } else {
-        Ok(AggregationMode::CrossSymbol)
+        Ok(AggregationMode::CrossContract)
     }
 }
 

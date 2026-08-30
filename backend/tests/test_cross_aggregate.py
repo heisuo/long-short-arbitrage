@@ -74,8 +74,24 @@ def test_source_quantity_is_independent_of_source_layer_count():
     assert result.aggregate_quantity == D("5")
 
 
-@pytest.mark.parametrize("target_layer_count", [1, 32, True])
-def test_target_layer_count_must_be_an_integer_from_two_to_thirty_one(
+def test_single_losing_target_base_uses_half_of_its_full_reference():
+    result = plan_cross_aggregate(
+        initiator_side=Side.LONG,
+        initiator_reference_quantity=D("24"),
+        initiator_reference_price=D("300"),
+        opposite_reference_quantity=D("5"),
+        opposite_reference_price=D("100"),
+        target_layer_count=1,
+        size_step=D("1"),
+    )
+
+    assert result.selection_share == D("0.5")
+    assert result.raw_aggregate_quantity == D("2.5")
+    assert result.aggregate_quantity == D("3")
+
+
+@pytest.mark.parametrize("target_layer_count", [0, 32, True])
+def test_target_layer_count_must_be_an_integer_from_one_to_thirty_one(
     target_layer_count,
 ):
     with pytest.raises((TypeError, ValueError)):

@@ -10,6 +10,7 @@ use super::{
     DivisionRounding, DomainError, DomainResult, checked_add, checked_mul, divide, from_units,
     units, validate_execution, zero,
 };
+use super::cross_symbol::aggregate_share;
 
 const MAX_ACTIVE_BATCHES: usize = 31;
 const MIN_AVERAGE_PRECISION: u32 = 28;
@@ -40,6 +41,23 @@ pub struct AggregateSlice {
 pub struct Allocation {
     pub batch_id: u64,
     pub quantity: Fixed18,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoundedAggregateExitPlan {
+    pub rolling_base_batch_id: u64,
+    pub tail_batch_id: u64,
+    pub target_depth: u8,
+    pub selection_share: Fixed18,
+    pub base_reference_quantity: Fixed18,
+    pub raw_base_quantity: Fixed18,
+    pub planned_base_quantity: Fixed18,
+    pub virtual_quantity: Fixed18,
+    pub virtual_average_price: Fixed18,
+    pub actual_base_quantity: Fixed18,
+    pub allocations: Vec<Allocation>,
+    pub tail_quantity: Fixed18,
+    pub actual_quantity: Fixed18,
 }
 
 fn validate_batches(batches: &[VirtualBatch]) -> DomainResult<Vec<VirtualBatch>> {
@@ -185,6 +203,99 @@ fn round_positive_half_even(numerator: I256, denominator: I256) -> DomainResult<
     } else {
         Ok(quotient)
     }
+}
+
+pub fn plan_rounded_aggregate_exit(
+    batches: &[VirtualBatch],
+    target_depth: u8,
+    rolling_base_batch_id: u64,
+    base_reference_quantity: Fixed18,
+    size_step: Fixed18,
+) -> DomainResult<RoundedAggregateExitPlan> {
+    let active = validate_batches(batches)?;
+    if active.len() < 2 {
+        return Err(DomainError::InvalidInput(
+            "rounded aggregate requires distinct base and tail batches",
+        ));
+    }
+    if !(1..=31).contains(&target_depth) || rolling_base_batch_id == 0 {
+        return Err(DomainError::InvalidInput(
+            "rounded aggregate target identity is invalid",
+        ));
+    }
+    let reference = I256::from(validate_execution(base_reference_quantity, false)?);
+    let step = I256::from(validate_execution(size_step, false)?);
+    let base = active.first().expect("validated ledger is nonempty");
+    let tail = active.last().expect("validated ledger is nonempty");
+    if base.id != rolling_base_batch_id {
+        return Err(DomainError::InvalidInput(
+            "rolling base must identify the oldest active batch",
+        ));
+    }
+    let depth_denominator = I256::from(u16::from(target_depth) * 2);
+    let raw_base_quantity = from_units(round_positive_half_even(
+        reference,
+        depth_denominator,
+    )?)?;
+    let rounded_steps = divide(
+        reference,
+        checked_mul(depth_denominator, step)?,
+        DivisionRounding::HalfUp,
+    )?;
+    let minimum_steps = divide(
+        I256::from(Fixed18::SCALE),
+        step,
+        DivisionRounding::Ceil,
+    )?;
+    let planned_units = checked_mul(step, rounded_steps.max(minimum_steps))?;
+    let planned_base_quantity = from_units(planned_units)?;
+    validate_execution(planned_base_quantity, false)?;
+
+    let tail_units = I256::from(units(tail.remaining_quantity));
+    let virtual_quantity = from_units(checked_add(tail_units, planned_units)?)?;
+    let virtual_average_price = weighted_average(
+        planned_base_quantity,
+        base.average_price,
+        tail.remaining_quantity,
+        tail.average_price,
+    )?;
+
+    let mut needed = planned_units;
+    let mut actual_units = I256::ZERO;
+    let mut allocations = Vec::new();
+    for older in &active[..active.len() - 1] {
+        if needed <= I256::ZERO {
+            break;
+        }
+        let remaining = I256::from(units(older.remaining_quantity));
+        let allocated = needed.min(remaining);
+        if allocated <= I256::ZERO {
+            continue;
+        }
+        allocations.push(Allocation {
+            batch_id: older.id,
+            quantity: from_units(allocated)?,
+        });
+        actual_units = checked_add(actual_units, allocated)?;
+        needed = needed.checked_sub(allocated).ok_or(DomainError::Overflow)?;
+    }
+    let actual_base_quantity = from_units(actual_units)?;
+    let actual_quantity = from_units(checked_add(tail_units, actual_units)?)?;
+    Ok(RoundedAggregateExitPlan {
+        rolling_base_batch_id,
+        tail_batch_id: tail.id,
+        target_depth,
+        selection_share: aggregate_share(target_depth)?,
+        base_reference_quantity,
+        raw_base_quantity,
+        planned_base_quantity,
+        virtual_quantity,
+        virtual_average_price,
+        actual_base_quantity,
+        allocations,
+        tail_quantity: tail.remaining_quantity,
+        actual_quantity,
+    })
 }
 
 pub fn effective_aggregate_tail_layer(batches: &[VirtualBatch]) -> DomainResult<u8> {

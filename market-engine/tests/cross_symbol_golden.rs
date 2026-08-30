@@ -7,10 +7,12 @@ use market_engine::{
         Side,
         cross_symbol::{
             AggregationMode, BatchQuote, CombinedPnlFormula, CrossSymbolPlanSnapshot,
-            TargetAllocationBatch, TargetCandidate, TargetIdentity, TargetSelection,
-            aggregate_share, aggregation_mode, allocate_target_contracts, calculation_evidence,
-            combined_pnl, executable_close, floating_loss_layers, minimum_target_contract_is_safe,
-            select_target, source_notional_value, target_contracts,
+            PriceDepthInput, PriceDepthRule, TargetAllocationBatch, TargetCandidate,
+            TargetIdentity, TargetSelection, aggregate_share, aggregation_mode,
+            allocate_target_contracts, calculation_evidence, combined_pnl,
+            current_price_depth, executable_close, floating_loss_layers,
+            minimum_target_contract_is_safe, select_target, source_notional_value,
+            target_contracts,
         },
     },
 };
@@ -113,6 +115,40 @@ fn evaluate(case: &GoldenCase) -> Value {
             fixed(input, "close_price"),
         )
         .map(|value| json!(value)),
+        "cross_symbol_price_depth" => {
+            let batch_values = batches(input, "batches");
+            let rules = input["rules"]
+                .as_array()
+                .expect("depth rules are an array")
+                .iter()
+                .map(|item| PriceDepthRule {
+                    layer_no: u8::try_from(
+                        item["layer_no"].as_u64().expect("layer is valid"),
+                    )
+                    .expect("layer fits"),
+                    gap_rate: fixed(item, "gap_rate"),
+                })
+                .collect::<Vec<_>>();
+            let last_fill_price = input["last_fill_price"]
+                .as_str()
+                .map(|value| Fixed18::parse(value).expect("last fill is valid"));
+            current_price_depth(&PriceDepthInput {
+                side: side(input, "side"),
+                close_price: fixed(input, "close_price"),
+                batches: &batch_values,
+                last_fill_price,
+                next_layer: u8::try_from(
+                    input["next_layer"].as_u64().expect("next layer is valid"),
+                )
+                .expect("next layer fits"),
+                rules: &rules,
+                max_layers: u8::try_from(
+                    input["max_layers"].as_u64().expect("max layers is valid"),
+                )
+                .expect("max layers fits"),
+            })
+            .map(|value| json!(value))
+        }
         "cross_symbol_select" => {
             let seed = input["selection_seed"].as_u64().expect("seed is valid");
             select_target(&candidates(input), prior(input, seed).as_ref(), seed)
@@ -129,15 +165,18 @@ fn evaluate(case: &GoldenCase) -> Value {
                     .map_or(AggregationMode::Ordinary, |target| {
                         aggregation_mode(
                             input["source_contract"].as_str().expect("source is valid"),
+                            side(input, "source_side"),
                             &target.contract,
+                            target.side,
                         )
                         .expect("golden contracts are valid")
                     });
                 json!({
                     "mode": match mode {
                         AggregationMode::Ordinary => "ordinary",
-                        AggregationMode::SameSymbolFallback => "same_symbol_fallback",
-                        AggregationMode::CrossSymbol => "cross_symbol",
+                        AggregationMode::SameDirection => "same_direction",
+                        AggregationMode::SameContractCrossSide => "same_contract_cross_side",
+                        AggregationMode::CrossContract => "cross_contract",
                     },
                     "selection": selection,
                 })
@@ -289,7 +328,7 @@ fn rust_cross_symbol_domain_matches_python_golden_vectors() {
     .expect("the committed golden fixture is valid JSON");
     assert_eq!(fixture.schema_version, 1);
     assert_eq!(fixture.decimal_scale, 18);
-    assert_eq!(fixture.cross_symbol_cases.len(), 16);
+    assert_eq!(fixture.cross_symbol_cases.len(), 18);
     for case in fixture.cross_symbol_cases {
         assert!(
             !case.source.is_empty(),
