@@ -767,6 +767,114 @@ def test_matched_successor_supersedes_dependency_free_stopped_run(
     assert legacy_batch_id not in {item.id for item in snapshot.virtual_batches}
 
 
+def test_transient_direct_fill_does_not_resurrect_a_superseded_stopped_run(
+    snapshot_context,
+) -> None:
+    database, ids, _secrets = snapshot_context
+    with database.session() as session:
+        current = session.get(StrategyRun, ids["BTC_USDT:run"])
+        legacy = StrategyRun(
+            strategy_id=current.strategy_id,
+            api_connection_id=current.api_connection_id,
+            environment=current.environment,
+            source_namespace=current.source_namespace,
+            settle=current.settle,
+            contract=current.contract,
+            status="stopped",
+            desired_state="stopped",
+            config_snapshot_json=current.config_snapshot_json,
+            started_at=NOW - timedelta(days=2),
+            stopped_at=NOW - timedelta(days=1),
+            version=1,
+            created_at=NOW - timedelta(days=2),
+            updated_at=NOW - timedelta(days=1),
+        )
+        session.add(legacy)
+        session.flush()
+        legacy_cycle = SideCycle(
+            run_id=legacy.id,
+            side="long",
+            cycle_no=1,
+            status="complete",
+            next_layer=1,
+            created_at=NOW - timedelta(days=2),
+            updated_at=NOW - timedelta(days=1),
+        )
+        session.add(legacy_cycle)
+        session.flush()
+        legacy_order = ManagedOrder(
+            run_id=legacy.id,
+            side_cycle_id=legacy_cycle.id,
+            side="long",
+            source_namespace=legacy.source_namespace,
+            purpose="initial",
+            kind="ordinary",
+            client_tag="t-btc-transient-legacy",
+            gate_order_id="90002",
+            status="filled",
+            requested_quantity=Decimal("1"),
+            filled_quantity=Decimal("1"),
+            terminal_fill_quantity=Decimal("1"),
+            average_fill_price=Decimal("99"),
+            reduce_only=False,
+            layer_no=0,
+            attempt_no=1,
+            version=1,
+            created_at=NOW - timedelta(days=2),
+            updated_at=NOW - timedelta(days=1),
+        )
+        session.add(legacy_order)
+        session.flush()
+        legacy_batch = VirtualBatch(
+            side_cycle_id=legacy_cycle.id,
+            sequence_no=1,
+            layer_no=0,
+            source_order_id=legacy_order.id,
+            original_quantity=Decimal("1"),
+            remaining_quantity=Decimal("1"),
+            average_price=Decimal("99"),
+            opened_at=NOW - timedelta(days=2),
+        )
+        session.add(legacy_batch)
+
+        successor_audit = _position_audit(
+            run_id=current.id,
+            strategy_id=current.strategy_id,
+            connection_id=current.api_connection_id,
+            contract=current.contract,
+            observed_at=NOW + timedelta(seconds=1),
+            gate_long_size=Decimal("2.5"),
+        )
+        successor_audit.local_long_size = Decimal("2.5")
+        successor_audit.local_long_average_price = Decimal("101")
+        session.add(successor_audit)
+        session.flush()
+
+        # A direct Rust fill mutates the durable local ledger before the next
+        # Gate position audit is captured.  The prior matched audit still
+        # permanently proves that the historical predecessor is superseded.
+        current_batch = session.scalar(
+            select(VirtualBatch)
+            .join(SideCycle, SideCycle.id == VirtualBatch.side_cycle_id)
+            .where(
+                SideCycle.run_id == current.id,
+                VirtualBatch.remaining_quantity > ZERO,
+            )
+            .order_by(VirtualBatch.sequence_no)
+        )
+        current_batch.original_quantity += Decimal("1")
+        current_batch.remaining_quantity += Decimal("1")
+        session.commit()
+        legacy_run_id = legacy.id
+
+    snapshot = MarketEngineSnapshotBuilder(database).build(
+        ids["group"], "gen-transient-direct-fill"
+    )
+
+    assert legacy_run_id not in {item.id for item in snapshot.runs}
+    assert ids["BTC_USDT:run"] in {item.id for item in snapshot.runs}
+
+
 def test_partial_market_engine_order_remains_a_durable_lock_until_terminal(
     snapshot_context,
 ) -> None:

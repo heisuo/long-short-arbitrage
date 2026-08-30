@@ -134,8 +134,7 @@ def _intent_keeps_order_pending(
     )
 
 
-def _position_is_authoritatively_matched(
-    local: dict[str, tuple[Decimal, Decimal | None]],
+def _audit_proves_successor_ownership(
     audit: PositionAuditSnapshot | None,
 ) -> bool:
     if (
@@ -145,17 +144,14 @@ def _position_is_authoritatively_matched(
         or audit.gate_short_size is None
     ):
         return False
-    long_size = local["long"][0]
-    short_size = local["short"][0]
     return (
-        long_size == audit.gate_long_size == audit.local_long_size
-        and short_size == audit.gate_short_size == audit.local_short_size
+        audit.gate_long_size == audit.local_long_size
+        and audit.gate_short_size == audit.local_short_size
     )
 
 
 def _superseded_stopped_run_ids(
     runs: list[StrategyRun],
-    local_positions: dict[int, dict[str, tuple[Decimal, Decimal | None]]],
     latest_audit: dict[int, PositionAuditSnapshot],
     dependency_run_ids: set[int],
 ) -> set[int]:
@@ -197,8 +193,8 @@ def _superseded_stopped_run_ids(
         if (
             successor.started_at <= run.started_at
             or successor.started_at < run.stopped_at
-            or not _position_is_authoritatively_matched(
-                local_positions[successor.id], latest_audit.get(successor.id)
+            or not _audit_proves_successor_ownership(
+                latest_audit.get(successor.id)
             )
         ):
             continue
@@ -721,7 +717,6 @@ class MarketEngineSnapshotBuilder:
         )
         superseded_run_ids = _superseded_stopped_run_ids(
             runs,
-            local_positions,
             latest_audit,
             pending_run_ids | aggregate_run_ids,
         )
