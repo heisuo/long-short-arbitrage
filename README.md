@@ -25,7 +25,7 @@
 - 同一 Gate 账户可建立多币种策略组：补仓/止盈参数共用，杠杆与首单保证金逐币种配置，币种可独立启动、仅退出、平仓和后续添加
 - 分组模式由一个账户级 WebSocket 汇集成交价、最优买卖价和私有成交；补仓与平仓在本地触发后仅提交 reduce-only/普通市价 IOC，不新建 Gate 条件平仓单
 - 跨币种首仓聚合：全组只选择实际浮亏层数最多的一侧，平局稳定随机；盈利币种执行器按目标侧层数计算份额并依次提交盈利尾仓与目标首仓减仓
-- 可选 Rust 公共行情策略引擎：逐 tick 保留 100 ms 区间路径与峰值，支持 Python、影子严格比对、Rust active 三种显式模式；真实 Gate 下单仍由 Python 的版本/仓位/幂等/成交账本安全边界控制
+- 可选 Rust 公共行情策略引擎：逐条 BBO 立即执行触线、峰值和回调轻量计算，支持 Python、影子严格比对、Rust active 三种显式模式；真实 Gate 下单仍由 Python 的版本/仓位/幂等/成交账本安全边界控制
 
 默认补仓总量为 `105B`，不开仓加倍时单边为 `105B + 1B = 106B`；开启后多空两侧首单均由 `1B` 增至 `2B`，后续补仓倍数不变，因此单边最大为 `105B + 2B = 107B`。默认四档止盈为 `1.5%/15%`、`2.2%/10%`、`3.5%/10%`、`4%/10%`（激活收益率 / 峰值回撤比例）。
 
@@ -82,9 +82,9 @@ docker compose up --build -d market-engine api worker web
 
 ### Rust 行情策略引擎
 
-Compose 的 `market-engine` 是 release-only、非 root 容器，只挂载独立 Unix socket 卷，不挂载 SQLite，也不接收 `APP_MASTER_KEY`、Gate API Key 或 Secret。Worker 对该卷为只读挂载；API/Web 不接触它。`.env` 通过 `MARKET_ENGINE_MODE=python|shadow|rust` 明确选择决策模式：`python` 保持原路径，`shadow` 仍由 Python 唯一下单并严格比对 Rust 候选，`rust` 才由 Rust 产生候选并经 Python 安全校验后提交。任何 Rust 断开、健康超时、代际/版本缺口或未知下单结果都会停写，不会自动回退到另一条决策路径。
+Compose 的 `market-engine` 是 release-only、非 root 容器，只挂载独立 Unix socket 卷，不挂载 SQLite，也不接收 `APP_MASTER_KEY`、Gate API Key 或 Secret。Worker 对该卷为只读挂载；API/Web 不接触它。`.env` 通过 `MARKET_ENGINE_MODE=python|shadow|rust` 明确选择决策模式，并通过 `MARKET_ENGINE_EVALUATION_MODE=event_driven|micro_batch` 选择 Rust 求值方式；`event_driven` 为逐条 BBO 即时求值，`micro_batch` 仅作为 100 ms 回滚模式。`python` 保持原路径，`shadow` 仍由 Python 唯一下单并严格比对 Rust 候选，`rust` 才由 Rust 产生候选并经 Python 安全校验后提交。任何 Rust 断开、健康超时、代际/版本缺口、队列溢出或未知下单结果都会停写，不会自动回退到另一条决策路径。
 
-仓位审计沿用原有固定频率请求，不增加浏览器高频流；页面显示 Rust mode/status、WS generation、100 ms 批次统计、BBO、真实动态层级、补仓/止盈峰值与回调、同币种/跨币种组合 tracker 及最新候选证据。部署必须先进入 shadow 并连续观察至少 30 分钟，完整门槛、SOXL 晋级和回滚命令见 [Rust 行情策略引擎上线与回滚手册](docs/runbooks/rust-market-engine-rollout.md)。
+仓位审计每秒合并刷新一次，不进入行情热路径；页面显示 Rust mode/status、WS generation、即时求值与队列延迟、BBO、真实动态层级、补仓/止盈峰值与回调、同币种/跨币种组合 tracker 及最新候选证据。部署必须先关闭执行栅栏完成仓位/订单核对，并保留切回 `micro_batch` 与上一镜像的回滚路径；完整门槛见 [Rust 行情策略引擎上线与回滚手册](docs/runbooks/rust-market-engine-rollout.md)。
 
 ## 跨方向首仓聚合
 

@@ -151,6 +151,17 @@ pub struct OfflineReplayReport {
     pub cpu_ms: f64,
     pub max_batch_ms: f64,
     pub buffer_high_water: usize,
+    pub evaluation_mode: &'static str,
+    pub market_event_count: u64,
+    pub evaluation_count: usize,
+    pub market_queue_high_water: usize,
+    pub market_queue_capacity: usize,
+    pub queue_latency_us_p50: f64,
+    pub queue_latency_us_p99: f64,
+    pub queue_latency_us_max: f64,
+    pub evaluation_duration_us_p50: f64,
+    pub evaluation_duration_us_p99: f64,
+    pub evaluation_duration_us_max: f64,
     pub overflow: bool,
     pub stage_count: usize,
     pub category_counts: BTreeMap<String, usize>,
@@ -338,12 +349,12 @@ pub fn run_offline_replay(
     }
 
     let buffer = MicroBatchBuffer::new(buffer_capacity);
-    let mut current_bucket: Option<u64> = None;
     let mut prior_offset: Option<u64> = None;
     let mut event_count = 0_u64;
     let mut candidates = Vec::new();
     let mut candidate_latencies = Vec::new();
     let mut batch_latencies = Vec::new();
+    let mut queue_latencies = Vec::new();
     let mut max_batch_events = 0_usize;
     let mut stage_index = 0_usize;
     let cpu_started = replay_cpu_micros()?;
@@ -353,14 +364,16 @@ pub fn run_offline_replay(
                          candidates: &mut Vec<OrderCandidate>,
                          candidate_latencies: &mut Vec<u128>,
                          batch_latencies: &mut Vec<u128>,
+                         queue_latencies: &mut Vec<u128>,
                          max_batch_events: &mut usize,
-                         boundary_offset_ms: u64|
-     -> Result<(), ServerFault> {
+                         boundary_offset_ms: u64,
+                         queue_latency_ns: u128|
+     -> Result<bool, ServerFault> {
         let batch = buffer
             .take_batch()
             .map_err(|_| ServerFault::MarketBufferOverflow)?;
         if batch.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         *max_batch_events = (*max_batch_events).max(batch.len());
         let started = Instant::now();
@@ -384,7 +397,8 @@ pub fn run_offline_replay(
         }
         candidates.extend(generated);
         batch_latencies.push(processing_ns);
-        Ok(())
+        queue_latencies.push(queue_latency_ns);
+        Ok(true)
     };
 
     let capture = fs::read_to_string(fixture_path).map_err(|_| ServerFault::GateProtocol)?;
@@ -398,21 +412,6 @@ pub fn run_offline_replay(
         while stage_index + 1 < stages.len()
             && row.received_offset_ms >= stages[stage_index + 1].start_offset_ms
         {
-            if let Some(bucket) = current_bucket {
-                process_batch(
-                    &mut engine,
-                    &buffer,
-                    &mut candidates,
-                    &mut candidate_latencies,
-                    &mut batch_latencies,
-                    &mut max_batch_events,
-                    bucket
-                        .checked_add(1)
-                        .and_then(|value| value.checked_mul(100))
-                        .ok_or(ServerFault::Clock)?,
-                )?;
-                current_bucket = None;
-            }
             stage_index += 1;
             engine
                 .install_snapshot(stages[stage_index].snapshot.clone())
@@ -436,25 +435,6 @@ pub fn run_offline_replay(
         if !desired.contains(&contract) {
             continue;
         }
-        let bucket = speed_divisor.map_or(0, |divisor| {
-            (row.received_offset_ms / divisor) / MICRO_BATCH_PERIOD.as_millis() as u64
-        });
-        if current_bucket.is_some_and(|current| current != bucket) {
-            let prior_bucket = current_bucket.ok_or(ServerFault::Clock)?;
-            process_batch(
-                &mut engine,
-                &buffer,
-                &mut candidates,
-                &mut candidate_latencies,
-                &mut batch_latencies,
-                &mut max_batch_events,
-                prior_bucket
-                    .checked_add(1)
-                    .and_then(|value| value.checked_mul(100))
-                    .ok_or(ServerFault::Clock)?,
-            )?;
-        }
-        current_bucket = Some(bucket);
         let replay_offset = speed_divisor
             .map(|divisor| row.received_offset_ms / divisor)
             .unwrap_or(0);
@@ -467,26 +447,27 @@ pub fn run_offline_replay(
         else {
             return Err(ServerFault::GateProtocol);
         };
+        let enqueued_at = Instant::now();
         buffer
             .push(event)
             .map_err(|_| ServerFault::MarketBufferOverflow)?;
-        event_count = event_count.checked_add(1).ok_or(ServerFault::Clock)?;
+        if process_batch(
+            &mut engine,
+            &buffer,
+            &mut candidates,
+            &mut candidate_latencies,
+            &mut batch_latencies,
+            &mut queue_latencies,
+            &mut max_batch_events,
+            replay_offset,
+            enqueued_at.elapsed().as_nanos(),
+        )? {
+            event_count = event_count.checked_add(1).ok_or(ServerFault::Clock)?;
+        }
     }
-    process_batch(
-        &mut engine,
-        &buffer,
-        &mut candidates,
-        &mut candidate_latencies,
-        &mut batch_latencies,
-        &mut max_batch_events,
-        current_bucket
-            .unwrap_or(0)
-            .checked_add(1)
-            .and_then(|value| value.checked_mul(100))
-            .ok_or(ServerFault::Clock)?,
-    )?;
     if event_count == 0
         || batch_latencies.is_empty()
+        || queue_latencies.is_empty()
         || candidate_latencies.is_empty()
         || stage_index + 1 != stages.len()
     {
@@ -497,6 +478,14 @@ pub fn run_offline_replay(
         .ok_or(ServerFault::Clock)?;
     let max_batch_ms =
         *batch_latencies.iter().max().ok_or(ServerFault::Clock)? as f64 / 1_000_000.0;
+    let evaluation_duration_us_p50 = replay_percentile(batch_latencies.clone(), 50) * 1_000.0;
+    let evaluation_duration_us_p99 = replay_percentile(batch_latencies.clone(), 99) * 1_000.0;
+    let evaluation_duration_us_max =
+        *batch_latencies.iter().max().ok_or(ServerFault::Clock)? as f64 / 1_000.0;
+    let queue_latency_us_p50 = replay_percentile(queue_latencies.clone(), 50) * 1_000.0;
+    let queue_latency_us_p99 = replay_percentile(queue_latencies.clone(), 99) * 1_000.0;
+    let queue_latency_us_max =
+        *queue_latencies.iter().max().ok_or(ServerFault::Clock)? as f64 / 1_000.0;
     let category_counts = replay_category_counts(&candidates)?;
     Ok(OfflineReplayReport {
         producer: RUST_REPLAY_PRODUCER,
@@ -513,6 +502,17 @@ pub fn run_offline_replay(
         cpu_ms: cpu_micros as f64 / 1_000.0,
         max_batch_ms,
         buffer_high_water: buffer.high_water_mark(),
+        evaluation_mode: EvaluationMode::EventDriven.as_str(),
+        market_event_count: event_count,
+        evaluation_count: batch_latencies.len(),
+        market_queue_high_water: buffer.high_water_mark(),
+        market_queue_capacity: buffer.capacity(),
+        queue_latency_us_p50,
+        queue_latency_us_p99,
+        queue_latency_us_max,
+        evaluation_duration_us_p50,
+        evaluation_duration_us_p99,
+        evaluation_duration_us_max,
         overflow: buffer.is_faulted(),
         stage_count: stages.len(),
         category_counts,
@@ -2072,10 +2072,12 @@ async fn batch_loop(
                         &latch,
                         &outbound,
                         candidates,
-                        event_count,
-                        Duration::ZERO,
-                        sequence,
-                        started.elapsed(),
+                        EvaluationObservation {
+                            event_count,
+                            queue_latency: Duration::ZERO,
+                            sequence,
+                            elapsed: started.elapsed(),
+                        },
                     )?;
                 }
             }
@@ -2128,11 +2130,20 @@ async fn evaluate_queued_event(
         latch,
         outbound,
         candidates,
-        1,
-        queued.queued_for,
-        Some(sequence),
-        started.elapsed(),
+        EvaluationObservation {
+            event_count: 1,
+            queue_latency: queued.queued_for,
+            sequence: Some(sequence),
+            elapsed: started.elapsed(),
+        },
     )
+}
+
+struct EvaluationObservation {
+    event_count: usize,
+    queue_latency: Duration,
+    sequence: Option<u64>,
+    elapsed: Duration,
 }
 
 fn finish_batch(
@@ -2140,16 +2151,15 @@ fn finish_batch(
     latch: &ExecutionLatch,
     outbound: &ControlOutbound,
     candidates: Vec<OrderCandidate>,
-    event_count: usize,
-    queue_latency: Duration,
-    sequence: Option<u64>,
-    elapsed: Duration,
+    observation: EvaluationObservation,
 ) -> Result<(), ServerFault> {
-    if let Err(error) =
-        state
-            .evaluations
-            .observe(event_count, queue_latency, elapsed, sequence, epoch_ms()?)
-    {
+    if let Err(error) = state.evaluations.observe(
+        observation.event_count,
+        observation.queue_latency,
+        observation.elapsed,
+        observation.sequence,
+        epoch_ms()?,
+    ) {
         state.ready = false;
         state.ready_announced = false;
         state.record_fault("BATCH_OVERRUN".to_owned());
@@ -3180,10 +3190,12 @@ mod socket_publication_tests {
                 &latch,
                 &outbound,
                 vec![],
-                1,
-                Duration::ZERO,
-                None,
-                overrun,
+                EvaluationObservation {
+                    event_count: 1,
+                    queue_latency: Duration::ZERO,
+                    sequence: None,
+                    elapsed: overrun,
+                },
             )
             .unwrap();
         }
@@ -3193,10 +3205,12 @@ mod socket_publication_tests {
                 &latch,
                 &outbound,
                 vec![candidate()],
-                1,
-                Duration::ZERO,
-                None,
-                overrun,
+                EvaluationObservation {
+                    event_count: 1,
+                    queue_latency: Duration::ZERO,
+                    sequence: None,
+                    elapsed: overrun,
+                },
             ),
             Err(ServerFault::BatchOverrun)
         );

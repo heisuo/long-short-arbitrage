@@ -73,6 +73,17 @@ def _valid_report() -> dict[str, object]:
         "cpu_ms": 1.0,
         "max_batch_ms": 0.5,
         "buffer_high_water": 3,
+        "evaluation_mode": "event_driven",
+        "market_event_count": 4,
+        "evaluation_count": 4,
+        "market_queue_high_water": 3,
+        "market_queue_capacity": 16_384,
+        "queue_latency_us_p50": 100,
+        "queue_latency_us_p99": 500,
+        "queue_latency_us_max": 900,
+        "evaluation_duration_us_p50": 50,
+        "evaluation_duration_us_p99": 250,
+        "evaluation_duration_us_max": 400,
         "overflow": False,
         "stage_count": 5,
         "category_counts": {
@@ -84,6 +95,33 @@ def _valid_report() -> dict[str, object]:
             "cross_symbol_target": 1,
         },
     }
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    (
+        {"market_event_count": 3},
+        {"evaluation_count": 3},
+        {"market_queue_high_water": 16_385},
+        {"queue_latency_us_p99": 5_001},
+        {"evaluation_duration_us_p99": 1_001},
+    ),
+)
+def test_rust_replay_rejects_unsafe_event_driven_metrics(tmp_path, mutation) -> None:
+    binary = _binary(tmp_path)
+    payload = _valid_report() | mutation
+
+    def unsafe(*_args, **_kwargs):
+        return CompletedProcess([], 0, stdout=json.dumps(payload), stderr="")
+
+    with pytest.raises(RustReplayError, match="output is invalid"):
+        run_rust_replay(
+            binary=binary,
+            fixture=tmp_path / "capture.ndjson",
+            snapshot=tmp_path / "snapshot.json",
+            speed="2",
+            _runner=unsafe,
+        )
 
 
 def test_rust_replay_missing_binary_fails_closed(tmp_path) -> None:

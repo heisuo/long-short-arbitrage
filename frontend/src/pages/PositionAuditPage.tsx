@@ -292,7 +292,7 @@ function EngineAuditBlock({ engine }: { engine: EngineAudit }) {
       <small>代次 {engine.engine_generation} · 观测 {displayTime(engine.observed_at)} · 健康标记 {engine.healthy ? '是' : '否'} · {promotion}</small>
       <small>{lastBatch}</small>
       <small>买一 {auditValue(engine.bid)} · 卖一 {auditValue(engine.ask)} · WS #{engine.ws_generation} · 订阅 {subscriptions}</small>
-      <small>报价时间 {engine.quote_received_at === null ? '—' : displayTime(engine.quote_received_at)} · 缓冲 {engine.buffer_depth} · 高水位 {engine.buffer_high_water}</small>
+      <small>报价时间 {engine.quote_received_at === null ? '—' : displayTime(engine.quote_received_at)} · 缓冲 {engine.market_queue_depth}/{engine.market_queue_capacity} · 高水位 {engine.market_queue_high_water} · 排队 P99 {engine.queue_latency_us_p99} μs · 求值 P99 {engine.evaluation_duration_us_p99} μs · 栅栏 {engine.execution_fence_open ? '开放' : '关闭'}</small>
       <small>动态第 {auditValue(engine.dynamic_layer)} 层 · 触发区 {auditValue(engine.trigger_zone)} · 峰值 {auditValue(engine.peak)} · 回调下单 {auditValue(engine.pullback_price)}</small>
       {(engine.side_audits ?? []).map((side) => <small key={side.side}>
         {side.side === 'long' ? '多仓' : '空仓'} · 动态浮亏第 {auditValue(side.dynamic_layer)} 层 · 补仓追踪 {side.replenishment_armed ? '已进入' : '未进入'} · 补仓峰值 {auditValue(side.replenishment_peak)} · 补仓回调价 {auditValue(side.replenishment_callback_price)} · 止盈档位 {side.take_profit_tier === null ? '未进入' : `第 ${side.take_profit_tier} 档`} · 止盈峰值 {rateText(side.take_profit_peak_rate)} · 止盈回调价 {auditValue(side.take_profit_callback_price)}

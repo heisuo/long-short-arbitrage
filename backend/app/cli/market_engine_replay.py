@@ -140,6 +140,17 @@ def _validate_rust_report(payload: object, *, speed: str) -> dict[str, object]:
         "cpu_ms",
         "max_batch_ms",
         "buffer_high_water",
+        "evaluation_mode",
+        "market_event_count",
+        "evaluation_count",
+        "market_queue_high_water",
+        "market_queue_capacity",
+        "queue_latency_us_p50",
+        "queue_latency_us_p99",
+        "queue_latency_us_max",
+        "evaluation_duration_us_p50",
+        "evaluation_duration_us_p99",
+        "evaluation_duration_us_max",
         "overflow",
         "stage_count",
         "category_counts",
@@ -168,6 +179,16 @@ def _validate_rust_report(payload: object, *, speed: str) -> dict[str, object]:
         or payload["max_batch_events"] <= 0
         or type(payload["buffer_high_water"]) is not int
         or payload["buffer_high_water"] <= 0
+        or payload["evaluation_mode"] != "event_driven"
+        or type(payload["market_event_count"]) is not int
+        or payload["market_event_count"] != payload["event_count"]
+        or type(payload["evaluation_count"]) is not int
+        or payload["evaluation_count"] != payload["event_count"]
+        or type(payload["market_queue_high_water"]) is not int
+        or payload["market_queue_high_water"] <= 0
+        or type(payload["market_queue_capacity"]) is not int
+        or payload["market_queue_capacity"] <= 0
+        or payload["market_queue_high_water"] > payload["market_queue_capacity"]
         or type(payload["overflow"]) is not bool
         or type(payload["stage_count"]) is not int
         or payload["stage_count"] <= 0
@@ -183,7 +204,18 @@ def _validate_rust_report(payload: object, *, speed: str) -> dict[str, object]:
         for name, count in category_counts.items()
     ):
         raise RustReplayError("Rust replay output is invalid")
-    for name in ("p50_ms", "p99_ms", "cpu_ms", "max_batch_ms"):
+    for name in (
+        "p50_ms",
+        "p99_ms",
+        "cpu_ms",
+        "max_batch_ms",
+        "queue_latency_us_p50",
+        "queue_latency_us_p99",
+        "queue_latency_us_max",
+        "evaluation_duration_us_p50",
+        "evaluation_duration_us_p99",
+        "evaluation_duration_us_max",
+    ):
         value = payload[name]
         if (
             not isinstance(value, (int, float))
@@ -191,6 +223,11 @@ def _validate_rust_report(payload: object, *, speed: str) -> dict[str, object]:
             or value < 0
         ):
             raise RustReplayError("Rust replay output is invalid")
+    if (
+        payload["queue_latency_us_p99"] > 5_000
+        or payload["evaluation_duration_us_p99"] > 1_000
+    ):
+        raise RustReplayError("Rust replay output is invalid")
     return dict(payload)
 
 

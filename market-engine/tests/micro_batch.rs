@@ -171,6 +171,42 @@ async fn clear_active_wakes_no_spurious_event_driven_processor() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn event_driven_burst_drains_five_thousand_events_without_loss() {
+    let buffer = Arc::new(MicroBatchBuffer::new(5_000));
+    for sequence in 1..=5_000 {
+        let contract = if sequence % 2 == 0 {
+            "BTC_USDT"
+        } else {
+            "ETH_USDT"
+        };
+        let bid = sequence.to_string();
+        let ask = (sequence + 1).to_string();
+        buffer.push(bbo(sequence, contract, &bid, &ask)).unwrap();
+    }
+    assert_eq!(buffer.high_water_mark(), 5_000);
+
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(run_event_driven_loop(
+        Arc::clone(&buffer),
+        move |queued| {
+            seen_tx.send(queued.event.receive_sequence).unwrap();
+            Ok(())
+        },
+        shutdown_rx,
+    ));
+    let mut seen = Vec::with_capacity(5_000);
+    while seen.len() < 5_000 {
+        seen.push(seen_rx.recv().await.unwrap());
+    }
+    assert_eq!(seen, (1..=5_000).collect::<Vec<_>>());
+    assert_eq!(buffer.depth(), 0);
+
+    shutdown_tx.send(true).unwrap();
+    assert_eq!(task.await.unwrap(), Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
 async fn loop_swaps_non_empty_batches_on_the_100_millisecond_interval() {
     let buffer = Arc::new(MicroBatchBuffer::new(4));
     let (batch_tx, mut batch_rx) = mpsc::unbounded_channel();

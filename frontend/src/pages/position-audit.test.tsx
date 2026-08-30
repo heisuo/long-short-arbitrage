@@ -467,7 +467,7 @@ test('position audit renders Rust shadow and active engine evidence on each laye
   expect(within(shadowCard as HTMLElement).getByText(/代次 gen-7.*健康标记 否.*不可推广/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/最后即时求值.*本次 3 事件 \/ 19.*累计 12 事件.*P50 21.*P99 77.*Max 88/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/买一 101.1.*卖一 101.2.*WS #9.*订阅 SHADOW_USDT/)).toBeInTheDocument()
-  expect(within(shadowCard as HTMLElement).getByText(/缓冲 2.*高水位 7/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/缓冲 2\/16384.*高水位 7.*排队 P99 31.*求值 P99 77.*栅栏 开放/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/动态第 — 层.*触发区 —.*峰值 —.*回调下单 —/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/多仓.*动态浮亏第 7 层.*补仓追踪 已进入.*补仓峰值 94.*补仓回调价 94.94.*止盈档位 未进入/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/跨币聚合 #9.*SHADOW_USDT 多.*BTC_USDT 空.*当前盈亏 1.25%.*动态第 7 层.*比例 5%.*止盈档位 第 1 档.*峰值 2%.*触发收益 1.7%/)).toBeInTheDocument()

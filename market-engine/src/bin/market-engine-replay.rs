@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::{env, path::PathBuf};
 
 #[cfg(unix)]
