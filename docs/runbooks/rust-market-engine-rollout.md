@@ -1,6 +1,6 @@
 # Rust 行情策略引擎上线与回滚手册
 
-本手册适用于 `/opt/gate-quant-console` 的单机 Docker Compose 实盘部署。Rust 容器只接收 Gate 公共 BBO、维护 100 ms 批次内的逐 tick 峰值/回调状态并产生候选；它不挂载数据库，不接收 Gate API Key，也不能绕过 Python 的版本、仓位、reduce-only、幂等意图和成交落账校验。
+本手册适用于 `/opt/gate-quant-console` 的单机 Docker Compose 实盘部署。Rust 容器只接收 Gate 公共 BBO，以事件驱动方式维护逐 tick 触线、峰值、回调和策略组唯一聚合目标并产生候选；它不挂载数据库，不接收 Gate API Key，也不能绕过 Python 的版本、仓位、reduce-only、幂等意图和成交落账校验。
 
 ## 三种模式
 
@@ -30,7 +30,7 @@ cd frontend && npm test -- --run && npm run build
 部署前还必须完成：
 
 1. 停止任何新的配置变更，记录 Worker 容器 ID、镜像 ID、RestartCount、运行 phase 和当前 `.env` 的 SHA-256。
-2. 只读核对 Gate 双边仓位、活动普通单、本地活动批次、未完成意图和 SQLite 账本。任一不一致立即中止。
+2. 只读核对 Gate 双边仓位、活动普通单、本地活动批次、未完成意图和 SQLite 账本。每张活动普通单必须是本地已绑定的 `base_refill` GTC，且合约、方向、剩余张数、冻结参考价和 `tif=gtc` 完全一致；不得存在旧条件单或其他未管理订单。任一不一致立即中止。
 3. 使用 SQLite online backup 备份命名卷数据库，执行 `PRAGMA integrity_check` 和独立恢复演练；备份 `/opt/gate-quant-console` 的已跟踪应用文件与 `.env`，不要输出凭据内容。
 4. 保存 `docker compose config --images`、四个旧镜像 ID和当前可回滚 Git SHA。禁止使用 `docker compose down -v`。
 
@@ -53,7 +53,9 @@ docker compose ps
 启动后确认：
 
 - Python 仍是唯一订单来源，仓位审计显示 `Rust Shadow`；
-- Rust health 为新鲜 `healthy`，generation、订阅、BBO、100 ms 批次、峰值/回调和聚合 tracker 都有真实值；
+- Rust health 为新鲜 `healthy`，generation、订阅、BBO、事件队列/求值延迟、峰值/回调和聚合 tracker 都有真实值；
+- 仓位审计只显示一个策略组聚合目标，并正确显示当前价格层级、冻结完整首仓、真实剩余张数、回补缺口、GTC 价格和订单状态；同向/同币种跨仓不得显示两腿组合盈亏；
+- 若存在部分首仓，Gate 上必须恰有一张对应的普通 GTC 回补单；再次减仓前必须先撤单并核对撤单竞态成交，完全耗尽的首仓不得留下回补单；
 - `market-engine` 环境中没有 `APP_MASTER_KEY`、Gate 凭据或 `DATABASE_URL`，挂载中没有 `gate_quant_data`；
 - 所有容器 RestartCount 为 0，Gate/SQLite 对账一致，未出现部署诱发订单或 PushPlus 服务故障。
 

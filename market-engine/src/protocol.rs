@@ -147,6 +147,7 @@ pub struct OrderCandidate {
     pub position_version: u64,
     pub aggregate_group_version: u64,
     pub aggregate_plan: Option<AggregatePreparationPlan>,
+    pub cancel_managed_order_id: Option<u64>,
     pub calculation_evidence: CalculationEvidence,
 }
 
@@ -977,6 +978,9 @@ fn validate_candidate(value: &Value) -> Result<(), ProtocolError> {
         return Err(ProtocolError::InvalidHeader);
     }
     let candidate: OrderCandidate = serde_json::from_value(value.clone()).map_err(json_error)?;
+    if (candidate.purpose == "base_refill_cancel") != candidate.cancel_managed_order_id.is_some() {
+        return Err(ProtocolError::InvalidHeader);
+    }
     if let Some(plan) = &candidate.aggregate_plan {
         plan.validate()?;
         if !plan.allocations.iter().all(|item| {
@@ -1081,10 +1085,16 @@ fn validate_versions(value: &Value) -> Result<(), ProtocolError> {
         }
         Value::Object(values) => {
             for (key, value) in values {
-                if key.ends_with("_version") && value.as_u64().is_none_or(|number| number == 0) {
+                if key.ends_with("_version")
+                    && !value.is_null()
+                    && value.as_u64().is_none_or(|number| number == 0)
+                {
                     return Err(ProtocolError::InvalidHeader);
                 }
-                if key.ends_with("_sequence") && value.as_u64().is_none_or(|number| number == 0) {
+                if key.ends_with("_sequence")
+                    && !value.is_null()
+                    && value.as_u64().is_none_or(|number| number == 0)
+                {
                     return Err(ProtocolError::InvalidHeader);
                 }
                 validate_versions(value)?;

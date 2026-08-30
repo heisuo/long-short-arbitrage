@@ -896,7 +896,7 @@ impl StateSnapshot {
                         | "emergency_close"
                 )
                 || !matches!(order.kind.as_str(), "ordinary" | "price_triggered")
-                || order.layer_no.is_some_and(|layer| layer > 30)
+                || order.layer_no.is_some_and(|layer| layer > 31)
                 || !matches!(
                     order.status.as_str(),
                     "prepared"
@@ -1071,8 +1071,7 @@ impl StateSnapshot {
                 || !desired_contract_name(&selection.contract)
                 || side(&selection.side).is_err()
                 || !(1..=31).contains(&selection.max_loss_layers)
-                || selection.max_loss_layers > selection.target_active_layers
-                || selection.target_active_layers > 31
+                || !(1..=31).contains(&selection.target_active_layers)
                 || !valid_digest(&selection.candidate_digest)
                 || selection.selection_seed > 2_147_483_647
                 || selection.target_reference_version == 0
@@ -1132,8 +1131,8 @@ impl StateSnapshot {
                 || side(&group.source_side).is_err()
                 || side(&group.target_side).is_err()
                 || !(1..=31).contains(&group.target_loss_layers)
-                || group.target_loss_layers > group.target_active_layers
-                || group.target_active_layers > 31
+                || !(1..=31).contains(&group.target_loss_layers)
+                || !(1..=31).contains(&group.target_active_layers)
                 || group.config_version == 0
                 || group.config_version != self.config_version
                 || group.selection_version == 0

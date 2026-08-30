@@ -2,9 +2,7 @@ use market_engine::{
     Fixed18,
     domain::{
         Side,
-        cross_symbol::{
-            BatchQuote, PriceDepthInput, PriceDepthRule, current_price_depth,
-        },
+        cross_symbol::{BatchQuote, PriceDepthInput, PriceDepthRule, current_price_depth},
     },
 };
 

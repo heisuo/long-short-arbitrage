@@ -48,22 +48,10 @@ fn rounded_aggregate_uses_frozen_full_reference_and_cascades_real_allocations() 
 #[test]
 fn rounded_aggregate_half_up_and_minimum_one_use_target_depth() {
     let batches = [batch(1, 1, "5", "5"), batch(2, 2, "3", "3")];
-    let midpoint = plan_rounded_aggregate_exit(
-        &batches,
-        1,
-        1,
-        fixed("5"),
-        fixed("1"),
-    )
-    .expect("midpoint plan is valid");
-    let minimum = plan_rounded_aggregate_exit(
-        &batches,
-        31,
-        1,
-        fixed("5"),
-        fixed("1"),
-    )
-    .expect("minimum plan is valid");
+    let midpoint = plan_rounded_aggregate_exit(&batches, 1, 1, fixed("5"), fixed("1"))
+        .expect("midpoint plan is valid");
+    let minimum = plan_rounded_aggregate_exit(&batches, 31, 1, fixed("5"), fixed("1"))
+        .expect("minimum plan is valid");
 
     assert_eq!(midpoint.raw_base_quantity, fixed("2.5"));
     assert_eq!(midpoint.planned_base_quantity, fixed("3"));

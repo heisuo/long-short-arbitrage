@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import inspect
 from typing import Callable, Literal, Mapping
+from uuid import uuid4
 
 from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
 from app.services.gate_client import GateApiError, GateOutcomeUnknown
@@ -22,6 +23,7 @@ _APPROVED_PURPOSES = frozenset(
         "initial",
         "replenishment",
         "base_refill",
+        "base_refill_cancel",
         "take_profit",
         "cross_take_profit",
         "emergency_close",
@@ -108,6 +110,7 @@ class MarketEngineDispatcher:
         private_execution_ready: Callable[[], bool],
         wall_clock_ms: Callable[[], int],
         resnapshot_coordinator: Callable[[object], object] | None = None,
+        post_cancel_recovery: Callable[[int], object] | None = None,
     ) -> None:
         if type(strategy_group_id) is not int or strategy_group_id <= 0:
             raise ValueError("strategy group id is invalid")
@@ -123,6 +126,8 @@ class MarketEngineDispatcher:
             resnapshot_coordinator
         ):
             raise ValueError("dispatcher resnapshot coordinator is invalid")
+        if post_cancel_recovery is not None and not callable(post_cancel_recovery):
+            raise ValueError("dispatcher cancel recovery is invalid")
         for owner, method in (
             (repository, "prepare_market_engine_candidate"),
             (repository, "begin_intent_dispatch"),
@@ -132,6 +137,7 @@ class MarketEngineDispatcher:
             (market_engine_client, "reconcile_candidate_no_fill"),
             (market_engine_client, "apply_fill"),
             (ordinary_coordinator, "create_ordinary_order"),
+            (ordinary_coordinator, "cancel_ordinary_order"),
         ):
             if not callable(getattr(owner, method, None)):
                 raise ValueError(f"dispatcher dependency {method} is unavailable")
@@ -145,6 +151,7 @@ class MarketEngineDispatcher:
         self._private_ready = private_execution_ready
         self._wall_clock_ms = wall_clock_ms
         self._resnapshot_coordinator = resnapshot_coordinator
+        self._post_cancel_recovery = post_cancel_recovery
 
     def _prevalidate(self, frame: EngineFrame) -> OrderCandidate:
         if (
@@ -167,7 +174,12 @@ class MarketEngineDispatcher:
             raise CandidateSafetyRejected("stale_quote")
         if candidate.purpose not in _APPROVED_PURPOSES:
             raise CandidateSafetyRejected("purpose_not_approved")
-        if (candidate.purpose in _CLOSE_PURPOSES) is not candidate.reduce_only:
+        if candidate.purpose == "base_refill_cancel":
+            if candidate.reduce_only or candidate.cancel_managed_order_id is None:
+                raise CandidateSafetyRejected("cancel_identity_conflict")
+        elif candidate.cancel_managed_order_id is not None:
+            raise CandidateSafetyRejected("cancel_identity_conflict")
+        elif (candidate.purpose in _CLOSE_PURPOSES) is not candidate.reduce_only:
             raise CandidateSafetyRejected("purpose_reduce_only_conflict")
         quantity = _decimal(candidate.quantity)
         bid = _decimal(candidate.calculation_evidence.bid)
@@ -189,6 +201,26 @@ class MarketEngineDispatcher:
         }.issubset(set(candidate.calculation_evidence.batch_ids)):
             raise CandidateSafetyRejected("aggregate_evidence_conflict")
         return candidate
+
+    async def _coordinate_direct_resnapshot(self) -> None:
+        coordinator = self._resnapshot_coordinator
+        if coordinator is None:
+            raise RuntimeError("market engine direct resnapshot is unavailable")
+        floor = self._client.snapshot_floor
+        if (
+            not isinstance(floor, tuple)
+            or len(floor) != 2
+            or any(type(item) is not int or item < 1 for item in floor)
+        ):
+            raise RuntimeError("market engine snapshot floor is invalid")
+        request = await self._client.request_private_event_recovery(
+            request_id=f"refill-{uuid4().hex}",
+            expected_config_version=floor[0],
+            expected_state_version=floor[1],
+        )
+        coordinated = coordinator(request)
+        if inspect.isawaitable(coordinated):
+            await coordinated
 
     async def _reject(
         self, candidate_id: str | None, intent_id: str | None = None
@@ -278,8 +310,12 @@ class MarketEngineDispatcher:
             expected_intent_version=prepared.intent_version,
             expected_order_version=prepared.managed_order_version,
         )
+        observed = None
         try:
-            await self._coordinator.create_ordinary_order(permit)
+            if candidate.purpose == "base_refill_cancel":
+                observed = await self._coordinator.cancel_ordinary_order(permit)
+            else:
+                observed = await self._coordinator.create_ordinary_order(permit)
         except GateOutcomeUnknown:
             await self._client.report_dispatch_result(
                 candidate.candidate_id, intent_identity, "unknown"
@@ -291,12 +327,43 @@ class MarketEngineDispatcher:
                 intent_identity,
                 "definitive_failure",
             )
+            if candidate.purpose == "base_refill":
+                try:
+                    await self._coordinate_direct_resnapshot()
+                except Exception:
+                    self._fence.poison("MARKET_ENGINE_REFILL_RESNAPSHOT_FAILED")
+                    raise
             return MarketEngineDispatchOutcome(
                 "definitive_failure", intent_identity
             )
         await self._client.report_dispatch_result(
             candidate.candidate_id, intent_identity, "submitted"
         )
+        needs_resnapshot = False
+        if candidate.purpose == "base_refill_cancel":
+            if self._post_cancel_recovery is None:
+                self._fence.poison("MARKET_ENGINE_REFILL_CANCEL_RECOVERY_MISSING")
+                raise RuntimeError("market engine refill cancel recovery is unavailable")
+            try:
+                recovered = self._post_cancel_recovery(prepared.managed_order_id)
+                if inspect.isawaitable(recovered):
+                    await recovered
+            except Exception:
+                self._fence.poison(
+                    "MARKET_ENGINE_REFILL_CANCEL_RECOVERY_FAILED"
+                )
+                raise
+            needs_resnapshot = True
+        elif candidate.purpose == "base_refill" and getattr(
+            observed, "lifecycle_state", None
+        ) in {"open", "partially_filled"}:
+            needs_resnapshot = True
+        if needs_resnapshot:
+            try:
+                await self._coordinate_direct_resnapshot()
+            except Exception:
+                self._fence.poison("MARKET_ENGINE_REFILL_RESNAPSHOT_FAILED")
+                raise
         return MarketEngineDispatchOutcome("submitted", intent_identity)
 
     async def apply_committed_fill(self, fill: CommittedMarketEngineFill) -> None:

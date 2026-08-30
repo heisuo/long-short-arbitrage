@@ -2916,6 +2916,7 @@ mod socket_publication_tests {
             position_version: 1,
             aggregate_group_version: 1,
             aggregate_plan: None,
+            cancel_managed_order_id: None,
             calculation_evidence: CalculationEvidence {
                 trigger_price: Fixed18::parse("101").unwrap(),
                 bid: Fixed18::parse("100").unwrap(),

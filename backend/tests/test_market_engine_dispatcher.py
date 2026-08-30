@@ -129,6 +129,8 @@ class Client:
         self.release_ack.set()
         self.fill_error: Exception | None = None
         self.fill_result = None
+        self.snapshot_floor = (4, 3)
+        self.resnapshot_requests = []
 
     async def prepare_candidate(self, prepared):
         self.prepared.append(prepared)
@@ -151,14 +153,28 @@ class Client:
         self.results.append(("no_fill", args, kwargs))
         return self.fill_result
 
+    async def request_private_event_recovery(self, **kwargs):
+        self.resnapshot_requests.append(kwargs)
+        return object()
+
 
 class Coordinator:
     def __init__(self, error: Exception | None = None) -> None:
         self.error = error
         self.calls = []
+        self.create_calls = []
+        self.cancel_calls = []
 
     async def create_ordinary_order(self, permit):
         self.calls.append(permit)
+        self.create_calls.append(permit)
+        if self.error is not None:
+            raise self.error
+        return object()
+
+    async def cancel_ordinary_order(self, permit):
+        self.calls.append(permit)
+        self.cancel_calls.append(permit)
         if self.error is not None:
             raise self.error
         return object()
@@ -184,6 +200,7 @@ def dispatcher(
     private_ready=lambda: True,
     now_ms=lambda: NOW_MS + 100,
     resnapshot_coordinator=None,
+    post_cancel_recovery=None,
 ):
     return MarketEngineDispatcher(
         strategy_group_id=7,
@@ -196,6 +213,7 @@ def dispatcher(
         private_execution_ready=private_ready,
         wall_clock_ms=now_ms,
         resnapshot_coordinator=resnapshot_coordinator,
+        post_cancel_recovery=post_cancel_recovery,
     )
 
 
@@ -339,6 +357,45 @@ async def test_direct_candidate_batch_evidence_does_not_require_aggregate_plan(
     assert repository.prepare_calls == repository.begin_calls == 1
     assert len(coordinator.calls) == 1
     assert client.rejected == []
+
+
+@pytest.mark.asyncio
+async def test_refill_cancel_dispatches_delete_recovers_and_resnapshots() -> None:
+    client = Client()
+    coordinator = Coordinator()
+    recovered = []
+    resnapshots = []
+
+    async def recover(order_id):
+        recovered.append(order_id)
+
+    async def resnapshot(request):
+        resnapshots.append(request)
+
+    value = candidate(
+        purpose="base_refill_cancel",
+        quantity="1.000000000000000000",
+        cancel_managed_order_id=51,
+        calculation_evidence=replace(
+            candidate().calculation_evidence,
+            target_reference_price="100.000000000000000000",
+            batch_ids=("401",),
+        ),
+    )
+    outcome = await dispatcher(
+        Repository(prepared()),
+        client,
+        coordinator,
+        resnapshot_coordinator=resnapshot,
+        post_cancel_recovery=recover,
+    ).handle(frame(value))
+
+    assert outcome.status == "submitted"
+    assert coordinator.create_calls == []
+    assert len(coordinator.cancel_calls) == 1
+    assert recovered == [51]
+    assert len(client.resnapshot_requests) == len(resnapshots) == 1
+    assert client.results == [("cand-7", "intent:41", "submitted")]
 
 
 @pytest.mark.asyncio
@@ -746,6 +803,11 @@ def test_repository_base_refill_deltas_persist_atomic_cumulative_outcomes(
             config_version=1,
             position_version=1,
             aggregate_group_version=1,
+            calculation_evidence=replace(
+                candidate().calculation_evidence,
+                target_reference_price="101.000000000000000000",
+                batch_ids=(str(ids["BTC_USDT:batch:1"]),),
+            ),
         ),
         holder_id="order-worker",
     )
@@ -811,6 +873,86 @@ def test_repository_base_refill_deltas_persist_atomic_cumulative_outcomes(
     assert all(item.receipt_payload_json is not None for item in outcomes)
 
 
+def test_repository_prepares_cancel_only_for_the_bound_refill_order(tmp_path) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    with database.session() as session:
+        session.get(
+            VirtualBatch, ids["BTC_USDT:batch:1"]
+        ).original_quantity = Decimal("20")
+        session.commit()
+    refill = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-refill-cancel",
+        candidate(
+            candidate_id="cand-refill-open",
+            trigger_identity="trigger-refill-open",
+            purpose="base_refill",
+            contract="BTC_USDT",
+            side="buy",
+            quantity="19.000000000000000000",
+            reduce_only=False,
+            layer_no=1,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+            calculation_evidence=replace(
+                candidate().calculation_evidence,
+                target_reference_price="101.000000000000000000",
+                batch_ids=(str(ids["BTC_USDT:batch:1"]),),
+            ),
+        ),
+        holder_id="order-worker",
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, refill.managed_order_id)
+        intent = session.get(ExecutionIntent, refill.intent_id)
+        order.status = "open"
+        order.gate_order_id = "8599"
+        order.gate_order_id_format_version = 1
+        intent.status = "submitted"
+        intent.gate_order_id = "8599"
+        intent.gate_order_id_format_version = 1
+        session.commit()
+
+    prepared_cancel = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-refill-cancel",
+        candidate(
+            candidate_id="cand-refill-cancel",
+            trigger_identity="trigger-refill-cancel",
+            purpose="base_refill_cancel",
+            contract="BTC_USDT",
+            side="buy",
+            quantity="19.000000000000000000",
+            reduce_only=False,
+            layer_no=1,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+            cancel_managed_order_id=refill.managed_order_id,
+            calculation_evidence=replace(
+                candidate().calculation_evidence,
+                target_reference_price="101.000000000000000000",
+                batch_ids=(str(ids["BTC_USDT:batch:1"]),),
+            ),
+        ),
+        holder_id="order-worker",
+    )
+
+    assert prepared_cancel.managed_order_id == refill.managed_order_id
+    with database.session() as session:
+        cancel_intent = session.get(ExecutionIntent, prepared_cancel.intent_id)
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == ids["BTC_USDT:cycle"]
+            )
+        )
+    assert cancel_intent.kind == "cancel_ordinary"
+    assert runtime.rolling_base_refill_order_id == refill.managed_order_id
+
+
 def test_repository_base_refill_same_cumulative_terminal_is_a_distinct_idempotent_outcome(
     tmp_path,
 ) -> None:
@@ -837,6 +979,11 @@ def test_repository_base_refill_same_cumulative_terminal_is_a_distinct_idempoten
             config_version=1,
             position_version=1,
             aggregate_group_version=1,
+            calculation_evidence=replace(
+                candidate().calculation_evidence,
+                target_reference_price="101.000000000000000000",
+                batch_ids=(str(ids["BTC_USDT:batch:1"]),),
+            ),
         ),
         holder_id="order-worker",
     )

@@ -185,7 +185,18 @@ type EngineAudit = {
   faults: string[]
   latest_candidate: EngineCandidateAudit | null
 }
-type LayerRun = { strategy_id: number; strategy_name: string; run_id: number; contract: string; run_status: string; updated_at: string; strategy_group_id?: number | null; strategy_group_name?: string | null; cross_symbol_aggregates?: CrossSymbolAggregate[]; engine?: EngineAudit | null; engine_mode?: 'python' | 'shadow' | 'rust'; sides: Array<{ side: 'long' | 'short'; total_remaining: string; layers: Layer[] }> }
+type AggregationMode = 'same_direction' | 'same_contract_cross_side' | 'cross_contract'
+type GroupTargetAudit = {
+  contract: string
+  side: 'long' | 'short'
+  current_price_depth: number
+  target_reference_quantity: string | null
+  target_remaining_quantity: string | null
+  refill_deficit: string | null
+  refill_limit_price: string | null
+  refill_order_status: string
+}
+type LayerRun = { strategy_id: number; strategy_name: string; run_id: number; contract: string; run_status: string; updated_at: string; strategy_group_id?: number | null; strategy_group_name?: string | null; cross_symbol_aggregates?: CrossSymbolAggregate[]; engine?: EngineAudit | null; engine_mode?: 'python' | 'shadow' | 'rust'; group_target?: GroupTargetAudit | null; sides: Array<{ side: 'long' | 'short'; total_remaining: string; aggregation_mode?: AggregationMode | null; layers: Layer[] }> }
 
 function roundDecimalToTwo(value: string) {
   const match = /^(\d+)(?:\.(\d+))?$/.exec(value)
@@ -272,6 +283,26 @@ const engineStatusPresentation: Record<EngineAudit['status'], { label: string; t
 }
 
 const auditValue = (value: string | number | null) => value === null ? '—' : String(value)
+
+const aggregationModeLabel: Record<AggregationMode, string> = {
+  same_direction: '同向聚合',
+  same_contract_cross_side: '同币种跨仓聚合',
+  cross_contract: '跨币种聚合',
+}
+
+function GroupTargetBlock({ target }: { target: GroupTargetAudit }) {
+  const targetSide = target.side === 'long' ? '多仓' : '空仓'
+  return <div className="cross-symbol-audit" aria-label="策略组统一聚合目标">
+    <div>
+      <strong>策略组唯一聚合目标：{target.contract} {targetSide}</strong>
+      <small>当前价格处于第 {target.current_price_depth} 层 · 冻结完整首仓 {auditValue(target.target_reference_quantity)} 张 · 当前剩余 {auditValue(target.target_remaining_quantity)} 张</small>
+    </div>
+    <div>
+      <b>首仓补足缺口 {auditValue(target.refill_deficit)} 张</b>
+      <small>普通 GTC 限价 {auditValue(target.refill_limit_price)} · 订单状态 {target.refill_order_status}</small>
+    </div>
+  </div>
+}
 
 function EngineAuditBlock({ engine }: { engine: EngineAudit }) {
   const status = engineStatusPresentation[engine.status]
@@ -449,11 +480,11 @@ export function PositionAuditPage() {
       <div><span className="eyebrow">POSITION AUDIT</span><h1>仓位审计</h1><p>按业务事件保存 Gate 双向实际仓位与本地批次账本，方便复盘和核对。</p></div>
       <button className="button button--secondary" onClick={() => void refresh()} disabled={loading}><RefreshCw size={16} className={loading ? 'spin' : ''} />刷新记录</button>
     </div>
-    <div className="security-banner position-audit-mode"><ListChecks size={19} /><div><strong>逐层仓位实时展示，事件历史继续永久留痕。</strong><p>上方逐层账本每 2 秒读取一次；下方时间线只记录成交、恢复、循环切换和异常等业务事件。</p></div></div>
+    <div className="security-banner position-audit-mode"><ListChecks size={19} /><div><strong>逐层仓位实时展示，事件历史继续永久留痕。</strong><p>上方逐层账本每 1 秒读取一次；下方时间线只记录成交、恢复、循环切换和异常等业务事件。</p></div></div>
     {error && <div className="form-error page-error" role="alert">{error}</div>}
 
     <section className="layer-audit-grid" aria-label="实时逐层仓位">
-      {layers.map((run) => <article className="panel layer-audit-card" key={run.run_id}><div className="panel__heading"><div><span className="eyebrow">{run.strategy_group_id ? `策略组 #${run.strategy_group_id}` : `运行 #${run.run_id}`}</span><h2>{run.contract}</h2><p>{run.strategy_group_name ?? run.strategy_name} · 运行 #{run.run_id}</p></div><StatusBadge tone="success">实时账本</StatusBadge></div>{run.engine ? <EngineAuditBlock engine={run.engine} /> : run.engine_mode ? <EngineModeBlock mode={run.engine_mode} /> : null}{(run.cross_symbol_aggregates ?? []).map((aggregate) => <div className="cross-symbol-audit" key={aggregate.group_id}><div><strong>{crossSymbolText(aggregate)}</strong><small>盈利源 {aggregate.source_contract} {aggregate.source_side === 'long' ? '多仓' : '空仓'} · 浮亏层 {aggregate.target_loss_layers} · 状态 {aggregate.status}</small></div><div><b>跨币种聚合盈亏 {rateText(aggregate.current_profit_rate)}</b><small>预计 {aggregate.projected_combined_pnl_usdt} U · 峰值 {rateText(aggregate.peak_profit_rate)}{aggregate.realized_profit_rate !== null ? ` · 实际 ${rateText(aggregate.realized_profit_rate)}` : ''}</small></div></div>)}{run.sides.map((side) => <section className="layer-side" key={side.side}><h3>{side.side === 'long' ? '多仓' : '空仓'} <small>剩余 {side.total_remaining} 张</small></h3><div className="data-table-wrap"><table className="data-table layer-table"><thead><tr><th>批次</th><th>层级</th><th>角色</th><th>原始</th><th>剩余</th><th>均价</th><th>虚拟聚合均价</th><th>跨方向首仓聚合</th></tr></thead><tbody>{side.layers.map((layer) => <tr key={layer.batch_id}><td>#{layer.sequence_no}</td><td>{layer.layer_no === 0 ? '首单' : `第 ${layer.layer_no} 层`}</td><td>{({ base: '滚动首单', tail: '当前尾单', base_tail: '首尾同仓', middle: '中间层' } as const)[layer.role]}</td><td>{layer.original_quantity}</td><td>{layer.remaining_quantity}</td><td>{layer.average_price}</td><td>{virtualAggregateText(layer)}</td><td>{crossAggregateText(layer, side.side)}</td></tr>)}</tbody></table></div></section>)}</article>)}
+      {layers.map((run) => <article className="panel layer-audit-card" key={run.run_id}><div className="panel__heading"><div><span className="eyebrow">{run.strategy_group_id ? `策略组 #${run.strategy_group_id}` : `运行 #${run.run_id}`}</span><h2>{run.contract}</h2><p>{run.strategy_group_name ?? run.strategy_name} · 运行 #{run.run_id}</p></div><StatusBadge tone="success">实时账本</StatusBadge></div>{run.engine ? <EngineAuditBlock engine={run.engine} /> : run.engine_mode ? <EngineModeBlock mode={run.engine_mode} /> : null}{run.group_target ? <GroupTargetBlock target={run.group_target} /> : null}{(run.cross_symbol_aggregates ?? []).map((aggregate) => <div className="cross-symbol-audit" key={aggregate.group_id}><div><strong>{crossSymbolText(aggregate)}</strong><small>盈利源 {aggregate.source_contract} {aggregate.source_side === 'long' ? '多仓' : '空仓'} · 浮亏层 {aggregate.target_loss_layers} · 状态 {aggregate.status}</small></div><div><b>跨币种聚合盈亏 {rateText(aggregate.current_profit_rate)}</b><small>预计 {aggregate.projected_combined_pnl_usdt} U · 峰值 {rateText(aggregate.peak_profit_rate)}{aggregate.realized_profit_rate !== null ? ` · 实际 ${rateText(aggregate.realized_profit_rate)}` : ''}</small></div></div>)}{run.sides.map((side) => <section className="layer-side" key={side.side}><h3>{side.side === 'long' ? '多仓' : '空仓'} <small>剩余 {side.total_remaining} 张{side.aggregation_mode ? ` · ${aggregationModeLabel[side.aggregation_mode]}` : ''}</small></h3><div className="data-table-wrap"><table className="data-table layer-table"><thead><tr><th>批次</th><th>层级</th><th>角色</th><th>原始</th><th>剩余</th><th>均价</th><th>虚拟聚合均价</th><th>跨方向首仓聚合</th></tr></thead><tbody>{side.layers.map((layer) => <tr key={layer.batch_id}><td>#{layer.sequence_no}</td><td>{layer.layer_no === 0 ? '首单' : `第 ${layer.layer_no} 层`}</td><td>{({ base: '滚动首单', tail: '当前尾单', base_tail: '首尾同仓', middle: '中间层' } as const)[layer.role]}</td><td>{layer.original_quantity}</td><td>{layer.remaining_quantity}</td><td>{layer.average_price}</td><td>{virtualAggregateText(layer)}</td><td>{crossAggregateText(layer, side.side)}</td></tr>)}</tbody></table></div></section>)}</article>)}
       {layers.length === 0 && <div className="empty-state panel"><div className="empty-state__icon"><Database /></div><h3>当前没有运行中的策略仓位</h3><p>策略启动并完成多空首单后，这里会实时展示每一层。</p></div>}
     </section>
 

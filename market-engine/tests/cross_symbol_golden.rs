@@ -9,10 +9,9 @@ use market_engine::{
             AggregationMode, BatchQuote, CombinedPnlFormula, CrossSymbolPlanSnapshot,
             PriceDepthInput, PriceDepthRule, TargetAllocationBatch, TargetCandidate,
             TargetIdentity, TargetSelection, aggregate_share, aggregation_mode,
-            allocate_target_contracts, calculation_evidence, combined_pnl,
-            current_price_depth, executable_close, floating_loss_layers,
-            minimum_target_contract_is_safe, select_target, source_notional_value,
-            target_contracts,
+            allocate_target_contracts, calculation_evidence, combined_pnl, current_price_depth,
+            executable_close, floating_loss_layers, minimum_target_contract_is_safe, select_target,
+            source_notional_value, target_contracts,
         },
     },
 };
@@ -122,10 +121,8 @@ fn evaluate(case: &GoldenCase) -> Value {
                 .expect("depth rules are an array")
                 .iter()
                 .map(|item| PriceDepthRule {
-                    layer_no: u8::try_from(
-                        item["layer_no"].as_u64().expect("layer is valid"),
-                    )
-                    .expect("layer fits"),
+                    layer_no: u8::try_from(item["layer_no"].as_u64().expect("layer is valid"))
+                        .expect("layer fits"),
                     gap_rate: fixed(item, "gap_rate"),
                 })
                 .collect::<Vec<_>>();

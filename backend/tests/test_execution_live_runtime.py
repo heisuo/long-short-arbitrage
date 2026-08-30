@@ -2939,7 +2939,7 @@ def test_projection_exposes_target_take_profit_allocation_provenance(
     assert order.allocation_metadata_valid is expected_valid
 
 
-def test_target_take_profit_reservation_blocks_cross_create_before_action_execution(
+def test_target_take_profit_reservation_allows_global_target_to_cascade_to_next_batch(
     tmp_path,
 ):
     database, repository, namespace, (run_id, cycles) = _runtime_fixture(tmp_path)
@@ -3043,16 +3043,9 @@ def test_target_take_profit_reservation_blocks_cross_create_before_action_execut
     )
     decision = ExecutionEngine().decide(loaded.state)
 
-    assert not any(
+    assert any(
         isinstance(action, CreateCrossAggregateGroupAction)
         for action in decision.actions
-    )
-    asyncio.run(
-        ExecutionActionExecutor(database, repository, object()).execute(
-            loaded,
-            decision,
-            holder_id="target-reservation-test",
-        )
     )
 
 
@@ -4135,7 +4128,7 @@ def test_cross_group_plan_and_replan_request_use_registered_audit_reason(tmp_pat
             load_projection(),
             ExecutionDecision(
                 actions=(
-                    CreateCrossAggregateGroupAction(Side.LONG, Side.SHORT),
+                    CreateCrossAggregateGroupAction(Side.LONG, Side.SHORT, 2),
                 ),
                 projections=(),
             ),
@@ -4299,7 +4292,7 @@ def test_apply_replan_audits_safe_cancellation_when_depths_tie(tmp_path):
         (
             run_id,
             "order_reconciled",
-            f"cross-group:{group.id}:canceled:{requested.version + 1}",
+            f"cross-group:{group.id}:replanned:{requested.version + 1}",
         )
     ]
 
@@ -5946,7 +5939,9 @@ def test_single_batch_take_profit_cannot_be_reinterpreted_after_replenishment(
         layer_no=0,
     )
 
-    with pytest.raises(AllocationConflict, match="current take-profit mode"):
+    with pytest.raises(
+        AllocationConflict, match="aggregate exit cannot be authorized"
+    ):
         repository.allocate_executable_batch_exit(
             cycles["long"], stale_order_id, Decimal("7"), size_step=Decimal("1")
         )

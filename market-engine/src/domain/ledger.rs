@@ -6,11 +6,11 @@ use ethnum::I256;
 
 use crate::Fixed18;
 
+use super::cross_symbol::aggregate_share;
 use super::{
     DivisionRounding, DomainError, DomainResult, checked_add, checked_mul, divide, from_units,
     units, validate_execution, zero,
 };
-use super::cross_symbol::aggregate_share;
 
 const MAX_ACTIVE_BATCHES: usize = 31;
 const MIN_AVERAGE_PRECISION: u32 = 28;
@@ -233,20 +233,13 @@ pub fn plan_rounded_aggregate_exit(
         ));
     }
     let depth_denominator = I256::from(u16::from(target_depth) * 2);
-    let raw_base_quantity = from_units(round_positive_half_even(
-        reference,
-        depth_denominator,
-    )?)?;
+    let raw_base_quantity = from_units(round_positive_half_even(reference, depth_denominator)?)?;
     let rounded_steps = divide(
         reference,
         checked_mul(depth_denominator, step)?,
         DivisionRounding::HalfUp,
     )?;
-    let minimum_steps = divide(
-        I256::from(Fixed18::SCALE),
-        step,
-        DivisionRounding::Ceil,
-    )?;
+    let minimum_steps = divide(I256::from(Fixed18::SCALE), step, DivisionRounding::Ceil)?;
     let planned_units = checked_mul(step, rounded_steps.max(minimum_steps))?;
     let planned_base_quantity = from_units(planned_units)?;
     validate_execution(planned_base_quantity, false)?;

@@ -14,6 +14,7 @@ from app.models import (
     CrossAggregateGroup,
     ExecutionCycleRuntime,
     ExecutionRunRuntime,
+    GroupTargetSelection,
     ManagedOrder,
     PositionAuditSnapshot,
     SideCycle,
@@ -773,6 +774,107 @@ def test_active_cross_group_is_visible_on_source_and_target_base_rows(test_conte
     assert all(
         layer["cross_first_order_aggregate"] is None for layer in long_layers[1:]
     )
+
+
+def test_layers_render_one_group_target_and_partial_gtc_refill_state(test_context):
+    client, database, _settings = test_context
+    client.post("/api/auth/initialize", json={"password": PASSWORD})
+    _seed_max_depth_cross_audit(database)
+    with database.session() as session:
+        run = session.scalar(
+            select(StrategyRun).where(StrategyRun.status == "running")
+        )
+        strategy = session.get(StrategyConfig, run.strategy_id)
+        group = StrategyGroup(
+            name="unified-target-audit",
+            api_connection_id=run.api_connection_id,
+            status="running",
+        )
+        session.add(group)
+        session.flush()
+        symbol = StrategyGroupSymbol(
+            group_id=group.id,
+            strategy_id=strategy.id,
+            contract=run.contract,
+            leverage=Decimal("20"),
+            base_margin_usdt=Decimal("30"),
+            lifecycle_state="running",
+        )
+        session.add(symbol)
+        session.flush()
+        long_cycle = session.scalar(
+            select(SideCycle).where(
+                SideCycle.run_id == run.id, SideCycle.side == "long"
+            )
+        )
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == long_cycle.id
+            )
+        )
+        base = session.get(VirtualBatch, runtime.rolling_base_batch_id)
+        base.remaining_quantity = Decimal("6")
+        refill = ManagedOrder(
+            run_id=run.id,
+            side_cycle_id=long_cycle.id,
+            side="long",
+            source_namespace=run.source_namespace,
+            purpose="base_refill",
+            kind="ordinary",
+            client_tag="t-unified-audit-refill",
+            gate_order_id="989999",
+            status="open",
+            requested_quantity=Decimal("13"),
+            filled_quantity=Decimal("0"),
+            trigger_price=Decimal("156"),
+            reduce_only=False,
+            layer_no=1,
+            attempt_no=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(refill)
+        session.flush()
+        runtime.rolling_base_refill_order_id = refill.id
+        session.add(
+            GroupTargetSelection(
+                strategy_group_id=group.id,
+                selected_symbol_id=symbol.id,
+                selected_contract=run.contract,
+                selected_side="long",
+                max_loss_layers=11,
+                target_active_layers=10,
+                candidate_digest="0" * 64,
+                selection_seed=0,
+                candidate_material="SOXL_USDT:long",
+                target_reference_version=(
+                    runtime.rolling_base_reference_version
+                ),
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        session.commit()
+
+    response = client.get("/api/position-audit/layers")
+
+    assert response.status_code == 200
+    item = response.json()[0]
+    assert item["group_target"] == {
+        "contract": "SOXL_USDT",
+        "side": "long",
+        "current_price_depth": 11,
+        "target_reference_quantity": "19",
+        "target_remaining_quantity": "6",
+        "refill_deficit": "13",
+        "refill_limit_price": "156",
+        "refill_order_status": "open",
+    }
+    modes = {side["side"]: side["aggregation_mode"] for side in item["sides"]}
+    assert modes == {
+        "long": "same_direction",
+        "short": "same_contract_cross_side",
+    }
 
 
 def test_equal_depth_cross_preview_is_not_applicable(test_context):

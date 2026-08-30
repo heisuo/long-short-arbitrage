@@ -92,6 +92,20 @@ class PositionLayerSideResponse(BaseModel):
     side: Literal["long", "short"]
     total_remaining: str
     layers: list[PositionLayerResponse]
+    aggregation_mode: Literal[
+        "same_direction", "same_contract_cross_side", "cross_contract"
+    ] | None = None
+
+
+class GroupTargetAuditResponse(BaseModel):
+    contract: str
+    side: Literal["long", "short"]
+    current_price_depth: int = Field(ge=1, le=31)
+    target_reference_quantity: str | None
+    target_remaining_quantity: str | None
+    refill_deficit: str | None
+    refill_limit_price: str | None
+    refill_order_status: str
 
 
 class CrossSymbolAggregateAuditResponse(BaseModel):
@@ -237,3 +251,4 @@ class PositionLayerRunResponse(BaseModel):
     )
     engine: MarketEngineAuditResponse | None = None
     engine_mode: Literal["python", "shadow", "rust"] = "python"
+    group_target: GroupTargetAuditResponse | None = None

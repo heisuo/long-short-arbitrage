@@ -1044,9 +1044,9 @@ class LiveGroupExecutionWorker:
             ):
                 raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ROUTE")
             dependencies = lane.worker.market_engine_dispatch_dependencies()
-            if not isinstance(dependencies, tuple) or len(dependencies) != 3:
+            if not isinstance(dependencies, tuple) or len(dependencies) != 4:
                 raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ROUTE")
-            repository, coordinator, holder_id = dependencies
+            repository, coordinator, holder_id, post_cancel_recovery = dependencies
             dispatcher = MarketEngineDispatcher(
                 strategy_group_id=self._group_id,
                 engine_generation=generation,
@@ -1060,6 +1060,7 @@ class LiveGroupExecutionWorker:
                     datetime.now(timezone.utc).timestamp() * 1000
                 ),
                 resnapshot_coordinator=coordinate_aggregate_resnapshot,
+                post_cancel_recovery=post_cancel_recovery,
             )
             lane.worker.bind_market_engine_dispatcher(
                 dispatcher,
@@ -1083,9 +1084,12 @@ class LiveGroupExecutionWorker:
                 raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ROUTE")
             dispatcher, lifecycle_state = routes[contract]
             if lifecycle_state != "running" and (
-                getattr(candidate, "reduce_only", None) is not True
-                or getattr(candidate, "purpose", None)
-                not in _MARKET_ENGINE_REDUCE_ONLY_PURPOSES
+                getattr(candidate, "purpose", None) != "base_refill_cancel"
+                and (
+                    getattr(candidate, "reduce_only", None) is not True
+                    or getattr(candidate, "purpose", None)
+                    not in _MARKET_ENGINE_REDUCE_ONLY_PURPOSES
+                )
             ):
                 candidate_id = getattr(candidate, "candidate_id", None)
                 if not isinstance(candidate_id, str) or not candidate_id:

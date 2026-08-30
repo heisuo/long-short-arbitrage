@@ -1600,35 +1600,21 @@ fn cross_symbol_trigger_rejects_stale_peer_and_retargets_to_unique_sol_with_comp
 
     let mut raced = StrategyEngine::new();
     raced.install_snapshot(retarget_snapshot.clone()).unwrap();
-    let direct = raced
-        .process_batch(vec![
-            bbo(1, "SOXL_USDT", "105", "105"),
-            bbo(2, "SOXL_USDT", "102", "102"),
-        ])
-        .unwrap()
-        .into_iter()
-        .find(|candidate| candidate.purpose == "take_profit")
-        .unwrap();
+    assert!(
+        raced
+            .process_batch(vec![
+                bbo(1, "SOXL_USDT", "105", "105"),
+                bbo(2, "SOXL_USDT", "102", "102"),
+            ])
+            .unwrap()
+            .is_empty(),
+        "an installed aggregate owns the source before peer quotes are fresh"
+    );
     raced
         .process_batch(vec![
             bbo(3, "BTC_USDT", "85", "85"),
             bbo(4, "SOL_USDT", "50", "50"),
         ])
-        .unwrap();
-    assert!(
-        raced.resnapshot_request().is_none(),
-        "retarget must defer while overlapping source inventory is pending"
-    );
-    raced
-        .apply_dispatch_result(DispatchUpdate {
-            engine_generation: "gen-a".to_owned(),
-            candidate_id: direct.candidate_id,
-            intent_id: None,
-            outcome: DispatchOutcome::Rejected,
-        })
-        .unwrap();
-    raced
-        .process_batch(vec![bbo(5, "SOL_USDT", "49", "49")])
         .unwrap();
     assert_eq!(
         raced
@@ -2884,7 +2870,7 @@ fn replenishment_respects_symbol_max_layers() {
 }
 
 #[test]
-fn rolling_base_deficit_emits_a_market_base_refill_at_its_reference_crossing() {
+fn rolling_base_deficit_immediately_emits_a_resting_base_refill_candidate() {
     let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
     snapshot.symbols[0].cross_first_order_aggregate_enabled = true;
     snapshot.run_trackers[0].cross_first_order_aggregate_status = "enabled".to_owned();
@@ -2904,6 +2890,96 @@ fn rolling_base_deficit_emits_a_market_base_refill_at_its_reference_crossing() {
     assert_eq!(candidates[0].quantity, fixed("0.5"));
     assert!(!candidates[0].reduce_only);
     assert_eq!(candidates[0].layer_no, 1);
+}
+
+#[test]
+fn take_profit_cancels_a_resting_base_refill_before_reducing_inventory() {
+    let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
+    snapshot.symbols[0].cross_first_order_aggregate_enabled = true;
+    snapshot.run_trackers[0].cross_first_order_aggregate_status = "enabled".to_owned();
+    snapshot.positions[0].local_long_size = fixed("0.5");
+    snapshot.positions[0].local_long_average_price = Some(fixed("100"));
+    snapshot.positions[0].gate_long_size = Some(fixed("0.5"));
+    snapshot.virtual_batches[0].remaining_quantity = fixed("0.5");
+    snapshot.contracts[0].quantity_min = fixed("0.1");
+    snapshot.contracts[0].quantity_step = fixed("0.1");
+    snapshot.cycle_trackers[0].rolling_base_refill_order_id = Some(951);
+    snapshot.pending_order_locks.push(PendingOrderLockSnapshot {
+        id: 951,
+        run_id: 101,
+        cycle_id: 201,
+        contract: "SOXL_USDT".to_owned(),
+        side: "long".to_owned(),
+        purpose: "base_refill".to_owned(),
+        kind: "ordinary".to_owned(),
+        client_tag: "t-refill-open".to_owned(),
+        status: "open".to_owned(),
+        requested_quantity: fixed("0.5"),
+        filled_quantity: fixed("0"),
+        reduce_only: false,
+        layer_no: Some(1),
+        version: 1,
+        aggregate_owner: None,
+        intents: vec![],
+    });
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+    let candidates = engine
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "105", "105"),
+            bbo(2, "SOXL_USDT", "102", "102"),
+        ])
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "base_refill_cancel");
+    assert_eq!(candidates[0].cancel_managed_order_id, Some(951));
+    assert_eq!(candidates[0].quantity, fixed("0.5"));
+    assert!(!candidates[0].reduce_only);
+}
+
+#[test]
+fn resting_base_refill_does_not_block_a_new_grid_replenishment() {
+    let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
+    snapshot.symbols[0].cross_first_order_aggregate_enabled = true;
+    snapshot.run_trackers[0].cross_first_order_aggregate_status = "enabled".to_owned();
+    snapshot.positions[0].local_long_size = fixed("0.5");
+    snapshot.positions[0].local_long_average_price = Some(fixed("100"));
+    snapshot.positions[0].gate_long_size = Some(fixed("0.5"));
+    snapshot.virtual_batches[0].remaining_quantity = fixed("0.5");
+    snapshot.contracts[0].quantity_min = fixed("0.1");
+    snapshot.contracts[0].quantity_step = fixed("0.1");
+    snapshot.cycle_trackers[0].rolling_base_refill_order_id = Some(951);
+    snapshot.pending_order_locks.push(PendingOrderLockSnapshot {
+        id: 951,
+        run_id: 101,
+        cycle_id: 201,
+        contract: "SOXL_USDT".to_owned(),
+        side: "long".to_owned(),
+        purpose: "base_refill".to_owned(),
+        kind: "ordinary".to_owned(),
+        client_tag: "t-refill-open".to_owned(),
+        status: "open".to_owned(),
+        requested_quantity: fixed("0.5"),
+        filled_quantity: fixed("0"),
+        reduce_only: false,
+        layer_no: Some(1),
+        version: 1,
+        aggregate_owner: None,
+        intents: vec![],
+    });
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+
+    let candidates = engine
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "94", "94"),
+            bbo(2, "SOXL_USDT", "96", "96"),
+        ])
+        .unwrap();
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "replenishment");
+    assert!(!candidates[0].reduce_only);
 }
 
 #[test]

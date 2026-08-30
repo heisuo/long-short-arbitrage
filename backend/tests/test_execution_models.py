@@ -874,7 +874,7 @@ def test_execution_constraints_reject_every_constrained_category(tmp_path):
         ("t-bad-order-overfill", {"filled_quantity": Decimal("2"), "average_fill_price": Decimal("1")}, "ck_managed_orders_filled_quantity_bound"),
         ("t-bad-order-attempt", {"attempt_no": 0}, "ck_managed_orders_attempt_no"),
         ("t-bad-order-negative-layer", {"layer_no": -1}, "ck_managed_orders_layer_no"),
-        ("t-bad-order-large-layer", {"layer_no": 31}, "ck_managed_orders_layer_no"),
+            ("t-bad-order-large-layer", {"layer_no": 32}, "ck_managed_orders_layer_no"),
     ):
         _assert_rejected(
             database, ManagedOrder(**(order_values | {"client_tag": client_tag} | values)), constraint

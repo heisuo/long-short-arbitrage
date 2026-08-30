@@ -22,6 +22,8 @@ from app.models import (
     CrossSymbolBatchAllocation,
     ExecutionCycleRuntime,
     ExecutionRunRuntime,
+    GroupTargetSelection,
+    ManagedOrder,
     PositionAuditSnapshot,
     AuditLog,
     SideCycle,
@@ -35,6 +37,7 @@ from app.models import (
 from app.schemas.position_audit import (
     GateAuditPairResponse,
     GateAuditSideResponse,
+    GroupTargetAuditResponse,
     LocalAuditPairResponse,
     LocalAuditSideResponse,
     PositionAuditHistoryResponse,
@@ -54,6 +57,151 @@ from app.schemas.position_audit import (
 router = APIRouter(prefix="/position-audit", tags=["position audit"])
 _ACTIVE_RUN_STATUSES = ("starting", "running", "paused", "reconciling", "error")
 _ENGINE_FUTURE_TOLERANCE_SECONDS = 1.0
+
+
+def _aggregation_mode(
+    source_contract: str,
+    source_side: str,
+    target: GroupTargetAuditResponse | None,
+) -> str | None:
+    if target is None:
+        return None
+    if source_contract != target.contract:
+        return "cross_contract"
+    return (
+        "same_direction"
+        if source_side == target.side
+        else "same_contract_cross_side"
+    )
+
+
+def _group_target_audit(
+    db: Session, group_id: int | None
+) -> GroupTargetAuditResponse | None:
+    if group_id is None:
+        return None
+    selection = db.scalar(
+        select(GroupTargetSelection).where(
+            GroupTargetSelection.strategy_group_id == group_id
+        )
+    )
+    if selection is None:
+        return None
+    symbol = db.get(StrategyGroupSymbol, selection.selected_symbol_id)
+    if symbol is None or symbol.group_id != group_id:
+        return GroupTargetAuditResponse(
+            contract=selection.selected_contract,
+            side=selection.selected_side,
+            current_price_depth=selection.max_loss_layers,
+            target_reference_quantity=None,
+            target_remaining_quantity=None,
+            refill_deficit=None,
+            refill_limit_price=None,
+            refill_order_status="target_unavailable",
+        )
+    run = db.scalar(
+        select(StrategyRun)
+        .where(
+            StrategyRun.strategy_id == symbol.strategy_id,
+            StrategyRun.contract == selection.selected_contract,
+            StrategyRun.status.in_(_ACTIVE_RUN_STATUSES),
+            StrategyRun.desired_state == "running",
+        )
+        .order_by(StrategyRun.id.desc())
+        .limit(1)
+    )
+    cycle = (
+        None
+        if run is None
+        else db.scalar(
+            select(SideCycle)
+            .where(
+                SideCycle.run_id == run.id,
+                SideCycle.side == selection.selected_side,
+                SideCycle.status != "complete",
+            )
+            .order_by(SideCycle.cycle_no.desc(), SideCycle.id.desc())
+            .limit(1)
+        )
+    )
+    runtime = (
+        None
+        if cycle is None
+        else db.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == cycle.id
+            )
+        )
+    )
+    if (
+        runtime is None
+        or runtime.rolling_base_reference_version
+        != selection.target_reference_version
+        or runtime.rolling_base_batch_id is None
+        or runtime.rolling_base_reference_quantity is None
+        or runtime.rolling_base_reference_average_price is None
+    ):
+        return GroupTargetAuditResponse(
+            contract=selection.selected_contract,
+            side=selection.selected_side,
+            current_price_depth=selection.max_loss_layers,
+            target_reference_quantity=None,
+            target_remaining_quantity=None,
+            refill_deficit=None,
+            refill_limit_price=None,
+            refill_order_status="stale_reference",
+        )
+    base = db.get(VirtualBatch, runtime.rolling_base_batch_id)
+    if base is None or base.side_cycle_id != cycle.id:
+        return GroupTargetAuditResponse(
+            contract=selection.selected_contract,
+            side=selection.selected_side,
+            current_price_depth=selection.max_loss_layers,
+            target_reference_quantity=_plain(
+                runtime.rolling_base_reference_quantity
+            ),
+            target_remaining_quantity=None,
+            refill_deficit=None,
+            refill_limit_price=_plain(
+                runtime.rolling_base_reference_average_price
+            ),
+            refill_order_status="base_unavailable",
+        )
+    deficit = max(
+        runtime.rolling_base_reference_quantity - base.remaining_quantity,
+        Decimal("0"),
+    )
+    refill = (
+        None
+        if runtime.rolling_base_refill_order_id is None
+        else db.get(ManagedOrder, runtime.rolling_base_refill_order_id)
+    )
+    if runtime.rolling_base_refill_order_id is not None and refill is None:
+        refill_status = "order_unavailable"
+    elif refill is not None:
+        refill_status = refill.status
+    elif base.remaining_quantity == 0:
+        refill_status = "promoting"
+    elif deficit > 0:
+        refill_status = "pending_create"
+    else:
+        refill_status = "not_required"
+    return GroupTargetAuditResponse(
+        contract=selection.selected_contract,
+        side=selection.selected_side,
+        current_price_depth=selection.max_loss_layers,
+        target_reference_quantity=_plain(
+            runtime.rolling_base_reference_quantity
+        ),
+        target_remaining_quantity=_plain(base.remaining_quantity),
+        refill_deficit=_plain(deficit),
+        refill_limit_price=(
+            _plain(runtime.rolling_base_reference_average_price)
+            if deficit > 0
+            else None
+        ),
+        refill_order_status=refill_status,
+    )
 
 
 def _plain(value: Decimal | None) -> str | None:
@@ -965,6 +1113,7 @@ def current_position_layers(
         ).all()
     )
     result: list[PositionLayerRunResponse] = []
+    group_targets: dict[int, GroupTargetAuditResponse | None] = {}
     for run, strategy in runs:
         group_row = db.execute(
             select(StrategyGroupSymbol, StrategyGroup)
@@ -973,6 +1122,13 @@ def current_position_layers(
         ).one_or_none()
         group_symbol = None if group_row is None else group_row[0]
         strategy_group = None if group_row is None else group_row[1]
+        group_target = None
+        if strategy_group is not None:
+            if strategy_group.id not in group_targets:
+                group_targets[strategy_group.id] = _group_target_audit(
+                    db, strategy_group.id
+                )
+            group_target = group_targets[strategy_group.id]
         cycles = list(
             db.scalars(
                 select(SideCycle)
@@ -1109,6 +1265,9 @@ def current_position_layers(
                         )
                     ),
                     layers=layers,
+                    aggregation_mode=_aggregation_mode(
+                        run.contract, cycle.side, group_target
+                    ),
                 )
             )
         cross_symbol_aggregates = _cross_symbol_aggregate_audit(
@@ -1141,6 +1300,7 @@ def current_position_layers(
                     cross_aggregates=cross_symbol_aggregates,
                 ),
                 engine_mode=settings.market_engine_mode,
+                group_target=group_target,
             )
         )
     return result

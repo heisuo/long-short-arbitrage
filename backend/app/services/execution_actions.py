@@ -242,6 +242,7 @@ class ExecutionActionExecutor:
                         for side, version in loaded.runtime_versions.items()
                     },
                     size_step=loaded.state.contract_rules.size_step,
+                    target_layer_count=action.target_depth,
                 )
                 if self._audit_event is not None:
                     await self._audit_event(
@@ -334,7 +335,13 @@ class ExecutionActionExecutor:
                         holder_id=holder_id,
                         layer_no=action.layer_no,
                         attempt_no=attempt,
-                        market_order_slip_ratio=Decimal("0.01"),
+                        market_order_slip_ratio=(
+                            None
+                            if action.time_in_force == "gtc"
+                            else Decimal("0.01")
+                        ),
+                        limit_price=action.limit_price,
+                        time_in_force=action.time_in_force,
                         cross_aggregate_group_id=(
                             action.cross_aggregate_group_id
                         ),
@@ -377,7 +384,11 @@ class ExecutionActionExecutor:
                     CancelRequest(
                         run_id=loaded.state.run_id,
                         managed_order_id=action.managed_order_id,
-                        order_kind="price_triggered",
+                        order_kind=(
+                            "ordinary"
+                            if action.purpose == "base_refill"
+                            else "price_triggered"
+                        ),
                         idempotency_key=(
                             f"run:{loaded.state.run_id}:cancel-price:"
                             f"{action.managed_order_id}"

@@ -422,7 +422,7 @@ def test_tail_only_mode_does_not_revert_after_price_order_is_prepared():
     )
 
 
-def test_base_refill_creates_one_anchor_price_order_without_churn():
+def test_base_refill_creates_one_anchor_gtc_order_without_churn():
     long = SideExecutionState(
         side=Side.LONG,
         rolling_base_batch_id=1,
@@ -447,11 +447,11 @@ def test_base_refill_creates_one_anchor_price_order_without_churn():
     )
     second = ExecutionEngine().decide(state.with_side(unchanged))
 
-    assert isinstance(action, CreatePriceOrderAction)
+    assert isinstance(action, CreateOrdinaryAction)
     assert action.purpose == "base_refill"
     assert action.quantity == D("22")
-    assert action.trigger_price == D("100")
-    assert action.trigger_rule == "gte"
+    assert action.limit_price == D("100")
+    assert action.time_in_force == "gtc"
     assert action.reduce_only is False
     assert action.layer_no == 0
     assert action.reference_version == 7
@@ -506,7 +506,7 @@ def test_triggered_partial_refill_child_is_not_canceled_outside_anchor_zone():
     assert not ExecutionEngine().decide(state).actions
 
 
-def test_short_base_refill_uses_downward_anchor_and_crossed_fallback_shape():
+def test_short_base_refill_uses_resting_gtc_at_frozen_anchor():
     short = SideExecutionState(
         side=Side.SHORT,
         rolling_base_batch_id=2,
@@ -525,7 +525,8 @@ def test_short_base_refill_uses_downward_anchor_and_crossed_fallback_shape():
 
     assert action.purpose == "base_refill"
     assert action.quantity == D("16")
-    assert action.trigger_rule == "lte"
+    assert action.limit_price == D("100")
+    assert action.time_in_force == "gtc"
     assert action.reference_version == 3
 
 
@@ -554,7 +555,7 @@ def test_changed_base_refill_reference_cancels_before_replacement():
     )
 
 
-def test_unchanged_base_refill_does_not_block_profitable_take_profit():
+def test_profitable_take_profit_cancels_resting_refill_before_reduction():
     long = SideExecutionState(
         side=Side.LONG,
         next_layer=2,
@@ -578,7 +579,9 @@ def test_unchanged_base_refill_does_not_block_profitable_take_profit():
     decision = ExecutionEngine().decide(state)
 
     assert len(decision.actions) == 1
-    assert decision.actions[0].purpose == "take_profit"
+    assert isinstance(decision.actions[0], CancelPriceOrderAction)
+    assert decision.actions[0].purpose == "base_refill"
+    assert decision.actions[0].managed_order_id == 88
 
 
 def test_unchanged_take_profit_does_not_block_missing_base_refill():
@@ -1158,7 +1161,7 @@ def test_cross_group_creation_suppresses_ordinary_single_base_take_profit():
     decision = ExecutionEngine().decide(state)
 
     assert decision.actions == (
-        CreateCrossAggregateGroupAction(Side.LONG, Side.SHORT),
+        CreateCrossAggregateGroupAction(Side.LONG, Side.SHORT, 2),
     )
 
 
@@ -1256,7 +1259,7 @@ def test_ten_long_layers_make_short_tail_the_source_and_long_base_the_target():
     decision = ExecutionEngine().decide(_max_depth_cross_state())
 
     assert decision.actions == (
-        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG),
+        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG, 10),
     )
     assert not any(
         isinstance(action, CreatePriceOrderAction)
@@ -1283,7 +1286,7 @@ def test_target_base_refill_parent_is_canceled_before_cross_group_creation():
         CancelPriceOrderAction(Side.LONG, 71, "base_refill"),
     )
     assert second.actions == (
-        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG),
+        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG, 10),
     )
 
 
@@ -1574,7 +1577,7 @@ def test_untriggered_target_take_profit_can_coexist_with_cross_group_creation():
     decision = ExecutionEngine().decide(state)
 
     assert decision.actions == (
-        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG),
+        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG, 10),
     )
 
 
@@ -1604,7 +1607,7 @@ def test_legacy_target_take_profit_metadata_blocks_group_and_keeps_normal_mainte
     )
 
 
-def test_target_aggregate_reservation_over_capacity_blocks_group():
+def test_target_aggregate_reservation_cascades_to_next_real_batch():
     long, short = _max_depth_cross_sides()
     state = _max_depth_cross_state(
         replace(
@@ -1626,15 +1629,8 @@ def test_target_aggregate_reservation_over_capacity_blocks_group():
 
     decision = ExecutionEngine().decide(state)
 
-    assert any(
-        isinstance(action, CreatePriceOrderAction)
-        and action.side is Side.SHORT
-        and action.purpose == "take_profit"
-        for action in decision.actions
-    )
-    assert not any(
-        isinstance(action, CreateCrossAggregateGroupAction)
-        for action in decision.actions
+    assert decision.actions == (
+        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG, 10),
     )
 
 
@@ -1655,7 +1651,7 @@ def test_source_take_profit_parent_is_canceled_before_group_creation():
         CancelPriceOrderAction(Side.SHORT, 72, "take_profit"),
     )
     assert second.actions == (
-        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG),
+        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG, 10),
     )
 
 
@@ -1973,7 +1969,8 @@ def test_waiting_cycle_still_maintains_rolling_base_refill():
 
     refill = next(item for item in decision.actions if item.purpose == "base_refill")
     assert refill.quantity == D("22")
-    assert refill.trigger_price == D("100")
+    assert refill.limit_price == D("100")
+    assert refill.time_in_force == "gtc"
     assert not any(
         isinstance(item, CreateCrossAggregateGroupAction)
         for item in decision.actions

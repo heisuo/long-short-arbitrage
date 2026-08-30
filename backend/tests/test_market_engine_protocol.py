@@ -51,7 +51,7 @@ PYTHON_ORDER_CANDIDATE_BODY = (
     b'"quantity":"1.250000000000000000","reduce_only":false,'
     b'"layer_no":2,"quote_sequence":17,"quote_received_at":1786330923123,'
     b'"config_version":4,"position_version":8,"aggregate_group_version":3,'
-    b'"aggregate_plan":null,'
+    b'"aggregate_plan":null,"cancel_managed_order_id":null,'
     b'"calculation_evidence":{"trigger_price":"101.000000000000000000",'
     b'"bid":"100.000000000000000000","ask":"101.000000000000000000",'
     b'"batch_ids":["batch-1"]}}}'

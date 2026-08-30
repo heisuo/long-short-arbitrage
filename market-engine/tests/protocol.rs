@@ -10,7 +10,7 @@ use market_engine::{
     },
 };
 
-const PYTHON_ORDER_CANDIDATE_BODY: &[u8] = br#"{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1786330923123,"type":"order_candidate","payload":{"candidate_id":"cand-7","trigger_identity":"trigger-7","purpose":"entry","contract":"BTC_USDT","side":"buy","quantity":"1.250000000000000000","reduce_only":false,"layer_no":2,"quote_sequence":17,"quote_received_at":1786330923123,"config_version":4,"position_version":8,"aggregate_group_version":3,"aggregate_plan":null,"calculation_evidence":{"trigger_price":"101.000000000000000000","bid":"100.000000000000000000","ask":"101.000000000000000000","batch_ids":["batch-1"]}}}"#;
+const PYTHON_ORDER_CANDIDATE_BODY: &[u8] = br#"{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1786330923123,"type":"order_candidate","payload":{"candidate_id":"cand-7","trigger_identity":"trigger-7","purpose":"entry","contract":"BTC_USDT","side":"buy","quantity":"1.250000000000000000","reduce_only":false,"layer_no":2,"quote_sequence":17,"quote_received_at":1786330923123,"config_version":4,"position_version":8,"aggregate_group_version":3,"aggregate_plan":null,"cancel_managed_order_id":null,"calculation_evidence":{"trigger_price":"101.000000000000000000","bid":"100.000000000000000000","ask":"101.000000000000000000","batch_ids":["batch-1"]}}}"#;
 const PYTHON_CANDIDATE_PREPARED_BODY: &[u8] = br#"{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174000","sent_at":1786330923123,"type":"candidate_prepared","payload":{"candidate_id":"cand-7","trigger_identity":"trigger-7","intent_id":"intent-7","aggregate_allocations":[{"allocation_id":1001,"kind":"cross_symbol","aggregate_group_id":31,"candidate_id":"cand-7","trigger_identity":"trigger-7","role":"source","batch_id":401,"intent_id":"intent-7"}]}}"#;
 const PYTHON_CANDIDATE_PREPARED_ACCEPTED_BODY: &[u8] = br#"{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174001","sent_at":1786330923124,"type":"candidate_prepared_accepted","payload":{"request_message_id":"123e4567-e89b-12d3-a456-426614174000","candidate_id":"cand-7","trigger_identity":"trigger-7","intent_id":"intent-7","aggregate_allocations":[{"allocation_id":1001,"kind":"cross_symbol","aggregate_group_id":31,"candidate_id":"cand-7","trigger_identity":"trigger-7","role":"source","batch_id":401,"intent_id":"intent-7"}]}}"#;
 const PYTHON_FILL_ACCEPTED_BODY: &[u8] = br#"{"protocol_version":1,"engine_generation":"gen-1","strategy_group_id":7,"message_id":"123e4567-e89b-12d3-a456-426614174002","sent_at":1786330923125,"type":"fill_accepted","payload":{"request_message_id":"123e4567-e89b-12d3-a456-426614174000","candidate_id":"cand-7","intent_id":"intent-7","outcome_identity":"order:51:cumulative:3","post_position_version":9,"post_state_version":10}}"#;
@@ -71,6 +71,26 @@ fn strict_candidate_validation_and_tracker_are_atomic() {
 }
 
 #[test]
+fn optional_health_sequence_may_be_null_but_not_zero_or_text() {
+    let health = |sequence: serde_json::Value| {
+        serde_json::json!({
+            "protocol_version": 1,
+            "engine_generation": "gen-1",
+            "strategy_group_id": 7,
+            "message_id": "123e4567-e89b-12d3-a456-426614174000",
+            "sent_at": 1_786_330_923_123_u64,
+            "type": "engine_health",
+            "payload": {"last_evaluated_sequence": sequence}
+        })
+    };
+
+    assert!(encode_frame(&health(serde_json::Value::Null)).is_ok());
+    assert!(encode_frame(&health(serde_json::json!(17))).is_ok());
+    assert!(encode_frame(&health(serde_json::json!(0))).is_err());
+    assert!(encode_frame(&health(serde_json::json!("17"))).is_err());
+}
+
+#[test]
 fn rust_order_candidate_encoding_matches_python_golden_body() {
     let frame = EngineFrame {
         header: FrameHeader {
@@ -95,6 +115,7 @@ fn rust_order_candidate_encoding_matches_python_golden_body() {
             position_version: 8,
             aggregate_group_version: 3,
             aggregate_plan: None,
+            cancel_managed_order_id: None,
             calculation_evidence: CalculationEvidence {
                 trigger_price: Fixed18::parse("101.000000000000000000").unwrap(),
                 bid: Fixed18::parse("100.000000000000000000").unwrap(),

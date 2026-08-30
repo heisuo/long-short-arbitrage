@@ -339,6 +339,9 @@ async def test_account_wide_two_aggregate_fills_finish_each_resnapshot_before_ne
         async def create_ordinary_order(self, *_args, **_kwargs):
             raise AssertionError("private fill handoff cannot submit an order")
 
+        async def cancel_ordinary_order(self, *_args, **_kwargs):
+            raise AssertionError("private fill handoff cannot cancel an order")
+
     async def resnapshot(_request):
         events.append("resnapshot-ready")
 

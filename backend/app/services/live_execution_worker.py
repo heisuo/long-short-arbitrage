@@ -439,7 +439,35 @@ class LiveStrategyWorker:
 
         if self._runtime_mode != "group_websocket":
             raise LiveExecutionError("market_engine_lane_runtime_conflicts")
-        return self._repository, self._ordinary, self._holder
+        return (
+            self._repository,
+            self._ordinary,
+            self._holder,
+            self.recover_market_engine_base_refill_cancel,
+        )
+
+    async def recover_market_engine_base_refill_cancel(
+        self, managed_order_id: int
+    ) -> None:
+        """Apply any cancel-race fills and release one terminal GTC binding."""
+
+        if type(managed_order_id) is not int or managed_order_id < 1:
+            raise LiveExecutionError("market_engine_refill_cancel_identity_invalid")
+        with self._database.session() as session:
+            order = session.get(ManagedOrder, managed_order_id)
+            if order is None:
+                raise LiveExecutionError("market_engine_refill_cancel_order_missing")
+            if (
+                order.purpose != "base_refill"
+                or order.kind != "ordinary"
+                or order.reduce_only
+                or order.status not in {"filled", "canceled"}
+                or order.terminal_fill_quantity is None
+            ):
+                raise LiveExecutionError("market_engine_refill_cancel_unproven")
+            run_id = order.run_id
+        await self._process_completed_orders(run_id)
+        self._repository.clear_terminal_base_refill_binding(managed_order_id)
 
     def bind_market_engine_dispatcher(
         self,

@@ -67,6 +67,8 @@ class OrdinaryCreateRequest:
     cross_aggregate_group_version: int | None = None
     allocation_mode: str | None = None
     base_allocation_quantity: Decimal | None = None
+    limit_price: Decimal | None = None
+    time_in_force: Literal["ioc", "gtc"] = "ioc"
 
 
 @dataclass(frozen=True)
@@ -181,6 +183,8 @@ class OrderReconciler:
                 ),
                 allocation_mode=request.allocation_mode,
                 base_allocation_quantity=request.base_allocation_quantity,
+                limit_price=request.limit_price,
+                time_in_force=request.time_in_force,
             )
             if prepared.intent.status != "prepared" or prepared.order.status != "prepared":
                 return await self.reconcile_order(prepared.intent.id, prepared.order.id)

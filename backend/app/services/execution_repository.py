@@ -876,6 +876,45 @@ def _expected_specialized_intent_payload(
             "signed_size": str(int(quantity) * sign),
         }
         if intent.kind == "create_ordinary":
+            if "price" in payload or "tif" in payload:
+                raw_price = payload.get("price")
+                tif = payload.get("tif")
+                if not isinstance(raw_price, str) or tif not in {"ioc", "gtc"}:
+                    raise RepositoryValidationError(
+                        "ordinary price and time-in-force payload conflicts"
+                    )
+                try:
+                    price = Decimal(raw_price)
+                except (ArithmeticError, ValueError):
+                    raise RepositoryValidationError(
+                        "ordinary price and time-in-force payload conflicts"
+                    ) from None
+                expected_price = (
+                    ZERO
+                    if order.trigger_price is None
+                    else _canonical_positive_decimal(
+                        "ordinary limit price", order.trigger_price
+                    )
+                )
+                if (
+                    not price.is_finite()
+                    or price != expected_price
+                    or (tif == "gtc")
+                    is not (
+                        order.purpose == "base_refill"
+                        and not order.reduce_only
+                        and order.trigger_price is not None
+                    )
+                ):
+                    raise RepositoryValidationError(
+                        "ordinary price and time-in-force payload conflicts"
+                    )
+                expected["price"] = (
+                    "0"
+                    if expected_price == ZERO
+                    else format(expected_price, "f")
+                )
+                expected["tif"] = tif
             slip_ratio = payload.get("market_order_slip_ratio")
             if slip_ratio is not None:
                 if not isinstance(slip_ratio, str):
@@ -2246,8 +2285,8 @@ def _validated_fill_values(
     validated_cycle_id = _positive_int("side_cycle_id", side_cycle_id)
     validated_order_id = _positive_int("managed_order_id", managed_order_id)
     trade_id = _gate_trade_id(gate_trade_id)
-    if type(layer_no) is not int or not 0 <= layer_no <= 30:
-        raise RepositoryValidationError("layer_no must be an integer from 0 to 30")
+    if type(layer_no) is not int or not 0 <= layer_no <= 31:
+        raise RepositoryValidationError("layer_no must be an integer from 0 to 31")
     return (
         validated_cycle_id,
         validated_order_id,
@@ -2917,6 +2956,7 @@ class ExecutionRepository:
         expected_cycle_versions: dict[int, int],
         expected_runtime_versions: dict[int, int],
         size_step: Decimal,
+        target_layer_count: int | None = None,
     ) -> CrossAggregateGroup:
         """Atomically snapshot and reserve one immutable cross-side group."""
         run_id = _positive_int("run_id", run_id)
@@ -2948,6 +2988,13 @@ class ExecutionRepository:
             for key, value in expected_runtime_versions.items()
         }
         size_step = _canonical_positive_decimal("size_step", size_step)
+        if target_layer_count is not None and (
+            type(target_layer_count) is not int
+            or not 1 <= target_layer_count <= 31
+        ):
+            raise RepositoryValidationError(
+                "target_layer_count must be an integer from 1 to 31"
+            )
         now = self._now()
         with self._transaction() as session:
             run = session.get(StrategyRun, run_id)
@@ -3026,10 +3073,11 @@ class ExecutionRepository:
                 if item.side_cycle_id == opposite_cycle_id
             ]
             target_runtime = runtimes[opposite_cycle_id]
+            if target_layer_count is None:
+                target_layer_count = len(target_batches)
             if (
                 not source_batches
-                or not 2 <= len(target_batches) <= 31
-                or len(target_batches) <= len(source_batches)
+                or not 1 <= len(target_batches) <= 31
                 or target_runtime.rolling_base_batch_id != target_batches[0].id
                 or target_runtime.rolling_base_reference_quantity is None
                 or target_runtime.rolling_base_reference_average_price is None
@@ -3048,7 +3096,6 @@ class ExecutionRepository:
             )
             source_tail = source_batches[-1]
             target_base = target_batches[0]
-            target_layer_count = len(target_batches)
             plan = plan_cross_aggregate(
                 initiator_side=Side(initiator_cycle.side),
                 initiator_reference_quantity=source_tail.remaining_quantity,
@@ -3094,14 +3141,27 @@ class ExecutionRepository:
                 < plan.initiator_quantity
             ):
                 raise StateConflict("cross aggregate initiator quantity is reserved")
-            target_available = (
-                target_base.remaining_quantity
-                - reserved_by_batch.get(target_base.id, ZERO)
-                - target_exit_reservation
-            )
-            if target_available < plan.aggregate_quantity:
+            target_allocations: list[tuple[VirtualBatch, Decimal]] = []
+            remaining_target = plan.aggregate_quantity
+            for target_batch in target_batches:
+                available = (
+                    target_batch.remaining_quantity
+                    - reserved_by_batch.get(target_batch.id, ZERO)
+                    - (
+                        target_exit_reservation
+                        if target_batch.id == target_base.id
+                        else ZERO
+                    )
+                )
+                allocated = min(max(available, ZERO), remaining_target)
+                if allocated > ZERO:
+                    target_allocations.append((target_batch, allocated))
+                    remaining_target -= allocated
+                if remaining_target == ZERO:
+                    break
+            if remaining_target > ZERO:
                 raise StateConflict(
-                    "cross aggregate target base reservation is insufficient"
+                    "cross aggregate target reservation is insufficient"
                 )
 
             group = CrossAggregateGroup(
@@ -3110,7 +3170,7 @@ class ExecutionRepository:
                 opposite_cycle_id=opposite_cycle_id,
                 initiator_side=initiator_cycle.side,
                 status="planned",
-                opposite_layer_count=target_layer_count - 1,
+                opposite_layer_count=max(target_layer_count - 1, 1),
                 total_layer_count=plan.total_layer_count,
                 replan_requested=False,
                 selection_share=plan.selection_share,
@@ -3139,15 +3199,16 @@ class ExecutionRepository:
                     applied_quantity=ZERO,
                 )
             )
-            session.add(
-                CrossAggregateAllocation(
-                    group_id=group.id,
-                    leg="opposite",
-                    batch_id=target_base.id,
-                    planned_quantity=plan.aggregate_quantity,
-                    applied_quantity=ZERO,
+            for target_batch, allocated in target_allocations:
+                session.add(
+                    CrossAggregateAllocation(
+                        group_id=group.id,
+                        leg="opposite",
+                        batch_id=target_batch.id,
+                        planned_quantity=allocated,
+                        applied_quantity=ZERO,
+                    )
                 )
-            )
             for cycle_id in expected_ids:
                 cycles[cycle_id].version += 1
                 cycles[cycle_id].updated_at = now
@@ -3323,8 +3384,7 @@ class ExecutionRepository:
             target_batches = by_cycle[group.opposite_cycle_id]
             if (
                 not source_batches
-                or not 2 <= len(target_batches) <= 31
-                or len(target_batches) <= len(source_batches)
+                or not 1 <= len(target_batches) <= 31
             ):
                 session.execute(
                     delete(CrossAggregateAllocation).where(
@@ -3365,7 +3425,7 @@ class ExecutionRepository:
                 source_cycle_id=group.initiator_cycle_id,
                 target_cycle_id=group.opposite_cycle_id,
             )
-            target_layer_count = len(target_batches)
+            target_layer_count = group.total_layer_count
             plan = plan_cross_aggregate(
                 initiator_side=Side(group.initiator_side),
                 initiator_reference_quantity=source_tail.remaining_quantity,
@@ -3381,12 +3441,23 @@ class ExecutionRepository:
             )
             if source_tail.remaining_quantity < plan.initiator_quantity:
                 raise StateConflict("cross aggregate initiator quantity is insufficient")
-            if (
-                target_base.remaining_quantity - target_exit_reservation
-                < plan.aggregate_quantity
-            ):
+            remaining_target = plan.aggregate_quantity
+            target_allocations: list[tuple[VirtualBatch, Decimal]] = []
+            for target_batch in target_batches:
+                available = target_batch.remaining_quantity - (
+                    target_exit_reservation
+                    if target_batch.id == target_base.id
+                    else ZERO
+                )
+                allocated = min(max(available, ZERO), remaining_target)
+                if allocated > ZERO:
+                    target_allocations.append((target_batch, allocated))
+                    remaining_target -= allocated
+                if remaining_target == ZERO:
+                    break
+            if remaining_target > ZERO:
                 raise StateConflict(
-                    "cross aggregate target base reservation is insufficient"
+                    "cross aggregate target reservation is insufficient"
                 )
 
             session.execute(
@@ -3403,17 +3474,18 @@ class ExecutionRepository:
                     applied_quantity=ZERO,
                 )
             )
-            session.add(
-                CrossAggregateAllocation(
-                    group_id=group.id,
-                    leg="opposite",
-                    batch_id=target_base.id,
-                    planned_quantity=plan.aggregate_quantity,
-                    applied_quantity=ZERO,
+            for target_batch, allocated in target_allocations:
+                session.add(
+                    CrossAggregateAllocation(
+                        group_id=group.id,
+                        leg="opposite",
+                        batch_id=target_batch.id,
+                        planned_quantity=allocated,
+                        applied_quantity=ZERO,
+                    )
                 )
-            )
             group.status = "planned"
-            group.opposite_layer_count = target_layer_count - 1
+            group.opposite_layer_count = max(target_layer_count - 1, 1)
             group.total_layer_count = plan.total_layer_count
             group.selection_share = plan.selection_share
             group.initiator_quantity = plan.initiator_quantity
@@ -4960,8 +5032,8 @@ class ExecutionRepository:
             raise RepositoryValidationError("price-triggered orders require a trigger price")
         if trigger_price is not None:
             trigger_price = _canonical_positive_decimal("trigger_price", trigger_price)
-        if layer_no is not None and (type(layer_no) is not int or not 0 <= layer_no <= 30):
-            raise RepositoryValidationError("layer_no must be null or an integer from 0 to 30")
+        if layer_no is not None and (type(layer_no) is not int or not 0 <= layer_no <= 31):
+            raise RepositoryValidationError("layer_no must be null or an integer from 0 to 31")
         attempt_no = _positive_int("attempt_no", attempt_no)
         now = self._now()
         with self._transaction() as session:
@@ -5046,6 +5118,8 @@ class ExecutionRepository:
         allocation_mode: str | None = None,
         base_allocation_quantity: Decimal | None = None,
         market_engine_binding: object | None = None,
+        limit_price: Decimal | None = None,
+        time_in_force: str = "ioc",
     ) -> PreparedOrdinaryOrder:
         """Atomically prepare one ordinary ManagedOrder and its create intent."""
 
@@ -5076,6 +5150,20 @@ class ExecutionRepository:
                 raise RepositoryValidationError(
                     "market_order_slip_ratio exceeds the smoke safety bound"
                 )
+        if time_in_force not in {"ioc", "gtc"}:
+            raise RepositoryValidationError("ordinary time in force is invalid")
+        if time_in_force == "gtc":
+            if purpose != "base_refill" or reduce_only or limit_price is None:
+                raise RepositoryValidationError(
+                    "only an opening base refill may use GTC"
+                )
+            limit_price = _canonical_positive_decimal("limit_price", limit_price)
+            if market_order_slip_ratio is not None:
+                raise RepositoryValidationError(
+                    "GTC base refill cannot carry market slippage"
+                )
+        elif limit_price is not None:
+            raise RepositoryValidationError("IOC ordinary order cannot carry a limit price")
         idempotency_key = _bounded_text(
             "idempotency_key", idempotency_key, maximum=160
         )
@@ -5084,10 +5172,10 @@ class ExecutionRepository:
                 "idempotency_key uses a reserved internal prefix"
             )
         if layer_no is not None and (
-            type(layer_no) is not int or not 0 <= layer_no <= 30
+            type(layer_no) is not int or not 0 <= layer_no <= 31
         ):
             raise RepositoryValidationError(
-                "layer_no must be null or an integer from 0 to 30"
+                "layer_no must be null or an integer from 0 to 31"
             )
         attempt_no = _positive_int("attempt_no", attempt_no)
         if market_engine_binding is not None:
@@ -5227,6 +5315,7 @@ class ExecutionRepository:
                     attempt_no=attempt_no,
                     cross_aggregate_group_id=cross_aggregate_group_id,
                     cross_aggregate_leg=cross_aggregate_leg,
+                    trigger_price=limit_price,
                     created_at=now,
                     updated_at=now,
                 )
@@ -5247,6 +5336,8 @@ class ExecutionRepository:
                 "side": side,
                 "signed_size": str(int(quantity) * sign),
                 "source_namespace": namespace,
+                "price": "0" if limit_price is None else str(limit_price),
+                "tif": time_in_force,
             }
             if market_order_slip_ratio is not None:
                 payload["market_order_slip_ratio"] = _plain_positive_decimal_text(
@@ -5288,6 +5379,7 @@ class ExecutionRepository:
                     order.attempt_no,
                     order.cross_aggregate_group_id,
                     order.cross_aggregate_leg,
+                    order.trigger_price,
                 )
                 supplied_order = (
                     run.id,
@@ -5303,6 +5395,7 @@ class ExecutionRepository:
                     attempt_no,
                     cross_aggregate_group_id,
                     cross_aggregate_leg,
+                    limit_price,
                 )
                 if persisted_order != supplied_order or (
                     intent.managed_order_id,
@@ -5360,7 +5453,7 @@ class ExecutionRepository:
                 candidate.aggregate_group_version
             )
             layer_no = _positive_int("layer_no", candidate.layer_no)
-            if layer_no > 30:
+            if layer_no > 31:
                 reject("layer_out_of_range")
         except (ArithmeticError, RepositoryValidationError, ValueError):
             reject("candidate_identity")
@@ -5369,17 +5462,24 @@ class ExecutionRepository:
             "initial",
             "replenishment",
             "base_refill",
+            "base_refill_cancel",
             "take_profit",
             "cross_take_profit",
             "emergency_close",
         }:
             reject("purpose_not_approved")
+        cancels_refill = candidate.purpose == "base_refill_cancel"
         closes = candidate.purpose in {
             "take_profit",
             "cross_take_profit",
             "emergency_close",
         }
-        if candidate.reduce_only is not closes:
+        if cancels_refill:
+            if candidate.reduce_only or candidate.cancel_managed_order_id is None:
+                reject("cancel_identity_conflict")
+        elif candidate.cancel_managed_order_id is not None:
+            reject("cancel_identity_conflict")
+        elif candidate.reduce_only is not closes:
             reject("purpose_reduce_only_conflict")
         if candidate.side == "buy":
             position_side = "short" if candidate.reduce_only else "long"
@@ -5387,12 +5487,16 @@ class ExecutionRepository:
             position_side = "long" if candidate.reduce_only else "short"
         else:
             reject("candidate_side")
-        operation = {
-            ("long", False): "long_open",
-            ("short", False): "short_open",
-            ("long", True): "long_close",
-            ("short", True): "short_close",
-        }[(position_side, candidate.reduce_only)]
+        operation = (
+            None
+            if cancels_refill
+            else {
+                ("long", False): "long_open",
+                ("short", False): "short_open",
+                ("long", True): "long_close",
+                ("short", True): "short_close",
+            }[(position_side, candidate.reduce_only)]
+        )
         plan = candidate.aggregate_plan
         if (plan is None) != (candidate.purpose != "cross_take_profit"):
             reject("aggregate_purpose_conflict")
@@ -5461,8 +5565,8 @@ class ExecutionRepository:
                 "close_requested",
                 "isolated",
             }
-            if (candidate.reduce_only and not closes_allowed) or (
-                not candidate.reduce_only and not opens_allowed
+            if ((candidate.reduce_only or cancels_refill) and not closes_allowed) or (
+                not candidate.reduce_only and not cancels_refill and not opens_allowed
             ):
                 reject("symbol_lifecycle")
 
@@ -5543,6 +5647,22 @@ class ExecutionRepository:
                 or quantity % metadata.order_size_step != ZERO
             ):
                 reject("contract_quantity")
+            if candidate.purpose == "base_refill":
+                try:
+                    precision = int(metadata.price_precision)
+                    refill_price = Decimal(
+                        candidate.calculation_evidence.target_reference_price
+                    )
+                    price_step = Decimal(1).scaleb(-precision)
+                except (ArithmeticError, TypeError, ValueError):
+                    reject("contract_price")
+                if (
+                    precision < 0
+                    or precision > 18
+                    or refill_price <= ZERO
+                    or refill_price % price_step != ZERO
+                ):
+                    reject("contract_price")
             authority = self._execution_authority
             if (
                 connection.environment == "live"
@@ -5606,7 +5726,7 @@ class ExecutionRepository:
             same_symbol_binding: tuple[int, str, int] | None = None
 
             if plan is None:
-                if candidate.purpose == "base_refill":
+                if candidate.purpose in {"base_refill", "base_refill_cancel"}:
                     runtime = session.scalar(
                         select(ExecutionCycleRuntime).where(
                             ExecutionCycleRuntime.side_cycle_id == cycle.id
@@ -5618,6 +5738,65 @@ class ExecutionRepository:
                         != aggregate_version
                     ):
                         reject("stale_cycle_reference")
+                    try:
+                        refill_reference_price = Decimal(
+                            candidate.calculation_evidence.target_reference_price
+                        )
+                    except (ArithmeticError, TypeError, ValueError):
+                        reject("base_refill_conflict")
+                    if (
+                        runtime.rolling_base_batch_id is None
+                        or str(runtime.rolling_base_batch_id)
+                        not in candidate.calculation_evidence.batch_ids
+                        or refill_reference_price
+                        != runtime.rolling_base_reference_average_price
+                    ):
+                        reject("base_refill_conflict")
+                    if candidate.purpose == "base_refill_cancel":
+                        order = session.get(
+                            ManagedOrder, candidate.cancel_managed_order_id
+                        )
+                        if (
+                            order is None
+                            or runtime.rolling_base_refill_order_id != order.id
+                            or runtime.rolling_base_batch_id is None
+                            or str(runtime.rolling_base_batch_id)
+                            not in candidate.calculation_evidence.batch_ids
+                            or order.run_id != run.id
+                            or order.side_cycle_id != cycle.id
+                            or order.side != position_side
+                            or order.kind != "ordinary"
+                            or order.purpose != "base_refill"
+                            or order.reduce_only
+                            or order.status
+                            not in {"submitted", "open", "partially_filled"}
+                            or order.gate_order_id is None
+                            or order.requested_quantity - order.filled_quantity
+                            != quantity
+                        ):
+                            reject("base_refill_cancel_conflict")
+                        try:
+                            intent = self.prepare_ordinary_order_cancel(
+                                run.id,
+                                order.id,
+                                idempotency_key=idempotency_key,
+                            )
+                        except (
+                            ArithmeticError,
+                            IdempotencyConflict,
+                            RepositoryValidationError,
+                            StateConflict,
+                            ValueError,
+                        ):
+                            reject("candidate_idempotency")
+                        return PreparedMarketEngineCandidate(
+                            intent_id=intent.id,
+                            managed_order_id=order.id,
+                            intent_version=intent.version,
+                            managed_order_version=order.version,
+                            intent_status=intent.status,
+                            aggregate_allocations=(),
+                        )
                 elif cycle.version != aggregate_version:
                     reject("stale_cycle")
             elif plan.kind == "same_symbol":
@@ -5879,6 +6058,13 @@ class ExecutionRepository:
                 ],
             }
             try:
+                base_refill_limit = (
+                    None
+                    if candidate.purpose != "base_refill"
+                    else Decimal(
+                        candidate.calculation_evidence.target_reference_price
+                    )
+                )
                 prepared = self.prepare_ordinary_order_create(
                     run.id,
                     cycle.id,
@@ -5914,9 +6100,25 @@ class ExecutionRepository:
                         else same_symbol_binding[2]
                     ),
                     market_engine_binding=binding,
+                    limit_price=base_refill_limit,
+                    time_in_force=(
+                        "gtc" if candidate.purpose == "base_refill" else "ioc"
+                    ),
                 )
-            except (IdempotencyConflict, RepositoryValidationError, StateConflict):
+            except (
+                ArithmeticError,
+                IdempotencyConflict,
+                RepositoryValidationError,
+                StateConflict,
+                ValueError,
+            ):
                 reject("candidate_idempotency")
+            if candidate.purpose == "base_refill":
+                self.bind_base_refill_order(
+                    cycle.id,
+                    aggregate_version,
+                    prepared.order.id,
+                )
             intent_identity = f"intent:{prepared.intent.id}"
             protocol_bindings = tuple(
                 PreparedAggregateAllocationBinding(
@@ -7526,10 +7728,10 @@ class ExecutionRepository:
                 "idempotency_key uses a reserved internal prefix"
             )
         if layer_no is not None and (
-            type(layer_no) is not int or not 0 <= layer_no <= 30
+            type(layer_no) is not int or not 0 <= layer_no <= 31
         ):
             raise RepositoryValidationError(
-                "layer_no must be null or an integer from 0 to 30"
+                "layer_no must be null or an integer from 0 to 31"
             )
         attempt_no = _positive_int("attempt_no", attempt_no)
         if allocation_mode is None:
@@ -9774,6 +9976,22 @@ class ExecutionRepository:
             order.terminal_fill_quantity = quantity
             order.version += 1
             order.updated_at = now
+            if order.purpose == "base_refill" and quantity == ZERO:
+                runtime = session.scalar(
+                    select(ExecutionCycleRuntime).where(
+                        ExecutionCycleRuntime.side_cycle_id
+                        == order.side_cycle_id
+                    )
+                )
+                if runtime is None:
+                    raise RepositoryNotFound("rolling base runtime was not found")
+                if runtime.rolling_base_refill_order_id == order.id:
+                    runtime.rolling_base_refill_order_id = None
+                    runtime.rolling_base_reference_version += 1
+                    runtime.version += 1
+                    runtime.updated_at = now
+                elif runtime.rolling_base_refill_order_id is not None:
+                    raise StateConflict("base refill cancel binding conflicts")
             session.flush()
             session.expunge(order)
             session.expunge(intent)
@@ -9860,6 +10078,22 @@ class ExecutionRepository:
             order.status = "failed"
             order.version += 1
             order.updated_at = now
+            if order.purpose == "base_refill":
+                runtime = session.scalar(
+                    select(ExecutionCycleRuntime).where(
+                        ExecutionCycleRuntime.side_cycle_id
+                        == order.side_cycle_id
+                    )
+                )
+                if runtime is None:
+                    raise RepositoryNotFound("rolling base runtime was not found")
+                if runtime.rolling_base_refill_order_id == order.id:
+                    runtime.rolling_base_refill_order_id = None
+                    runtime.rolling_base_reference_version += 1
+                    runtime.version += 1
+                    runtime.updated_at = now
+                elif runtime.rolling_base_refill_order_id is not None:
+                    raise StateConflict("failed base refill binding conflicts")
             session.flush()
             session.expunge(order)
             session.expunge(intent)
@@ -11699,10 +11933,6 @@ class ExecutionRepository:
                     raise AllocationConflict(
                         "executable aggregate exit cannot be authorized"
                     ) from error
-                if order.layer_no != effective_tail_layer:
-                    raise AllocationConflict(
-                        "take-profit order conflicts with current take-profit mode"
-                    )
                 next_carry = ZERO
                 if allocation_mode == "tail_only":
                     tail = active[-1]
@@ -11730,7 +11960,7 @@ class ExecutionRepository:
                     try:
                         aggregate = plan_rounded_aggregate_exit(
                             views,
-                            tail_layer=effective_tail_layer,
+                            tail_layer=order.layer_no,
                             rolling_base_batch_id=runtime.rolling_base_batch_id,
                             base_reference_quantity=(
                                 runtime.rolling_base_reference_quantity

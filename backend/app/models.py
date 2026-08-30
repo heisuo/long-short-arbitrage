@@ -996,7 +996,7 @@ class ManagedOrder(Base, ExecutionTimestampMixin):
             name="ck_managed_orders_price_child_requires_parent",
         ),
         CheckConstraint(
-            "layer_no IS NULL OR (layer_no >= 0 AND layer_no <= 30)",
+            "layer_no IS NULL OR (layer_no >= 0 AND layer_no <= 31)",
             name="ck_managed_orders_layer_no",
         ),
         CheckConstraint("average_fill_price IS NULL OR " + _positive_decimal_sql("average_fill_price"), name="ck_managed_orders_average_fill_price"),
@@ -1350,7 +1350,7 @@ class GroupTargetSelection(Base, ExecutionTimestampMixin):
             "max_loss_layers BETWEEN 1 AND 31", name="ck_group_target_loss_layers"
         ),
         CheckConstraint(
-            "target_active_layers BETWEEN max_loss_layers AND 31",
+            "target_active_layers BETWEEN 1 AND 31",
             name="ck_group_target_active_layers",
         ),
         CheckConstraint(
@@ -1412,7 +1412,7 @@ class CrossSymbolAggregateGroup(Base, ExecutionTimestampMixin):
             name="ck_cross_symbol_status",
         ),
         CheckConstraint(
-            "target_loss_layers BETWEEN 1 AND target_active_layers "
+            "target_loss_layers BETWEEN 1 AND 31 "
             "AND target_active_layers BETWEEN 1 AND 31",
             name="ck_cross_symbol_target_layers",
         ),

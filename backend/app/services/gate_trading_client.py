@@ -1088,6 +1088,23 @@ class GateTradingClient:
         reduce_only = payload.get("reduce_only")
         if type(reduce_only) is not bool:
             raise StateConflict("ordinary create reduce_only binding is invalid")
+        tif = payload.get("tif")
+        raw_price = payload.get("price")
+        if tif not in {"ioc", "gtc"} or not isinstance(raw_price, str):
+            raise StateConflict("ordinary create price binding is invalid")
+        try:
+            price = _decimal(raw_price, field="ordinary order price")
+        except GateTradingProtocolError as error:
+            raise StateConflict("ordinary create price binding is invalid") from error
+        purpose = payload.get("purpose")
+        if (
+            (tif == "ioc" and price != 0)
+            or (
+                tif == "gtc"
+                and (purpose != "base_refill" or reduce_only or price <= 0)
+            )
+        ):
+            raise StateConflict("ordinary create price binding conflicts")
         slip_ratio = payload.get("market_order_slip_ratio")
         if slip_ratio is not None:
             try:
@@ -1111,11 +1128,11 @@ class GateTradingClient:
         )
         body = {
             "contract": contract,
-            "price": "0",
+            "price": raw_price,
             "reduce_only": reduce_only,
             "size": size,
             "text": _client_tag(binding.client_tag),
-            "tif": "ioc",
+            "tif": tif,
         }
         if slip_ratio is not None:
             body["market_order_slip_ratio"] = slip_ratio
@@ -1130,6 +1147,8 @@ class GateTradingClient:
             expected_client_tag=binding.client_tag,
             expected_size=int(size),
             expected_reduce_only=reduce_only,
+            expected_price=price,
+            expected_tif=tif,
         )
 
     async def _cancel_ordinary_order(
@@ -1955,6 +1974,8 @@ class GateTradingClient:
         expected_size: int | None = None,
         expected_reduce_only: bool | None = None,
         expected_price_parent_id: str | None = None,
+        expected_price: Decimal | None = None,
+        expected_tif: str | None = None,
     ) -> GateFuturesOrder:
         try:
             gate_id = parse_gate_int64_id(item.get("id"), field="ordinary order id")
@@ -1983,15 +2004,31 @@ class GateTradingClient:
             raise GateTradingProtocolError("Gate ordinary order quantity is invalid")
         if expected_size is not None and signed_size != expected_size:
             raise GateTradingProtocolError("Gate ordinary order size conflicts")
-        price = item.get("price")
+        raw_price = item.get("price")
         tif = item.get("tif")
         reduce_only = item.get("is_reduce_only")
         status = item.get("status")
         finish_as = item.get("finish_as")
-        if not isinstance(price, str) or price != "0":
+        if not isinstance(raw_price, str):
             raise GateTradingProtocolError("Gate ordinary order price is invalid")
-        if not isinstance(tif, str) or tif != "ioc":
+        try:
+            parsed_price = _decimal(raw_price, field="ordinary order price")
+        except GateTradingProtocolError:
+            raise GateTradingProtocolError(
+                "Gate ordinary order price is invalid"
+            ) from None
+        if not isinstance(tif, str) or tif not in {"ioc", "gtc"}:
             raise GateTradingProtocolError("Gate ordinary order tif is invalid")
+        if (tif == "ioc" and parsed_price != 0) or (
+            tif == "gtc" and parsed_price <= 0
+        ):
+            raise GateTradingProtocolError(
+                "Gate ordinary order price/tif combination is invalid"
+            )
+        if expected_price is not None and parsed_price != expected_price:
+            raise GateTradingProtocolError("Gate ordinary order price conflicts")
+        if expected_tif is not None and tif != expected_tif:
+            raise GateTradingProtocolError("Gate ordinary order tif conflicts")
         if type(reduce_only) is not bool:
             raise GateTradingProtocolError("Gate ordinary order reduce_only is invalid")
         if expected_reduce_only is not None and reduce_only != expected_reduce_only:
@@ -2024,7 +2061,7 @@ class GateTradingClient:
             contract=contract,
             signed_size=signed_size,
             left=left,
-            price=price,
+            price=raw_price,
             tif=tif,
             reduce_only=reduce_only,
             exchange_status=status,
@@ -2762,15 +2799,30 @@ class GateOrdinaryOrderCoordinator:
                 payload.get("signed_size"), field="size"
             )
             expected_reduce_only = payload.get("reduce_only")
+            expected_tif = payload.get("tif")
+            raw_expected_price = payload.get("price")
             if type(expected_reduce_only) is not bool:
                 raise ValueError
+            if expected_tif not in {"ioc", "gtc"} or not isinstance(
+                raw_expected_price, str
+            ):
+                raise ValueError
+            expected_price = _decimal(
+                raw_expected_price, field="ordinary order price"
+            )
         except (TypeError, ValueError, AttributeError, GateTradingProtocolError):
             raise StateConflict("ordinary recovery payload is invalid") from None
+        try:
+            recovered_price = _decimal(order.price, field="ordinary order price")
+        except GateTradingProtocolError:
+            recovered_price = Decimal("-1")
         if (
             order.signed_size != expected_size
             or order.reduce_only is not expected_reduce_only
             or order.contract != binding.contract
             or order.client_tag != binding.client_tag
+            or order.tif != expected_tif
+            or recovered_price != expected_price
             or order.lifecycle_state == "unknown"
         ):
             self._persist_unknown(binding, error_code="gate_recovery_discrepancy")

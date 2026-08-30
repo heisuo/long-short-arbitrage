@@ -354,6 +354,7 @@ async def test_revision19_seed_backfill_repairs_selected_sol_before_snapshot(
         config.attributes["connection"] = connection
         command.downgrade(config, "20260825_19")
         command.upgrade(config, "20260829_21")
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
 
     repository = GroupAggregationRepository(database)
     migrated = repository.target_selection(ids["group"])

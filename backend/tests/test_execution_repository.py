@@ -1477,7 +1477,7 @@ def test_cross_group_rejects_impossible_target_take_profit_create_state(
         _create_max_depth_cross_group(repository, strategy_run, fixture)
 
 
-def test_cross_group_rejects_target_take_profit_when_combined_base_reservation_exceeds_remaining(
+def test_cross_group_cascades_past_fully_reserved_rolling_base(
     database, repository, strategy_run, side_cycle
 ):
     fixture = _max_depth_cross_group_fixture(
@@ -1494,11 +1494,24 @@ def test_cross_group_rejects_target_take_profit_when_combined_base_reservation_e
         base_allocation_quantity="1",
     )
 
-    with pytest.raises(StateConflict, match="reservation|insufficient"):
-        _create_max_depth_cross_group(repository, strategy_run, fixture)
+    group = _create_max_depth_cross_group(repository, strategy_run, fixture)
+    with database.session() as session:
+        allocations = list(
+            session.scalars(
+                select(CrossAggregateAllocation)
+                .where(
+                    CrossAggregateAllocation.group_id == group.id,
+                    CrossAggregateAllocation.leg == "opposite",
+                )
+                .order_by(CrossAggregateAllocation.id)
+            )
+        )
+    assert [(item.batch_id, item.planned_quantity) for item in allocations] == [
+        (fixture["long_batches"][1].id, Decimal("1")),
+    ]
 
 
-def test_replan_rejects_when_base_falls_below_combined_target_reservation(
+def test_replan_cascades_when_base_falls_below_combined_target_reservation(
     database, repository, strategy_run, side_cycle
 ):
     fixture = _max_depth_cross_group_fixture(
@@ -1526,15 +1539,30 @@ def test_replan_rejects_when_base_falls_below_combined_target_reservation(
         expected_version=group.version,
     )
 
-    with pytest.raises(StateConflict, match="reservation|insufficient"):
-        repository.apply_cross_aggregate_replan(
-            group.id,
-            expected_version=requested.version,
-            size_step=Decimal("1"),
+    replanned = repository.apply_cross_aggregate_replan(
+        group.id,
+        expected_version=requested.version,
+        size_step=Decimal("1"),
+    )
+
+    assert replanned.status == "planned"
+    with database.session() as session:
+        allocations = list(
+            session.scalars(
+                select(CrossAggregateAllocation)
+                .where(
+                    CrossAggregateAllocation.group_id == replanned.id,
+                    CrossAggregateAllocation.leg == "opposite",
+                )
+                .order_by(CrossAggregateAllocation.id)
+            )
         )
+    assert [(item.batch_id, item.planned_quantity) for item in allocations] == [
+        (fixture["long_batches"][1].id, Decimal("1")),
+    ]
 
 
-def test_cross_group_rejects_target_base_shortage_without_spilling_to_next_batch(
+def test_cross_group_cascades_target_base_shortage_to_next_batch(
     database, repository, strategy_run, side_cycle
 ):
     fixture = _max_depth_cross_group_fixture(
@@ -1545,8 +1573,23 @@ def test_cross_group_rejects_target_base_shortage_without_spilling_to_next_batch
         target_base_remaining="0.5",
     )
 
-    with pytest.raises(StateConflict, match="base|insufficient"):
-        _create_max_depth_cross_group(repository, strategy_run, fixture)
+    group = _create_max_depth_cross_group(repository, strategy_run, fixture)
+
+    with database.session() as session:
+        allocations = list(
+            session.scalars(
+                select(CrossAggregateAllocation)
+                .where(
+                    CrossAggregateAllocation.group_id == group.id,
+                    CrossAggregateAllocation.leg == "opposite",
+                )
+                .order_by(CrossAggregateAllocation.id)
+            )
+        )
+    assert [(item.batch_id, item.planned_quantity) for item in allocations] == [
+        (fixture["long_batches"][0].id, Decimal("0.5")),
+        (fixture["long_batches"][1].id, Decimal("0.5")),
+    ]
 
 
 def _terminalize_cross_parents(database, strategy_run, fixture, group):
@@ -1608,7 +1651,7 @@ def test_replan_apply_rejects_terminal_cap_before_fill_recovery(
         )
 
 
-def test_replan_cancels_group_when_depths_tie(
+def test_replan_preserves_frozen_target_when_real_batch_counts_tie(
     database, repository, strategy_run, side_cycle
 ):
     fixture = _max_depth_cross_group_fixture(
@@ -1630,7 +1673,7 @@ def test_replan_cancels_group_when_depths_tie(
         size_step=Decimal("1"),
     )
 
-    assert replanned.status == "canceled"
+    assert replanned.status == "planned"
     with database.session() as session:
         assert list(
             session.scalars(
@@ -1638,10 +1681,10 @@ def test_replan_cancels_group_when_depths_tie(
                     CrossAggregateAllocation.group_id == group.id
                 )
             )
-        ) == []
+        )
 
 
-def test_replan_cancels_group_when_the_target_role_reverses(
+def test_replan_does_not_reselect_target_from_real_batch_counts(
     database, repository, strategy_run, side_cycle
 ):
     fixture = _max_depth_cross_group_fixture(
@@ -1672,7 +1715,7 @@ def test_replan_cancels_group_when_the_target_role_reverses(
         size_step=Decimal("1"),
     )
 
-    assert replanned.status == "canceled"
+    assert replanned.status == "planned"
     assert replanned.initiator_cycle_id == fixture["short"].id
     assert replanned.opposite_cycle_id == fixture["long"].id
     with database.session() as session:
@@ -1682,7 +1725,7 @@ def test_replan_cancels_group_when_the_target_role_reverses(
                     CrossAggregateAllocation.group_id == group.id
                 )
             )
-        ) == []
+        )
 
 
 @pytest.mark.parametrize("group_status", ("prepared", "active"))
@@ -1786,7 +1829,7 @@ def test_replan_accepts_dispatched_group_with_both_terminal_parents(
     )
 
     assert replanned.status == "planned"
-    assert replanned.total_layer_count == 11
+    assert replanned.total_layer_count == 10
 
 
 def test_cross_group_reserves_source_tail_and_only_target_base(
@@ -1922,7 +1965,7 @@ def test_cross_group_can_cancel_only_before_any_order_is_sent(
         )
 
 
-def test_cross_group_replan_uses_target_live_depth_and_resets_tracker(
+def test_cross_group_replan_preserves_frozen_price_depth_and_resets_tracker(
     database, repository, strategy_run, side_cycle
 ):
     opposite, _initiator, _base, _tail, cycles, runtimes = (
@@ -1964,18 +2007,18 @@ def test_cross_group_replan_uses_target_live_depth_and_resets_tracker(
     )
 
     assert replanned.replan_requested is False
-    assert replanned.total_layer_count == 3
-    assert replanned.opposite_layer_count == 2
-    assert replanned.selection_share == Decimal("0.166666666666666667")
-    assert replanned.aggregate_quantity == Decimal("1")
-    assert replanned.net_quantity == Decimal("23")
-    assert replanned.virtual_price == Decimal("308.695652173913043478")
+    assert replanned.total_layer_count == 2
+    assert replanned.opposite_layer_count == 1
+    assert replanned.selection_share == Decimal("0.25")
+    assert replanned.aggregate_quantity == Decimal("2")
+    assert replanned.net_quantity == Decimal("22")
+    assert replanned.virtual_price == Decimal("318.181818181818181818")
     assert replanned.active_tier is None
     assert replanned.peak_profit_rate == Decimal("0")
     assert replanned.trigger_price is None
 
 
-def test_cross_group_replan_cancels_group_when_combined_depth_becomes_zero(
+def test_cross_group_replan_uses_next_source_tail_with_frozen_target_depth(
     database, repository, strategy_run, side_cycle
 ):
     opposite, _initiator, _base, tail, cycles, runtimes = (
@@ -2003,7 +2046,7 @@ def test_cross_group_replan_cancels_group_when_combined_depth_becomes_zero(
         size_step=Decimal("1"),
     )
 
-    assert replanned.status == "canceled"
+    assert replanned.status == "planned"
     assert replanned.replan_requested is False
 
 
@@ -2275,26 +2318,40 @@ def test_canceled_partial_cross_leg_can_replace_only_its_unfilled_remainder(
     assert repository.cross_price_order_dispatch_ready(replacement.order.id) is True
 
 
-def test_cross_group_rejects_insufficient_target_base_inventory(
+def test_cross_group_cascades_insufficient_target_base_inventory(
     database, repository, strategy_run, side_cycle
 ):
-    opposite, _initiator, base, _tail, cycles, runtimes = (
+    opposite, _initiator, base, tail, cycles, runtimes = (
         _cross_group_fixture(database, repository, strategy_run, side_cycle)
     )
     with database.session() as session:
         session.get(VirtualBatch, base.id).remaining_quantity = Decimal("1")
         session.commit()
 
-    with pytest.raises(StateConflict, match="insufficient"):
-        repository.create_cross_aggregate_group(
-            strategy_run.id,
-            side_cycle.id,
-            opposite.id,
-            expected_run_version=strategy_run.version,
-            expected_cycle_versions=cycles,
-            expected_runtime_versions=runtimes,
-            size_step=Decimal("1"),
+    group = repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+    with database.session() as session:
+        allocations = list(
+            session.scalars(
+                select(CrossAggregateAllocation)
+                .where(
+                    CrossAggregateAllocation.group_id == group.id,
+                    CrossAggregateAllocation.leg == "opposite",
+                )
+                .order_by(CrossAggregateAllocation.id)
+            )
         )
+    assert [(item.batch_id, item.planned_quantity) for item in allocations] == [
+        (base.id, Decimal("1")),
+        (tail.id, Decimal("1")),
+    ]
 
 
 def test_cross_group_with_a_prepared_leg_cannot_release_reservations(

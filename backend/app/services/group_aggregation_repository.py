@@ -143,7 +143,10 @@ class CrossSymbolTrackingPlan:
             raise GroupAggregationValidationError(
                 "same-symbol fallback must not create cross-symbol tracking"
             )
-        if not 1 <= self.target_loss_layers <= self.target_active_layers <= 31:
+        if not (
+            1 <= self.target_loss_layers <= 31
+            and 1 <= self.target_active_layers <= 31
+        ):
             raise GroupAggregationValidationError("target layers are invalid")
         expected_share = (Decimal(1) / (2 * self.target_loss_layers)).quantize(
             _PRICE_QUANTUM, rounding=ROUND_HALF_EVEN
@@ -245,7 +248,8 @@ class GroupAggregationRepository:
             or selected_side not in {"long", "short"}
             or type(max_loss_layers) is not int
             or type(target_active_layers) is not int
-            or not 1 <= max_loss_layers <= target_active_layers <= 31
+            or not 1 <= max_loss_layers <= 31
+            or not 1 <= target_active_layers <= 31
             or not isinstance(candidate_digest, str)
             or re.fullmatch(r"[0-9a-f]{64}", candidate_digest) is None
             or type(selection_seed) is not int

@@ -19,11 +19,13 @@ use crate::{
             PriceDepthInput, PriceDepthRule, TargetAllocation, TargetAllocationBatch,
             TargetCandidate, TargetIdentity, TargetSelection, aggregation_mode,
             allocate_target_contracts, calculation_evidence as cross_calculation_evidence,
-            current_price_depth, executable_close, parse_target_identity_material,
-            select_target, source_notional_value,
-            target_contracts,
+            current_price_depth, executable_close, parse_target_identity_material, select_target,
+            source_notional_value, target_contracts,
         },
-        ledger::{VirtualBatch, effective_aggregate_tail_layer, select_aggregate_slice},
+        ledger::{
+            VirtualBatch, effective_aggregate_tail_layer, plan_rounded_aggregate_exit,
+            select_aggregate_slice,
+        },
         pricing::{contracts_for_margin, round_half_up_to_step},
         replenishment::{ReplenishmentTracker, advance_replenishment},
         take_profit::{
@@ -1404,7 +1406,7 @@ impl StrategyEngine {
                     Side::Short => "long".to_owned(),
                 },
                 current_rate,
-                dynamic_layer: group.opposite_layer_count,
+                dynamic_layer: group.total_layer_count,
                 selection_share: group.selection_share,
                 active_tier: tracker.active_tier,
                 peak_rate: tracker.peak_rate,
@@ -1511,7 +1513,6 @@ impl StrategyEngine {
             if !changed {
                 continue;
             }
-            let mut drafts = self.evaluate_direct(&event)?;
             let affected = self
                 .state
                 .as_ref()
@@ -1534,15 +1535,23 @@ impl StrategyEngine {
                 }
             }
             affected.sort();
+            let mut aggregate_drafts = Vec::new();
             for id in affected {
                 if self.last_affected.last().is_none_or(|last| *last != id)
                     && !self.last_affected.contains(&id)
                 {
                     self.last_affected.push(id);
                 }
-                drafts.extend(self.evaluate_aggregate(id, &event)?);
+                aggregate_drafts.extend(self.evaluate_aggregate(id, &event)?);
             }
-            let accepted = self.freeze_drafts(drafts)?;
+            let aggregate_drafts =
+                self.replace_reduction_with_base_refill_cancel(aggregate_drafts, &event)?;
+            let mut accepted = self.freeze_drafts(aggregate_drafts)?;
+            if accepted.is_empty() && self.resnapshot_request.is_none() {
+                let direct = self.evaluate_direct(&event)?;
+                let direct = self.replace_reduction_with_base_refill_cancel(direct, &event)?;
+                accepted.extend(self.freeze_drafts(direct)?);
+            }
             inserted_candidates.extend(
                 accepted
                     .iter()
@@ -2501,6 +2510,14 @@ impl StrategyEngine {
             });
         }
         for order in &state.snapshot.pending_order_locks {
+            if order.purpose == "base_refill" && order.kind == "ordinary" && !order.reduce_only {
+                // A resting base-refill GTC restores already budgeted rolling-base
+                // inventory.  Its tracker binding prevents a duplicate refill, while
+                // later grid layers must remain able to open if price keeps moving
+                // adversely.  Inventory reductions still emit an explicit cancel
+                // candidate before they are allowed to reserve this cycle.
+                continue;
+            }
             let mut scope = ResourceScope::default();
             if let Some(owner) = &order.aggregate_owner {
                 scope.aggregates.insert(AggregateId {
@@ -2991,6 +3008,37 @@ impl StrategyEngine {
                 if !direction_allows(&symbol.direction, cycle_side) {
                     continue;
                 }
+                let aggregate_owned = self
+                    .state
+                    .as_ref()
+                    .ok_or(EngineFault::NotInstalled)?
+                    .snapshot
+                    .same_symbol_aggregate_groups
+                    .iter()
+                    .any(|group| {
+                        matches!(
+                            group.status.as_str(),
+                            "planned" | "prepared" | "active" | "draining"
+                        ) && (group.initiator_cycle_id == cycle.id
+                            || group.opposite_cycle_id == cycle.id)
+                    })
+                    || self
+                        .state
+                        .as_ref()
+                        .ok_or(EngineFault::NotInstalled)?
+                        .snapshot
+                        .cross_symbol_aggregate_groups
+                        .iter()
+                        .any(|group| {
+                            matches!(
+                                group.status.as_str(),
+                                "tracking" | "prepared" | "submitting" | "draining"
+                            ) && (group.source_cycle_id == cycle.id
+                                || group.target_cycle_id == cycle.id)
+                        });
+                if aggregate_owned {
+                    continue;
+                }
                 let open_allowed =
                     run_open_allowed && matches!(cycle.status.as_str(), "opening" | "running");
                 let batches = self.active_batches(cycle.id)?;
@@ -3051,7 +3099,7 @@ impl StrategyEngine {
                 }
 
                 if let Some(candidate) =
-                    self.evaluate_take_profit(&run, &cycle, &position, &batches, event)?
+                    self.evaluate_take_profit(&run, &cycle, &position, &metadata, &batches, event)?
                 {
                     result.push(candidate);
                     continue;
@@ -3139,13 +3187,6 @@ impl StrategyEngine {
         }
         let cycle_side = side(&cycle.side)?;
         let executable = operation_price(cycle_side, false, event.bid, event.ask);
-        let crossed = match cycle_side {
-            Side::Long => executable >= reference_price,
-            Side::Short => executable <= reference_price,
-        };
-        if !crossed {
-            return Ok(None);
-        }
         validate_contract_quantity(quantity, metadata.quantity_min, metadata.quantity_max)?;
         if quantity.scaled() % metadata.quantity_step.scaled() != 0 {
             return Err(EngineFault::Domain);
@@ -3184,56 +3225,135 @@ impl StrategyEngine {
         run: &crate::state::StrategyRunSnapshot,
         cycle: &SideCycleSnapshot,
         position: &PositionSnapshot,
+        metadata: &crate::state::ContractMetadataSnapshot,
         batches: &[VirtualBatch],
         event: &BboEvent,
     ) -> Result<Option<CandidateDraft>, EngineFault> {
         let cycle_side = side(&cycle.side)?;
         let close = operation_price(cycle_side, true, event.bid, event.ask);
-        let (average, quantity, layer, share, batch_ids) = if batches.len() == 1 {
-            let batch = &batches[0];
-            (
-                batch.average_price,
-                batch.remaining_quantity,
-                1_u32,
-                None,
-                vec![batch.id.to_string()],
-            )
-        } else {
-            let symbol_share = self
-                .state
-                .as_ref()
-                .and_then(|state| {
-                    state
-                        .snapshot
-                        .runs
+        let selected_target = self
+            .state
+            .as_ref()
+            .ok_or(EngineFault::NotInstalled)?
+            .snapshot
+            .target_selections
+            .first()
+            .cloned();
+        if let Some(selection) = &selected_target
+            && (selection.contract != run.contract || side(&selection.side)? != cycle_side)
+        {
+            // Every non-target tail is owned by the same-contract cross-side or
+            // cross-contract aggregate coordinator.  It must never fall back to
+            // an independent same-direction base aggregation.
+            return Ok(None);
+        }
+        let (average, quantity, layer, share, target_reference_price, batch_ids) =
+            if let Some(selection) = selected_target {
+                let tracker = self
+                    .state
+                    .as_ref()
+                    .ok_or(EngineFault::NotInstalled)?
+                    .snapshot
+                    .cycle_trackers
+                    .iter()
+                    .find(|tracker| tracker.cycle_id == cycle.id)
+                    .ok_or(EngineFault::InvalidSnapshot)?;
+                let reference_quantity = tracker
+                    .rolling_base_reference_quantity
+                    .ok_or(EngineFault::InvalidSnapshot)?;
+                let reference_price = tracker
+                    .rolling_base_reference_average_price
+                    .ok_or(EngineFault::InvalidSnapshot)?;
+                let rolling_base_batch_id = tracker
+                    .rolling_base_batch_id
+                    .ok_or(EngineFault::InvalidSnapshot)?;
+                if batches.len() == 1 {
+                    let batch = &batches[0];
+                    if batch.id != rolling_base_batch_id {
+                        return Err(EngineFault::InvalidSnapshot);
+                    }
+                    (
+                        reference_price,
+                        batch.remaining_quantity,
+                        u32::from(selection.max_loss_layers),
+                        Some(crate::domain::cross_symbol::aggregate_share(
+                            selection.max_loss_layers,
+                        )?),
+                        reference_price,
+                        vec![batch.id.to_string()],
+                    )
+                } else {
+                    let plan = plan_rounded_aggregate_exit(
+                        batches,
+                        selection.max_loss_layers,
+                        rolling_base_batch_id,
+                        reference_quantity,
+                        metadata.quantity_step,
+                    )?;
+                    let mut ids = plan
+                        .allocations
                         .iter()
-                        .find(|item| item.id == run.id)
-                        .and_then(|run| {
-                            state
-                                .snapshot
-                                .symbols
-                                .iter()
-                                .find(|symbol| symbol.id == run.symbol_id)
-                        })
-                })
-                .map(|symbol| symbol.first_order_share)
-                .ok_or(EngineFault::InvalidSnapshot)?;
-            let slice = match select_aggregate_slice(batches, symbol_share) {
-                Ok(slice) => slice,
-                Err(DomainError::NonRepresentable) => return Ok(None),
-                Err(error) => return Err(error.into()),
+                        .map(|allocation| allocation.batch_id.to_string())
+                        .collect::<Vec<_>>();
+                    ids.push(plan.tail_batch_id.to_string());
+                    ids.sort();
+                    ids.dedup();
+                    (
+                        plan.virtual_average_price,
+                        plan.actual_quantity,
+                        u32::from(selection.max_loss_layers),
+                        Some(plan.selection_share),
+                        reference_price,
+                        ids,
+                    )
+                }
+            } else if batches.len() == 1 {
+                let batch = &batches[0];
+                (
+                    batch.average_price,
+                    batch.remaining_quantity,
+                    1_u32,
+                    None,
+                    batch.average_price,
+                    vec![batch.id.to_string()],
+                )
+            } else {
+                let symbol_share = self
+                    .state
+                    .as_ref()
+                    .and_then(|state| {
+                        state
+                            .snapshot
+                            .runs
+                            .iter()
+                            .find(|item| item.id == run.id)
+                            .and_then(|run| {
+                                state
+                                    .snapshot
+                                    .symbols
+                                    .iter()
+                                    .find(|symbol| symbol.id == run.symbol_id)
+                            })
+                    })
+                    .map(|symbol| symbol.first_order_share)
+                    .ok_or(EngineFault::InvalidSnapshot)?;
+                let slice = match select_aggregate_slice(batches, symbol_share) {
+                    Ok(slice) => slice,
+                    Err(DomainError::NonRepresentable) => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                };
+                (
+                    slice.average_price,
+                    slice.quantity,
+                    u32::from(effective_aggregate_tail_layer(batches)?),
+                    Some(slice.selection_share),
+                    slice.average_price,
+                    vec![
+                        slice.base_batch_id.to_string(),
+                        slice.tail_batch_id.to_string(),
+                    ],
+                )
             };
-            (
-                slice.average_price,
-                slice.quantity,
-                u32::from(effective_aggregate_tail_layer(batches)?),
-                Some(slice.selection_share),
-                vec![
-                    slice.base_batch_id.to_string(),
-                    slice.tail_batch_id.to_string(),
-                ],
-            )
-        };
         let rate = profit_rate(cycle_side, average, close)?;
         let rules = self
             .state
@@ -3265,7 +3385,7 @@ impl StrategyEngine {
             actual_layer: Some(layer),
             share,
             source_value: None,
-            target_reference_price: Some(average),
+            target_reference_price: Some(target_reference_price),
             quantity_before_rounding: Some(quantity),
             quantity_after_rounding: Some(quantity),
             batch_ids,
@@ -3397,6 +3517,136 @@ impl StrategyEngine {
         }
     }
 
+    /// A resting base-refill GTC must become terminal before any overlapping
+    /// inventory reduction is submitted.  Emit one cancel candidate at a time;
+    /// the authoritative post-cancel snapshot preserves the already advanced
+    /// tracker peak and the next quote can safely rebuild the reduction plan.
+    fn replace_reduction_with_base_refill_cancel(
+        &self,
+        drafts: Vec<CandidateDraft>,
+        event: &BboEvent,
+    ) -> Result<Vec<CandidateDraft>, EngineFault> {
+        if drafts.is_empty() || !drafts.iter().any(|draft| draft.candidate.reduce_only) {
+            return Ok(drafts);
+        }
+        let scope = drafts
+            .first()
+            .map(|draft| &draft.scope)
+            .ok_or(EngineFault::CandidateConflict)?;
+        if drafts.iter().any(|draft| draft.scope != *scope) {
+            return Err(EngineFault::CandidateConflict);
+        }
+        let mut cycle_ids = scope.order_cycles.clone();
+        cycle_ids.extend(scope.inventory_cycles.iter().copied());
+        cycle_ids.extend(scope.inventory_batches.values().copied());
+        let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+        let selected = state
+            .snapshot
+            .cycle_trackers
+            .iter()
+            .filter(|tracker| cycle_ids.contains(&tracker.cycle_id))
+            .filter_map(|tracker| {
+                tracker
+                    .rolling_base_refill_order_id
+                    .map(|order_id| (order_id, tracker))
+            })
+            .min_by_key(|(order_id, _)| *order_id);
+        let Some((order_id, tracker)) = selected else {
+            return Ok(drafts);
+        };
+        let order = state
+            .snapshot
+            .pending_order_locks
+            .iter()
+            .find(|order| order.id == order_id)
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        if order.cycle_id != tracker.cycle_id
+            || order.purpose != "base_refill"
+            || order.kind != "ordinary"
+            || order.reduce_only
+            || !matches!(
+                order.status.as_str(),
+                "submitted" | "open" | "partially_filled"
+            )
+        {
+            return Err(EngineFault::InvalidSnapshot);
+        }
+        let quantity = order
+            .requested_quantity
+            .checked_sub(order.filled_quantity)
+            .map_err(|_| EngineFault::Domain)?;
+        if quantity <= fixed("0")? {
+            return Err(EngineFault::InvalidSnapshot);
+        }
+        let quote = state
+            .quotes
+            .get(&order.contract)
+            .copied()
+            .ok_or(EngineFault::UnknownContract)?;
+        if !quote_is_fresh(quote, event.received_at)? {
+            return Ok(Vec::new());
+        }
+        let reference_price = tracker
+            .rolling_base_reference_average_price
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let batch_id = tracker
+            .rolling_base_batch_id
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let cancel_event = BboEvent {
+            receive_sequence: event.receive_sequence,
+            contract: crate::gate::Contract::parse(&order.contract)
+                .map_err(|_| EngineFault::InvalidSnapshot)?,
+            bid: quote.bid,
+            ask: quote.ask,
+            exchange_time_ms: event.exchange_time_ms,
+            received_at: quote.received_at,
+        };
+        let mut cancel = self.candidate(
+            ConflictKey::Cycle(order.cycle_id),
+            self.position_for_cycle(order.cycle_id)?,
+            "base_refill_cancel",
+            &order.contract,
+            side(&order.side)?,
+            quantity,
+            false,
+            u32::from(order.layer_no.unwrap_or(1)),
+            &cancel_event,
+            tracker.rolling_base_reference_version,
+            CalculationEvidence {
+                trigger_price: reference_price,
+                bid: quote.bid,
+                ask: quote.ask,
+                interval_peak: None,
+                callback_price: Some(operation_price(
+                    side(&order.side)?,
+                    false,
+                    quote.bid,
+                    quote.ask,
+                )),
+                actual_layer: None,
+                share: None,
+                source_value: None,
+                target_reference_price: Some(reference_price),
+                quantity_before_rounding: Some(quantity),
+                quantity_after_rounding: Some(quantity),
+                batch_ids: vec![batch_id.to_string()],
+            },
+            None,
+        )?;
+        cancel.candidate.cancel_managed_order_id = Some(order.id);
+        cancel.candidate.candidate_id = format!(
+            "cand:{}",
+            digest(&format!(
+                "{}|cancel_order:{}",
+                cancel.candidate.candidate_id, order.id
+            ))
+        );
+        // The durable order lock is precisely what this candidate resolves.
+        // The cancel still owns its cycle through ConflictKey while pending.
+        cancel.scope = ResourceScope::default();
+        Ok(vec![cancel])
+    }
+
     fn evaluate_same_symbol(
         &mut self,
         id: AggregateId,
@@ -3495,7 +3745,7 @@ impl StrategyEngine {
             ask: event.ask,
             interval_peak: Some(tracker.peak_rate),
             callback_price: Some(close),
-            actual_layer: Some(u32::from(group.opposite_layer_count)),
+            actual_layer: Some(u32::from(group.total_layer_count)),
             share: Some(group.selection_share),
             source_value: None,
             target_reference_price: Some(group.opposite_reference_price),
@@ -3517,7 +3767,7 @@ impl StrategyEngine {
                     initiator_side,
                     initiator_remaining,
                     true,
-                    u32::from(group.opposite_layer_count),
+                    u32::from(group.total_layer_count),
                     event,
                     group.version,
                     evidence,
@@ -3558,7 +3808,7 @@ impl StrategyEngine {
                     opposite_side(initiator_side),
                     opposite_remaining,
                     true,
-                    u32::from(group.opposite_layer_count),
+                    u32::from(group.total_layer_count),
                     event,
                     group.version,
                     evidence,
@@ -4050,6 +4300,7 @@ impl StrategyEngine {
                 position_version,
                 aggregate_group_version: aggregate_version,
                 aggregate_plan,
+                cancel_managed_order_id: None,
                 calculation_evidence,
             },
             scope,

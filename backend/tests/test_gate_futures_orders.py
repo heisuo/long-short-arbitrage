@@ -125,6 +125,8 @@ def _ordinary_response(
     reduce_only=False,
     status="finished",
     finish_as="filled",
+    price="0",
+    tif="ioc",
 ):
     return {
         "id": gate_id,
@@ -132,8 +134,8 @@ def _ordinary_response(
         "contract": "BTC_USDT",
         "size": size,
         "left": left,
-        "price": "0",
-        "tif": "ioc",
+        "price": price,
+        "tif": tif,
         "is_reduce_only": reduce_only,
         "status": status,
         "finish_as": finish_as,
@@ -244,8 +246,10 @@ def test_prepare_ordinary_create_atomically_binds_order_and_intent(order_domain)
     assert prepared.intent.payload_json == (
         '{"client_tag":"t-run1-long-open-1","contract":"BTC_USDT",'
         '"managed_order_id":1,"operation":"long_open","order_kind":"ordinary",'
-        '"purpose":"initial","quantity":"2","reduce_only":false,"settle":"usdt",'
-        '"side":"long","signed_size":"2","source_namespace":"' + namespace + '"}'
+        '"price":"0","purpose":"initial","quantity":"2","reduce_only":false,'
+        '"settle":"usdt","side":"long","signed_size":"2","source_namespace":"'
+        + namespace
+        + '","tif":"ioc"}'
     )
 
 
@@ -1136,6 +1140,73 @@ async def test_create_market_ioc_uses_exact_body_and_persists_terminal_result(
         assert stored_order.status == "filled"
         assert stored_intent.gate_order_id == "9007199254740993"
         assert stored_intent.status == "confirmed"
+
+
+@pytest.mark.asyncio
+async def test_create_base_refill_gtc_uses_frozen_limit_and_accepts_open_result(
+    order_domain,
+):
+    database, repository, *_rest = order_domain
+    _connection_id, run_id, cycles = order_domain[-1]
+    sent_bodies = []
+
+    def handler(request):
+        if request.url.path.endswith("/spot/time"):
+            return httpx.Response(200, json={"server_time": int(time.time() * 1000)})
+        sent_bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json=_ordinary_response(
+                text="t-base-refill-gtc",
+                size="7",
+                left="7",
+                status="open",
+                finish_as="",
+                price="101.25",
+                tif="gtc",
+            ),
+        )
+
+    client, http_client = _production_client(order_domain, handler)
+    coordinator = GateOrdinaryOrderCoordinator(client, repository)
+    prepared = repository.prepare_ordinary_order_create(
+        run_id,
+        cycles["long"],
+        expected_run_version=1,
+        operation="long_open",
+        purpose="base_refill",
+        client_tag="t-base-refill-gtc",
+        requested_quantity=Decimal("7"),
+        reduce_only=False,
+        idempotency_key="base-refill-gtc",
+        limit_price=Decimal("101.25"),
+        time_in_force="gtc",
+    )
+    permit = repository.begin_intent_dispatch(
+        prepared.intent.id,
+        prepared.order.id,
+        "order-worker",
+        expected_intent_version=prepared.intent.version,
+        expected_order_version=prepared.order.version,
+    )
+    try:
+        result = await coordinator.create_ordinary_order(permit)
+    finally:
+        await http_client.aclose()
+
+    assert sent_bodies == [
+        {
+            "contract": "BTC_USDT",
+            "price": "101.25",
+            "reduce_only": False,
+            "size": "7",
+            "text": "t-base-refill-gtc",
+            "tif": "gtc",
+        }
+    ]
+    assert result.lifecycle_state == "open"
+    with database.session() as session:
+        assert session.get(ManagedOrder, prepared.order.id).status == "open"
 
 
 @pytest.mark.asyncio

@@ -123,6 +123,7 @@ class OrderCandidate:
     aggregate_group_version: int
     calculation_evidence: CalculationEvidence
     aggregate_plan: AggregatePreparationPlan | None = None
+    cancel_managed_order_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1126,6 +1127,7 @@ def _candidate_to_wire(candidate: OrderCandidate) -> dict[str, object]:
             if candidate.aggregate_plan is None
             else _aggregate_preparation_plan_to_wire(candidate.aggregate_plan)
         ),
+        "cancel_managed_order_id": candidate.cancel_managed_order_id,
         "calculation_evidence": _evidence_to_wire(candidate.calculation_evidence),
     }
 
@@ -1357,6 +1359,7 @@ def _decode_order_candidate(payload: Mapping[str, object]) -> OrderCandidate:
         "position_version",
         "aggregate_group_version",
         "aggregate_plan",
+        "cancel_managed_order_id",
         "calculation_evidence",
     }
     if set(payload) != expected:
@@ -1384,6 +1387,16 @@ def _decode_order_candidate(payload: Mapping[str, object]) -> OrderCandidate:
     if not _CONTRACT_RE.fullmatch(_text(payload.get("contract"))):
         raise ValueError("invalid contract")
     aggregate_plan = _decode_aggregate_preparation_plan(payload.get("aggregate_plan"))
+    cancel_managed_order_id = (
+        None
+        if payload.get("cancel_managed_order_id") is None
+        else _positive_int(payload.get("cancel_managed_order_id"))
+    )
+    purpose = _identifier(payload.get("purpose"))
+    if (purpose == "base_refill_cancel") is not (
+        cancel_managed_order_id is not None
+    ):
+        raise ValueError("order cancellation identity conflicts")
     if aggregate_plan is not None and not {
         str(item.batch_id) for item in aggregate_plan.allocations
     }.issubset(set(evidence.batch_ids)):
@@ -1393,7 +1406,7 @@ def _decode_order_candidate(payload: Mapping[str, object]) -> OrderCandidate:
     return OrderCandidate(
         candidate_id=_identifier(payload.get("candidate_id")),
         trigger_identity=_identifier(payload.get("trigger_identity")),
-        purpose=_identifier(payload.get("purpose")),
+        purpose=purpose,
         contract=_text(payload.get("contract")),
         side=side,
         quantity=_decimal(payload.get("quantity")),
@@ -1406,6 +1419,7 @@ def _decode_order_candidate(payload: Mapping[str, object]) -> OrderCandidate:
         aggregate_group_version=_positive_int(payload.get("aggregate_group_version")),
         calculation_evidence=evidence,
         aggregate_plan=aggregate_plan,
+        cancel_managed_order_id=cancel_managed_order_id,
     )
 
 
@@ -2074,7 +2088,7 @@ _SNAPSHOT_INT_RANGES: dict[tuple[type[object], str], tuple[int, int]] = {
     (VirtualBatchSnapshot, "sequence_no"): (1, _MAX_U64),
     (VirtualBatchSnapshot, "layer_no"): (0, 30),
     (PendingIntentSnapshot, "attempt_no"): (1, _MAX_U64),
-    (PendingOrderLockSnapshot, "layer_no"): (0, 30),
+    (PendingOrderLockSnapshot, "layer_no"): (0, 31),
     (SameSymbolAggregateSnapshot, "opposite_layer_count"): (1, 30),
     (SameSymbolAggregateSnapshot, "total_layer_count"): (1, 60),
     (SameSymbolAggregateSnapshot, "active_tier"): (1, 4),
@@ -2381,13 +2395,9 @@ def _validate_snapshot_record_relations(
         if Decimal(record["applied_quantity"]) > Decimal(record["planned_quantity"]):
             raise ValueError(f"{path} allocation quantity bounds are invalid")
     elif record_type is TargetSelectionSnapshot:
-        if record["max_loss_layers"] > record["target_active_layers"]:
-            raise ValueError(f"{path} target layer bounds are invalid")
         if re.fullmatch(r"[0-9a-f]{64}", record["candidate_digest"]) is None:
             raise ValueError(f"{path} candidate digest is invalid")
     elif record_type is CrossSymbolAggregateSnapshot:
-        if record["target_loss_layers"] > record["target_active_layers"]:
-            raise ValueError(f"{path} target layer bounds are invalid")
         if record["trigger_profit_rate"] is not None and record["active_tier"] is None:
             raise ValueError(f"{path} aggregate tracker pair is invalid")
     elif record_type is CrossSymbolLegSnapshot:

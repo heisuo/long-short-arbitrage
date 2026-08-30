@@ -1424,7 +1424,15 @@ class _RoutedLaneWorker:
         self.coordinator = SimpleNamespace(name=f"ordinary-{name}")
 
     def market_engine_dispatch_dependencies(self):
-        return self.repository, self.coordinator, f"holder-{self.name}"
+        return (
+            self.repository,
+            self.coordinator,
+            f"holder-{self.name}",
+            self.recover_market_engine_base_refill_cancel,
+        )
+
+    async def recover_market_engine_base_refill_cancel(self, managed_order_id):
+        self.recovered_cancel_order_id = managed_order_id
 
     def bind_market_engine_dispatcher(
         self, dispatcher, *, strategy_group_id, engine_generation

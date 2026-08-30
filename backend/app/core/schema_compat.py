@@ -2528,6 +2528,7 @@ def _cross_symbol_aggregate_metadata(
     include_candidate_material: bool = False,
     include_allocation_plans: bool = False,
     include_take_profit_peak_price: bool = True,
+    allow_theoretical_depth: bool = False,
 ) -> MetaData:
     metadata = MetaData()
     for table in STRATEGY_GROUP_METADATA.tables.values():
@@ -2691,6 +2692,29 @@ def _cross_symbol_aggregate_metadata(
             "ix_group_target_selections_strategy_group_id",
             target_selections.c.strategy_group_id,
         )
+    if not allow_theoretical_depth:
+        historical_constraints = (
+            (
+                "group_target_selections",
+                "ck_group_target_active_layers",
+                "target_active_layers BETWEEN max_loss_layers AND 31",
+            ),
+            (
+                "cross_symbol_aggregate_groups",
+                "ck_cross_symbol_target_layers",
+                "target_loss_layers BETWEEN 1 AND target_active_layers "
+                "AND target_active_layers BETWEEN 1 AND 31",
+            ),
+        )
+        for table_name, constraint_name, sqltext in historical_constraints:
+            table = metadata.tables[table_name]
+            current = next(
+                constraint
+                for constraint in table.constraints
+                if constraint.name == constraint_name
+            )
+            table.constraints.remove(current)
+            table.append_constraint(CheckConstraint(sqltext, name=constraint_name))
     from app.core.sql_types import CanonicalDecimal
 
     for table_name in (
@@ -2795,7 +2819,49 @@ def trigger_audit_health_schema_mismatch(connection: Connection) -> str | None:
     )
 
 
-trading_connection_schema_mismatch = market_engine_recovery_schema_mismatch
+def price_depth_schema_mismatch(connection: Connection) -> str | None:
+    metadata = _cross_symbol_aggregate_metadata(
+        include_selection_seed=True,
+        include_candidate_material=True,
+        include_allocation_plans=True,
+        allow_theoretical_depth=True,
+    )
+    from app.core.sql_types import CanonicalDecimal
+    from app.models import Base
+
+    for table_name in (
+        "market_engine_recovery_outcomes",
+        "market_engine_recovery_batches",
+        "market_engine_recovery_items",
+    ):
+        Base.metadata.tables[table_name].to_metadata(metadata)
+    managed_orders = metadata.tables["managed_orders"]
+    historical_layer = next(
+        constraint
+        for constraint in managed_orders.constraints
+        if constraint.name == "ck_managed_orders_layer_no"
+    )
+    managed_orders.constraints.remove(historical_layer)
+    managed_orders.append_constraint(
+        CheckConstraint(
+            "layer_no IS NULL OR (layer_no >= 0 AND layer_no <= 31)",
+            name="ck_managed_orders_layer_no",
+        )
+    )
+    for column in metadata.tables[
+        "market_engine_recovery_outcomes"
+    ].columns:
+        if isinstance(column.type, CanonicalDecimal):
+            column.type = String(38)
+    return _frozen_schema_mismatch(
+        connection,
+        metadata,
+        versioned=True,
+        sqlite_schema_objects=_TRADING_CONNECTION_SQLITE_SCHEMA_OBJECTS,
+    )
+
+
+trading_connection_schema_mismatch = price_depth_schema_mismatch
 
 
 SchemaValidator = Callable[[Connection], str | None]
@@ -2826,4 +2892,5 @@ REVISION_SCHEMA_VALIDATORS: dict[str, SchemaValidator] = {
     "20260829_21": target_selection_material_schema_mismatch,
     "20260829_22": cross_symbol_allocation_plan_schema_mismatch,
     "20260829_23": market_engine_recovery_schema_mismatch,
+    "20260831_24": price_depth_schema_mismatch,
 }

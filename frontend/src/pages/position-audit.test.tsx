@@ -225,6 +225,64 @@ test('position audit renders cross aggregate lifecycle states', async () => {
 })
 
 
+test('position audit renders one unified target, all three modes, and GTC refill', async () => {
+  window.history.pushState({}, '', '/position-audit')
+  const target = {
+    contract: 'SNDK_USDT',
+    side: 'long',
+    current_price_depth: 11,
+    target_reference_quantity: '19',
+    target_remaining_quantity: '6',
+    refill_deficit: '13',
+    refill_limit_price: '156.33',
+    refill_order_status: 'open',
+  }
+  const runs = [{
+    strategy_id: 1,
+    strategy_name: 'SNDK strategy',
+    run_id: 201,
+    contract: 'SNDK_USDT',
+    run_status: 'running',
+    updated_at: '2026-08-31T04:00:00Z',
+    group_target: target,
+    sides: [
+      { side: 'long', total_remaining: '6', aggregation_mode: 'same_direction', layers: [] },
+      { side: 'short', total_remaining: '2', aggregation_mode: 'same_contract_cross_side', layers: [] },
+    ],
+  }, {
+    strategy_id: 2,
+    strategy_name: 'SOXL strategy',
+    run_id: 202,
+    contract: 'SOXL_USDT',
+    run_status: 'running',
+    updated_at: '2026-08-31T04:00:00Z',
+    group_target: target,
+    sides: [
+      { side: 'long', total_remaining: '3', aggregation_mode: 'cross_contract', layers: [] },
+    ],
+  }]
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+    const path = String(input)
+    if (path.endsWith('/api/auth/status')) return json({ initialized: true, authenticated: true })
+    if (path.endsWith('/api/auth/session')) return json({ authenticated: true, csrf_token: 'csrf' })
+    if (path.endsWith('/api/worker/status')) return json({ enabled: true, phase: 'observing', online: true, environment: 'live', observer_only: false })
+    if (path.endsWith('/api/position-audit/latest')) return json([])
+    if (path.endsWith('/api/position-audit/layers')) return json(runs)
+    if (path.includes('/api/position-audit/history')) return json({ items: [], next_cursor: null })
+    return json({})
+  }))
+
+  render(<App />)
+
+  expect((await screen.findAllByText('策略组唯一聚合目标：SNDK_USDT 多仓')).length).toBe(2)
+  expect(screen.getAllByText(/当前价格处于第 11 层.*冻结完整首仓 19 张.*当前剩余 6 张/)).toHaveLength(2)
+  expect(screen.getAllByText(/普通 GTC 限价 156.33.*订单状态 open/)).toHaveLength(2)
+  expect(screen.getByText(/剩余 6 张.*同向聚合/)).toBeInTheDocument()
+  expect(screen.getByText(/剩余 2 张.*同币种跨仓聚合/)).toBeInTheDocument()
+  expect(screen.getByText(/剩余 3 张.*跨币种聚合/)).toBeInTheDocument()
+})
+
+
 test('position audit has a clear empty state', async () => {
   window.history.pushState({}, '', '/position-audit')
   vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {

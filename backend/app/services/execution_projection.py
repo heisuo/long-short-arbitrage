@@ -19,8 +19,10 @@ from app.models import (
     ExecutionCycleRuntime,
     ExecutionIntent,
     ExecutionRunRuntime,
+    GroupTargetSelection,
     ManagedOrder,
     SideCycle,
+    StrategyGroupSymbol,
     StrategyRun,
     VirtualBatch,
 )
@@ -212,6 +214,22 @@ class ExecutionProjectionLoader:
             )
             if run_runtime is None:
                 raise ExecutionProjectionError("strategy run runtime is missing")
+            group_symbol = session.scalar(
+                select(StrategyGroupSymbol).where(
+                    StrategyGroupSymbol.strategy_id == run.strategy_id,
+                    StrategyGroupSymbol.contract == run.contract,
+                )
+            )
+            target_selection = (
+                None
+                if group_symbol is None
+                else session.scalar(
+                    select(GroupTargetSelection).where(
+                        GroupTargetSelection.strategy_group_id
+                        == group_symbol.group_id
+                    )
+                )
+            )
             rules = self._rules(snapshot)
             leverage = _decimal("snapshot leverage", snapshot.get("leverage"))
             base_margin = _decimal(
@@ -592,6 +610,21 @@ class ExecutionProjectionLoader:
                 replenishment_rules=rules,
                 sides=tuple(side_states),
                 take_profit_tiers=tiers_from_snapshot(snapshot),
+                group_target_contract=(
+                    None
+                    if target_selection is None
+                    else target_selection.selected_contract
+                ),
+                group_target_side=(
+                    None
+                    if target_selection is None
+                    else Side(target_selection.selected_side)
+                ),
+                group_target_depth=(
+                    None
+                    if target_selection is None
+                    else target_selection.max_loss_layers
+                ),
             )
             return LoadedExecutionProjection(
                 state=state,

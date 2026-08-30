@@ -335,9 +335,7 @@ pub fn current_price_depth(input: &PriceDepthInput<'_>) -> DomainResult<u8> {
             || rule.gap_rate <= zero
             || rule.gap_rate >= hundred
         {
-            return Err(DomainError::InvalidInput(
-                "price depth rules are invalid",
-            ));
+            return Err(DomainError::InvalidInput("price depth rules are invalid"));
         }
         validate_execution(rule.gap_rate, false)?;
         previous_layer = rule.layer_no;

@@ -154,6 +154,9 @@ class ExecutionState:
     take_profit_tiers: TakeProfitTiers = DEFAULT_TIERS
     cross_first_order_aggregate_enabled: bool = False
     cross_first_order_aggregate_status: str = "enabled"
+    group_target_contract: str | None = None
+    group_target_side: Side | None = None
+    group_target_depth: int | None = None
 
     def with_market(self, price: Decimal, occurred_at: datetime) -> "ExecutionState":
         return replace(
