@@ -327,6 +327,24 @@ async fn replay_wait_for_evaluations(
     Ok(())
 }
 
+async fn replay_wait_for_health<T: Clone>(
+    receiver: &mut watch::Receiver<Option<T>>,
+) -> Result<(), ServerFault> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if receiver.borrow().is_some() {
+                return Ok(());
+            }
+            receiver
+                .changed()
+                .await
+                .map_err(|_| ServerFault::TaskStopped)?;
+        }
+    })
+    .await
+    .map_err(|_| ServerFault::TaskStopped)?
+}
+
 struct ReplayCandidates {
     candidates: Vec<OrderCandidate>,
     latencies: Vec<u128>,
@@ -659,11 +677,7 @@ pub async fn run_offline_replay(
         }
     }
     replay_wait_for_evaluations(&runtime, &latch, pushed_events).await?;
-    tokio::time::timeout(Duration::from_secs(2), health_rx.changed())
-        .await
-        .map_err(|_| ServerFault::TaskStopped)?
-        .map_err(|_| ServerFault::TaskStopped)?;
-    let health_observed = health_rx.borrow().is_some();
+    replay_wait_for_health(&mut health_rx).await?;
     let replay_candidates = tasks.finish(&runtime).await?;
     let candidates = replay_candidates.candidates;
     let candidate_latencies = replay_candidates.latencies;
@@ -675,7 +689,6 @@ pub async fn run_offline_replay(
         || evaluations.count == 0
         || candidate_latencies.is_empty()
         || stage_index + 1 != stages.len()
-        || !health_observed
     {
         return Err(ServerFault::GateProtocol);
     }
@@ -2995,6 +3008,21 @@ mod socket_publication_tests {
             replay_latch_open(&latch),
             Err(ServerFault::ControlProtocol)
         ));
+    }
+
+    #[tokio::test]
+    async fn replay_health_wait_skips_a_cleared_snapshot() {
+        let (health_tx, mut health_rx) = watch::channel(None);
+        health_tx.send_replace(None);
+        let publisher = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            health_tx.send_replace(Some("ready"));
+        });
+
+        replay_wait_for_health(&mut health_rx).await.unwrap();
+
+        publisher.await.unwrap();
+        assert_eq!(*health_rx.borrow(), Some("ready"));
     }
 
     #[tokio::test]
