@@ -58,9 +58,9 @@ fn only_exact_duplicates_may_coalesce_when_the_buffer_is_full() {
     buffer.push(bbo(1, "SOXL_USDT", "100", "101")).unwrap();
     let mut duplicate = bbo(2, "SOXL_USDT", "100", "101");
     duplicate.exchange_time_ms = 1;
-    buffer.push(duplicate).unwrap();
+    assert!(!buffer.push_with_outcome(duplicate).unwrap());
     let unchanged_but_newer = bbo(3, "SOXL_USDT", "100", "101");
-    buffer.push(unchanged_but_newer).unwrap();
+    assert!(buffer.push_with_outcome(unchanged_but_newer).unwrap());
 
     assert_eq!(
         buffer
@@ -168,6 +168,17 @@ async fn clear_active_wakes_no_spurious_event_driven_processor() {
     assert!(seen_rx.try_recv().is_err());
     shutdown_tx.send(true).unwrap();
     assert_eq!(task.await.unwrap(), Ok(()));
+}
+
+#[tokio::test]
+async fn control_transition_invalidates_an_event_already_popped_by_the_evaluator() {
+    let buffer = MicroBatchBuffer::new(4);
+    buffer.push(bbo(1, "SOXL_USDT", "100", "101")).unwrap();
+    let queued = buffer.next_event().await.unwrap();
+
+    buffer.clear_active().unwrap();
+
+    assert!(!buffer.is_current_generation(queued.generation));
 }
 
 #[tokio::test(start_paused = true)]

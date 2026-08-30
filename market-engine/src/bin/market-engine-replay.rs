@@ -15,15 +15,18 @@ fn argument(name: &str) -> Result<String, String> {
 }
 
 #[cfg(unix)]
-fn main() {
-    let result = (|| {
+#[tokio::main]
+async fn main() {
+    let result = async {
         let snapshot = PathBuf::from(argument("--snapshot")?);
         let fixture = PathBuf::from(argument("--fixture")?);
         let speed = argument("--speed")?;
         let report = market_engine::server::run_offline_replay(&snapshot, &fixture, &speed, 16_384)
+            .await
             .map_err(|error| error.to_string())?;
         serde_json::to_string(&report).map_err(|error| error.to_string())
-    })();
+    }
+    .await;
     match result {
         Ok(output) => println!("{output}"),
         Err(error) => {

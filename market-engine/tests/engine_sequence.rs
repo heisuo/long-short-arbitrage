@@ -1131,6 +1131,25 @@ fn global_sequence_drives_interleaved_contracts_and_nonconflicting_candidates() 
 }
 
 #[test]
+fn failed_batch_restores_hot_runtime_without_cloning_the_authoritative_snapshot() {
+    let mut engine = StrategyEngine::new();
+    engine
+        .install_snapshot(one_symbol_snapshot("gen-a", "running", false))
+        .unwrap();
+
+    let error = engine
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "100", "101"),
+            bbo(2, "BTC_USDT", "200", "201"),
+        ])
+        .unwrap_err();
+
+    assert_eq!(error, EngineFault::UnknownContract);
+    assert!(engine.quote_audits().is_empty());
+    assert!(engine.requires_resnapshot());
+}
+
+#[test]
 fn candidate_freezes_identity_and_duplicate_prices_do_not_retrigger() {
     let mut engine = StrategyEngine::new();
     engine

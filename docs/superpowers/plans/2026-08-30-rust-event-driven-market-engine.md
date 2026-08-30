@@ -24,6 +24,10 @@
 - Default deployment mode remains `micro_batch` until replay and shadow gates pass; promotion to `event_driven` is explicit.
 - No automatic fallback from `event_driven` to `micro_batch` after a live fault.
 - Retain legacy `batch_*` and `buffer_*` health fields during migration, with documented compatibility semantics.
+- During the rollout window, the Python client accepts exactly either the legacy health field set or the event-driven field set. Legacy frames are normalized to `micro_batch` telemetry; arbitrary partial/mixed schemas still fail closed. Upgrade Python before Rust, and roll back with the previous complete image or the old Rust binary behind the dual-schema Python client.
+- Tag every queued BBO with a buffer generation. The evaluator must recheck that generation while holding the runtime execution lock, so a frame popped before a config/resnapshot transition cannot execute against the new state.
+- Copy only the engine's mutable hot state for transactional rollback. Authoritative snapshots and dependency indexes are shared immutable data and must not be cloned per BBO.
+- Capture a compact audit snapshot under the runtime lock, then calculate percentiles, audit rows, and JSON outside it. A cold-path audit failure is recorded in health fault history but does not terminate the hot evaluator.
 
 ---
 
@@ -422,7 +426,7 @@ Expected: failure because replay validation does not know event-driven metrics.
 
 - [ ] **Step 3: Update replay reporting and add a deterministic burst test**
 
-Extend replay output without changing candidate comparison. Add a Rust integration test that queues 5,000 alternating-contract nonduplicate events, drains all events in sequence, and asserts high water never exceeds capacity and no event is missing.
+Extend replay output without changing candidate comparison. The Rust replay must run the production `next_event` evaluator with the runtime mutex, bounded critical candidate channel, generation checks, and cold health task; synchronous push-and-immediate-drain is not valid performance evidence. Add a Rust integration test that queues 5,000 alternating-contract nonduplicate events, drains all events in sequence, and asserts high water never exceeds capacity and no event is missing.
 
 - [ ] **Step 4: Run the full local verification suite**
 

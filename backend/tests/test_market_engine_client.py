@@ -346,6 +346,32 @@ def _health(
     )
 
 
+def _legacy_health(**kwargs: object) -> bytes:
+    framed = _health(**kwargs)
+    wire = json.loads(framed[4:])
+    payload = wire["payload"]
+    for field in (
+        "evaluation_mode",
+        "market_event_count",
+        "evaluation_count",
+        "market_queue_depth",
+        "market_queue_high_water",
+        "market_queue_capacity",
+        "queue_latency_us_p50",
+        "queue_latency_us_p99",
+        "queue_latency_us_max",
+        "evaluation_duration_us_p50",
+        "evaluation_duration_us_p99",
+        "evaluation_duration_us_max",
+        "last_evaluation_at",
+        "last_evaluated_sequence",
+        "execution_fence_open",
+    ):
+        del payload[field]
+    body = json.dumps(wire, separators=(",", ":"), sort_keys=True).encode()
+    return len(body).to_bytes(4, "big") + body
+
+
 def _frames(value: bytes) -> list[dict[str, object]]:
     result = []
     offset = 0
@@ -1458,6 +1484,21 @@ async def test_health_rejects_negative_event_queue_latency() -> None:
         await anext(client.events())
     with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_PROTOCOL"):
         fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_transitional_client_accepts_and_normalizes_legacy_health_for_rust_rollback() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    reader.feed_data(_legacy_health())
+
+    health = await anext(client.events())
+
+    assert health.payload["evaluation_mode"] == "micro_batch"
+    assert health.payload["market_queue_depth"] == health.payload["buffer_depth"]
+    assert health.payload["evaluation_duration_us_p99"] == health.payload["batch_duration_us_p99"]
+    assert health.payload["execution_fence_open"] is True
+    fence.assert_open()
+    await client.aclose()
 
 
 @pytest.mark.asyncio

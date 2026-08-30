@@ -40,7 +40,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    engine::{DispatchOutcome, DispatchUpdate, EngineFault, FillUpdate, StrategyEngine},
+    engine::{
+        DispatchOutcome, DispatchUpdate, EngineAuditSnapshot, EngineFault, FillUpdate,
+        StrategyEngine,
+    },
     gate::{Contract, GateFault, GateInbound, GatePublicStream, SocketControl},
     market::{BboEvent, MICRO_BATCH_PERIOD, MarketFault, MicroBatchBuffer, QueuedBbo},
     protocol::{
@@ -292,11 +295,54 @@ fn replay_percentile(mut rows: Vec<u128>, numerator: usize) -> f64 {
     rows[index] as f64 / 1_000_000.0
 }
 
+async fn replay_wait_for_evaluations(
+    runtime: &Arc<Mutex<Runtime>>,
+    latch: &ExecutionLatch,
+    expected: u64,
+) -> Result<(), ServerFault> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if !latch.is_open() {
+                return;
+            }
+            if runtime.lock().await.evaluations.events >= expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| ServerFault::TaskStopped)?;
+    if let Some(fault) = latch.fault() {
+        return Err(fault);
+    }
+    Ok(())
+}
+
+fn replay_drain_candidates(
+    receiver: &mut mpsc::Receiver<EngineFrame>,
+    enqueued_at: &BTreeMap<u64, Instant>,
+    candidates: &mut Vec<OrderCandidate>,
+    candidate_latencies: &mut Vec<u128>,
+) -> Result<(), ServerFault> {
+    while let Ok(frame) = receiver.try_recv() {
+        let EngineMessage::OrderCandidate(candidate) = frame.message else {
+            return Err(ServerFault::ControlProtocol);
+        };
+        let queued_at = enqueued_at
+            .get(&candidate.quote_sequence)
+            .ok_or(ServerFault::ControlState)?;
+        candidate_latencies.push(queued_at.elapsed().as_nanos());
+        candidates.push(*candidate);
+    }
+    Ok(())
+}
+
 /// Run a secret-free capture through the real Gate decoder and StrategyEngine.
 ///
 /// This entry point deliberately has no dispatcher or socket output: it can
 /// produce evidence, but it cannot execute any candidate.
-pub fn run_offline_replay(
+pub async fn run_offline_replay(
     snapshot_path: &Path,
     fixture_path: &Path,
     speed: &str,
@@ -348,58 +394,63 @@ pub fn run_offline_replay(
         .map_err(|_| ServerFault::GateProtocol)?;
     }
 
-    let buffer = MicroBatchBuffer::new(buffer_capacity);
+    let buffer = Arc::new(MicroBatchBuffer::new(buffer_capacity));
+    let first = stages.first().ok_or(ServerFault::ControlState)?;
+    let first_desired = contracts(&first.snapshot.desired_contracts)?;
+    let mut replay_runtime = Runtime::new_with_mode(EvaluationMode::EventDriven);
+    replay_runtime.phase = ControlPhase::Running;
+    replay_runtime.engine_generation = Some(first.snapshot.engine_generation.clone());
+    replay_runtime.strategy_group_id = Some(first.snapshot.strategy_group_id);
+    replay_runtime.config_version = Some(first.snapshot.config_version);
+    replay_runtime.state_version = Some(first.snapshot.state_version);
+    replay_runtime.engine = engine;
+    replay_runtime.plan_epoch = 1;
+    replay_runtime.gate_plan_epoch = 1;
+    replay_runtime.desired = first_desired.clone();
+    replay_runtime.subscribed = first_desired.clone();
+    replay_runtime.fresh = first_desired;
+    replay_runtime.ready = true;
+    replay_runtime.ready_announced = true;
+    replay_runtime.ws_generation = 1;
+    let runtime = Arc::new(Mutex::new(replay_runtime));
+    let queue_capacity = buffer_capacity.max(256);
+    let (critical_tx, mut critical_rx) = mpsc::channel(queue_capacity);
+    let (health_tx, mut health_rx) = watch::channel(None);
+    let outbound = ControlOutbound {
+        critical: critical_tx,
+        health: health_tx,
+    };
+    let latch = ExecutionLatch::new();
+    let cancellation = latch.cancellation.clone();
+    let event_task = tokio::spawn(supervised_task(
+        event_loop(
+            Arc::clone(&runtime),
+            Arc::clone(&buffer),
+            outbound.clone(),
+            cancellation.clone(),
+            latch.clone(),
+        ),
+        Arc::clone(&runtime),
+        latch.clone(),
+    ));
+    let health_task = tokio::spawn(supervised_task(
+        health_loop(
+            Arc::clone(&runtime),
+            Arc::clone(&buffer),
+            outbound,
+            Duration::from_millis(1),
+            cancellation.clone(),
+        ),
+        Arc::clone(&runtime),
+        latch.clone(),
+    ));
     let mut prior_offset: Option<u64> = None;
-    let mut event_count = 0_u64;
+    let mut pushed_events = 0_u64;
     let mut candidates = Vec::new();
     let mut candidate_latencies = Vec::new();
-    let mut batch_latencies = Vec::new();
-    let mut queue_latencies = Vec::new();
-    let mut max_batch_events = 0_usize;
+    let mut enqueued_at = BTreeMap::new();
     let mut stage_index = 0_usize;
     let cpu_started = replay_cpu_micros()?;
-
-    let process_batch = |engine: &mut StrategyEngine,
-                         buffer: &MicroBatchBuffer,
-                         candidates: &mut Vec<OrderCandidate>,
-                         candidate_latencies: &mut Vec<u128>,
-                         batch_latencies: &mut Vec<u128>,
-                         queue_latencies: &mut Vec<u128>,
-                         max_batch_events: &mut usize,
-                         boundary_offset_ms: u64,
-                         queue_latency_ns: u128|
-     -> Result<bool, ServerFault> {
-        let batch = buffer
-            .take_batch()
-            .map_err(|_| ServerFault::MarketBufferOverflow)?;
-        if batch.is_empty() {
-            return Ok(false);
-        }
-        *max_batch_events = (*max_batch_events).max(batch.len());
-        let started = Instant::now();
-        let generated = engine
-            .process_batch(batch)
-            .map_err(|_| ServerFault::ControlState)?;
-        let processing_ns = started.elapsed().as_nanos();
-        let boundary_at = 1_786_330_923_000_u64
-            .checked_add(boundary_offset_ms)
-            .ok_or(ServerFault::Clock)?;
-        for candidate in &generated {
-            let scheduled_wait_ms = boundary_at
-                .checked_sub(candidate.quote_received_at)
-                .ok_or(ServerFault::Clock)?;
-            candidate_latencies.push(
-                u128::from(scheduled_wait_ms)
-                    .checked_mul(1_000_000)
-                    .and_then(|wait| wait.checked_add(processing_ns))
-                    .ok_or(ServerFault::Clock)?,
-            );
-        }
-        candidates.extend(generated);
-        batch_latencies.push(processing_ns);
-        queue_latencies.push(queue_latency_ns);
-        Ok(true)
-    };
 
     let capture = fs::read_to_string(fixture_path).map_err(|_| ServerFault::GateProtocol)?;
     for line in capture.lines() {
@@ -412,10 +463,32 @@ pub fn run_offline_replay(
         while stage_index + 1 < stages.len()
             && row.received_offset_ms >= stages[stage_index + 1].start_offset_ms
         {
+            replay_wait_for_evaluations(&runtime, &latch, pushed_events).await?;
+            replay_drain_candidates(
+                &mut critical_rx,
+                &enqueued_at,
+                &mut candidates,
+                &mut candidate_latencies,
+            )?;
             stage_index += 1;
-            engine
-                .install_snapshot(stages[stage_index].snapshot.clone())
+            let stage = &stages[stage_index];
+            let desired = contracts(&stage.snapshot.desired_contracts)?;
+            let mut state = runtime.lock().await;
+            buffer.clear_active().map_err(market_fault)?;
+            state
+                .engine
+                .install_snapshot(stage.snapshot.clone())
                 .map_err(|_| ServerFault::ControlState)?;
+            state.config_version = Some(stage.snapshot.config_version);
+            state.state_version = Some(stage.snapshot.state_version);
+            state.desired = desired.clone();
+            state.subscribed = desired.clone();
+            state.fresh = desired;
+            state.plan_epoch = state
+                .plan_epoch
+                .checked_add(1)
+                .ok_or(ServerFault::ControlState)?;
+            state.gate_plan_epoch = state.plan_epoch;
         }
         let envelope: Value =
             serde_json::from_str(&row.raw).map_err(|_| ServerFault::GateProtocol)?;
@@ -447,64 +520,68 @@ pub fn run_offline_replay(
         else {
             return Err(ServerFault::GateProtocol);
         };
-        let enqueued_at = Instant::now();
-        buffer
-            .push(event)
-            .map_err(|_| ServerFault::MarketBufferOverflow)?;
-        if process_batch(
-            &mut engine,
-            &buffer,
-            &mut candidates,
-            &mut candidate_latencies,
-            &mut batch_latencies,
-            &mut queue_latencies,
-            &mut max_batch_events,
-            replay_offset,
-            enqueued_at.elapsed().as_nanos(),
-        )? {
-            event_count = event_count.checked_add(1).ok_or(ServerFault::Clock)?;
+        let queued_at = Instant::now();
+        enqueued_at.insert(event.receive_sequence, queued_at);
+        if buffer.push_with_outcome(event).map_err(market_fault)? {
+            pushed_events = pushed_events.checked_add(1).ok_or(ServerFault::Clock)?;
         }
     }
-    if event_count == 0
-        || batch_latencies.is_empty()
-        || queue_latencies.is_empty()
+    replay_wait_for_evaluations(&runtime, &latch, pushed_events).await?;
+    replay_drain_candidates(
+        &mut critical_rx,
+        &enqueued_at,
+        &mut candidates,
+        &mut candidate_latencies,
+    )?;
+    tokio::time::timeout(Duration::from_secs(1), health_rx.changed())
+        .await
+        .map_err(|_| ServerFault::TaskStopped)?
+        .map_err(|_| ServerFault::TaskStopped)?;
+    let health_observed = health_rx.borrow().is_some();
+    latch.shutdown(&runtime).await;
+    event_task.await.map_err(|_| ServerFault::TaskPanicked)??;
+    health_task.await.map_err(|_| ServerFault::TaskPanicked)??;
+    let evaluations = {
+        let state = runtime.lock().await;
+        state.evaluations.clone()
+    };
+    if pushed_events == 0
+        || evaluations.count == 0
         || candidate_latencies.is_empty()
         || stage_index + 1 != stages.len()
+        || !health_observed
     {
         return Err(ServerFault::GateProtocol);
     }
     let cpu_micros = replay_cpu_micros()?
         .checked_sub(cpu_started)
         .ok_or(ServerFault::Clock)?;
-    let max_batch_ms =
-        *batch_latencies.iter().max().ok_or(ServerFault::Clock)? as f64 / 1_000_000.0;
-    let evaluation_duration_us_p50 = replay_percentile(batch_latencies.clone(), 50) * 1_000.0;
-    let evaluation_duration_us_p99 = replay_percentile(batch_latencies.clone(), 99) * 1_000.0;
-    let evaluation_duration_us_max =
-        *batch_latencies.iter().max().ok_or(ServerFault::Clock)? as f64 / 1_000.0;
-    let queue_latency_us_p50 = replay_percentile(queue_latencies.clone(), 50) * 1_000.0;
-    let queue_latency_us_p99 = replay_percentile(queue_latencies.clone(), 99) * 1_000.0;
-    let queue_latency_us_max =
-        *queue_latencies.iter().max().ok_or(ServerFault::Clock)? as f64 / 1_000.0;
+    let max_batch_ms = evaluations.maximum_us as f64 / 1_000.0;
+    let evaluation_duration_us_p50 = evaluations.percentile(50, 100) as f64;
+    let evaluation_duration_us_p99 = evaluations.percentile(99, 100) as f64;
+    let evaluation_duration_us_max = evaluations.maximum_us as f64;
+    let queue_latency_us_p50 = evaluations.queue_percentile(50, 100) as f64;
+    let queue_latency_us_p99 = evaluations.queue_percentile(99, 100) as f64;
+    let queue_latency_us_max = evaluations.queue_maximum_us as f64;
     let category_counts = replay_category_counts(&candidates)?;
     Ok(OfflineReplayReport {
         producer: RUST_REPLAY_PRODUCER,
         protocol: RUST_REPLAY_PROTOCOL,
         test_harness: false,
         speed: speed.to_owned(),
-        event_count,
+        event_count: evaluations.events,
         candidate_count: candidates.len(),
         candidates,
-        batch_count: batch_latencies.len(),
-        max_batch_events,
+        batch_count: usize::try_from(evaluations.count).map_err(|_| ServerFault::Clock)?,
+        max_batch_events: 1,
         p50_ms: replay_percentile(candidate_latencies.clone(), 50),
         p99_ms: replay_percentile(candidate_latencies, 99),
         cpu_ms: cpu_micros as f64 / 1_000.0,
         max_batch_ms,
         buffer_high_water: buffer.high_water_mark(),
         evaluation_mode: EvaluationMode::EventDriven.as_str(),
-        market_event_count: event_count,
-        evaluation_count: batch_latencies.len(),
+        market_event_count: evaluations.events,
+        evaluation_count: usize::try_from(evaluations.count).map_err(|_| ServerFault::Clock)?,
         market_queue_high_water: buffer.high_water_mark(),
         market_queue_capacity: buffer.capacity(),
         queue_latency_us_p50,
@@ -682,7 +759,7 @@ enum ControlPhase {
     Running,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct EvaluationMetrics {
     count: u64,
     events: u64,
@@ -783,6 +860,111 @@ struct Runtime {
     faults: VecDeque<String>,
     evaluation_mode: EvaluationMode,
     evaluations: EvaluationMetrics,
+}
+
+struct HealthSnapshot {
+    header: FrameHeader,
+    engine: EngineAuditSnapshot,
+    subscriptions: BTreeSet<Contract>,
+    ws_generation: u64,
+    plan_epoch: u64,
+    gate_plan_epoch: u64,
+    last_control_frame_at: Option<u64>,
+    last_public_frame_at: Option<u64>,
+    last_public_receipt_at: Option<u64>,
+    evaluations: EvaluationMetrics,
+    buffer_depth: usize,
+    buffer_high_water: usize,
+    buffer_capacity: usize,
+    evaluation_mode: EvaluationMode,
+    execution_fence_open: bool,
+    candidate_count: u64,
+    ready: bool,
+    resnapshot_reason: Option<String>,
+    faults: VecDeque<String>,
+}
+
+impl HealthSnapshot {
+    fn into_frame(self) -> Result<EngineFrame, ServerFault> {
+        let is_subscribed = |contract: &str| {
+            self.subscriptions
+                .iter()
+                .any(|subscribed| subscribed.as_str() == contract)
+        };
+        let symbol_quotes = self
+            .engine
+            .quote_audits()
+            .into_iter()
+            .filter(|audit| is_subscribed(&audit.contract))
+            .collect::<Vec<_>>();
+        let strategy_audits = self
+            .engine
+            .strategy_audits()
+            .map_err(|_| ServerFault::ControlState)?
+            .into_iter()
+            .filter(|audit| is_subscribed(&audit.contract))
+            .collect::<Vec<_>>();
+        let aggregate_audits = self
+            .engine
+            .aggregate_audits()
+            .map_err(|_| ServerFault::ControlState)?
+            .into_iter()
+            .filter(|audit| {
+                is_subscribed(&audit.source_contract) && is_subscribed(&audit.target_contract)
+            })
+            .collect::<Vec<_>>();
+        let subscriptions = self
+            .subscriptions
+            .iter()
+            .map(Contract::as_str)
+            .collect::<Vec<_>>();
+        let payload = json!({
+            "ws_generation": self.ws_generation,
+            "plan_epoch": self.plan_epoch,
+            "gate_plan_epoch": self.gate_plan_epoch,
+            "subscription_count": self.subscriptions.len(),
+            "subscriptions": subscriptions,
+            "last_control_frame_at": self.last_control_frame_at,
+            "last_public_frame_at": self.last_public_frame_at,
+            "last_public_receipt_at": self.last_public_receipt_at,
+            "batch_count": self.evaluations.count,
+            "batch_events": self.evaluations.events,
+            "last_batch_at": self.evaluations.last_observed_at,
+            "last_batch_events": self.evaluations.last_events,
+            "last_batch_duration_us": self.evaluations.last_duration_us,
+            "batch_duration_us_p50": self.evaluations.percentile(50, 100),
+            "batch_duration_us_p99": self.evaluations.percentile(99, 100),
+            "batch_duration_us_max": self.evaluations.maximum_us,
+            "buffer_depth": self.buffer_depth,
+            "buffer_high_water": self.buffer_high_water,
+            "evaluation_mode": self.evaluation_mode.as_str(),
+            "market_event_count": self.evaluations.events,
+            "evaluation_count": self.evaluations.count,
+            "market_queue_depth": self.buffer_depth,
+            "market_queue_high_water": self.buffer_high_water,
+            "market_queue_capacity": self.buffer_capacity,
+            "queue_latency_us_p50": self.evaluations.queue_percentile(50, 100),
+            "queue_latency_us_p99": self.evaluations.queue_percentile(99, 100),
+            "queue_latency_us_max": self.evaluations.queue_maximum_us,
+            "evaluation_duration_us_p50": self.evaluations.percentile(50, 100),
+            "evaluation_duration_us_p99": self.evaluations.percentile(99, 100),
+            "evaluation_duration_us_max": self.evaluations.maximum_us,
+            "last_evaluation_at": self.evaluations.last_observed_at,
+            "last_evaluated_sequence": self.evaluations.last_sequence,
+            "execution_fence_open": self.execution_fence_open,
+            "candidate_count": self.candidate_count,
+            "ready": self.ready,
+            "resnapshot_reason": self.resnapshot_reason,
+            "faults": self.faults,
+            "symbol_quotes": symbol_quotes,
+            "strategy_audits": strategy_audits,
+            "aggregate_audits": aggregate_audits,
+        });
+        Ok(EngineFrame {
+            header: self.header,
+            message: EngineMessage::EngineHealth(payload),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -1085,17 +1267,21 @@ impl Runtime {
 
     fn outbound(&self, message: EngineMessage) -> Result<EngineFrame, ServerFault> {
         Ok(EngineFrame {
-            header: FrameHeader {
-                protocol_version: PROTOCOL_VERSION,
-                engine_generation: self
-                    .engine_generation
-                    .clone()
-                    .ok_or(ServerFault::ControlState)?,
-                strategy_group_id: self.strategy_group_id.ok_or(ServerFault::ControlState)?,
-                message_id: Uuid::new_v4().to_string(),
-                sent_at: epoch_ms()?,
-            },
+            header: self.outbound_header()?,
             message,
+        })
+    }
+
+    fn outbound_header(&self) -> Result<FrameHeader, ServerFault> {
+        Ok(FrameHeader {
+            protocol_version: PROTOCOL_VERSION,
+            engine_generation: self
+                .engine_generation
+                .clone()
+                .ok_or(ServerFault::ControlState)?,
+            strategy_group_id: self.strategy_group_id.ok_or(ServerFault::ControlState)?,
+            message_id: Uuid::new_v4().to_string(),
+            sent_at: epoch_ms()?,
         })
     }
 
@@ -1132,78 +1318,39 @@ impl Runtime {
         Ok(true)
     }
 
+    fn health_snapshot(&self, buffer: &MicroBatchBuffer) -> Result<HealthSnapshot, ServerFault> {
+        Ok(HealthSnapshot {
+            header: self.outbound_header()?,
+            engine: self.engine.audit_snapshot(),
+            subscriptions: self.subscribed.clone(),
+            ws_generation: self.ws_generation,
+            plan_epoch: self.plan_epoch,
+            gate_plan_epoch: self.gate_plan_epoch,
+            last_control_frame_at: self.last_control_frame_at,
+            last_public_frame_at: self.last_public_frame_at,
+            last_public_receipt_at: self.last_public_receipt_at,
+            evaluations: self.evaluations.clone(),
+            buffer_depth: buffer.depth(),
+            buffer_high_water: buffer.high_water_mark(),
+            buffer_capacity: buffer.capacity(),
+            evaluation_mode: self.evaluation_mode,
+            execution_fence_open: self.active(),
+            candidate_count: self.candidate_count,
+            ready: self.ready,
+            resnapshot_reason: self
+                .resnapshot
+                .as_ref()
+                .filter(|value| {
+                    self.emitted_resnapshot_id.as_deref() == Some(value.request_id.as_str())
+                })
+                .map(|value| value.reason.clone()),
+            faults: self.faults.clone(),
+        })
+    }
+
+    #[cfg(test)]
     fn health_frame(&self, buffer: &MicroBatchBuffer) -> Result<EngineFrame, ServerFault> {
-        let is_subscribed = |contract: &str| {
-            self.subscribed
-                .iter()
-                .any(|subscribed| subscribed.as_str() == contract)
-        };
-        let symbol_quotes = self
-            .engine
-            .quote_audits()
-            .into_iter()
-            .filter(|audit| is_subscribed(&audit.contract))
-            .collect::<Vec<_>>();
-        let strategy_audits = self
-            .engine
-            .strategy_audits()
-            .map_err(|_| ServerFault::ControlState)?
-            .into_iter()
-            .filter(|audit| is_subscribed(&audit.contract))
-            .collect::<Vec<_>>();
-        let aggregate_audits = self
-            .engine
-            .aggregate_audits()
-            .map_err(|_| ServerFault::ControlState)?
-            .into_iter()
-            .filter(|audit| {
-                is_subscribed(&audit.source_contract) && is_subscribed(&audit.target_contract)
-            })
-            .collect::<Vec<_>>();
-        self.outbound(EngineMessage::EngineHealth(json!({
-            "ws_generation": self.ws_generation,
-            "plan_epoch": self.plan_epoch,
-            "gate_plan_epoch": self.gate_plan_epoch,
-            "subscription_count": self.subscribed.len(),
-            "subscriptions": self.subscribed.iter().map(Contract::as_str).collect::<Vec<_>>(),
-            "last_control_frame_at": self.last_control_frame_at,
-            "last_public_frame_at": self.last_public_frame_at,
-            "last_public_receipt_at": self.last_public_receipt_at,
-            "batch_count": self.evaluations.count,
-            "batch_events": self.evaluations.events,
-            "last_batch_at": self.evaluations.last_observed_at,
-            "last_batch_events": self.evaluations.last_events,
-            "last_batch_duration_us": self.evaluations.last_duration_us,
-            "batch_duration_us_p50": self.evaluations.percentile(50, 100),
-            "batch_duration_us_p99": self.evaluations.percentile(99, 100),
-            "batch_duration_us_max": self.evaluations.maximum_us,
-            "buffer_depth": buffer.depth(),
-            "buffer_high_water": buffer.high_water_mark(),
-            "evaluation_mode": self.evaluation_mode.as_str(),
-            "market_event_count": self.evaluations.events,
-            "evaluation_count": self.evaluations.count,
-            "market_queue_depth": buffer.depth(),
-            "market_queue_high_water": buffer.high_water_mark(),
-            "market_queue_capacity": buffer.capacity(),
-            "queue_latency_us_p50": self.evaluations.queue_percentile(50, 100),
-            "queue_latency_us_p99": self.evaluations.queue_percentile(99, 100),
-            "queue_latency_us_max": self.evaluations.queue_maximum_us,
-            "evaluation_duration_us_p50": self.evaluations.percentile(50, 100),
-            "evaluation_duration_us_p99": self.evaluations.percentile(99, 100),
-            "evaluation_duration_us_max": self.evaluations.maximum_us,
-            "last_evaluation_at": self.evaluations.last_observed_at,
-            "last_evaluated_sequence": self.evaluations.last_sequence,
-            "execution_fence_open": self.active(),
-            "candidate_count": self.candidate_count,
-            "ready": self.ready,
-            "resnapshot_reason": self.resnapshot.as_ref()
-                .filter(|value| self.emitted_resnapshot_id.as_deref() == Some(value.request_id.as_str()))
-                .map(|value| value.reason.as_str()),
-            "faults": self.faults,
-            "symbol_quotes": symbol_quotes,
-            "strategy_audits": strategy_audits,
-            "aggregate_audits": aggregate_audits,
-        })))
+        self.health_snapshot(buffer)?.into_frame()
     }
 }
 
@@ -2098,19 +2245,20 @@ async fn event_loop(
             _ = cancellation.cancelled() => return Ok(()),
             queued = buffer.next_event() => queued.map_err(market_fault)?,
         };
-        evaluate_queued_event(&runtime, &outbound, &latch, queued).await?;
+        evaluate_queued_event(&runtime, &buffer, &outbound, &latch, queued).await?;
     }
 }
 
 async fn evaluate_queued_event(
     runtime: &Arc<Mutex<Runtime>>,
+    buffer: &MicroBatchBuffer,
     outbound: &ControlOutbound,
     latch: &ExecutionLatch,
     queued: QueuedBbo,
 ) -> Result<(), ServerFault> {
     let started = Instant::now();
     let mut state = runtime.lock().await;
-    if !latch.is_open() || !state.active() {
+    if !latch.is_open() || !state.active() || !buffer.is_current_generation(queued.generation) {
         return Ok(());
     }
     let sequence = queued.event.receive_sequence;
@@ -2190,12 +2338,20 @@ async fn health_loop(
         tokio::select! {
             _ = cancellation.cancelled() => return Ok(()),
             _ = interval.tick() => {
-                let state = runtime.lock().await;
-                if state.phase != ControlPhase::Running {
-                    continue;
+                let snapshot = {
+                    let state = runtime.lock().await;
+                    if state.phase != ControlPhase::Running {
+                        continue;
+                    }
+                    state.health_snapshot(&buffer)
+                };
+                match snapshot.and_then(HealthSnapshot::into_frame) {
+                    Ok(frame) => outbound.publish_health(frame),
+                    Err(error) => {
+                        let mut state = runtime.lock().await;
+                        state.record_fault(format!("HEALTH_SNAPSHOT_FAILED:{error:?}"));
+                    }
                 }
-                let frame = state.health_frame(&buffer)?;
-                outbound.publish_health(frame);
             }
         }
     }
@@ -2295,6 +2451,7 @@ fn gate_fault(error: GateFault) -> ServerFault {
 fn market_fault(error: MarketFault) -> ServerFault {
     match error {
         MarketFault::BufferOverflow => ServerFault::MarketBufferOverflow,
+        MarketFault::GenerationOverflow => ServerFault::ControlState,
         MarketFault::ReceiveSequenceOutOfOrder => ServerFault::MarketSequence,
     }
 }

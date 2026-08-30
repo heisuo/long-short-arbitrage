@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 import math
 import re
@@ -44,7 +44,36 @@ _UUID_RE = re.compile(
 _DISPATCH_OUTCOMES = frozenset(
     {"prepared", "definitive_failure", "submitted", "unknown", "reconciled_no_fill"}
 )
-_HEALTH_FIELDS = frozenset(
+_HEALTH_V1_FIELDS = frozenset(
+    {
+        "ws_generation",
+        "plan_epoch",
+        "gate_plan_epoch",
+        "subscription_count",
+        "subscriptions",
+        "last_control_frame_at",
+        "last_public_frame_at",
+        "last_public_receipt_at",
+        "batch_count",
+        "batch_events",
+        "last_batch_at",
+        "last_batch_events",
+        "last_batch_duration_us",
+        "batch_duration_us_p50",
+        "batch_duration_us_p99",
+        "batch_duration_us_max",
+        "buffer_depth",
+        "buffer_high_water",
+        "candidate_count",
+        "ready",
+        "resnapshot_reason",
+        "faults",
+        "symbol_quotes",
+        "strategy_audits",
+        "aggregate_audits",
+    }
+)
+_HEALTH_V2_FIELDS = frozenset(
     {
         "ws_generation",
         "plan_epoch",
@@ -197,6 +226,35 @@ def _positive_int(value: object) -> bool:
 
 def _nonnegative_int(value: object) -> bool:
     return type(value) is int and value >= 0
+
+
+def _normalize_legacy_health(payload: Mapping[str, object]) -> dict[str, object]:
+    """Normalize the exact pre-event-driven health shape during the rollback window."""
+    normalized = dict(payload)
+    depth = payload["buffer_depth"]
+    high_water = payload["buffer_high_water"]
+    if not _nonnegative_int(depth) or not _nonnegative_int(high_water):
+        raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+    normalized.update(
+        {
+            "evaluation_mode": "micro_batch",
+            "market_event_count": payload["batch_events"],
+            "evaluation_count": payload["batch_count"],
+            "market_queue_depth": depth,
+            "market_queue_high_water": high_water,
+            "market_queue_capacity": max(1, depth, high_water),
+            "queue_latency_us_p50": 0,
+            "queue_latency_us_p99": 0,
+            "queue_latency_us_max": 0,
+            "evaluation_duration_us_p50": payload["batch_duration_us_p50"],
+            "evaluation_duration_us_p99": payload["batch_duration_us_p99"],
+            "evaluation_duration_us_max": payload["batch_duration_us_max"],
+            "last_evaluation_at": payload["last_batch_at"],
+            "last_evaluated_sequence": None,
+            "execution_fence_open": payload["ready"],
+        }
+    )
+    return normalized
 
 
 def _valid_symbol_quote(value: object, subscriptions: list[str]) -> bool:
@@ -1215,8 +1273,7 @@ class MarketEngineClient:
                     self._accept_ready(frame)
                     continue
                 if frame.message_type == "engine_health":
-                    self._accept_health(frame)
-                    self._put_event(frame)
+                    self._put_event(self._accept_health(frame))
                     continue
                 if frame.message_type == "resnapshot_required":
                     if self._accept_resnapshot(frame):
@@ -1435,8 +1492,17 @@ class MarketEngineClient:
         self._fence.resume(token)
         self._availability_token = None
 
-    def _accept_health(self, frame: EngineFrame) -> None:
-        payload = frame.payload
+    def _accept_health(self, frame: EngineFrame) -> EngineFrame:
+        original_payload = frame.payload
+        legacy_health = set(original_payload) == _HEALTH_V1_FIELDS
+        if not legacy_health and set(original_payload) != _HEALTH_V2_FIELDS:
+            raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
+        payload: Mapping[str, object]
+        if legacy_health:
+            payload = _normalize_legacy_health(original_payload)
+            frame = replace(frame, payload=payload)
+        else:
+            payload = original_payload
         subscriptions = payload.get("subscriptions")
         faults = payload.get("faults")
         symbol_quotes = payload.get("symbol_quotes")
@@ -1479,7 +1545,7 @@ class MarketEngineClient:
             payload.get("candidate_count"),
         )
         if (
-            set(payload) != _HEALTH_FIELDS
+            set(payload) != _HEALTH_V2_FIELDS
             or not _nonnegative_int(payload.get("ws_generation"))
             or any(not _nonnegative_int(value) for value in counters)
             or any(value is not None and not _positive_int(value) for value in timestamps)
@@ -1507,7 +1573,10 @@ class MarketEngineClient:
                 payload.get("evaluation_count") > 0
                 and (
                     not _positive_int(payload.get("last_evaluation_at"))
-                    or not _positive_int(payload.get("last_evaluated_sequence"))
+                    or (
+                        not legacy_health
+                        and not _positive_int(payload.get("last_evaluated_sequence"))
+                    )
                 )
             )
             or (
@@ -1614,6 +1683,7 @@ class MarketEngineClient:
         self._last_plan_epoch = plan_epoch
         self._last_gate_plan_epoch = gate_plan_epoch
         self._last_health_at = asyncio.get_running_loop().time()
+        return frame
 
     def _accept_candidate(self, frame: EngineFrame) -> None:
         if not self.ready or frame.order_candidate is None:

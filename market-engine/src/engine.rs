@@ -1,6 +1,9 @@
 //! Versioned, fail-closed strategy advancement over globally ordered BBO batches.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use ethnum::I256;
 use serde::{Deserialize, Serialize};
@@ -710,15 +713,15 @@ struct CycleRuntime {
 
 #[derive(Clone)]
 struct InstalledState {
-    snapshot: StateSnapshot,
-    dependencies: DependencyIndex,
+    snapshot: Arc<StateSnapshot>,
+    dependencies: Arc<DependencyIndex>,
     take_profit_rules: TakeProfitRules,
     quotes: BTreeMap<String, QuoteState>,
     cycles: BTreeMap<u64, CycleRuntime>,
     aggregates: BTreeMap<AggregateId, TakeProfitTracker>,
     cross_selections: BTreeMap<u64, TargetSelection>,
-    cross_plan_fingerprints: BTreeMap<u64, CrossPlanFingerprint>,
-    retarget_dependencies: BTreeMap<String, Vec<AggregateId>>,
+    cross_plan_fingerprints: Arc<BTreeMap<u64, CrossPlanFingerprint>>,
+    retarget_dependencies: Arc<BTreeMap<String, Vec<AggregateId>>>,
     last_receive_sequence: Option<u64>,
 }
 
@@ -879,15 +882,15 @@ impl InstalledState {
             );
         }
         Ok(Self {
-            snapshot,
-            dependencies,
+            snapshot: Arc::new(snapshot),
+            dependencies: Arc::new(dependencies),
             take_profit_rules,
             quotes: BTreeMap::new(),
             cycles,
             aggregates,
             cross_selections,
-            cross_plan_fingerprints,
-            retarget_dependencies,
+            cross_plan_fingerprints: Arc::new(cross_plan_fingerprints),
+            retarget_dependencies: Arc::new(retarget_dependencies),
             last_receive_sequence: None,
         })
     }
@@ -937,6 +940,41 @@ impl InstalledState {
     }
 }
 
+struct InstalledRuntimeCheckpoint {
+    quotes: BTreeMap<String, QuoteState>,
+    cycles: BTreeMap<u64, CycleRuntime>,
+    aggregates: BTreeMap<AggregateId, TakeProfitTracker>,
+    last_receive_sequence: Option<u64>,
+}
+
+impl InstalledRuntimeCheckpoint {
+    fn capture(state: &InstalledState) -> Self {
+        Self {
+            quotes: state.quotes.clone(),
+            cycles: state.cycles.clone(),
+            aggregates: state.aggregates.clone(),
+            last_receive_sequence: state.last_receive_sequence,
+        }
+    }
+
+    fn restore(self, state: &mut InstalledState) {
+        state.quotes = self.quotes;
+        state.cycles = self.cycles;
+        state.aggregates = self.aggregates;
+        state.last_receive_sequence = self.last_receive_sequence;
+    }
+}
+
+struct ProcessCheckpoint {
+    installed: InstalledRuntimeCheckpoint,
+    pending: BTreeMap<String, PendingCandidate>,
+    conflicts: BTreeMap<ConflictKey, BTreeSet<String>>,
+    snapshot_locks: Vec<SnapshotLock>,
+    requires_resnapshot: bool,
+    resnapshot_request: Option<ResnapshotRequest>,
+    last_affected: Vec<AggregateId>,
+}
+
 #[derive(Clone)]
 struct CandidateDraft {
     candidate: OrderCandidate,
@@ -958,9 +996,36 @@ pub struct StrategyEngine {
     last_affected: Vec<AggregateId>,
 }
 
+pub struct EngineAuditSnapshot {
+    engine: StrategyEngine,
+}
+
+impl EngineAuditSnapshot {
+    pub fn quote_audits(&self) -> Vec<EngineQuoteAudit> {
+        self.engine.quote_audits()
+    }
+
+    pub fn strategy_audits(&self) -> Result<Vec<EngineStrategyAudit>, EngineFault> {
+        self.engine.strategy_audits()
+    }
+
+    pub fn aggregate_audits(&self) -> Result<Vec<EngineAggregateAudit>, EngineFault> {
+        self.engine.aggregate_audits()
+    }
+}
+
 impl StrategyEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn audit_snapshot(&self) -> EngineAuditSnapshot {
+        EngineAuditSnapshot {
+            engine: Self {
+                state: self.state.clone(),
+                ..Self::default()
+            },
+        }
     }
 
     pub fn install_snapshot(&mut self, snapshot: StateSnapshot) -> Result<(), EngineFault> {
@@ -1044,13 +1109,14 @@ impl StrategyEngine {
         &mut self,
         events: Vec<BboEvent>,
     ) -> Result<Vec<OrderCandidate>, EngineFault> {
-        let mut working = self.clone();
-        match working.process_batch_inner(events) {
-            Ok(candidates) => {
-                *self = working;
-                Ok(candidates)
-            }
+        if self.requires_resnapshot {
+            return Err(EngineFault::ResnapshotRequired);
+        }
+        let checkpoint = self.process_checkpoint()?;
+        match self.process_batch_inner(events) {
+            Ok(candidates) => Ok(candidates),
             Err(error) => {
+                self.restore_process_checkpoint(checkpoint)?;
                 if !matches!(
                     error,
                     EngineFault::NotInstalled | EngineFault::ResnapshotRequired
@@ -1060,6 +1126,34 @@ impl StrategyEngine {
                 Err(error)
             }
         }
+    }
+
+    fn process_checkpoint(&self) -> Result<ProcessCheckpoint, EngineFault> {
+        let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+        Ok(ProcessCheckpoint {
+            installed: InstalledRuntimeCheckpoint::capture(state),
+            pending: self.pending.clone(),
+            conflicts: self.conflicts.clone(),
+            snapshot_locks: self.snapshot_locks.clone(),
+            requires_resnapshot: self.requires_resnapshot,
+            resnapshot_request: self.resnapshot_request.clone(),
+            last_affected: self.last_affected.clone(),
+        })
+    }
+
+    fn restore_process_checkpoint(
+        &mut self,
+        checkpoint: ProcessCheckpoint,
+    ) -> Result<(), EngineFault> {
+        let state = self.state.as_mut().ok_or(EngineFault::NotInstalled)?;
+        checkpoint.installed.restore(state);
+        self.pending = checkpoint.pending;
+        self.conflicts = checkpoint.conflicts;
+        self.snapshot_locks = checkpoint.snapshot_locks;
+        self.requires_resnapshot = checkpoint.requires_resnapshot;
+        self.resnapshot_request = checkpoint.resnapshot_request;
+        self.last_affected = checkpoint.last_affected;
+        Ok(())
     }
 
     /// Installs the latest public quotes needed to make an execution generation
@@ -1735,7 +1829,7 @@ impl StrategyEngine {
         purpose: &str,
     ) -> Result<(), EngineFault> {
         let previous = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
-        let mut snapshot = previous.snapshot.clone();
+        let mut snapshot = previous.snapshot.as_ref().clone();
         snapshot.state_version = update.state_version;
         let replacement = update
             .position
@@ -2289,7 +2383,7 @@ impl StrategyEngine {
             return Err(EngineFault::InvalidSnapshot);
         }
         Ok(AggregateRecoveryBaseline {
-            snapshot: snapshot.clone(),
+            snapshot: snapshot.as_ref().clone(),
             legs,
             trigger_identity: pending.candidate.trigger_identity.clone(),
             candidate_ids,
