@@ -359,6 +359,29 @@ def _market_engine_audit(
             observed_at=observed_at,
             ws_generation=health.get("ws_generation"),
             subscriptions=subscriptions,
+            evaluation_mode=health.get("evaluation_mode"),
+            market_event_count=health.get("market_event_count"),
+            evaluation_count=health.get("evaluation_count"),
+            market_queue_depth=health.get("market_queue_depth"),
+            market_queue_high_water=health.get("market_queue_high_water"),
+            market_queue_capacity=health.get("market_queue_capacity"),
+            queue_latency_us_p50=health.get("queue_latency_us_p50"),
+            queue_latency_us_p99=health.get("queue_latency_us_p99"),
+            queue_latency_us_max=health.get("queue_latency_us_max"),
+            evaluation_duration_us_p50=health.get(
+                "evaluation_duration_us_p50"
+            ),
+            evaluation_duration_us_p99=health.get(
+                "evaluation_duration_us_p99"
+            ),
+            evaluation_duration_us_max=health.get(
+                "evaluation_duration_us_max"
+            ),
+            last_evaluation_at=_utc_datetime(
+                health.get("last_evaluation_at")
+            ),
+            last_evaluated_sequence=health.get("last_evaluated_sequence"),
+            execution_fence_open=health.get("execution_fence_open"),
             last_batch_at=(
                 _utc_datetime(health.get("last_batch_at"))
             ),

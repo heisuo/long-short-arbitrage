@@ -1712,9 +1712,12 @@ def _version_values(value: object, path: str = "") -> list[tuple[str, int]]:
     result: list[tuple[str, int]] = []
     if isinstance(value, dict):
         for key, item in value.items():
-            if (key.endswith("_version") or key.endswith("_sequence")) and _optional_positive_int(item) is None:
+            optional_health_sequence = key == "last_evaluated_sequence" and item is None
+            if (
+                key.endswith("_version") or key.endswith("_sequence")
+            ) and not optional_health_sequence and _optional_positive_int(item) is None:
                 raise ValueError("non-monotonic protocol version")
-            if key.endswith("_version") or key.endswith("_sequence"):
+            if (key.endswith("_version") or key.endswith("_sequence")) and not optional_health_sequence:
                 result.append((f"{path}.{key}", _positive_int(item)))
             result.extend(_version_values(item, f"{path}.{key}"))
     elif isinstance(value, list):

@@ -146,6 +146,21 @@ type EngineAudit = {
   observed_at: string
   ws_generation: number
   subscriptions: string[]
+  evaluation_mode: 'micro_batch' | 'event_driven'
+  market_event_count: number
+  evaluation_count: number
+  market_queue_depth: number
+  market_queue_high_water: number
+  market_queue_capacity: number
+  queue_latency_us_p50: number
+  queue_latency_us_p99: number
+  queue_latency_us_max: number
+  evaluation_duration_us_p50: number
+  evaluation_duration_us_p99: number
+  evaluation_duration_us_max: number
+  last_evaluation_at: string | null
+  last_evaluated_sequence: number | null
+  execution_fence_open: boolean
   last_batch_at: string | null
   last_batch_events: number
   last_batch_duration_us: number
@@ -264,9 +279,10 @@ function EngineAuditBlock({ engine }: { engine: EngineAudit }) {
   const modeLabel = engine.mode === 'shadow' ? 'Rust Shadow' : 'Rust Active'
   const promotion = engine.promotion_eligible === null ? '推广待定' : engine.promotion_eligible ? '可推广' : '不可推广'
   const subscriptions = engine.subscriptions.length > 0 ? engine.subscriptions.join(', ') : '—'
+  const evaluationLabel = engine.evaluation_mode === 'event_driven' ? '即时求值' : '100ms 批次'
   const lastBatch = engine.last_batch_at === null
-    ? '尚无 100ms 批次'
-    : `最后 100ms 批次 ${displayTime(engine.last_batch_at)} · 本批 ${engine.last_batch_events} 事件 / ${engine.last_batch_duration_us} μs · 累计 ${engine.batch_events} 事件 · P50 ${engine.batch_duration_us_p50} μs · P99 ${engine.batch_duration_us_p99} μs · Max ${engine.batch_duration_us_max} μs`
+    ? `尚无${evaluationLabel}`
+    : `最后${evaluationLabel} ${displayTime(engine.last_batch_at)} · 本次 ${engine.last_batch_events} 事件 / ${engine.last_batch_duration_us} μs · 累计 ${engine.batch_events} 事件 · P50 ${engine.batch_duration_us_p50} μs · P99 ${engine.batch_duration_us_p99} μs · Max ${engine.batch_duration_us_max} μs`
   const crossShare = engine.cross_selection_share === null ? '—' : percentageText(engine.cross_selection_share) ?? '不可计算'
   const crossPnl = engine.cross_current_pnl_rate === null ? '—' : rateText(engine.cross_current_pnl_rate)
 
@@ -400,7 +416,7 @@ export function PositionAuditPage() {
         ])
         if (!cancelled) { setLatest(latestRows); setLayers(layerRows) }
       } catch { /* Preserve the last proven snapshot; manual refresh shows errors. */ }
-    }, 2_000)
+    }, 1_000)
     return () => { cancelled = true; window.clearInterval(timer) }
   }, [])
 

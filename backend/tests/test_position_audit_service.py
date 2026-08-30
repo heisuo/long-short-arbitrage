@@ -294,7 +294,7 @@ def test_market_engine_health_checkpoint_coalesces_and_retains_latest_candidate(
         "last_control_frame_at": int(NOW.timestamp() * 1000),
         "last_public_frame_at": int(NOW.timestamp() * 1000),
         "last_public_receipt_at": int(NOW.timestamp() * 1000),
-        "batch_count": 1,
+        "batch_count": 3,
         "batch_events": 3,
         "last_batch_at": int(NOW.timestamp() * 1000),
         "last_batch_events": 3,
@@ -304,6 +304,21 @@ def test_market_engine_health_checkpoint_coalesces_and_retains_latest_candidate(
         "batch_duration_us_max": 95,
         "buffer_depth": 0,
         "buffer_high_water": 3,
+        "evaluation_mode": "event_driven",
+        "market_event_count": 3,
+        "evaluation_count": 3,
+        "market_queue_depth": 0,
+        "market_queue_high_water": 3,
+        "market_queue_capacity": 16_384,
+        "queue_latency_us_p50": 7,
+        "queue_latency_us_p99": 11,
+        "queue_latency_us_max": 13,
+        "evaluation_duration_us_p50": 40,
+        "evaluation_duration_us_p99": 90,
+        "evaluation_duration_us_max": 95,
+        "last_evaluation_at": int(NOW.timestamp() * 1000),
+        "last_evaluated_sequence": 3,
+        "execution_fence_open": True,
         "candidate_count": 0,
         "ready": True,
         "resnapshot_reason": None,
@@ -372,10 +387,13 @@ def test_market_engine_health_checkpoint_coalesces_and_retains_latest_candidate(
     clock_value[0] = NOW + timedelta(seconds=2)
     second_payload = dict(health_payload)
     second_payload.update(
-        batch_count=2,
+        batch_count=5,
         batch_events=5,
+        market_event_count=5,
+        evaluation_count=5,
         candidate_count=1,
         buffer_high_water=5,
+        market_queue_high_water=5,
     )
     assert service.observe_frame(
         EngineFrame(
@@ -398,7 +416,7 @@ def test_market_engine_health_checkpoint_coalesces_and_retains_latest_candidate(
         import json
 
         detail = json.loads(rows[0].redacted_detail)
-        assert detail["health"]["batch_count"] == 2
+        assert detail["health"]["batch_count"] == 5
         assert detail["health"]["buffer_high_water"] == 5
         assert detail["candidates"]["SOXL_USDT"]["candidate_id"] == (
             "candidate-service-1"

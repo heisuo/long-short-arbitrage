@@ -435,7 +435,7 @@ class LiveGroupExecutionWorker:
                     database,
                     strategy_group_id=self._group_id,
                     mode=settings.market_engine_mode,
-                    interval_seconds=2.0,
+                    interval_seconds=1.0,
                 ),
                 capacity=64,
             )

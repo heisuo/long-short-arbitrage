@@ -332,6 +332,21 @@ test('position audit renders Rust shadow and active engine evidence on each laye
     engine_generation: 'gen-7',
     observed_at: '2026-08-29T05:00:01Z',
     ws_generation: 9,
+    evaluation_mode: 'event_driven' as const,
+    market_event_count: 12,
+    evaluation_count: 12,
+    market_queue_depth: 2,
+    market_queue_high_water: 7,
+    market_queue_capacity: 16_384,
+    queue_latency_us_p50: 8,
+    queue_latency_us_p99: 31,
+    queue_latency_us_max: 45,
+    evaluation_duration_us_p50: 21,
+    evaluation_duration_us_p99: 77,
+    evaluation_duration_us_max: 88,
+    last_evaluation_at: '2026-08-29T05:00:00Z',
+    last_evaluated_sequence: 81,
+    execution_fence_open: true,
     subscriptions: ['SHADOW_USDT'],
     last_batch_at: '2026-08-29T05:00:00Z',
     last_batch_events: 3,
@@ -450,7 +465,7 @@ test('position audit renders Rust shadow and active engine evidence on each laye
   expect(within(shadowCard as HTMLElement).getByText('Rust Shadow')).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText('影子不匹配')).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/代次 gen-7.*健康标记 否.*不可推广/)).toBeInTheDocument()
-  expect(within(shadowCard as HTMLElement).getByText(/最后 100ms 批次.*本批 3 事件 \/ 19.*累计 12 事件.*P50 21.*P99 77.*Max 88/)).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText(/最后即时求值.*本次 3 事件 \/ 19.*累计 12 事件.*P50 21.*P99 77.*Max 88/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/买一 101.1.*卖一 101.2.*WS #9.*订阅 SHADOW_USDT/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/缓冲 2.*高水位 7/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/动态第 — 层.*触发区 —.*峰值 —.*回调下单 —/)).toBeInTheDocument()
@@ -481,7 +496,7 @@ test('position audit renders Rust shadow and active engine evidence on each laye
 })
 
 
-test('position audit keeps engine polling at exactly 2000ms', async () => {
+test('position audit keeps engine polling at exactly 1000ms', async () => {
   vi.useFakeTimers()
   let layerRequests = 0
   let latestRequests = 0
@@ -509,7 +524,7 @@ test('position audit keeps engine polling at exactly 2000ms', async () => {
   expect(latestRequests).toBe(1)
   expect(historyRequests).toBe(1)
 
-  await act(async () => { await vi.advanceTimersByTimeAsync(1_999) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(999) })
   expect(layerRequests).toBe(1)
   expect(latestRequests).toBe(1)
   expect(historyRequests).toBe(1)

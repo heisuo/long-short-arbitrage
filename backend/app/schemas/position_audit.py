@@ -180,6 +180,21 @@ class MarketEngineAuditResponse(BaseModel):
     observed_at: datetime
     ws_generation: int
     subscriptions: list[str] = Field(default_factory=list)
+    evaluation_mode: Literal["micro_batch", "event_driven"]
+    market_event_count: int
+    evaluation_count: int
+    market_queue_depth: int
+    market_queue_high_water: int
+    market_queue_capacity: int
+    queue_latency_us_p50: int
+    queue_latency_us_p99: int
+    queue_latency_us_max: int
+    evaluation_duration_us_p50: int
+    evaluation_duration_us_p99: int
+    evaluation_duration_us_max: int
+    last_evaluation_at: datetime | None
+    last_evaluated_sequence: int | None
+    execution_fence_open: bool
     last_batch_at: datetime | None
     last_batch_events: int
     last_batch_duration_us: int

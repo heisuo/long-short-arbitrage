@@ -291,42 +291,57 @@ def _health(
     symbol_quotes: list[dict[str, object]] | None = None,
     strategy_audits: list[dict[str, object]] | None = None,
     aggregate_audits: list[dict[str, object]] | None = None,
+    payload_overrides: dict[str, object] | None = None,
 ) -> bytes:
+    payload = {
+        "ws_generation": ws_generation,
+        "plan_epoch": plan_epoch,
+        "gate_plan_epoch": gate_plan_epoch,
+        "subscription_count": 0,
+        "subscriptions": [],
+        "last_control_frame_at": 1_786_330_923_120,
+        "last_public_frame_at": None,
+        "last_public_receipt_at": None,
+        "batch_count": 0,
+        "batch_events": 0,
+        "last_batch_at": None,
+        "last_batch_events": 0,
+        "last_batch_duration_us": 0,
+        "batch_duration_us_p50": 0,
+        "batch_duration_us_p99": 0,
+        "batch_duration_us_max": 0,
+        "buffer_depth": 0,
+        "buffer_high_water": 0,
+        "evaluation_mode": "event_driven",
+        "market_event_count": 0,
+        "evaluation_count": 0,
+        "market_queue_depth": 0,
+        "market_queue_high_water": 0,
+        "market_queue_capacity": 16_384,
+        "queue_latency_us_p50": 0,
+        "queue_latency_us_p99": 0,
+        "queue_latency_us_max": 0,
+        "evaluation_duration_us_p50": 0,
+        "evaluation_duration_us_p99": 0,
+        "evaluation_duration_us_max": 0,
+        "last_evaluation_at": None,
+        "last_evaluated_sequence": None,
+        "execution_fence_open": ready,
+        "candidate_count": 0,
+        "ready": ready,
+        "resnapshot_reason": resnapshot_reason,
+        "faults": [] if faults is None else faults,
+        "symbol_quotes": [] if symbol_quotes is None else symbol_quotes,
+        "strategy_audits": [] if strategy_audits is None else strategy_audits,
+        "aggregate_audits": [] if aggregate_audits is None else aggregate_audits,
+    }
+    if payload_overrides is not None:
+        payload.update(payload_overrides)
     return encode_frame(
         EngineFrame(
             header=_header(message_id, sent_at=sent_at),
             message_type="engine_health",
-            payload={
-                "ws_generation": ws_generation,
-                "plan_epoch": plan_epoch,
-                "gate_plan_epoch": gate_plan_epoch,
-                "subscription_count": 0,
-                "subscriptions": [],
-                "last_control_frame_at": 1_786_330_923_120,
-                "last_public_frame_at": None,
-                "last_public_receipt_at": None,
-                "batch_count": 0,
-                "batch_events": 0,
-                "last_batch_at": None,
-                "last_batch_events": 0,
-                "last_batch_duration_us": 0,
-                "batch_duration_us_p50": 0,
-                "batch_duration_us_p99": 0,
-                "batch_duration_us_max": 0,
-                "buffer_depth": 0,
-                "buffer_high_water": 0,
-                "candidate_count": 0,
-                "ready": ready,
-                "resnapshot_reason": resnapshot_reason,
-                "faults": [] if faults is None else faults,
-                "symbol_quotes": [] if symbol_quotes is None else symbol_quotes,
-                "strategy_audits": (
-                    [] if strategy_audits is None else strategy_audits
-                ),
-                "aggregate_audits": (
-                    [] if aggregate_audits is None else aggregate_audits
-                ),
-            },
+            payload=payload,
         )
     )
 
@@ -1419,6 +1434,23 @@ async def test_health_rejects_symbol_quote_outside_subscription_plan() -> None:
             ],
             message_id="123e4567-e89b-12d3-a456-426614174059",
             sent_at=1_786_330_923_166,
+        )
+    )
+
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_PROTOCOL"):
+        await anext(client.events())
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_PROTOCOL"):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
+async def test_health_rejects_negative_event_queue_latency() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    reader.feed_data(
+        _health(
+            payload_overrides={"queue_latency_us_p99": -1},
+            message_id="123e4567-e89b-12d3-a456-426614174060",
+            sent_at=1_786_330_923_167,
         )
     )
 

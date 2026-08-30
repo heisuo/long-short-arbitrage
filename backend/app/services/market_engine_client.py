@@ -64,6 +64,21 @@ _HEALTH_FIELDS = frozenset(
         "batch_duration_us_max",
         "buffer_depth",
         "buffer_high_water",
+        "evaluation_mode",
+        "market_event_count",
+        "evaluation_count",
+        "market_queue_depth",
+        "market_queue_high_water",
+        "market_queue_capacity",
+        "queue_latency_us_p50",
+        "queue_latency_us_p99",
+        "queue_latency_us_max",
+        "evaluation_duration_us_p50",
+        "evaluation_duration_us_p99",
+        "evaluation_duration_us_max",
+        "last_evaluation_at",
+        "last_evaluated_sequence",
+        "execution_fence_open",
         "candidate_count",
         "ready",
         "resnapshot_reason",
@@ -1435,6 +1450,7 @@ class MarketEngineClient:
             payload.get("last_public_frame_at"),
             payload.get("last_public_receipt_at"),
             payload.get("last_batch_at"),
+            payload.get("last_evaluation_at"),
         )
         counters = (
             payload.get("plan_epoch"),
@@ -1449,6 +1465,17 @@ class MarketEngineClient:
             payload.get("batch_duration_us_max"),
             payload.get("buffer_depth"),
             payload.get("buffer_high_water"),
+            payload.get("market_event_count"),
+            payload.get("evaluation_count"),
+            payload.get("market_queue_depth"),
+            payload.get("market_queue_high_water"),
+            payload.get("market_queue_capacity"),
+            payload.get("queue_latency_us_p50"),
+            payload.get("queue_latency_us_p99"),
+            payload.get("queue_latency_us_max"),
+            payload.get("evaluation_duration_us_p50"),
+            payload.get("evaluation_duration_us_p99"),
+            payload.get("evaluation_duration_us_max"),
             payload.get("candidate_count"),
         )
         if (
@@ -1456,6 +1483,37 @@ class MarketEngineClient:
             or not _nonnegative_int(payload.get("ws_generation"))
             or any(not _nonnegative_int(value) for value in counters)
             or any(value is not None and not _positive_int(value) for value in timestamps)
+            or payload.get("evaluation_mode") not in {"micro_batch", "event_driven"}
+            or type(payload.get("execution_fence_open")) is not bool
+            or payload.get("market_queue_capacity") <= 0
+            or payload.get("market_queue_depth") > payload.get("market_queue_capacity")
+            or payload.get("market_queue_high_water") > payload.get("market_queue_capacity")
+            or payload.get("market_queue_depth") != payload.get("buffer_depth")
+            or payload.get("market_queue_high_water") != payload.get("buffer_high_water")
+            or payload.get("market_event_count") != payload.get("batch_events")
+            or payload.get("evaluation_count") != payload.get("batch_count")
+            or (
+                payload.get("last_evaluated_sequence") is not None
+                and not _positive_int(payload.get("last_evaluated_sequence"))
+            )
+            or (
+                payload.get("evaluation_count") == 0
+                and (
+                    payload.get("last_evaluation_at") is not None
+                    or payload.get("last_evaluated_sequence") is not None
+                )
+            )
+            or (
+                payload.get("evaluation_count") > 0
+                and (
+                    not _positive_int(payload.get("last_evaluation_at"))
+                    or not _positive_int(payload.get("last_evaluated_sequence"))
+                )
+            )
+            or (
+                payload.get("evaluation_mode") == "event_driven"
+                and payload.get("market_event_count") != payload.get("evaluation_count")
+            )
             or not isinstance(subscriptions, list)
             or subscriptions != sorted(set(subscriptions))
             or any(

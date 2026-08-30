@@ -76,6 +76,21 @@ _MARKET_ENGINE_HEALTH_FIELDS = frozenset(
         "batch_duration_us_max",
         "buffer_depth",
         "buffer_high_water",
+        "evaluation_mode",
+        "market_event_count",
+        "evaluation_count",
+        "market_queue_depth",
+        "market_queue_high_water",
+        "market_queue_capacity",
+        "queue_latency_us_p50",
+        "queue_latency_us_p99",
+        "queue_latency_us_max",
+        "evaluation_duration_us_p50",
+        "evaluation_duration_us_p99",
+        "evaluation_duration_us_max",
+        "last_evaluation_at",
+        "last_evaluated_sequence",
+        "execution_fence_open",
         "candidate_count",
         "ready",
         "resnapshot_reason",
@@ -127,7 +142,7 @@ class MarketEngineAuditCheckpointService:
         *,
         strategy_group_id: int,
         mode: Literal["shadow", "rust"],
-        interval_seconds: float = 2.0,
+        interval_seconds: float = 1.0,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         if not isinstance(database, Database):
@@ -139,7 +154,7 @@ class MarketEngineAuditCheckpointService:
         if (
             not isinstance(interval_seconds, (int, float))
             or isinstance(interval_seconds, bool)
-            or not 2 <= float(interval_seconds) <= 5
+            or not 1 <= float(interval_seconds) <= 5
             or not callable(clock)
         ):
             raise ValueError("market engine audit interval is invalid")
@@ -196,6 +211,60 @@ class MarketEngineAuditCheckpointService:
     def _validate_health(payload: Mapping[str, object]) -> dict[str, object]:
         if set(payload) != _MARKET_ENGINE_HEALTH_FIELDS:
             raise ValueError("market engine audit health payload is invalid")
+        nonnegative_fields = (
+            "ws_generation",
+            "plan_epoch",
+            "gate_plan_epoch",
+            "subscription_count",
+            "batch_count",
+            "batch_events",
+            "last_batch_events",
+            "last_batch_duration_us",
+            "batch_duration_us_p50",
+            "batch_duration_us_p99",
+            "batch_duration_us_max",
+            "buffer_depth",
+            "buffer_high_water",
+            "market_event_count",
+            "evaluation_count",
+            "market_queue_depth",
+            "market_queue_high_water",
+            "queue_latency_us_p50",
+            "queue_latency_us_p99",
+            "queue_latency_us_max",
+            "evaluation_duration_us_p50",
+            "evaluation_duration_us_p99",
+            "evaluation_duration_us_max",
+            "candidate_count",
+        )
+        if (
+            payload.get("evaluation_mode") not in {"micro_batch", "event_driven"}
+            or type(payload.get("execution_fence_open")) is not bool
+            or any(
+                type(payload.get(field)) is not int or payload[field] < 0
+                for field in nonnegative_fields
+            )
+            or type(payload.get("market_queue_capacity")) is not int
+            or payload["market_queue_capacity"] <= 0
+            or payload["market_queue_depth"] > payload["market_queue_capacity"]
+            or payload["market_queue_high_water"] > payload["market_queue_capacity"]
+            or payload["market_queue_depth"] != payload["buffer_depth"]
+            or payload["market_queue_high_water"] != payload["buffer_high_water"]
+            or payload["market_event_count"] != payload["batch_events"]
+            or payload["evaluation_count"] != payload["batch_count"]
+            or (
+                payload.get("last_evaluated_sequence") is not None
+                and (
+                    type(payload["last_evaluated_sequence"]) is not int
+                    or payload["last_evaluated_sequence"] <= 0
+                )
+            )
+        ):
+            raise ValueError("market engine audit health payload is invalid")
+        for timestamp in ("last_evaluation_at", "last_batch_at"):
+            value = payload.get(timestamp)
+            if value is not None:
+                _milliseconds_utc(value)
         quotes = payload.get("symbol_quotes")
         subscriptions = payload.get("subscriptions")
         if (
@@ -530,6 +599,21 @@ class MarketEngineAuditCheckpointService:
                 "batch_duration_us_max": 0,
                 "buffer_depth": 0,
                 "buffer_high_water": 0,
+                "evaluation_mode": "event_driven",
+                "market_event_count": 0,
+                "evaluation_count": 0,
+                "market_queue_depth": 0,
+                "market_queue_high_water": 0,
+                "market_queue_capacity": 16_384,
+                "queue_latency_us_p50": 0,
+                "queue_latency_us_p99": 0,
+                "queue_latency_us_max": 0,
+                "evaluation_duration_us_p50": 0,
+                "evaluation_duration_us_p99": 0,
+                "evaluation_duration_us_max": 0,
+                "last_evaluation_at": None,
+                "last_evaluated_sequence": None,
+                "execution_fence_open": False,
                 "candidate_count": 0,
                 "ready": False,
                 "resnapshot_reason": None,
