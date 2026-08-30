@@ -42,7 +42,7 @@ use uuid::Uuid;
 use crate::{
     engine::{DispatchOutcome, DispatchUpdate, EngineFault, FillUpdate, StrategyEngine},
     gate::{Contract, GateFault, GateInbound, GatePublicStream, SocketControl},
-    market::{BboEvent, MICRO_BATCH_PERIOD, MarketFault, MicroBatchBuffer},
+    market::{BboEvent, MICRO_BATCH_PERIOD, MarketFault, MicroBatchBuffer, QueuedBbo},
     protocol::{
         CandidatePreparedAccepted, ClientFrame, ClientMessage, EngineFrame, EngineMessage,
         FillAccepted, FrameHeader, FrameTracker, MAX_CONTROL_FRAME_BYTES, OrderCandidate,
@@ -683,7 +683,7 @@ enum ControlPhase {
 }
 
 #[derive(Default)]
-struct BatchMetrics {
+struct EvaluationMetrics {
     count: u64,
     events: u64,
     last_events: u64,
@@ -691,14 +691,19 @@ struct BatchMetrics {
     last_observed_at: Option<u64>,
     durations_us: VecDeque<u64>,
     maximum_us: u64,
+    queue_durations_us: VecDeque<u64>,
+    queue_maximum_us: u64,
+    last_sequence: Option<u64>,
     consecutive_overruns: u8,
 }
 
-impl BatchMetrics {
+impl EvaluationMetrics {
     fn observe(
         &mut self,
         events: usize,
+        queue_latency: Duration,
         elapsed: Duration,
+        sequence: Option<u64>,
         observed_at: u64,
     ) -> Result<(), ServerFault> {
         self.count = self.count.saturating_add(1);
@@ -708,11 +713,18 @@ impl BatchMetrics {
         self.last_events = event_count;
         self.last_duration_us = micros;
         self.last_observed_at = Some(observed_at);
+        self.last_sequence = sequence.or(self.last_sequence);
         self.maximum_us = self.maximum_us.max(micros);
         if self.durations_us.len() == 1_024 {
             self.durations_us.pop_front();
         }
         self.durations_us.push_back(micros);
+        let queue_micros = u64::try_from(queue_latency.as_micros()).unwrap_or(u64::MAX);
+        self.queue_maximum_us = self.queue_maximum_us.max(queue_micros);
+        if self.queue_durations_us.len() == 1_024 {
+            self.queue_durations_us.pop_front();
+        }
+        self.queue_durations_us.push_back(queue_micros);
         if elapsed > MICRO_BATCH_PERIOD {
             self.consecutive_overruns = self.consecutive_overruns.saturating_add(1);
             if self.consecutive_overruns >= 3 {
@@ -725,13 +737,21 @@ impl BatchMetrics {
     }
 
     fn percentile(&self, numerator: usize, denominator: usize) -> u64 {
-        if self.durations_us.is_empty() {
+        Self::percentile_of(&self.durations_us, numerator, denominator)
+    }
+
+    fn queue_percentile(&self, numerator: usize, denominator: usize) -> u64 {
+        Self::percentile_of(&self.queue_durations_us, numerator, denominator)
+    }
+
+    fn percentile_of(values: &VecDeque<u64>, numerator: usize, denominator: usize) -> u64 {
+        if values.is_empty() {
             return 0;
         }
-        let mut values = self.durations_us.iter().copied().collect::<Vec<_>>();
-        values.sort_unstable();
-        let index = ((values.len() - 1) * numerator).div_ceil(denominator);
-        values[index.min(values.len() - 1)]
+        let mut sorted = values.iter().copied().collect::<Vec<_>>();
+        sorted.sort_unstable();
+        let index = ((sorted.len() - 1) * numerator).div_ceil(denominator);
+        sorted[index.min(sorted.len() - 1)]
     }
 }
 
@@ -761,7 +781,8 @@ struct Runtime {
     last_public_receipt_at: Option<u64>,
     candidate_count: u64,
     faults: VecDeque<String>,
-    batches: BatchMetrics,
+    evaluation_mode: EvaluationMode,
+    evaluations: EvaluationMetrics,
 }
 
 #[derive(Clone)]
@@ -834,7 +855,12 @@ impl ControlOutbound {
 }
 
 impl Runtime {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::new_with_mode(EvaluationMode::MicroBatch)
+    }
+
+    fn new_with_mode(evaluation_mode: EvaluationMode) -> Self {
         Self {
             phase: ControlPhase::AwaitHello,
             frame_tracker: FrameTracker::default(),
@@ -861,7 +887,8 @@ impl Runtime {
             last_public_receipt_at: None,
             candidate_count: 0,
             faults: VecDeque::new(),
-            batches: BatchMetrics::default(),
+            evaluation_mode,
+            evaluations: EvaluationMetrics::default(),
         }
     }
 
@@ -1142,16 +1169,31 @@ impl Runtime {
             "last_control_frame_at": self.last_control_frame_at,
             "last_public_frame_at": self.last_public_frame_at,
             "last_public_receipt_at": self.last_public_receipt_at,
-            "batch_count": self.batches.count,
-            "batch_events": self.batches.events,
-            "last_batch_at": self.batches.last_observed_at,
-            "last_batch_events": self.batches.last_events,
-            "last_batch_duration_us": self.batches.last_duration_us,
-            "batch_duration_us_p50": self.batches.percentile(50, 100),
-            "batch_duration_us_p99": self.batches.percentile(99, 100),
-            "batch_duration_us_max": self.batches.maximum_us,
+            "batch_count": self.evaluations.count,
+            "batch_events": self.evaluations.events,
+            "last_batch_at": self.evaluations.last_observed_at,
+            "last_batch_events": self.evaluations.last_events,
+            "last_batch_duration_us": self.evaluations.last_duration_us,
+            "batch_duration_us_p50": self.evaluations.percentile(50, 100),
+            "batch_duration_us_p99": self.evaluations.percentile(99, 100),
+            "batch_duration_us_max": self.evaluations.maximum_us,
             "buffer_depth": buffer.depth(),
             "buffer_high_water": buffer.high_water_mark(),
+            "evaluation_mode": self.evaluation_mode.as_str(),
+            "market_event_count": self.evaluations.events,
+            "evaluation_count": self.evaluations.count,
+            "market_queue_depth": buffer.depth(),
+            "market_queue_high_water": buffer.high_water_mark(),
+            "market_queue_capacity": buffer.capacity(),
+            "queue_latency_us_p50": self.evaluations.queue_percentile(50, 100),
+            "queue_latency_us_p99": self.evaluations.queue_percentile(99, 100),
+            "queue_latency_us_max": self.evaluations.queue_maximum_us,
+            "evaluation_duration_us_p50": self.evaluations.percentile(50, 100),
+            "evaluation_duration_us_p99": self.evaluations.percentile(99, 100),
+            "evaluation_duration_us_max": self.evaluations.maximum_us,
+            "last_evaluation_at": self.evaluations.last_observed_at,
+            "last_evaluated_sequence": self.evaluations.last_sequence,
+            "execution_fence_open": self.active(),
             "candidate_count": self.candidate_count,
             "ready": self.ready,
             "resnapshot_reason": self.resnapshot.as_ref()
@@ -1319,7 +1361,7 @@ async fn supervise(
     connector: Arc<dyn GateConnector>,
     shutdown: CancellationToken,
 ) -> Result<(), ServerFault> {
-    let runtime = Arc::new(Mutex::new(Runtime::new()));
+    let runtime = Arc::new(Mutex::new(Runtime::new_with_mode(config.evaluation_mode)));
     let latch = ExecutionLatch::new();
     let cancellation = latch.cancellation.clone();
     let buffer = Arc::new(MicroBatchBuffer::new(config.market_buffer_capacity));
@@ -1378,17 +1420,30 @@ async fn supervise(
         Arc::clone(&runtime),
         latch.clone(),
     ));
-    tasks.spawn(supervised_task(
-        batch_loop(
+    match config.evaluation_mode {
+        EvaluationMode::MicroBatch => tasks.spawn(supervised_task(
+            batch_loop(
+                Arc::clone(&runtime),
+                Arc::clone(&buffer),
+                outbound.clone(),
+                cancellation.clone(),
+                latch.clone(),
+            ),
             Arc::clone(&runtime),
-            Arc::clone(&buffer),
-            outbound.clone(),
-            cancellation.clone(),
             latch.clone(),
-        ),
-        Arc::clone(&runtime),
-        latch.clone(),
-    ));
+        )),
+        EvaluationMode::EventDriven => tasks.spawn(supervised_task(
+            event_loop(
+                Arc::clone(&runtime),
+                Arc::clone(&buffer),
+                outbound.clone(),
+                cancellation.clone(),
+                latch.clone(),
+            ),
+            Arc::clone(&runtime),
+            latch.clone(),
+        )),
+    };
     tasks.spawn(supervised_task(
         health_loop(
             Arc::clone(&runtime),
@@ -2000,6 +2055,7 @@ async fn batch_loop(
                         continue;
                     }
                     let event_count = batch.len();
+                    let sequence = batch.last().map(|event| event.receive_sequence);
                     let candidates = match state.engine.process_batch(batch) {
                         Ok(produced) => produced,
                         Err(_) if state.engine.requires_resnapshot() => {
@@ -2017,6 +2073,8 @@ async fn batch_loop(
                         &outbound,
                         candidates,
                         event_count,
+                        Duration::ZERO,
+                        sequence,
                         started.elapsed(),
                     )?;
                 }
@@ -2025,15 +2083,73 @@ async fn batch_loop(
     }
 }
 
+async fn event_loop(
+    runtime: Arc<Mutex<Runtime>>,
+    buffer: Arc<MicroBatchBuffer>,
+    outbound: ControlOutbound,
+    cancellation: CancellationToken,
+    latch: ExecutionLatch,
+) -> Result<(), ServerFault> {
+    loop {
+        let queued = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Ok(()),
+            queued = buffer.next_event() => queued.map_err(market_fault)?,
+        };
+        evaluate_queued_event(&runtime, &outbound, &latch, queued).await?;
+    }
+}
+
+async fn evaluate_queued_event(
+    runtime: &Arc<Mutex<Runtime>>,
+    outbound: &ControlOutbound,
+    latch: &ExecutionLatch,
+    queued: QueuedBbo,
+) -> Result<(), ServerFault> {
+    let started = Instant::now();
+    let mut state = runtime.lock().await;
+    if !latch.is_open() || !state.active() {
+        return Ok(());
+    }
+    let sequence = queued.event.receive_sequence;
+    let candidates = match state.engine.process_batch(vec![queued.event]) {
+        Ok(produced) => produced,
+        Err(_) if state.engine.requires_resnapshot() => {
+            capture_and_publish_resnapshot(&mut state, outbound)?;
+            Vec::new()
+        }
+        Err(_) => {
+            state.ready = false;
+            return Err(ServerFault::ControlState);
+        }
+    };
+    finish_batch(
+        &mut state,
+        latch,
+        outbound,
+        candidates,
+        1,
+        queued.queued_for,
+        Some(sequence),
+        started.elapsed(),
+    )
+}
+
 fn finish_batch(
     state: &mut Runtime,
     latch: &ExecutionLatch,
     outbound: &ControlOutbound,
     candidates: Vec<OrderCandidate>,
     event_count: usize,
+    queue_latency: Duration,
+    sequence: Option<u64>,
     elapsed: Duration,
 ) -> Result<(), ServerFault> {
-    if let Err(error) = state.batches.observe(event_count, elapsed, epoch_ms()?) {
+    if let Err(error) =
+        state
+            .evaluations
+            .observe(event_count, queue_latency, elapsed, sequence, epoch_ms()?)
+    {
         state.ready = false;
         state.ready_announced = false;
         state.record_fault("BATCH_OVERRUN".to_owned());
@@ -3059,7 +3175,17 @@ mod socket_publication_tests {
         let overrun = MICRO_BATCH_PERIOD + Duration::from_millis(1);
 
         for _ in 0..2 {
-            finish_batch(&mut runtime, &latch, &outbound, vec![], 1, overrun).unwrap();
+            finish_batch(
+                &mut runtime,
+                &latch,
+                &outbound,
+                vec![],
+                1,
+                Duration::ZERO,
+                None,
+                overrun,
+            )
+            .unwrap();
         }
         assert_eq!(
             finish_batch(
@@ -3068,6 +3194,8 @@ mod socket_publication_tests {
                 &outbound,
                 vec![candidate()],
                 1,
+                Duration::ZERO,
+                None,
                 overrun,
             ),
             Err(ServerFault::BatchOverrun)

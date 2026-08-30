@@ -855,6 +855,37 @@ async fn pre_ready_quote_seeds_the_engine_without_triggering_until_a_later_bbo()
 }
 
 #[tokio::test]
+async fn event_driven_candidate_does_not_wait_for_the_micro_batch_timer() {
+    let path = socket_path("event-driven-candidate");
+    let mut gate = fake_gate();
+    let mut server_config = config(&path);
+    server_config.evaluation_mode = EvaluationMode::EventDriven;
+    let task = tokio::spawn(run_with_connector(
+        server_config,
+        Arc::new(gate.connector.clone()),
+    ));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", false)).await;
+    acknowledge_and_quote(&mut gate, "100", "101").await;
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    gate.inbound
+        .send(GateTransportMessage::Text(bbo("101", "102", 2)))
+        .await
+        .unwrap();
+    let candidate = tokio::time::timeout(
+        Duration::from_millis(50),
+        next_message(&mut control, "order_candidate"),
+    )
+    .await
+    .expect("event-driven candidate waited for a micro-batch timer");
+    assert_eq!(candidate.order_candidate().quote_sequence, 2);
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
 async fn three_contracts_seed_quiet_quotes_and_ready_precedes_the_first_candidate() {
     let path = socket_path("three-seeded");
     let mut gate = fake_gate();
@@ -1581,6 +1612,7 @@ async fn health_reports_batch_and_buffer_counters_without_tick_level_socket_writ
     let mut gate = fake_gate();
     let mut server_config = config(&path);
     server_config.health_interval = Duration::from_millis(20);
+    server_config.evaluation_mode = EvaluationMode::EventDriven;
     let task = tokio::spawn(run_with_connector(
         server_config,
         Arc::new(gate.connector.clone()),
@@ -1600,6 +1632,12 @@ async fn health_reports_batch_and_buffer_counters_without_tick_level_socket_writ
             unreachable!();
         };
         if payload["batch_count"].as_u64().unwrap() > 0 {
+            assert_eq!(payload["evaluation_mode"], "event_driven");
+            assert_eq!(payload["market_event_count"], 1);
+            assert_eq!(payload["evaluation_count"], 1);
+            assert_eq!(payload["market_queue_capacity"], 16);
+            assert!(payload["last_evaluated_sequence"].as_u64().unwrap() >= 2);
+            assert_eq!(payload["execution_fence_open"], true);
             assert_eq!(payload["ws_generation"], 1);
             assert_eq!(payload["subscription_count"], 1);
             assert_eq!(payload["subscriptions"], serde_json::json!(["SOXL_USDT"]));
