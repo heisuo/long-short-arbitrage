@@ -1,11 +1,10 @@
 use std::{
-    collections::BTreeMap,
-    mem,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::{Fixed18, gate::Contract};
 
@@ -22,6 +21,12 @@ pub struct BboEvent {
     pub received_at: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuedBbo {
+    pub event: BboEvent,
+    pub queued_for: Duration,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MarketFault {
     BufferOverflow,
@@ -36,16 +41,22 @@ struct QuoteIdentity {
 }
 
 struct BufferState {
-    active: Vec<BboEvent>,
+    active: VecDeque<QueuedEvent>,
     latest_quotes: BTreeMap<Contract, QuoteIdentity>,
     last_receive_sequence: Option<u64>,
     high_water_mark: usize,
     fault: Option<MarketFault>,
 }
 
+struct QueuedEvent {
+    event: BboEvent,
+    enqueued_at: Instant,
+}
+
 pub struct MicroBatchBuffer {
     capacity: usize,
     state: Mutex<BufferState>,
+    ready: Notify,
 }
 
 impl MicroBatchBuffer {
@@ -53,44 +64,51 @@ impl MicroBatchBuffer {
         Self {
             capacity,
             state: Mutex::new(BufferState {
-                active: Vec::with_capacity(capacity),
+                active: VecDeque::with_capacity(capacity),
                 latest_quotes: BTreeMap::new(),
                 last_receive_sequence: None,
                 high_water_mark: 0,
                 fault: None,
             }),
+            ready: Notify::new(),
         }
     }
 
     pub fn push(&self, event: BboEvent) -> Result<(), MarketFault> {
-        let mut state = self.lock();
-        if let Some(fault) = state.fault {
-            return Err(fault);
-        }
-        if state
-            .last_receive_sequence
-            .is_some_and(|previous| event.receive_sequence <= previous)
         {
-            state.fault = Some(MarketFault::ReceiveSequenceOutOfOrder);
-            return Err(MarketFault::ReceiveSequenceOutOfOrder);
-        }
-        state.last_receive_sequence = Some(event.receive_sequence);
+            let mut state = self.lock();
+            if let Some(fault) = state.fault {
+                return Err(fault);
+            }
+            if state
+                .last_receive_sequence
+                .is_some_and(|previous| event.receive_sequence <= previous)
+            {
+                state.fault = Some(MarketFault::ReceiveSequenceOutOfOrder);
+                return Err(MarketFault::ReceiveSequenceOutOfOrder);
+            }
+            state.last_receive_sequence = Some(event.receive_sequence);
 
-        let identity = QuoteIdentity {
-            bid: event.bid,
-            ask: event.ask,
-            exchange_time_ms: event.exchange_time_ms,
-        };
-        if state.latest_quotes.get(&event.contract) == Some(&identity) {
-            return Ok(());
+            let identity = QuoteIdentity {
+                bid: event.bid,
+                ask: event.ask,
+                exchange_time_ms: event.exchange_time_ms,
+            };
+            if state.latest_quotes.get(&event.contract) == Some(&identity) {
+                return Ok(());
+            }
+            if state.active.len() >= self.capacity {
+                state.fault = Some(MarketFault::BufferOverflow);
+                return Err(MarketFault::BufferOverflow);
+            }
+            state.latest_quotes.insert(event.contract.clone(), identity);
+            state.active.push_back(QueuedEvent {
+                event,
+                enqueued_at: Instant::now(),
+            });
+            state.high_water_mark = state.high_water_mark.max(state.active.len());
         }
-        if state.active.len() >= self.capacity {
-            state.fault = Some(MarketFault::BufferOverflow);
-            return Err(MarketFault::BufferOverflow);
-        }
-        state.latest_quotes.insert(event.contract.clone(), identity);
-        state.active.push(event);
-        state.high_water_mark = state.high_water_mark.max(state.active.len());
+        self.ready.notify_one();
         Ok(())
     }
 
@@ -103,10 +121,24 @@ impl MicroBatchBuffer {
         if let Some(fault) = state.fault {
             return Err(fault);
         }
-        Ok(mem::replace(
-            &mut state.active,
-            Vec::with_capacity(self.capacity),
-        ))
+        Ok(state.active.drain(..).map(|queued| queued.event).collect())
+    }
+
+    pub async fn next_event(&self) -> Result<QueuedBbo, MarketFault> {
+        loop {
+            let notified = self.ready.notified();
+            if let Some(queued) = self.pop_event()? {
+                return Ok(QueuedBbo {
+                    event: queued.event,
+                    queued_for: queued.enqueued_at.elapsed(),
+                });
+            }
+            notified.await;
+        }
+    }
+
+    pub const fn capacity(&self) -> usize {
+        self.capacity
     }
 
     pub fn depth(&self) -> usize {
@@ -153,6 +185,43 @@ impl MicroBatchBuffer {
         self.state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn pop_event(&self) -> Result<Option<QueuedEvent>, MarketFault> {
+        let mut state = self.lock();
+        if let Some(fault) = state.fault {
+            return Err(fault);
+        }
+        Ok(state.active.pop_front())
+    }
+}
+
+pub async fn run_event_driven_loop<F>(
+    buffer: Arc<MicroBatchBuffer>,
+    mut processor: F,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), MarketFault>
+where
+    F: FnMut(QueuedBbo) -> Result<(), MarketFault> + Send,
+{
+    loop {
+        if let Some(fault) = buffer.fault() {
+            return Err(fault);
+        }
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
+            queued = buffer.next_event() => {
+                processor(queued?)?;
+            }
+        }
     }
 }
 

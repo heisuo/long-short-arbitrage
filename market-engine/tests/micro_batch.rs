@@ -3,7 +3,9 @@ use std::{sync::Arc, time::Duration};
 use market_engine::{
     Fixed18,
     gate::Contract,
-    market::{BboEvent, MarketFault, MicroBatchBuffer, run_micro_batch_loop},
+    market::{
+        BboEvent, MarketFault, MicroBatchBuffer, run_event_driven_loop, run_micro_batch_loop,
+    },
 };
 use tokio::sync::{mpsc, watch};
 
@@ -80,6 +82,92 @@ fn receive_sequence_regression_fails_closed_instead_of_reordering() {
         Err(MarketFault::ReceiveSequenceOutOfOrder)
     );
     assert!(buffer.is_faulted());
+}
+
+#[tokio::test(start_paused = true)]
+async fn event_driven_loop_delivers_without_waiting_for_a_timer() {
+    let buffer = Arc::new(MicroBatchBuffer::new(4));
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task_buffer = Arc::clone(&buffer);
+    let task = tokio::spawn(async move {
+        run_event_driven_loop(
+            task_buffer,
+            move |queued| {
+                seen_tx.send(queued.event.receive_sequence).unwrap();
+                Ok(())
+            },
+            shutdown_rx,
+        )
+        .await
+    });
+
+    buffer.push(bbo(1, "ETH_USDT", "100", "101")).unwrap();
+    buffer.push(bbo(2, "BTC_USDT", "200", "201")).unwrap();
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    assert_eq!(seen_rx.try_recv().unwrap(), 1);
+    assert_eq!(seen_rx.try_recv().unwrap(), 2);
+    shutdown_tx.send(true).unwrap();
+    assert_eq!(task.await.unwrap(), Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn event_driven_overflow_latches_before_queued_event_is_evaluated() {
+    let buffer = Arc::new(MicroBatchBuffer::new(1));
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task_buffer = Arc::clone(&buffer);
+    let task = tokio::spawn(async move {
+        run_event_driven_loop(
+            task_buffer,
+            move |queued| {
+                seen_tx.send(queued.event.receive_sequence).unwrap();
+                Ok(())
+            },
+            shutdown_rx,
+        )
+        .await
+    });
+
+    buffer.push(bbo(1, "SOXL_USDT", "100", "101")).unwrap();
+    assert_eq!(
+        buffer.push(bbo(2, "SOXL_USDT", "101", "102")),
+        Err(MarketFault::BufferOverflow)
+    );
+    tokio::task::yield_now().await;
+
+    assert_eq!(task.await.unwrap(), Err(MarketFault::BufferOverflow));
+    assert!(seen_rx.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn clear_active_wakes_no_spurious_event_driven_processor() {
+    let buffer = Arc::new(MicroBatchBuffer::new(4));
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task_buffer = Arc::clone(&buffer);
+    let task = tokio::spawn(async move {
+        run_event_driven_loop(
+            task_buffer,
+            move |queued| {
+                seen_tx.send(queued.event.receive_sequence).unwrap();
+                Ok(())
+            },
+            shutdown_rx,
+        )
+        .await
+    });
+
+    buffer.push(bbo(1, "SOXL_USDT", "100", "101")).unwrap();
+    buffer.clear_active().unwrap();
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    assert!(seen_rx.try_recv().is_err());
+    shutdown_tx.send(true).unwrap();
+    assert_eq!(task.await.unwrap(), Ok(()));
 }
 
 #[tokio::test(start_paused = true)]
