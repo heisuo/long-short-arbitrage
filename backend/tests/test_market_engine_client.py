@@ -1316,6 +1316,103 @@ async def test_typed_resnapshot_latches_then_reopens_on_matching_full_snapshot()
 
 
 @pytest.mark.asyncio
+async def test_resnapshot_install_accepts_pre_ready_health_after_server_clears_reason() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    request = ResnapshotRequest(
+        request_id="rs:domain-fault:1",
+        reason="domain_fault",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=None,
+        transition=None,
+    )
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174090",
+                    sent_at=1_786_330_923_190,
+                ),
+                request,
+            )
+        )
+    )
+    events = client.events()
+    assert (await anext(events)).resnapshot_request == request
+
+    install = asyncio.create_task(client.install_snapshot(_snapshot()))
+    await asyncio.sleep(0)
+    reader.feed_data(
+        _health(
+            ready=False,
+            resnapshot_reason=None,
+            plan_epoch=2,
+            gate_plan_epoch=2,
+            message_id="123e4567-e89b-12d3-a456-426614174091",
+            sent_at=1_786_330_923_191,
+        )
+    )
+    health = await anext(events)
+
+    assert health.message_type == "engine_health"
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_RESNAPSHOT_REQUIRED"):
+        fence.assert_open()
+    reader.feed_data(
+        _ready(
+            message_id="123e4567-e89b-12d3-a456-426614174092",
+            sent_at=1_786_330_923_192,
+        )
+    )
+    await install
+    assert client.ready is True
+    fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pending_resnapshot_rejects_cleared_reason_before_install_starts() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    request = ResnapshotRequest(
+        request_id="rs:domain-fault:pre-install",
+        reason="domain_fault",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=None,
+        transition=None,
+    )
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174093",
+                    sent_at=1_786_330_923_193,
+                ),
+                request,
+            )
+        )
+    )
+    events = client.events()
+    assert (await anext(events)).resnapshot_request == request
+    reader.feed_data(
+        _health(
+            ready=False,
+            resnapshot_reason=None,
+            message_id="123e4567-e89b-12d3-a456-426614174094",
+            sent_at=1_786_330_923_194,
+        )
+    )
+
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_RUST_FAULT"):
+        await anext(events)
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_RUST_FAULT"):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
 async def test_resnapshot_recovery_accepts_health_with_historical_faults() -> None:
     client, reader, _writer, fence = await _connected_client()
     request = ResnapshotRequest(

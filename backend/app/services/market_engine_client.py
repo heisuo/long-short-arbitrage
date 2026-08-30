@@ -544,6 +544,7 @@ class MarketEngineClient:
         self._desired_contracts_expected: tuple[str, ...] | None = None
         self._pending_resnapshot: ResnapshotRequest | None = None
         self._pending_snapshot_floor: tuple[int, int] | None = None
+        self._resnapshot_install_started = False
         self._availability_token: object | None = None
         self._connected = False
         self._snapshot_sent = False
@@ -640,6 +641,13 @@ class MarketEngineClient:
             or self._ready_waiter.done()
         ):
             self._ready_waiter = asyncio.get_running_loop().create_future()
+        if request is not None:
+            # The Rust server clears its published resnapshot reason as soon as
+            # it accepts the full snapshot, then waits for fresh BBO evidence
+            # before emitting EngineReady.  Health frames from that legitimate
+            # pre-ready window must remain fail-closed without being mistaken
+            # for an unsolicited loss of readiness.
+            self._resnapshot_install_started = True
         await self._send_frame(
             state_snapshot_frame(self._header(), snapshot)
         )
@@ -1365,6 +1373,7 @@ class MarketEngineClient:
         self._ready_ws_generation = ws_generation
         self._last_ws_generation = ws_generation
         self._ready = True
+        self._resnapshot_install_started = False
         self._last_health_at = asyncio.get_running_loop().time()
         if self._health_task is None:
             self._health_task = asyncio.create_task(self._health_watchdog())
@@ -1389,6 +1398,7 @@ class MarketEngineClient:
             raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
         if request is not None:
             self._invalidate_candidate_claims()
+            self._resnapshot_install_started = False
         private_waiter = self._private_recovery_waiter
         if private_waiter is not None:
             expected = private_waiter.expected
@@ -1661,9 +1671,13 @@ class MarketEngineClient:
         ):
             raise MarketEngineClientFailure("MARKET_ENGINE_RUST_FAULT")
         if self._pending_resnapshot is not None:
+            allowed_reasons = {self._pending_resnapshot.reason}
+            if self._resnapshot_install_started:
+                allowed_reasons.add(None)
             if (
-                resnapshot_reason != self._pending_resnapshot.reason
+                resnapshot_reason not in allowed_reasons
                 or payload.get("ready") is not False
+                or payload.get("execution_fence_open") is not False
             ):
                 raise MarketEngineClientFailure("MARKET_ENGINE_RUST_FAULT")
         elif resnapshot_reason is not None:

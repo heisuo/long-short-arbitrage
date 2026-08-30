@@ -158,6 +158,37 @@ fn weighted_average(
     Ok(average)
 }
 
+fn rounded_weighted_average(
+    base_quantity: Fixed18,
+    base_price: Fixed18,
+    tail_quantity: Fixed18,
+    tail_price: Fixed18,
+) -> DomainResult<Fixed18> {
+    let base_quantity = I256::from(units(base_quantity));
+    let tail_quantity = I256::from(units(tail_quantity));
+    let denominator = checked_add(base_quantity, tail_quantity)?;
+    if denominator <= I256::ZERO {
+        return Err(DomainError::InvalidInput(
+            "aggregate weighted quantity must be positive",
+        ));
+    }
+    let numerator = checked_add(
+        checked_mul(base_quantity, I256::from(units(base_price)))?,
+        checked_mul(tail_quantity, I256::from(units(tail_price)))?,
+    )?;
+    // The rounded aggregate protocol carries its virtual price as Fixed18.
+    // A recurring rational must therefore be rounded exactly once at that
+    // boundary instead of disabling an otherwise valid live plan.
+    let average = from_units(round_positive_half_even(numerator, denominator)?)?;
+    validate_execution(average, false)?;
+    if average < base_price.min(tail_price) || average > base_price.max(tail_price) {
+        return Err(DomainError::InvalidInput(
+            "aggregate average escaped its input price range",
+        ));
+    }
+    Ok(average)
+}
+
 fn execution_integer_digits(value: Fixed18) -> DomainResult<u32> {
     let whole = I256::from(units(value)) / I256::from(Fixed18::SCALE);
     if whole == I256::ZERO {
@@ -246,7 +277,7 @@ pub fn plan_rounded_aggregate_exit(
 
     let tail_units = I256::from(units(tail.remaining_quantity));
     let virtual_quantity = from_units(checked_add(tail_units, planned_units)?)?;
-    let virtual_average_price = weighted_average(
+    let virtual_average_price = rounded_weighted_average(
         planned_base_quantity,
         base.average_price,
         tail.remaining_quantity,

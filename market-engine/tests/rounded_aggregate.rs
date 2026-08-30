@@ -57,3 +57,33 @@ fn rounded_aggregate_half_up_and_minimum_one_use_target_depth() {
     assert_eq!(midpoint.planned_base_quantity, fixed("3"));
     assert_eq!(minimum.planned_base_quantity, fixed("1"));
 }
+
+#[test]
+fn rounded_aggregate_rounds_repeating_virtual_price_to_fixed18_half_even() {
+    let plan = plan_rounded_aggregate_exit(
+        &[
+            VirtualBatch {
+                id: 46,
+                sequence_no: 20,
+                original_quantity: fixed("19"),
+                remaining_quantity: fixed("7"),
+                average_price: fixed("156.33"),
+            },
+            VirtualBatch {
+                id: 118,
+                sequence_no: 42,
+                original_quantity: fixed("26"),
+                remaining_quantity: fixed("26"),
+                average_price: fixed("111.33"),
+            },
+        ],
+        11,
+        46,
+        fixed("19"),
+        fixed("1"),
+    )
+    .expect("a repeating weighted average must remain representable on the wire");
+
+    assert_eq!(plan.planned_base_quantity, fixed("1"));
+    assert_eq!(plan.virtual_average_price, fixed("112.996666666666666667"));
+}
