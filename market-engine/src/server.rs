@@ -62,9 +62,33 @@ const MAX_FAULT_HISTORY: usize = 32;
 pub const RUST_REPLAY_PRODUCER: &str = "market-engine-rust-replay-v1";
 pub const RUST_REPLAY_PROTOCOL: &str = "gate-public-stream+strategy-engine";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvaluationMode {
+    MicroBatch,
+    EventDriven,
+}
+
+impl EvaluationMode {
+    pub fn parse(raw: &str) -> Result<Self, ServerFault> {
+        match raw {
+            "micro_batch" => Ok(Self::MicroBatch),
+            "event_driven" => Ok(Self::EventDriven),
+            _ => Err(ServerFault::InvalidConfig),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MicroBatch => "micro_batch",
+            Self::EventDriven => "event_driven",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub socket_path: PathBuf,
+    pub evaluation_mode: EvaluationMode,
     pub market_buffer_capacity: usize,
     pub control_queue_capacity: usize,
     pub candidate_queue_capacity: usize,
@@ -77,6 +101,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
+            evaluation_mode: EvaluationMode::MicroBatch,
             market_buffer_capacity: 16_384,
             control_queue_capacity: 256,
             candidate_queue_capacity: 256,

@@ -17,8 +17,8 @@ use market_engine::{
         RecoveryRequired, ResnapshotRequest, decode_frame, encode_frame,
     },
     server::{
-        GateConnection, GateConnector, GateTransportMessage, ServerConfig, ServerFault,
-        run_with_connector, run_with_connector_and_shutdown,
+        EvaluationMode, GateConnection, GateConnector, GateTransportMessage, ServerConfig,
+        ServerFault, run_with_connector, run_with_connector_and_shutdown,
     },
     state::{
         ContractMetadataSnapshot, CycleTrackerSnapshot, PositionSnapshot, RunTrackerSnapshot,
@@ -464,6 +464,7 @@ fn socket_path(label: &str) -> PathBuf {
 fn config(path: &Path) -> ServerConfig {
     ServerConfig {
         socket_path: path.to_owned(),
+        evaluation_mode: EvaluationMode::MicroBatch,
         market_buffer_capacity: 16,
         control_queue_capacity: 16,
         candidate_queue_capacity: 16,
@@ -471,6 +472,26 @@ fn config(path: &Path) -> ServerConfig {
         ping_interval: Duration::from_secs(5),
         ping_timeout: Duration::from_secs(10),
     }
+}
+
+#[test]
+fn evaluation_mode_is_explicit_and_defaults_to_micro_batch() {
+    assert_eq!(
+        ServerConfig::default().evaluation_mode,
+        EvaluationMode::MicroBatch
+    );
+    assert_eq!(
+        EvaluationMode::parse("event_driven"),
+        Ok(EvaluationMode::EventDriven)
+    );
+    assert_eq!(
+        EvaluationMode::parse("micro_batch"),
+        Ok(EvaluationMode::MicroBatch)
+    );
+    assert_eq!(
+        EvaluationMode::parse("EVENT_DRIVEN"),
+        Err(ServerFault::InvalidConfig)
+    );
 }
 
 async fn connect(path: &Path) -> UnixStream {
