@@ -715,6 +715,7 @@ struct CycleRuntime {
 struct InstalledState {
     snapshot: Arc<StateSnapshot>,
     dependencies: Arc<DependencyIndex>,
+    direct_dependencies: Arc<BTreeMap<String, Vec<u64>>>,
     take_profit_rules: TakeProfitRules,
     quotes: BTreeMap<String, QuoteState>,
     cycles: BTreeMap<u64, CycleRuntime>,
@@ -729,6 +730,24 @@ impl InstalledState {
     fn install(snapshot: StateSnapshot) -> Result<Self, EngineFault> {
         snapshot.validate()?;
         let dependencies = snapshot.dependency_index()?;
+        let run_contracts = snapshot
+            .runs
+            .iter()
+            .map(|run| (run.id, run.contract.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        let mut direct_dependencies: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for cycle in &snapshot.cycles {
+            let contract = run_contracts
+                .get(&cycle.run_id)
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            direct_dependencies
+                .entry((*contract).to_owned())
+                .or_default()
+                .push(cycle.id);
+        }
+        for cycle_ids in direct_dependencies.values_mut() {
+            cycle_ids.sort_unstable();
+        }
         let take_profit_rules = snapshot.take_profit_rules()?;
         let trackers = snapshot
             .cycle_trackers
@@ -884,6 +903,7 @@ impl InstalledState {
         Ok(Self {
             snapshot: Arc::new(snapshot),
             dependencies: Arc::new(dependencies),
+            direct_dependencies: Arc::new(direct_dependencies),
             take_profit_rules,
             quotes: BTreeMap::new(),
             cycles,
@@ -940,36 +960,12 @@ impl InstalledState {
     }
 }
 
-struct InstalledRuntimeCheckpoint {
-    quotes: BTreeMap<String, QuoteState>,
-    cycles: BTreeMap<u64, CycleRuntime>,
-    aggregates: BTreeMap<AggregateId, TakeProfitTracker>,
-    last_receive_sequence: Option<u64>,
-}
-
-impl InstalledRuntimeCheckpoint {
-    fn capture(state: &InstalledState) -> Self {
-        Self {
-            quotes: state.quotes.clone(),
-            cycles: state.cycles.clone(),
-            aggregates: state.aggregates.clone(),
-            last_receive_sequence: state.last_receive_sequence,
-        }
-    }
-
-    fn restore(self, state: &mut InstalledState) {
-        state.quotes = self.quotes;
-        state.cycles = self.cycles;
-        state.aggregates = self.aggregates;
-        state.last_receive_sequence = self.last_receive_sequence;
-    }
-}
-
 struct ProcessCheckpoint {
-    installed: InstalledRuntimeCheckpoint,
-    pending: BTreeMap<String, PendingCandidate>,
-    conflicts: BTreeMap<ConflictKey, BTreeSet<String>>,
-    snapshot_locks: Vec<SnapshotLock>,
+    quotes: BTreeMap<String, Option<QuoteState>>,
+    cycles: BTreeMap<u64, Option<CycleRuntime>>,
+    aggregates: BTreeMap<AggregateId, Option<TakeProfitTracker>>,
+    last_receive_sequence: Option<u64>,
+    snapshot_locks_len: usize,
     requires_resnapshot: bool,
     resnapshot_request: Option<ResnapshotRequest>,
     last_affected: Vec<AggregateId>,
@@ -1112,11 +1108,12 @@ impl StrategyEngine {
         if self.requires_resnapshot {
             return Err(EngineFault::ResnapshotRequired);
         }
-        let checkpoint = self.process_checkpoint()?;
-        match self.process_batch_inner(events) {
+        let checkpoint = self.process_checkpoint(&events)?;
+        let mut inserted_candidates = Vec::new();
+        match self.process_batch_inner(events, &mut inserted_candidates) {
             Ok(candidates) => Ok(candidates),
             Err(error) => {
-                self.restore_process_checkpoint(checkpoint)?;
+                self.restore_process_checkpoint(checkpoint, &inserted_candidates)?;
                 if !matches!(
                     error,
                     EngineFault::NotInstalled | EngineFault::ResnapshotRequired
@@ -1128,13 +1125,42 @@ impl StrategyEngine {
         }
     }
 
-    fn process_checkpoint(&self) -> Result<ProcessCheckpoint, EngineFault> {
+    fn process_checkpoint(&self, events: &[BboEvent]) -> Result<ProcessCheckpoint, EngineFault> {
         let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+        let mut quotes = BTreeMap::new();
+        let mut cycles = BTreeMap::new();
+        let mut aggregates = BTreeMap::new();
+        for event in events {
+            let contract = event.contract.as_str();
+            quotes
+                .entry(contract.to_owned())
+                .or_insert_with(|| state.quotes.get(contract).copied());
+            for cycle_id in state
+                .direct_dependencies
+                .get(contract)
+                .into_iter()
+                .flatten()
+            {
+                let runtime = state.cycles.get(cycle_id).copied();
+                cycles.entry(*cycle_id).or_insert(runtime);
+            }
+            for aggregate_id in state.dependencies.affected(contract).iter().chain(
+                state
+                    .retarget_dependencies
+                    .get(contract)
+                    .into_iter()
+                    .flatten(),
+            ) {
+                let tracker = state.aggregates.get(aggregate_id).copied();
+                aggregates.entry(*aggregate_id).or_insert(tracker);
+            }
+        }
         Ok(ProcessCheckpoint {
-            installed: InstalledRuntimeCheckpoint::capture(state),
-            pending: self.pending.clone(),
-            conflicts: self.conflicts.clone(),
-            snapshot_locks: self.snapshot_locks.clone(),
+            quotes,
+            cycles,
+            aggregates,
+            last_receive_sequence: state.last_receive_sequence,
+            snapshot_locks_len: self.snapshot_locks.len(),
             requires_resnapshot: self.requires_resnapshot,
             resnapshot_request: self.resnapshot_request.clone(),
             last_affected: self.last_affected.clone(),
@@ -1144,12 +1170,44 @@ impl StrategyEngine {
     fn restore_process_checkpoint(
         &mut self,
         checkpoint: ProcessCheckpoint,
+        inserted_candidates: &[String],
     ) -> Result<(), EngineFault> {
+        for candidate_id in inserted_candidates.iter().rev() {
+            self.release_candidate(candidate_id)?;
+        }
         let state = self.state.as_mut().ok_or(EngineFault::NotInstalled)?;
-        checkpoint.installed.restore(state);
-        self.pending = checkpoint.pending;
-        self.conflicts = checkpoint.conflicts;
-        self.snapshot_locks = checkpoint.snapshot_locks;
+        for (contract, quote) in checkpoint.quotes {
+            match quote {
+                Some(quote) => {
+                    state.quotes.insert(contract, quote);
+                }
+                None => {
+                    state.quotes.remove(&contract);
+                }
+            }
+        }
+        for (cycle_id, runtime) in checkpoint.cycles {
+            match runtime {
+                Some(runtime) => {
+                    state.cycles.insert(cycle_id, runtime);
+                }
+                None => {
+                    state.cycles.remove(&cycle_id);
+                }
+            }
+        }
+        for (aggregate_id, tracker) in checkpoint.aggregates {
+            match tracker {
+                Some(tracker) => {
+                    state.aggregates.insert(aggregate_id, tracker);
+                }
+                None => {
+                    state.aggregates.remove(&aggregate_id);
+                }
+            }
+        }
+        state.last_receive_sequence = checkpoint.last_receive_sequence;
+        self.snapshot_locks.truncate(checkpoint.snapshot_locks_len);
         self.requires_resnapshot = checkpoint.requires_resnapshot;
         self.resnapshot_request = checkpoint.resnapshot_request;
         self.last_affected = checkpoint.last_affected;
@@ -1420,6 +1478,7 @@ impl StrategyEngine {
     fn process_batch_inner(
         &mut self,
         events: Vec<BboEvent>,
+        inserted_candidates: &mut Vec<String>,
     ) -> Result<Vec<OrderCandidate>, EngineFault> {
         if self.requires_resnapshot {
             return Err(EngineFault::ResnapshotRequired);
@@ -1466,6 +1525,11 @@ impl StrategyEngine {
                 drafts.extend(self.evaluate_aggregate(id, &event)?);
             }
             let accepted = self.freeze_drafts(drafts)?;
+            inserted_candidates.extend(
+                accepted
+                    .iter()
+                    .map(|candidate| candidate.candidate_id.clone()),
+            );
             result.extend(accepted);
         }
         Ok(result)
@@ -3972,7 +4036,8 @@ impl StrategyEngine {
                 .or_default()
                 .push(draft);
         }
-        let mut result = Vec::new();
+        let mut accepted_groups = Vec::new();
+        let mut accepted_scopes: Vec<ResourceScope> = Vec::new();
         for (conflict, group) in grouped {
             let scope = group
                 .first()
@@ -3990,6 +4055,9 @@ impl StrategyEngine {
                     .pending
                     .values()
                     .any(|pending| pending.scope.overlaps(&scope))
+                || accepted_scopes
+                    .iter()
+                    .any(|accepted| accepted.overlaps(&scope))
             {
                 continue;
             }
@@ -4001,6 +4069,11 @@ impl StrategyEngine {
                     return Err(EngineFault::CandidateConflict);
                 }
             }
+            accepted_scopes.push(scope.clone());
+            accepted_groups.push((conflict, group, scope, ids));
+        }
+        let mut result = Vec::new();
+        for (conflict, group, scope, ids) in accepted_groups {
             for draft in group {
                 self.pending.insert(
                     draft.candidate.candidate_id.clone(),

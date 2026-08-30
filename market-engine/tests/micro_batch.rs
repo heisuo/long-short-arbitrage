@@ -181,6 +181,19 @@ async fn control_transition_invalidates_an_event_already_popped_by_the_evaluator
     assert!(!buffer.is_current_generation(queued.generation));
 }
 
+#[tokio::test]
+async fn identical_quote_retransmission_is_queued_again_after_a_control_transition() {
+    let buffer = MicroBatchBuffer::new(4);
+    buffer.push(bbo(1, "SOXL_USDT", "100", "101")).unwrap();
+    let _popped = buffer.next_event().await.unwrap();
+    buffer.clear_active().unwrap();
+    let mut retransmission = bbo(2, "SOXL_USDT", "100", "101");
+    retransmission.exchange_time_ms = 1;
+
+    assert!(buffer.push_with_outcome(retransmission).unwrap());
+    assert_eq!(buffer.next_event().await.unwrap().event.receive_sequence, 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn event_driven_burst_drains_five_thousand_events_without_loss() {
     let buffer = Arc::new(MicroBatchBuffer::new(5_000));

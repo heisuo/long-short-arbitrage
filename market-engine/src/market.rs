@@ -24,8 +24,14 @@ pub struct BboEvent {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueuedBbo {
     pub event: BboEvent,
-    pub queued_for: Duration,
     pub generation: u64,
+    enqueued_at: Instant,
+}
+
+impl QueuedBbo {
+    pub fn queued_for(&self) -> Duration {
+        self.enqueued_at.elapsed()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,8 +147,8 @@ impl MicroBatchBuffer {
             if let Some(queued) = self.pop_event()? {
                 return Ok(QueuedBbo {
                     event: queued.event,
-                    queued_for: queued.enqueued_at.elapsed(),
                     generation: queued.generation,
+                    enqueued_at: queued.enqueued_at,
                 });
             }
             notified.await;
@@ -209,6 +215,7 @@ impl MicroBatchBuffer {
             }
         };
         state.active.clear();
+        state.latest_quotes.clear();
         Ok(())
     }
 

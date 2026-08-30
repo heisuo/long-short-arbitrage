@@ -295,6 +295,14 @@ fn replay_percentile(mut rows: Vec<u128>, numerator: usize) -> f64 {
     rows[index] as f64 / 1_000_000.0
 }
 
+fn replay_latch_open(latch: &ExecutionLatch) -> Result<(), ServerFault> {
+    if latch.is_open() {
+        Ok(())
+    } else {
+        Err(latch.fault().unwrap_or(ServerFault::TaskStopped))
+    }
+}
+
 async fn replay_wait_for_evaluations(
     runtime: &Arc<Mutex<Runtime>>,
     latch: &ExecutionLatch,
@@ -319,23 +327,131 @@ async fn replay_wait_for_evaluations(
     Ok(())
 }
 
-fn replay_drain_candidates(
-    receiver: &mut mpsc::Receiver<EngineFrame>,
-    enqueued_at: &BTreeMap<u64, Instant>,
-    candidates: &mut Vec<OrderCandidate>,
-    candidate_latencies: &mut Vec<u128>,
-) -> Result<(), ServerFault> {
-    while let Ok(frame) = receiver.try_recv() {
+struct ReplayCandidates {
+    candidates: Vec<OrderCandidate>,
+    latencies: Vec<u128>,
+}
+
+impl ReplayCandidates {
+    fn new() -> Self {
+        Self {
+            candidates: Vec::new(),
+            latencies: Vec::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        frame: EngineFrame,
+        queued_at: Instant,
+        observed_at: Instant,
+    ) -> Result<(), ServerFault> {
         let EngineMessage::OrderCandidate(candidate) = frame.message else {
             return Err(ServerFault::ControlProtocol);
         };
-        let queued_at = enqueued_at
-            .get(&candidate.quote_sequence)
-            .ok_or(ServerFault::ControlState)?;
-        candidate_latencies.push(queued_at.elapsed().as_nanos());
-        candidates.push(*candidate);
+        let latency = observed_at
+            .checked_duration_since(queued_at)
+            .ok_or(ServerFault::Clock)?;
+        self.latencies.push(latency.as_nanos());
+        self.candidates.push(*candidate);
+        Ok(())
     }
-    Ok(())
+}
+
+async fn replay_collect_candidates(
+    mut receiver: mpsc::Receiver<EngineFrame>,
+    enqueued_at: Arc<StdMutex<BTreeMap<u64, Instant>>>,
+) -> Result<ReplayCandidates, ServerFault> {
+    let mut collected = ReplayCandidates::new();
+    while let Some(frame) = receiver.recv().await {
+        let observed_at = Instant::now();
+        let EngineMessage::OrderCandidate(candidate) = &frame.message else {
+            return Err(ServerFault::ControlProtocol);
+        };
+        let queued_at = {
+            let enqueued_at = enqueued_at
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            enqueued_at
+                .get(&candidate.quote_sequence)
+                .copied()
+                .ok_or(ServerFault::ControlState)?
+        };
+        collected.record(frame, queued_at, observed_at)?;
+    }
+    Ok(collected)
+}
+
+async fn supervised_replay_candidate_task<F>(
+    future: F,
+    runtime: Arc<Mutex<Runtime>>,
+    latch: ExecutionLatch,
+) -> Result<ReplayCandidates, ServerFault>
+where
+    F: Future<Output = Result<ReplayCandidates, ServerFault>> + Send,
+{
+    let outcome = AssertUnwindSafe(future).catch_unwind().await;
+    match outcome {
+        Ok(Ok(collected)) if !latch.is_open() => Ok(collected),
+        Ok(Ok(_)) => {
+            latch.trip(&runtime, ServerFault::TaskStopped).await;
+            Err(ServerFault::TaskStopped)
+        }
+        Ok(Err(error)) => {
+            latch.trip(&runtime, error).await;
+            Err(error)
+        }
+        Err(_) => {
+            latch.trip(&runtime, ServerFault::TaskPanicked).await;
+            Err(ServerFault::TaskPanicked)
+        }
+    }
+}
+
+struct ReplayTasks {
+    candidate: Option<tokio::task::JoinHandle<Result<ReplayCandidates, ServerFault>>>,
+    event: Option<tokio::task::JoinHandle<Result<(), ServerFault>>>,
+    health: Option<tokio::task::JoinHandle<Result<(), ServerFault>>>,
+    latch: ExecutionLatch,
+}
+
+impl ReplayTasks {
+    async fn finish(
+        mut self,
+        runtime: &Arc<Mutex<Runtime>>,
+    ) -> Result<ReplayCandidates, ServerFault> {
+        self.latch.shutdown(runtime).await;
+        self.event
+            .take()
+            .ok_or(ServerFault::TaskStopped)?
+            .await
+            .map_err(|_| ServerFault::TaskPanicked)??;
+        self.health
+            .take()
+            .ok_or(ServerFault::TaskStopped)?
+            .await
+            .map_err(|_| ServerFault::TaskPanicked)??;
+        self.candidate
+            .take()
+            .ok_or(ServerFault::TaskStopped)?
+            .await
+            .map_err(|_| ServerFault::TaskPanicked)?
+    }
+}
+
+impl Drop for ReplayTasks {
+    fn drop(&mut self) {
+        self.latch.close();
+        if let Some(task) = self.candidate.take() {
+            task.abort();
+        }
+        if let Some(task) = self.event.take() {
+            task.abort();
+        }
+        if let Some(task) = self.health.take() {
+            task.abort();
+        }
+    }
 }
 
 /// Run a secret-free capture through the real Gate decoder and StrategyEngine.
@@ -414,7 +530,7 @@ pub async fn run_offline_replay(
     replay_runtime.ws_generation = 1;
     let runtime = Arc::new(Mutex::new(replay_runtime));
     let queue_capacity = buffer_capacity.max(256);
-    let (critical_tx, mut critical_rx) = mpsc::channel(queue_capacity);
+    let (critical_tx, critical_rx) = mpsc::channel(queue_capacity);
     let (health_tx, mut health_rx) = watch::channel(None);
     let outbound = ControlOutbound {
         critical: critical_tx,
@@ -422,6 +538,12 @@ pub async fn run_offline_replay(
     };
     let latch = ExecutionLatch::new();
     let cancellation = latch.cancellation.clone();
+    let enqueued_at = Arc::new(StdMutex::new(BTreeMap::new()));
+    let candidate_task = tokio::spawn(supervised_replay_candidate_task(
+        replay_collect_candidates(critical_rx, Arc::clone(&enqueued_at)),
+        Arc::clone(&runtime),
+        latch.clone(),
+    ));
     let event_task = tokio::spawn(supervised_task(
         event_loop(
             Arc::clone(&runtime),
@@ -438,38 +560,48 @@ pub async fn run_offline_replay(
             Arc::clone(&runtime),
             Arc::clone(&buffer),
             outbound,
-            Duration::from_millis(1),
+            Duration::from_secs(1),
             cancellation.clone(),
         ),
         Arc::clone(&runtime),
         latch.clone(),
     ));
+    let tasks = ReplayTasks {
+        candidate: Some(candidate_task),
+        event: Some(event_task),
+        health: Some(health_task),
+        latch: latch.clone(),
+    };
     let mut prior_offset: Option<u64> = None;
     let mut pushed_events = 0_u64;
-    let mut candidates = Vec::new();
-    let mut candidate_latencies = Vec::new();
-    let mut enqueued_at = BTreeMap::new();
     let mut stage_index = 0_usize;
     let cpu_started = replay_cpu_micros()?;
 
     let capture = fs::read_to_string(fixture_path).map_err(|_| ServerFault::GateProtocol)?;
+    let replay_started = tokio::time::Instant::now();
     for line in capture.lines() {
+        replay_latch_open(&latch)?;
         let row: ReplayCaptureRow =
             serde_json::from_str(line).map_err(|_| ServerFault::GateProtocol)?;
         if prior_offset.is_some_and(|prior| row.received_offset_ms < prior) || row.raw.is_empty() {
             return Err(ServerFault::GateProtocol);
         }
         prior_offset = Some(row.received_offset_ms);
+        let replay_offset = speed_divisor
+            .map(|divisor| row.received_offset_ms / divisor)
+            .unwrap_or(0);
+        if speed_divisor.is_some() {
+            tokio::select! {
+                _ = tokio::time::sleep_until(
+                    replay_started + Duration::from_millis(replay_offset)
+                ) => {}
+                _ = cancellation.cancelled() => replay_latch_open(&latch)?,
+            }
+        }
         while stage_index + 1 < stages.len()
             && row.received_offset_ms >= stages[stage_index + 1].start_offset_ms
         {
             replay_wait_for_evaluations(&runtime, &latch, pushed_events).await?;
-            replay_drain_candidates(
-                &mut critical_rx,
-                &enqueued_at,
-                &mut candidates,
-                &mut candidate_latencies,
-            )?;
             stage_index += 1;
             let stage = &stages[stage_index];
             let desired = contracts(&stage.snapshot.desired_contracts)?;
@@ -508,9 +640,6 @@ pub async fn run_offline_replay(
         if !desired.contains(&contract) {
             continue;
         }
-        let replay_offset = speed_divisor
-            .map(|divisor| row.received_offset_ms / divisor)
-            .unwrap_or(0);
         let received_at = 1_786_330_923_000_u64
             .checked_add(replay_offset)
             .ok_or(ServerFault::Clock)?;
@@ -521,26 +650,23 @@ pub async fn run_offline_replay(
             return Err(ServerFault::GateProtocol);
         };
         let queued_at = Instant::now();
-        enqueued_at.insert(event.receive_sequence, queued_at);
+        enqueued_at
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(event.receive_sequence, queued_at);
         if buffer.push_with_outcome(event).map_err(market_fault)? {
             pushed_events = pushed_events.checked_add(1).ok_or(ServerFault::Clock)?;
         }
     }
     replay_wait_for_evaluations(&runtime, &latch, pushed_events).await?;
-    replay_drain_candidates(
-        &mut critical_rx,
-        &enqueued_at,
-        &mut candidates,
-        &mut candidate_latencies,
-    )?;
-    tokio::time::timeout(Duration::from_secs(1), health_rx.changed())
+    tokio::time::timeout(Duration::from_secs(2), health_rx.changed())
         .await
         .map_err(|_| ServerFault::TaskStopped)?
         .map_err(|_| ServerFault::TaskStopped)?;
     let health_observed = health_rx.borrow().is_some();
-    latch.shutdown(&runtime).await;
-    event_task.await.map_err(|_| ServerFault::TaskPanicked)??;
-    health_task.await.map_err(|_| ServerFault::TaskPanicked)??;
+    let replay_candidates = tasks.finish(&runtime).await?;
+    let candidates = replay_candidates.candidates;
+    let candidate_latencies = replay_candidates.latencies;
     let evaluations = {
         let state = runtime.lock().await;
         state.evaluations.clone()
@@ -884,8 +1010,27 @@ struct HealthSnapshot {
     faults: VecDeque<String>,
 }
 
+fn cold_audit_or_default<T>(
+    result: Result<Vec<T>, EngineFault>,
+    faults: &mut VecDeque<String>,
+    fault: &str,
+) -> Vec<T> {
+    match result {
+        Ok(rows) => rows,
+        Err(_) => {
+            faults.retain(|known| known != fault);
+            if faults.len() >= MAX_FAULT_HISTORY {
+                faults.pop_front();
+            }
+            faults.push_back(fault.to_owned());
+            Vec::new()
+        }
+    }
+}
+
 impl HealthSnapshot {
-    fn into_frame(self) -> Result<EngineFrame, ServerFault> {
+    fn into_frame(self) -> EngineFrame {
+        let mut faults = self.faults;
         let is_subscribed = |contract: &str| {
             self.subscriptions
                 .iter()
@@ -897,22 +1042,23 @@ impl HealthSnapshot {
             .into_iter()
             .filter(|audit| is_subscribed(&audit.contract))
             .collect::<Vec<_>>();
-        let strategy_audits = self
-            .engine
-            .strategy_audits()
-            .map_err(|_| ServerFault::ControlState)?
-            .into_iter()
-            .filter(|audit| is_subscribed(&audit.contract))
-            .collect::<Vec<_>>();
-        let aggregate_audits = self
-            .engine
-            .aggregate_audits()
-            .map_err(|_| ServerFault::ControlState)?
-            .into_iter()
-            .filter(|audit| {
-                is_subscribed(&audit.source_contract) && is_subscribed(&audit.target_contract)
-            })
-            .collect::<Vec<_>>();
+        let strategy_audits = self.engine.strategy_audits();
+        let strategy_audits =
+            cold_audit_or_default(strategy_audits, &mut faults, "HEALTH_STRATEGY_AUDIT_FAILED")
+                .into_iter()
+                .filter(|audit| is_subscribed(&audit.contract))
+                .collect::<Vec<_>>();
+        let aggregate_audits = self.engine.aggregate_audits();
+        let aggregate_audits = cold_audit_or_default(
+            aggregate_audits,
+            &mut faults,
+            "HEALTH_AGGREGATE_AUDIT_FAILED",
+        )
+        .into_iter()
+        .filter(|audit| {
+            is_subscribed(&audit.source_contract) && is_subscribed(&audit.target_contract)
+        })
+        .collect::<Vec<_>>();
         let subscriptions = self
             .subscriptions
             .iter()
@@ -955,21 +1101,22 @@ impl HealthSnapshot {
             "candidate_count": self.candidate_count,
             "ready": self.ready,
             "resnapshot_reason": self.resnapshot_reason,
-            "faults": self.faults,
+            "faults": faults,
             "symbol_quotes": symbol_quotes,
             "strategy_audits": strategy_audits,
             "aggregate_audits": aggregate_audits,
         });
-        Ok(EngineFrame {
+        EngineFrame {
             header: self.header,
             message: EngineMessage::EngineHealth(payload),
-        })
+        }
     }
 }
 
 #[derive(Clone)]
 struct ExecutionLatch {
     open: Arc<AtomicBool>,
+    publication: Arc<StdMutex<()>>,
     cancellation: CancellationToken,
     root_fault: Arc<StdMutex<Option<ServerFault>>>,
 }
@@ -978,6 +1125,7 @@ impl ExecutionLatch {
     fn new() -> Self {
         Self {
             open: Arc::new(AtomicBool::new(true)),
+            publication: Arc::new(StdMutex::new(())),
             cancellation: CancellationToken::new(),
             root_fault: Arc::new(StdMutex::new(None)),
         }
@@ -994,28 +1142,53 @@ impl ExecutionLatch {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    async fn trip(&self, runtime: &Arc<Mutex<Runtime>>, fault: ServerFault) {
-        let mut state = runtime.lock().await;
-        self.open.store(false, Ordering::SeqCst);
-        state.ready = false;
-        state.ready_announced = false;
-        state.record_fault(format!("{fault:?}"));
-        let mut root = self
-            .root_fault
+    fn close(&self) {
+        let _publication = self
+            .publication
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if root.is_none() {
-            *root = Some(fault);
-        }
+        self.open.store(false, Ordering::SeqCst);
         self.cancellation.cancel();
     }
 
-    async fn shutdown(&self, runtime: &Arc<Mutex<Runtime>>) {
+    async fn trip(&self, runtime: &Arc<Mutex<Runtime>>, fault: ServerFault) {
+        {
+            let mut root = self
+                .root_fault
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if root.is_none() {
+                *root = Some(fault);
+            }
+        }
+        self.close();
         let mut state = runtime.lock().await;
-        self.open.store(false, Ordering::SeqCst);
         state.ready = false;
         state.ready_announced = false;
-        self.cancellation.cancel();
+        state.record_fault(format!("{fault:?}"));
+    }
+
+    async fn shutdown(&self, runtime: &Arc<Mutex<Runtime>>) {
+        self.close();
+        let mut state = runtime.lock().await;
+        state.ready = false;
+        state.ready_announced = false;
+    }
+
+    fn publish_candidate(
+        &self,
+        outbound: &ControlOutbound,
+        frame: EngineFrame,
+    ) -> Result<bool, ServerFault> {
+        let _publication = self
+            .publication
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !self.is_open() {
+            return Ok(false);
+        }
+        outbound.publish_critical(frame)?;
+        Ok(true)
     }
 }
 
@@ -1350,7 +1523,7 @@ impl Runtime {
 
     #[cfg(test)]
     fn health_frame(&self, buffer: &MicroBatchBuffer) -> Result<EngineFrame, ServerFault> {
-        self.health_snapshot(buffer)?.into_frame()
+        Ok(self.health_snapshot(buffer)?.into_frame())
     }
 }
 
@@ -2256,11 +2429,12 @@ async fn evaluate_queued_event(
     latch: &ExecutionLatch,
     queued: QueuedBbo,
 ) -> Result<(), ServerFault> {
-    let started = Instant::now();
     let mut state = runtime.lock().await;
     if !latch.is_open() || !state.active() || !buffer.is_current_generation(queued.generation) {
         return Ok(());
     }
+    let queue_latency = queued.queued_for();
+    let started = Instant::now();
     let sequence = queued.event.receive_sequence;
     let candidates = match state.engine.process_batch(vec![queued.event]) {
         Ok(produced) => produced,
@@ -2280,7 +2454,7 @@ async fn evaluate_queued_event(
         candidates,
         EvaluationObservation {
             event_count: 1,
-            queue_latency: queued.queued_for,
+            queue_latency,
             sequence: Some(sequence),
             elapsed: started.elapsed(),
         },
@@ -2318,7 +2492,9 @@ fn finish_batch(
             break;
         }
         let frame = state.outbound(EngineMessage::OrderCandidate(Box::new(candidate)))?;
-        outbound.publish_critical(frame)?;
+        if !latch.publish_candidate(outbound, frame)? {
+            break;
+        }
         state.candidate_count = state.candidate_count.saturating_add(1);
     }
     Ok(())
@@ -2345,8 +2521,8 @@ async fn health_loop(
                     }
                     state.health_snapshot(&buffer)
                 };
-                match snapshot.and_then(HealthSnapshot::into_frame) {
-                    Ok(frame) => outbound.publish_health(frame),
+                match snapshot {
+                    Ok(snapshot) => outbound.publish_health(snapshot.into_frame()),
                     Err(error) => {
                         let mut state = runtime.lock().await;
                         state.record_fault(format!("HEALTH_SNAPSHOT_FAILED:{error:?}"));
@@ -2742,6 +2918,101 @@ mod socket_publication_tests {
                 batch_ids: vec![],
             },
         }
+    }
+
+    #[test]
+    fn cold_audit_failure_keeps_the_core_health_frame_publishable() {
+        let mut faults = VecDeque::new();
+        let rows = cold_audit_or_default::<u8>(
+            Err(EngineFault::InvalidSnapshot),
+            &mut faults,
+            "HEALTH_STRATEGY_AUDIT_FAILED",
+        );
+
+        assert!(rows.is_empty());
+        assert_eq!(
+            faults,
+            VecDeque::from(["HEALTH_STRATEGY_AUDIT_FAILED".to_owned()])
+        );
+    }
+
+    #[test]
+    fn replay_candidate_latency_is_fixed_at_channel_receipt_time() {
+        let mut runtime = Runtime::new();
+        runtime.engine_generation = Some("gen-1".to_owned());
+        runtime.strategy_group_id = Some(1);
+        let frame = runtime
+            .outbound(EngineMessage::OrderCandidate(Box::new(candidate())))
+            .unwrap();
+        let queued_at = Instant::now();
+        let observed_at = queued_at + Duration::from_millis(7);
+        let mut collected = ReplayCandidates::new();
+
+        collected.record(frame, queued_at, observed_at).unwrap();
+
+        assert_eq!(collected.candidates.len(), 1);
+        assert_eq!(collected.latencies, vec![7_000_000]);
+    }
+
+    #[tokio::test]
+    async fn replay_task_guard_closes_the_latch_and_aborts_detached_work() {
+        let latch = ExecutionLatch::new();
+        let candidate = tokio::spawn(async {
+            std::future::pending::<Result<ReplayCandidates, ServerFault>>().await
+        });
+        let event = tokio::spawn(async { std::future::pending::<Result<(), ServerFault>>().await });
+        let health =
+            tokio::spawn(async { std::future::pending::<Result<(), ServerFault>>().await });
+        let tasks = ReplayTasks {
+            candidate: Some(candidate),
+            event: Some(event),
+            health: Some(health),
+            latch: latch.clone(),
+        };
+
+        drop(tasks);
+
+        assert!(!latch.is_open());
+        assert!(latch.cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn replay_candidate_consumer_error_trips_the_shared_latch() {
+        let runtime = Arc::new(Mutex::new(Runtime::new()));
+        let latch = ExecutionLatch::new();
+
+        let result = supervised_replay_candidate_task(
+            async { Err(ServerFault::ControlProtocol) },
+            runtime,
+            latch.clone(),
+        )
+        .await;
+
+        assert!(matches!(result, Err(ServerFault::ControlProtocol)));
+        assert!(!latch.is_open());
+        assert!(matches!(latch.fault(), Some(ServerFault::ControlProtocol)));
+        assert!(matches!(
+            replay_latch_open(&latch),
+            Err(ServerFault::ControlProtocol)
+        ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_candidate_publication_before_waiting_for_runtime_state() {
+        let runtime = Arc::new(Mutex::new(Runtime::new()));
+        let latch = ExecutionLatch::new();
+        let runtime_guard = runtime.lock().await;
+        let task_runtime = Arc::clone(&runtime);
+        let task_latch = latch.clone();
+        let shutdown = tokio::spawn(async move {
+            task_latch.shutdown(&task_runtime).await;
+        });
+
+        tokio::task::yield_now().await;
+        assert!(!latch.is_open());
+
+        drop(runtime_guard);
+        shutdown.await.unwrap();
     }
 
     fn resnapshot_request(reason: &str) -> ResnapshotRequest {
