@@ -458,6 +458,42 @@ def test_base_refill_creates_one_anchor_gtc_order_without_churn():
     assert not second.actions
 
 
+def test_selected_group_target_refills_anchor_with_legacy_switch_disabled():
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        rolling_base_reference_version=7,
+        batches=(batch(1, 1, "24", "2", "100"),),
+    )
+    state = replace(
+        empty_state("90"),
+        cross_first_order_aggregate_enabled=False,
+        cross_first_order_aggregate_status="disabled",
+        group_target_contract="SOXL_USDT",
+        group_target_side=Side.LONG,
+        group_target_depth=11,
+    ).with_sides(
+        long, SideExecutionState(side=Side.SHORT, opening_pending=True)
+    )
+
+    decision = ExecutionEngine().decide(state)
+
+    assert decision.actions == (
+        CreateOrdinaryAction(
+            side=Side.LONG,
+            quantity=D("22"),
+            purpose="base_refill",
+            reduce_only=False,
+            layer_no=0,
+            reference_version=7,
+            limit_price=D("100"),
+            time_in_force="gtc",
+        ),
+    )
+
+
 def test_triggered_partial_refill_child_is_not_canceled_when_feature_is_disabled():
     long = SideExecutionState(
         side=Side.LONG,
@@ -713,6 +749,60 @@ def test_cross_group_uses_virtual_price_and_emits_two_shared_trigger_legs():
     assert initiator.reduce_only is opposite.reduce_only is True
 
 
+def test_selected_group_target_tracks_cross_group_with_legacy_switch_disabled():
+    state = replace(
+        _cross_group_identity_state(_active_cross_group()).with_market(D("112.2"), NOW),
+        cross_first_order_aggregate_enabled=False,
+        cross_first_order_aggregate_status="disabled",
+        group_target_contract="SOXL_USDT",
+        group_target_side=Side.SHORT,
+        group_target_depth=2,
+    )
+
+    decision = ExecutionEngine().decide(state)
+
+    assert len(decision.actions) == 2
+    assert all(action.purpose == "cross_take_profit" for action in decision.actions)
+
+
+def test_cross_group_arms_then_cancels_refill_before_exposing_exit_legs():
+    group = _active_cross_group()
+    long = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(batch(1, 1, "24", "24", "100"),),
+        cross_aggregate_group=group,
+    )
+    short = SideExecutionState(
+        side=Side.SHORT,
+        rolling_base_batch_id=2,
+        rolling_base_reference_quantity=D("8"),
+        rolling_base_reference_average_price=D("80"),
+        batches=(
+            batch(2, 1, "8", "2", "80"),
+            batch(3, 2, "8", "8", "90"),
+        ),
+        active_price_orders=(
+            ActivePriceOrder(88, "base_refill", D("80"), D("6")),
+        ),
+    )
+    state = replace(
+        empty_state("112.2"), cross_first_order_aggregate_enabled=True
+    ).with_sides(long, short)
+
+    decision = ExecutionEngine().decide(state)
+
+    assert decision.actions == (
+        CancelPriceOrderAction(Side.SHORT, 88, "base_refill"),
+    )
+    tracker = decision.projection_for(Side.LONG).cross_group_tracker
+    assert tracker is not None
+    assert tracker.active_tier is not None
+    assert tracker.peak_rate > D("0")
+
+
 def test_cross_group_does_not_block_initiator_replenishment_maintenance():
     group = _active_cross_group()
     long = SideExecutionState(
@@ -748,7 +838,7 @@ def test_cross_group_does_not_block_initiator_replenishment_maintenance():
     assert replenishment.trigger_price == D("97.49")
 
 
-def test_active_cross_group_suppresses_new_base_refill_creation():
+def test_active_cross_group_keeps_target_base_refill_available_while_tracking():
     group = _active_cross_group()
     long = SideExecutionState(
         side=Side.LONG,
@@ -774,10 +864,17 @@ def test_active_cross_group_suppresses_new_base_refill_creation():
 
     decision = ExecutionEngine().decide(state)
 
-    assert not any(
-        isinstance(action, CreatePriceOrderAction)
-        and action.purpose == "base_refill"
-        for action in decision.actions
+    assert decision.actions == (
+        CreateOrdinaryAction(
+            side=Side.SHORT,
+            quantity=D("6"),
+            purpose="base_refill",
+            reduce_only=False,
+            layer_no=0,
+            reference_version=1,
+            limit_price=D("80"),
+            time_in_force="gtc",
+        ),
     )
 
 
@@ -875,10 +972,21 @@ def test_cross_group_requests_replan_when_target_base_identity_or_reference_chan
             batch(3, 2, "8", "8", "90"),
         ),
     )
+    changed_reference_with_refill = replace(
+        changed_reference,
+        active_price_orders=(
+            ActivePriceOrder(92, "base_refill", D("80"), D("1")),
+        ),
+    )
     state = replace(empty_state("100"), cross_first_order_aggregate_enabled=True)
 
-    for target in (changed_base, changed_reference):
-        decision = ExecutionEngine().decide(state.with_sides(long, target))
+    for sides in (
+        (long, changed_base),
+        (long, changed_reference),
+        (changed_reference, long),
+        (changed_reference_with_refill, long),
+    ):
+        decision = ExecutionEngine().decide(state.with_sides(*sides))
 
         assert decision.actions == (
             RequestCrossAggregateReplanAction(group.id, group.version),
@@ -1199,6 +1307,23 @@ def _max_depth_cross_state(
     ).with_sides(long or default_long, short or default_short)
 
 
+def test_selected_group_target_creates_cross_group_with_legacy_switch_disabled():
+    state = replace(
+        _max_depth_cross_state(),
+        cross_first_order_aggregate_enabled=False,
+        cross_first_order_aggregate_status="disabled",
+        group_target_contract="SOXL_USDT",
+        group_target_side=Side.LONG,
+        group_target_depth=11,
+    )
+
+    decision = ExecutionEngine().decide(state)
+
+    assert decision.actions == (
+        CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG, 11),
+    )
+
+
 def _bound_target_take_profit_state(
     *,
     target_orders: tuple[ActivePriceOrder, ...] = (),
@@ -1269,7 +1394,7 @@ def test_ten_long_layers_make_short_tail_the_source_and_long_base_the_target():
     )
 
 
-def test_target_base_refill_parent_is_canceled_before_cross_group_creation():
+def test_target_base_refill_can_coexist_with_cross_group_tracking():
     long, short = _max_depth_cross_sides()
     with_refill = replace(
         long,
@@ -1279,13 +1404,9 @@ def test_target_base_refill_parent_is_canceled_before_cross_group_creation():
     )
     state = _max_depth_cross_state(with_refill, short)
 
-    first = ExecutionEngine().decide(state)
-    second = ExecutionEngine().decide(state.with_side(long))
+    decision = ExecutionEngine().decide(state)
 
-    assert first.actions == (
-        CancelPriceOrderAction(Side.LONG, 71, "base_refill"),
-    )
-    assert second.actions == (
+    assert decision.actions == (
         CreateCrossAggregateGroupAction(Side.SHORT, Side.LONG, 10),
     )
 

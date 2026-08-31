@@ -6,12 +6,14 @@ from decimal import Decimal as D
 
 from app.domain.execution.types import Side, VirtualBatchView
 from app.services.execution_engine import (
+    CancelPriceOrderAction,
     CreateOrdinaryAction,
     CreatePriceOrderAction,
     ExecutionEngine,
 )
 from app.services.local_trigger_engine import LocalTriggerState, MarketSignal
 from app.services.execution_state import (
+    ActivePriceOrder,
     ContractRules,
     ExecutionState,
     MarketState,
@@ -263,3 +265,61 @@ def test_group_websocket_mode_emits_local_trigger_and_no_price_order() -> None:
         ),
     )
     assert not any(isinstance(action, CreatePriceOrderAction) for action in decision.actions)
+
+
+def test_group_websocket_mode_can_cancel_an_ordinary_gtc_base_refill() -> None:
+    side = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        batches=(batch(1, 1, "24", "2", "100"),),
+        active_price_orders=(
+            ActivePriceOrder(88, "base_refill", D("100"), D("22")),
+        ),
+    )
+    state = empty_state("99").with_sides(
+        side, SideExecutionState(side=Side.SHORT, opening_pending=True)
+    )
+
+    decision = ExecutionEngine(runtime_mode="group_websocket").decide(state)
+
+    assert decision.actions == (
+        CancelPriceOrderAction(Side.LONG, 88, "base_refill"),
+    )
+    assert decision.pause_reason is None
+
+
+def test_group_websocket_mode_tracks_base_refill_until_reference_recross() -> None:
+    side = SideExecutionState(
+        side=Side.LONG,
+        rolling_base_batch_id=1,
+        rolling_base_reference_quantity=D("24"),
+        rolling_base_reference_average_price=D("100"),
+        rolling_base_reference_version=7,
+        batches=(batch(1, 1, "24", "2", "100"),),
+    )
+    state = replace(
+        empty_state("90"),
+        cross_first_order_aggregate_enabled=True,
+    ).with_sides(
+        side, SideExecutionState(side=Side.SHORT, opening_pending=True)
+    )
+
+    decision = ExecutionEngine(runtime_mode="group_websocket").decide(state)
+
+    assert decision.actions == ()
+    assert decision.local_triggers == (
+        LocalTriggerState(
+            trigger_price=D("100"),
+            trigger_rule="gte",
+            signal=MarketSignal(
+                purpose="base_refill",
+                side=Side.LONG,
+                quantity=D("22"),
+                reduce_only=False,
+                layer_no=0,
+                reference_version=7,
+            ),
+        ),
+    )

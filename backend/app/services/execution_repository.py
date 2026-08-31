@@ -1511,6 +1511,7 @@ def _cross_group_target_exit_reservation(
     cycle_ids: set[int],
     source_cycle_id: int,
     target_cycle_id: int,
+    target_refill_order_id: int | None,
 ) -> Decimal:
     """Validate active order coexistence and total the target base reservation."""
 
@@ -1533,11 +1534,23 @@ def _cross_group_target_exit_reservation(
         )
     )
     target_base_reservation = ZERO
+    observed_target_refill_id: int | None = None
     for order in active_orders:
         if order.purpose == "replenishment":
             continue
         if order.purpose == "base_refill":
-            raise StateConflict("cross aggregate has an unresolved base refill")
+            if (
+                order.id != target_refill_order_id
+                or order.side_cycle_id != target_cycle_id
+                or order.kind != "ordinary"
+                or order.status not in {"prepared", "submitted", "open"}
+                or order.filled_quantity != ZERO
+                or order.terminal_fill_quantity is not None
+                or order.reduce_only
+            ):
+                raise StateConflict("cross aggregate has an unsafe base refill")
+            observed_target_refill_id = order.id
+            continue
         if order.purpose == "take_profit" and order.side_cycle_id == target_cycle_id:
             target_base_reservation += _target_take_profit_base_reservation(
                 session,
@@ -1549,6 +1562,8 @@ def _cross_group_target_exit_reservation(
         if order.status == "unknown":
             raise StateConflict("cross aggregate exit state is unknown")
         raise StateConflict("cross aggregate cycle has an active order")
+    if observed_target_refill_id != target_refill_order_id:
+        raise StateConflict("cross aggregate base refill binding is inconsistent")
     return target_base_reservation
 
 
@@ -3083,9 +3098,9 @@ class ExecutionRepository:
                 or target_runtime.rolling_base_reference_average_price is None
             ):
                 raise StateConflict("cross aggregate reference state is ineligible")
-            if any(
-                runtime.rolling_base_refill_order_id is not None
-                for runtime in runtimes.values()
+            if (
+                runtimes[initiator_cycle_id].rolling_base_refill_order_id
+                is not None
             ):
                 raise StateConflict("cross aggregate has an unresolved base refill")
             target_exit_reservation = _cross_group_target_exit_reservation(
@@ -3093,6 +3108,9 @@ class ExecutionRepository:
                 cycle_ids=expected_ids,
                 source_cycle_id=initiator_cycle_id,
                 target_cycle_id=opposite_cycle_id,
+                target_refill_order_id=(
+                    target_runtime.rolling_base_refill_order_id
+                ),
             )
             source_tail = source_batches[-1]
             target_base = target_batches[0]
@@ -3414,9 +3432,9 @@ class ExecutionRepository:
                 or target_runtime.rolling_base_reference_average_price is None
             ):
                 raise StateConflict("cross aggregate reference state is ineligible")
-            if any(
-                runtime.rolling_base_refill_order_id is not None
-                for runtime in runtimes.values()
+            if (
+                runtimes[group.initiator_cycle_id].rolling_base_refill_order_id
+                is not None
             ):
                 raise StateConflict("cross aggregate has an unresolved base refill")
             target_exit_reservation = _cross_group_target_exit_reservation(
@@ -3424,6 +3442,9 @@ class ExecutionRepository:
                 cycle_ids=cycle_ids,
                 source_cycle_id=group.initiator_cycle_id,
                 target_cycle_id=group.opposite_cycle_id,
+                target_refill_order_id=(
+                    target_runtime.rolling_base_refill_order_id
+                ),
             )
             target_layer_count = group.total_layer_count
             plan = plan_cross_aggregate(

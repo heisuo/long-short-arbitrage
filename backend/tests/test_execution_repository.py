@@ -1293,7 +1293,7 @@ def test_cross_capacity_check_does_not_apply_without_an_active_cross_group(
     assert prepared.order.status == "prepared"
 
 
-def test_cross_group_rejects_an_unresolved_target_base_refill_binding(
+def test_cross_group_allows_an_unfilled_target_gtc_base_refill_binding(
     database, repository, strategy_run, side_cycle
 ):
     fixture = _max_depth_cross_group_fixture(
@@ -1303,20 +1303,19 @@ def test_cross_group_rejects_an_unresolved_target_base_refill_binding(
         side_cycle,
         target_base_remaining="18",
     )
-    refill = repository.prepare_price_order_create(
+    refill = repository.prepare_ordinary_order_create(
         strategy_run.id,
         fixture["long"].id,
         expected_run_version=strategy_run.version,
-        operation="long_base_refill",
+        operation="long_open",
         purpose="base_refill",
         client_tag="t-target-base-refill",
         requested_quantity=Decimal("1"),
-        trigger_price=Decimal("100"),
-        expiration=86400,
-        max_trade_age_seconds=300,
-        full_close=False,
+        reduce_only=False,
         idempotency_key="target-base-refill",
         layer_no=0,
+        limit_price=Decimal("100"),
+        time_in_force="gtc",
     )
     repository.bind_base_refill_order(
         fixture["long"].id,
@@ -1330,8 +1329,10 @@ def test_cross_group_rejects_an_unresolved_target_base_refill_binding(
             )
         ).version
 
-    with pytest.raises(StateConflict, match="refill"):
-        _create_max_depth_cross_group(repository, strategy_run, fixture)
+    group = _create_max_depth_cross_group(repository, strategy_run, fixture)
+
+    assert group.status == "planned"
+    assert group.aggregate_quantity == Decimal("1")
 
 
 @pytest.mark.parametrize("lifecycle_state", ("prepared", "open"))
@@ -2016,6 +2017,53 @@ def test_cross_group_replan_preserves_frozen_price_depth_and_resets_tracker(
     assert replanned.active_tier is None
     assert replanned.peak_profit_rate == Decimal("0")
     assert replanned.trigger_price is None
+
+
+def test_cross_group_replan_keeps_an_unfilled_target_gtc_refill(
+    database, repository, strategy_run, side_cycle
+):
+    opposite, _initiator, base, _tail, cycles, runtimes = (
+        _cross_group_fixture(database, repository, strategy_run, side_cycle)
+    )
+    with database.session() as session:
+        session.get(VirtualBatch, base.id).remaining_quantity = Decimal("7")
+        session.commit()
+    group = repository.create_cross_aggregate_group(
+        strategy_run.id,
+        side_cycle.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        expected_cycle_versions=cycles,
+        expected_runtime_versions=runtimes,
+        size_step=Decimal("1"),
+    )
+    refill = repository.prepare_ordinary_order_create(
+        strategy_run.id,
+        opposite.id,
+        expected_run_version=strategy_run.version,
+        operation="short_open",
+        purpose="base_refill",
+        client_tag="t-replan-target-refill",
+        requested_quantity=Decimal("1"),
+        reduce_only=False,
+        idempotency_key="replan-target-refill",
+        layer_no=0,
+        limit_price=Decimal("80"),
+        time_in_force="gtc",
+    )
+    repository.bind_base_refill_order(opposite.id, 1, refill.order.id)
+    requested = repository.request_cross_aggregate_replan(
+        group.id, expected_version=group.version
+    )
+
+    replanned = repository.apply_cross_aggregate_replan(
+        group.id,
+        expected_version=requested.version,
+        size_step=Decimal("1"),
+    )
+
+    assert replanned.status == "planned"
+    assert replanned.replan_requested is False
 
 
 def test_cross_group_replan_uses_next_source_tail_with_frozen_target_depth(

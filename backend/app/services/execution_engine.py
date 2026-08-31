@@ -185,11 +185,38 @@ class ExecutionEngine:
         triggers: list[LocalTriggerState] = []
         for action in decision.actions:
             if isinstance(action, CancelPriceOrderAction):
+                if action.purpose == "base_refill":
+                    actions.append(action)
+                    continue
                 return ExecutionDecision(
                     (),
                     decision.projections,
                     "legacy_price_order_present",
                 )
+            if (
+                isinstance(action, CreateOrdinaryAction)
+                and action.purpose == "base_refill"
+                and action.time_in_force == "gtc"
+            ):
+                if action.limit_price is None or action.reference_version is None:
+                    raise ValueError("base refill trigger evidence is incomplete")
+                triggers.append(
+                    LocalTriggerState(
+                        trigger_price=action.limit_price,
+                        trigger_rule=(
+                            "gte" if action.side is Side.LONG else "lte"
+                        ),
+                        signal=MarketSignal(
+                            purpose=action.purpose,
+                            side=action.side,
+                            quantity=action.quantity,
+                            reduce_only=False,
+                            layer_no=action.layer_no,
+                            reference_version=action.reference_version,
+                        ),
+                    )
+                )
+                continue
             if not isinstance(action, CreatePriceOrderAction):
                 actions.append(action)
                 continue
@@ -230,39 +257,30 @@ class ExecutionEngine:
             return ExecutionDecision((), (), "stale_market_data")
 
         candidate = self._select_cross_aggregate_candidate(state)
-        has_cross_group = any(
-            side_state.cross_aggregate_group is not None
-            for side_state in state.sides
-        )
-        if has_cross_group:
-            refill_barrier = self._base_refill_barrier(state)
-            if refill_barrier is not None:
-                refill_side, refill_order = refill_barrier
-                if not (refill_order.is_triggered_child or refill_order.is_unknown):
-                    return self._barrier_decision(
-                        state,
-                        CancelPriceOrderAction(
-                            refill_side.side,
-                            refill_order.managed_order_id,
-                            "base_refill",
-                        ),
-                    )
-                if has_cross_group:
-                    return ExecutionDecision((), self._unchanged_projections(state))
 
         if candidate is not None:
             if self._eligible_cross_aggregate_plan(state, candidate) is not None:
                 refill_barrier = self._base_refill_barrier(state)
                 if refill_barrier is not None:
                     refill_side, refill_order = refill_barrier
-                    return self._barrier_decision(
-                        state,
-                        CancelPriceOrderAction(
-                            refill_side.side,
-                            refill_order.managed_order_id,
-                            "base_refill",
-                        ),
+                    target_refill_is_safe = (
+                        refill_side.side is candidate.target.side
+                        and not refill_order.is_triggered_child
+                        and not refill_order.is_unknown
                     )
+                    if not target_refill_is_safe:
+                        if refill_order.is_triggered_child or refill_order.is_unknown:
+                            return ExecutionDecision(
+                                (), self._unchanged_projections(state)
+                            )
+                        return self._barrier_decision(
+                            state,
+                            CancelPriceOrderAction(
+                                refill_side.side,
+                                refill_order.managed_order_id,
+                                "base_refill",
+                            ),
+                        )
                 source_take_profit = next(
                     (
                         order
@@ -293,11 +311,77 @@ class ExecutionEngine:
 
         actions: list[ExternalAction] = []
         projections: list[SideProjection] = []
+        cross_group_evaluation = next(
+            (
+                (
+                    item.side,
+                    *self._decide_cross_group(state, item),
+                )
+                for item in state.sides
+                if item.cross_aggregate_group is not None
+            ),
+            None,
+        )
+        cross_group_replan_pending = (
+            cross_group_evaluation is not None
+            and any(
+                isinstance(
+                    action,
+                    (
+                        RequestCrossAggregateReplanAction,
+                        ApplyCrossAggregateReplanAction,
+                    ),
+                )
+                for action in cross_group_evaluation[1]
+            )
+        )
+        cross_group_exit_is_arming = (
+            cross_group_evaluation is not None
+            and any(
+                isinstance(action, CreatePriceOrderAction)
+                and action.purpose == "cross_take_profit"
+                for action in cross_group_evaluation[1]
+            )
+        )
+        if cross_group_exit_is_arming:
+            refill_barrier = self._base_refill_barrier(state)
+            if refill_barrier is not None:
+                refill_side, refill_order = refill_barrier
+                if refill_order.is_triggered_child or refill_order.is_unknown:
+                    return ExecutionDecision(
+                        (), self._unchanged_projections(state)
+                    )
+                group_side, _group_actions, group_projection = (
+                    cross_group_evaluation
+                )
+                projections = tuple(
+                    group_projection
+                    if item.side is group_side
+                    else SideProjection(
+                        item,
+                        ReplenishmentTracker(),
+                        item.take_profit_tracker,
+                    )
+                    for item in state.sides
+                )
+                return ExecutionDecision(
+                    (
+                        CancelPriceOrderAction(
+                            refill_side.side,
+                            refill_order.managed_order_id,
+                            "base_refill",
+                        ),
+                    ),
+                    projections,
+                )
         for side_state in state.sides:
             if side_state.cross_aggregate_group is not None:
-                group_actions, projection = self._decide_cross_group(
-                    state, side_state
-                )
+                if (
+                    cross_group_evaluation is None
+                    or cross_group_evaluation[0] is not side_state.side
+                ):
+                    raise ValueError("cross aggregate group ownership is ambiguous")
+                _group_side, group_actions, projection = cross_group_evaluation
                 if group_actions:
                     actions.extend(group_actions)
                     projections.append(projection)
@@ -329,7 +413,10 @@ class ExecutionEngine:
                 maintenance_action, maintenance = self._decide_side(
                     state,
                     side_state,
-                    suppress_base_refill=True,
+                    suppress_base_refill=False,
+                    allow_base_refill_creation=(
+                        not cross_group_replan_pending
+                    ),
                     require_target_take_profit_allocation=True,
                 )
                 if maintenance_action is not None:
@@ -464,13 +551,30 @@ class ExecutionEngine:
             target_depth=depth,
         )
 
+    @staticmethod
+    def _selected_group_target_enabled(
+        state: ExecutionState,
+        side: Side | None = None,
+    ) -> bool:
+        return (
+            state.group_target_contract == state.contract
+            and state.group_target_side is not None
+            and state.group_target_depth is not None
+            and (side is None or state.group_target_side is side)
+        )
+
     @classmethod
     def _select_cross_aggregate_candidate(
         cls, state: ExecutionState
     ) -> CrossAggregateCandidate | None:
         if (
-            not state.cross_first_order_aggregate_enabled
-            or state.cross_first_order_aggregate_status != "enabled"
+            not (
+                (
+                    state.cross_first_order_aggregate_enabled
+                    and state.cross_first_order_aggregate_status == "enabled"
+                )
+                or cls._selected_group_target_enabled(state)
+            )
             or any(
                 side_state.cross_aggregate_group is not None
                 for side_state in state.sides
@@ -650,8 +754,15 @@ class ExecutionEngine:
         if group.initiator_side is not side_state.side:
             raise ValueError("cross aggregate group is bound to the wrong side")
         if (
-            not state.cross_first_order_aggregate_enabled
-            or state.cross_first_order_aggregate_status != "enabled"
+            not (
+                (
+                    state.cross_first_order_aggregate_enabled
+                    and state.cross_first_order_aggregate_status == "enabled"
+                )
+                or self._selected_group_target_enabled(
+                    state, group.opposite_side
+                )
+            )
         ):
             return (), SideProjection(
                 side_state,
@@ -845,6 +956,7 @@ class ExecutionEngine:
         *,
         suppress_take_profit: bool = False,
         suppress_base_refill: bool = False,
+        allow_base_refill_creation: bool = True,
         require_target_take_profit_allocation: bool = False,
     ) -> tuple[ExternalAction | None, SideProjection]:
         if side_state.replenishment_armed:
@@ -858,9 +970,12 @@ class ExecutionEngine:
             replenishment = ReplenishmentTracker()
 
         refill_enabled = (
-            state.cross_first_order_aggregate_enabled
-            and state.cross_first_order_aggregate_status
-            in {"enabled_waiting_cycle", "enabled"}
+            (
+                state.cross_first_order_aggregate_enabled
+                and state.cross_first_order_aggregate_status
+                in {"enabled_waiting_cycle", "enabled"}
+            )
+            or self._selected_group_target_enabled(state, side_state.side)
         )
 
         if suppress_base_refill and (refill_order := next(
@@ -1067,6 +1182,9 @@ class ExecutionEngine:
                             state.cross_first_order_aggregate_enabled
                             and state.cross_first_order_aggregate_status == "enabled"
                         )
+                        or self._selected_group_target_enabled(
+                            state, side_state.side
+                        )
                     )
                 ):
                     tail = active_batches[-1]
@@ -1165,6 +1283,7 @@ class ExecutionEngine:
 
         if (
             refill_enabled
+            and allow_base_refill_creation
             and not suppress_base_refill
             and active_refill_order is None
             and side_state.rolling_base_batch_id is not None
