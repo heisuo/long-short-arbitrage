@@ -2420,6 +2420,169 @@ def test_market_engine_recovery_revision_creates_durable_batch_items_and_round_t
         } & set(inspect(connection).get_table_names())
 
 
+def test_price_depth_revision_preserves_rebuilt_parent_dependents(tmp_path):
+    """Recreating parent tables must not cascade-delete durable execution state."""
+
+    database = Database(f"sqlite:///{tmp_path / 'price-depth-dependents.db'}")
+    config = _alembic_config(str(database.engine.url))
+    one = _canonical_integral(1)
+    zero = _canonical_integral(0)
+    price = _canonical_integral(100)
+    with database.engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "20260825_17")
+        insert_execution_order_fixture(
+            connection,
+            status="partially_filled",
+            requested=3,
+            filled=1,
+        )
+        command.upgrade(config, "20260829_23")
+        connection.exec_driver_sql(
+            "INSERT INTO virtual_batches "
+            "(id, side_cycle_id, sequence_no, layer_no, source_order_id, "
+            "original_quantity, remaining_quantity, average_price, opened_at) "
+            "VALUES (1, 1, 1, 0, 1, ?, ?, ?, '2026-08-31 00:00:00.000000')",
+            (one, one, price),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO execution_fills "
+            "(id, managed_order_id, source_namespace, gate_trade_id, quantity, "
+            "price, fee, occurred_at) VALUES "
+            "(1, 1, 'terminal.cap.namespace', '9001', ?, ?, ?, "
+            "'2026-08-31 00:00:00.000000')",
+            (one, price, zero),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO execution_intents "
+            "(id, run_id, side, kind, idempotency_key, payload_json, status, "
+            "managed_order_id) VALUES "
+            "(1, 1, 'long', 'create_ordinary', 'price-depth-dependent', "
+            "'{\"managed_order_id\":1}', 'submitted', 1)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO execution_cycle_runtime "
+            "(side_cycle_id, rolling_base_batch_id, rolling_base_reference_quantity, "
+            "rolling_base_reference_average_price, rolling_base_refill_order_id) "
+            "VALUES (1, 1, ?, ?, 1)",
+            (one, price),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO cross_symbol_aggregate_groups "
+            "(id, strategy_group_id, owner_symbol_id, source_symbol_id, "
+            "target_symbol_id, source_run_id, source_cycle_id, source_batch_id, "
+            "target_cycle_id, source_contract, source_side, target_contract, "
+            "target_side, target_loss_layers, target_active_layers, "
+            "target_reference_version, config_version, selection_version, "
+            "selection_share, source_quantity, target_reference_quantity, "
+            "source_entry_price, target_reference_price, "
+            "source_contract_multiplier, target_contract_multiplier, "
+            "raw_target_quantity, target_quantity, source_notional_usdt) "
+            "VALUES (1, 1, 1, 1, 1, 1, 1, 1, 1, 'BTC_USDT', 'long', "
+            "'BTC_USDT', 'long', 1, 1, 1, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (one, one, one, price, price, one, one, one, one, price),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO group_target_selections "
+            "(id, strategy_group_id, selected_symbol_id, selected_contract, "
+            "selected_side, max_loss_layers, target_active_layers, "
+            "candidate_digest, selection_seed, candidate_material, "
+            "target_reference_version, version) VALUES "
+            "(1, 1, 1, 'BTC_USDT', 'long', 1, 1, ?, 7, "
+            "'BTC_USDT:long', 1, 3)",
+            ("a" * 64,),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO cross_symbol_aggregate_legs "
+            "(id, aggregate_group_id, role, contract, side, cycle_id, "
+            "planned_quantity, filled_quantity, client_tag) VALUES "
+            "(1, 1, 'source', 'BTC_USDT', 'long', 1, ?, ?, 't-depth-source'), "
+            "(2, 1, 'target', 'BTC_USDT', 'long', 1, ?, ?, 't-depth-target')",
+            (one, zero, one, zero),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO execution_quantity_locks "
+            "(id, strategy_group_id, aggregate_group_id, cycle_id, role, "
+            "contract, side, quantity, consumed_quantity) VALUES "
+            "(1, 1, 1, 1, 'source', 'BTC_USDT', 'long', ?, ?), "
+            "(2, 1, 1, 1, 'target', 'BTC_USDT', 'long', ?, ?)",
+            (one, zero, one, zero),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO cross_symbol_batch_allocations "
+            "(id, aggregate_group_id, leg_id, batch_id, planned_quantity, "
+            "applied_quantity) VALUES (1, 1, 1, 1, ?, ?)",
+            (one, one),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO cross_symbol_leg_fills "
+            "(id, aggregate_group_id, leg_id, source_namespace, fill_id, "
+            "quantity, price) VALUES "
+            "(1, 1, 1, 'terminal.cap.namespace', 'leg-fill-1', ?, ?)",
+            (one, price),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO market_engine_recovery_outcomes "
+            "(id, strategy_group_id, source_engine_generation, run_id, "
+            "candidate_intent_id, managed_order_id, outcome_kind, "
+            "outcome_identity, cumulative_quantity, terminal, "
+            "post_position_version, post_state_version, status) VALUES "
+            "(1, 1, 'depth-engine', 1, 1, 1, 'fill', "
+            "'order:1:kind:fill:cumulative:1:terminal:1', ?, 1, 2, 3, "
+            "'snapshot_absorbed')",
+            (one,),
+        )
+
+        preserved_tables = (
+            "managed_orders",
+            "group_target_selections",
+            "cross_symbol_aggregate_groups",
+            "execution_fills",
+            "execution_cycle_runtime",
+            "cross_symbol_aggregate_legs",
+            "execution_quantity_locks",
+            "cross_symbol_batch_allocations",
+            "cross_symbol_leg_fills",
+            "virtual_batches",
+            "execution_intents",
+            "market_engine_recovery_outcomes",
+        )
+
+        def durable_rows():
+            return {
+                table_name: connection.exec_driver_sql(
+                    f"SELECT * FROM {table_name} ORDER BY id"
+                ).all()
+                for table_name in preserved_tables
+            }
+
+        before = durable_rows()
+
+        command.upgrade(config, "20260831_24")
+
+        assert durable_rows() == before
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+        assert connection.exec_driver_sql("PRAGMA integrity_check").all() == [
+            ("ok",)
+        ]
+
+        command.downgrade(config, "20260829_23")
+
+        assert durable_rows() == before
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+        assert connection.exec_driver_sql("PRAGMA integrity_check").all() == [
+            ("ok",)
+        ]
+
+        command.upgrade(config, "20260831_24")
+
+        assert durable_rows() == before
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+        assert connection.exec_driver_sql("PRAGMA integrity_check").all() == [
+            ("ok",)
+        ]
+
+
 @pytest.mark.parametrize(
     "blocked_state",
     ("pending", "incremental_claimed", "batch_claimed", "pending_batch"),
