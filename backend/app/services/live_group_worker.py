@@ -194,6 +194,8 @@ class LiveGroupWorker:
                 raise GateStreamFailure(self._poison_reason)
             event = await self._hub.next_account_event()
             try:
+                if event.channel == "futures.balances":
+                    continue
                 async with self._execution_barrier:
                     try:
                         if event.contract is None:

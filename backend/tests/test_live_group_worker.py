@@ -508,6 +508,49 @@ async def test_account_private_recovery_stages_every_lane_then_audits_then_recov
 
 
 @pytest.mark.asyncio
+async def test_balance_private_event_is_observed_without_entering_execution_lanes() -> None:
+    execution_events: list[str] = []
+
+    async def apply_private(event: GateStreamEvent) -> None:
+        execution_events.append(event.channel)
+
+    btc = LiveSymbolExecutor(
+        contract="BTC_USDT",
+        decide=lambda _quote: (),
+        submit_market=lambda _signal: None,
+        apply_private=apply_private,
+    )
+    await btc.start()
+    hub = LiveMarketHub(
+        {"BTC_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    worker = LiveGroupWorker(group_id=1, hub=hub, executors=(btc,))
+    await hub.publish(
+        GateStreamEvent(
+            kind="private",
+            channel="futures.balances",
+            event="update",
+            occurred_at=NOW,
+            contract=None,
+            identifier="funding-balance-update",
+        )
+    )
+
+    task = asyncio.create_task(worker._dispatch_private())
+    try:
+        await asyncio.wait_for(hub.join_account_events(), timeout=0.2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert execution_events == []
+    assert worker.pause_reason is None
+
+
+@pytest.mark.asyncio
 async def test_startup_reconciliation_finishes_before_stream_subscription() -> None:
     order: list[str] = []
     stop = asyncio.Event()
