@@ -2545,6 +2545,337 @@ async def test_group_runtime_resets_reconnect_backoff_after_stream_is_ready(
     assert reconnect_attempts == [0, 0]
 
 
+@pytest.mark.asyncio
+async def test_group_runtime_suppresses_failure_when_disconnect_recovers_stably(
+    tmp_path, monkeypatch
+):
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+    stop = asyncio.Event()
+    generations = 0
+
+    class RecoveringStream:
+        async def observe(self, *, on_ready, **_kwargs):
+            nonlocal generations
+            generations += 1
+            on_ready()
+            if generations == 1:
+                raise GateStreamFailure("STREAM_DISCONNECTED")
+            await asyncio.sleep(0.3)
+            stop.set()
+
+    class Notifications:
+        def __init__(self) -> None:
+            self.failures: list[str] = []
+            self.recoveries = 0
+
+        def emit_failure(
+            self, error_code: str, _diagnostic_code: str | None = None
+        ) -> None:
+            self.failures.append(error_code)
+
+        def emit_recovered(self) -> None:
+            self.recoveries += 1
+
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "_STREAM_INCIDENT_ALERT_SECONDS",
+        0.2,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "_STREAM_STABLE_RECOVERY_SECONDS",
+        0.2,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module, "reconnect_delay", lambda _attempt: 0.001
+    )
+    notifications = Notifications()
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        holder_id="group-stable-recovery-test",
+        stream_factory=RecoveringStream,
+        notification_sink=notifications,
+    )
+
+    async def account(_connection, _contracts):
+        return "1", "key", "secret"
+
+    worker._account = account
+    await worker.run(stop)
+
+    assert generations == 2
+    assert notifications.failures == []
+    assert notifications.recoveries == 0
+
+
+@pytest.mark.asyncio
+async def test_group_runtime_emits_one_failure_for_sustained_stream_flapping(
+    tmp_path, monkeypatch
+):
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+    stop = asyncio.Event()
+    generations = 0
+
+    class FlappingStream:
+        async def observe(self, *, on_ready, **_kwargs):
+            nonlocal generations
+            generations += 1
+            on_ready()
+            await asyncio.sleep(0.006)
+            if generations >= 5:
+                stop.set()
+            raise GateStreamFailure("STREAM_DISCONNECTED")
+
+    class Notifications:
+        def __init__(self) -> None:
+            self.failures: list[str] = []
+            self.recoveries = 0
+
+        def emit_failure(
+            self, error_code: str, _diagnostic_code: str | None = None
+        ) -> None:
+            self.failures.append(error_code)
+
+        def emit_recovered(self) -> None:
+            self.recoveries += 1
+
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "_STREAM_INCIDENT_ALERT_SECONDS",
+        0.015,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "_STREAM_STABLE_RECOVERY_SECONDS",
+        0.02,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module, "reconnect_delay", lambda _attempt: 0.001
+    )
+    notifications = Notifications()
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        holder_id="group-stream-flapping-test",
+        stream_factory=FlappingStream,
+        notification_sink=notifications,
+    )
+
+    async def account(_connection, _contracts):
+        return "1", "key", "secret"
+
+    worker._account = account
+    await worker.run(stop)
+
+    assert generations == 5
+    assert notifications.failures == ["STREAM_DISCONNECTED"]
+    assert notifications.recoveries == 0
+
+
+@pytest.mark.asyncio
+async def test_group_runtime_emits_recovery_after_notified_incident_is_stable(
+    tmp_path, monkeypatch
+):
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+    stop = asyncio.Event()
+    generations = 0
+
+    class RecoveringStream:
+        async def observe(self, *, on_ready, **_kwargs):
+            nonlocal generations
+            generations += 1
+            if generations == 1:
+                raise GateStreamFailure("STREAM_DISCONNECTED")
+            on_ready()
+            await asyncio.sleep(0.06)
+            stop.set()
+
+    class Notifications:
+        def __init__(self) -> None:
+            self.failures: list[str] = []
+            self.recoveries = 0
+
+        def emit_failure(
+            self, error_code: str, _diagnostic_code: str | None = None
+        ) -> None:
+            self.failures.append(error_code)
+
+        def emit_recovered(self) -> None:
+            self.recoveries += 1
+
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "_STREAM_INCIDENT_ALERT_SECONDS",
+        0.01,
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "_STREAM_STABLE_RECOVERY_SECONDS",
+        0.03,
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module, "reconnect_delay", lambda _attempt: 0.02
+    )
+    notifications = Notifications()
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        holder_id="group-notified-recovery-test",
+        stream_factory=RecoveringStream,
+        notification_sink=notifications,
+    )
+
+    async def account(_connection, _contracts):
+        return "1", "key", "secret"
+
+    worker._account = account
+    await worker.run(stop)
+
+    assert generations == 2
+    assert notifications.failures == ["STREAM_DISCONNECTED"]
+    assert notifications.recoveries == 1
+
+
+@pytest.mark.asyncio
+async def test_group_runtime_cancels_pending_incident_notifications_on_shutdown(
+    tmp_path, monkeypatch
+):
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+    stop = asyncio.Event()
+    generations = 0
+
+    class StoppingStream:
+        async def observe(self, *, on_ready, **_kwargs):
+            nonlocal generations
+            generations += 1
+            on_ready()
+            if generations == 1:
+                raise GateStreamFailure("STREAM_DISCONNECTED")
+            await asyncio.sleep(0.005)
+            stop.set()
+
+    class Notifications:
+        def __init__(self) -> None:
+            self.failures: list[str] = []
+            self.recoveries = 0
+
+        def emit_failure(
+            self, error_code: str, _diagnostic_code: str | None = None
+        ) -> None:
+            self.failures.append(error_code)
+
+        def emit_recovered(self) -> None:
+            self.recoveries += 1
+
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "_STREAM_INCIDENT_ALERT_SECONDS",
+        0.05,
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "_STREAM_STABLE_RECOVERY_SECONDS",
+        0.05,
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module, "reconnect_delay", lambda _attempt: 0.001
+    )
+    notifications = Notifications()
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        holder_id="group-incident-shutdown-test",
+        stream_factory=StoppingStream,
+        notification_sink=notifications,
+    )
+
+    async def account(_connection, _contracts):
+        return "1", "key", "secret"
+
+    worker._account = account
+    await worker.run(stop)
+    await asyncio.sleep(0.06)
+
+    assert generations == 2
+    assert notifications.failures == []
+    assert notifications.recoveries == 0
+
+
+@pytest.mark.asyncio
+async def test_group_runtime_cancels_pending_recovery_after_notified_shutdown(
+    tmp_path, monkeypatch
+):
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+    stop = asyncio.Event()
+    generations = 0
+
+    class StoppingStream:
+        async def observe(self, *, on_ready, **_kwargs):
+            nonlocal generations
+            generations += 1
+            if generations == 1:
+                raise GateStreamFailure("STREAM_DISCONNECTED")
+            on_ready()
+            await asyncio.sleep(0.005)
+            stop.set()
+
+    class Notifications:
+        def __init__(self) -> None:
+            self.failures: list[str] = []
+            self.recoveries = 0
+
+        def emit_failure(
+            self, error_code: str, _diagnostic_code: str | None = None
+        ) -> None:
+            self.failures.append(error_code)
+
+        def emit_recovered(self) -> None:
+            self.recoveries += 1
+
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "_STREAM_INCIDENT_ALERT_SECONDS",
+        0.005,
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module,
+        "_STREAM_STABLE_RECOVERY_SECONDS",
+        0.05,
+    )
+    monkeypatch.setattr(
+        live_group_runtime_module, "reconnect_delay", lambda _attempt: 0.01
+    )
+    notifications = Notifications()
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        holder_id="group-notified-recovery-shutdown-test",
+        stream_factory=StoppingStream,
+        notification_sink=notifications,
+    )
+
+    async def account(_connection, _contracts):
+        return "1", "key", "secret"
+
+    worker._account = account
+    await worker.run(stop)
+    await asyncio.sleep(0.06)
+
+    assert generations == 2
+    assert notifications.failures == ["STREAM_DISCONNECTED"]
+    assert notifications.recoveries == 0
+
+
 def test_live_group_notification_sink_persists_formal_stream_failure(tmp_path):
     database, _ids, _settings = _prepare_live_group(tmp_path, "group_shadow")
     with database.session() as session:
@@ -2570,6 +2901,34 @@ def test_live_group_notification_sink_persists_formal_stream_failure(tmp_path):
     assert event.environment == "live"
     assert event.event_code == "live_group_stream_disconnected"
     assert "STREAM_PROTOCOL" in event.body
+    assert event.status == "pending"
+
+
+def test_live_group_notification_sink_persists_stable_stream_recovery(tmp_path):
+    database, _ids, _settings = _prepare_live_group(tmp_path, "group_shadow")
+    with database.session() as session:
+        session.add(
+            NotificationSetting(
+                id=1,
+                enabled=True,
+                token_encrypted="encrypted-fixture-token",
+                token_masked="••••test",
+                network_enabled=True,
+            )
+        )
+        session.commit()
+
+    sink = live_group_runtime_module.LiveGroupNotificationSink(database)
+    sink.emit_recovered()
+
+    with database.session() as session:
+        event = session.scalar(select(NotificationOutbox))
+
+    assert event is not None
+    assert event.category == "network"
+    assert event.environment == "live"
+    assert event.event_code == "live_group_stream_recovered"
+    assert "已稳定恢复" in event.body
     assert event.status == "pending"
 
 

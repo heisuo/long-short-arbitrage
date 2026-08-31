@@ -92,6 +92,11 @@ _SERVICE_STREAM_FAILURES = frozenset(
         "GROUP_EVENT_CONSUMER",
     }
 )
+_DEBOUNCED_NETWORK_STREAM_FAILURES = frozenset(
+    {"STREAM_DISCONNECTED", "STREAM_STALE"}
+)
+_STREAM_INCIDENT_ALERT_SECONDS = 15.0
+_STREAM_STABLE_RECOVERY_SECONDS = 15.0
 _ACTIVE_SYMBOL_STATES = frozenset(
     {
         "start_requested",
@@ -269,6 +274,8 @@ class _NotificationSink(Protocol):
         self, error_code: str, diagnostic_code: str | None = None
     ) -> None: ...
 
+    def emit_recovered(self) -> None: ...
+
 
 class LiveGroupNotificationSink:
     def __init__(self, database: Database) -> None:
@@ -327,6 +334,23 @@ class LiveGroupNotificationSink:
                         if callback_failure
                         else "执行器已暂停开平仓并自动重新连接，请关注恢复状态"
                     ),
+                    evictable=True,
+                ),
+            )
+            session.commit()
+
+    def emit_recovered(self) -> None:
+        with self._database.session() as session:
+            enqueue_notification(
+                session,
+                NotificationEvent(
+                    category="network",
+                    notification_type="network",
+                    environment="live",
+                    event_code="live_group_stream_recovered",
+                    headline="Gate 实盘行情已恢复",
+                    summary="Gate 实盘行情连接和全部订阅已稳定恢复",
+                    action="执行器已重新对账并恢复实时监测",
                     evictable=True,
                 ),
             )
@@ -1847,6 +1871,7 @@ class LiveGroupExecutionWorker:
         local_stop: asyncio.Event,
         ready: asyncio.Event | None = None,
         acknowledged: asyncio.Event | None = None,
+        stream_ready_callback: Callable[[], None] | None = None,
         include_public_channels: bool = True,
         execution_fence: ExecutionFence | None = None,
     ) -> None:
@@ -1866,6 +1891,8 @@ class LiveGroupExecutionWorker:
                 ready.set()
             if acknowledged is not None:
                 acknowledged.set()
+            if stream_ready_callback is not None:
+                stream_ready_callback()
 
         def on_message(_at) -> None:
             # Runtime health is about local receipt freshness. Gate channel
@@ -1973,6 +2000,84 @@ class LiveGroupExecutionWorker:
         renewal = asyncio.create_task(self._renew(stop, lost))
         attempt = 0
         failed = False
+        incident_active = False
+        incident_notified = False
+        incident_started_at: float | None = None
+        incident_error_code = "STREAM_DISCONNECTED"
+        incident_diagnostic_code: str | None = None
+        incident_alert_task: asyncio.Task[None] | None = None
+        stable_recovery_task: asyncio.Task[None] | None = None
+
+        def emit_incident_failure() -> None:
+            nonlocal incident_notified
+            if not incident_active or incident_notified:
+                return
+            try:
+                self._notifications.emit_failure(
+                    incident_error_code, incident_diagnostic_code
+                )
+            except Exception:
+                pass
+            incident_notified = True
+
+        async def emit_incident_failure_after_delay(delay: float) -> None:
+            await asyncio.sleep(delay)
+            if stable_recovery_task is not None and not stable_recovery_task.done():
+                return
+            emit_incident_failure()
+
+        def schedule_incident_alert() -> None:
+            nonlocal incident_alert_task
+            if (
+                not incident_active
+                or incident_notified
+                or incident_started_at is None
+                or (
+                    incident_alert_task is not None
+                    and not incident_alert_task.done()
+                )
+            ):
+                return
+            remaining = max(
+                0.0,
+                _STREAM_INCIDENT_ALERT_SECONDS
+                - (time.monotonic() - incident_started_at),
+            )
+            if remaining == 0:
+                emit_incident_failure()
+                return
+            incident_alert_task = asyncio.create_task(
+                emit_incident_failure_after_delay(remaining)
+            )
+
+        async def confirm_stable_recovery() -> None:
+            nonlocal incident_active, incident_notified
+            nonlocal incident_started_at, incident_alert_task
+            await asyncio.sleep(_STREAM_STABLE_RECOVERY_SECONDS)
+            if not incident_active:
+                return
+            alert_task = incident_alert_task
+            incident_alert_task = None
+            if alert_task is not None:
+                alert_task.cancel()
+                await asyncio.gather(alert_task, return_exceptions=True)
+            if incident_notified:
+                try:
+                    self._notifications.emit_recovered()
+                except Exception:
+                    pass
+            incident_active = False
+            incident_notified = False
+            incident_started_at = None
+
+        def stream_became_ready() -> None:
+            nonlocal stable_recovery_task
+            if not incident_active:
+                return
+            if stable_recovery_task is not None:
+                stable_recovery_task.cancel()
+            stable_recovery_task = asyncio.create_task(confirm_stable_recovery())
+
         try:
             while not stop.is_set() and not lost.is_set():
                 self._runtime.transition(self._holder, "reconciling")
@@ -2075,6 +2180,7 @@ class LiveGroupExecutionWorker:
                             local_stop=local_stop,
                             ready=stream_ready,
                             acknowledged=stream_acknowledged,
+                            stream_ready_callback=stream_became_ready,
                         )
                     else:
                         lanes = await self._build_lanes(
@@ -2103,6 +2209,7 @@ class LiveGroupExecutionWorker:
                                 local_stop=observed_stop,
                                 ready=stream_ready,
                                 acknowledged=stream_acknowledged,
+                                stream_ready_callback=stream_became_ready,
                                 include_public_channels=(
                                     self._settings.market_engine_mode != "rust"
                                 ),
@@ -2203,6 +2310,8 @@ class LiveGroupExecutionWorker:
                 except GateStreamFailure as error:
                     if stream_acknowledged.is_set():
                         attempt = 0
+                    if stable_recovery_task is not None:
+                        stable_recovery_task.cancel()
                     self._runtime.transition(
                         self._holder,
                         "paused",
@@ -2210,12 +2319,21 @@ class LiveGroupExecutionWorker:
                         active_contracts=len(contracts),
                         error_code=error.code,
                     )
-                    try:
-                        self._notifications.emit_failure(
-                            error.code, error.diagnostic_code
-                        )
-                    except Exception:
-                        pass
+                    if error.code in _DEBOUNCED_NETWORK_STREAM_FAILURES:
+                        incident_error_code = error.code
+                        incident_diagnostic_code = error.diagnostic_code
+                        if not incident_active:
+                            incident_active = True
+                            incident_notified = False
+                            incident_started_at = time.monotonic()
+                        schedule_incident_alert()
+                    else:
+                        try:
+                            self._notifications.emit_failure(
+                                error.code, error.diagnostic_code
+                            )
+                        except Exception:
+                            pass
                     attempt += 1
                 finally:
                     local_stop.set()
@@ -2227,6 +2345,10 @@ class LiveGroupExecutionWorker:
                     cleanup_tasks = [watcher]
                     if lane_renewal is not None:
                         cleanup_tasks.append(lane_renewal)
+                    if stable_recovery_task is not None:
+                        stable_recovery_task.cancel()
+                        cleanup_tasks.append(stable_recovery_task)
+                        stable_recovery_task = None
                     await asyncio.gather(*cleanup_tasks, return_exceptions=True)
                     await self._close_lanes(lanes)
                 if not stop.is_set() and not lost.is_set() and attempt:
@@ -2248,6 +2370,17 @@ class LiveGroupExecutionWorker:
                 pass
             raise
         finally:
+            for incident_task in (incident_alert_task, stable_recovery_task):
+                if incident_task is not None:
+                    incident_task.cancel()
+            await asyncio.gather(
+                *(
+                    task
+                    for task in (incident_alert_task, stable_recovery_task)
+                    if task is not None
+                ),
+                return_exceptions=True,
+            )
             renewal.cancel()
             await asyncio.gather(renewal, return_exceptions=True)
             try:
