@@ -118,3 +118,47 @@ docker compose -p gate-quant-console up -d --no-build --force-recreate worker
 After rollback, require healthy API/Rust/web containers, a fresh worker heartbeat and
 WebSocket timestamp, Gate/local quantity equality, no unmanaged order, SQLite
 `quick_check=ok`, and database revision 23 before restoring write authority.
+
+## Funding-balance callback hotfix
+
+A production callback fault at 2026-08-31 08:00:04 (Asia/Shanghai), notification
+514, was traced to a `futures.balances` private WebSocket update emitted immediately
+after the SOXL funding-book entries.  Gate recorded two funding balance changes at
+08:00:03 but no fill, order, or position change.  The account-scoped balance event
+had no contract, so the group dispatcher incorrectly fanned it into every symbol
+execution lane.  That made a non-execution event enter fill recovery, position
+audit, and Rust recovery and poisoned the private callback consumer.
+
+Commit `cba39cf1929327704ad2be8c931a518635dcd8c1` keeps balance updates in the
+private WebSocket ingestion/liveness path but acknowledges them before the execution
+barrier.  Order, user-trade, and position events retain the existing serialized
+execution and group-audit path.
+
+The regression test was observed failing before the implementation because
+`futures.balances` reached the real symbol executor.  It passed after the minimal
+route fix.  The five directly related suites passed 236 tests, the complete backend
+suite passed 2589 tests in 27 minutes 52 seconds, Python compilation exited zero,
+and `git diff --check` found no patch errors.
+
+The hotfix was promoted from immutable source
+`/opt/gate-quant-releases/cba39cf1929327704ad2be8c931a518635dcd8c1` with source
+archive SHA-256 `ff7009a7ceae4f4a0fdd2be691397d5a6eb1bfbd7a8fab5c67e1eddc06068c1f`.
+Only the backend image changed:
+
+- New backend image: `sha256:092e08fa1226e2bd0c783cea8c60d7e6e04b1cf25215d3e5f9e7a71ef4a55702`
+- Rollback tag `gate-quant-console-backend:rollback-pre-cba39cf`:
+  `sha256:1745a94c602b7a501c99cfdcc3f289db2de54b00b9fc2eddc53c1b7cb1ffa78a`
+- Pre-hotfix database backup:
+  `/data/backups/gate_quant-20260831T043917Z-pre-balance-hotfix.db`
+- Backup SHA-256: `7ffc3bb6c15896e4c187256a5aefd7bcba3773223da291c5e9d63561b169b073`
+
+Before and after the guarded worker stop, Gate held SOXL long 251 and short 40,
+matching the local authoritative ledger; Gate had zero ordinary and zero conditional
+orders, and the local ledger had zero unresolved managed orders.  The old worker
+exited with code zero.  The replacement worker entered `observing` with one run,
+one contract, zero REST failures, no error code, and advancing heartbeat/WS times.
+API, web, and Rust health checks passed, SQLite `quick_check` returned `ok`, worker
+restart count remained zero, worker logs contained no new error, and the latest
+notification remained 514.  Stopping the old control client caused the Rust engine's
+documented control-disconnect exit and one automatic restart; the replacement was
+healthy before the new worker restored execution.
