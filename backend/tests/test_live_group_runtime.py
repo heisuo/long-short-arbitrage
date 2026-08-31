@@ -2876,6 +2876,52 @@ async def test_group_runtime_cancels_pending_recovery_after_notified_shutdown(
     assert notifications.recoveries == 0
 
 
+@pytest.mark.asyncio
+async def test_group_runtime_suppresses_callback_failure_during_planned_shutdown(
+    tmp_path,
+):
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+    stop = asyncio.Event()
+
+    class StoppingStream:
+        async def observe(self, *, on_ready, **_kwargs):
+            on_ready()
+            stop.set()
+            raise GateStreamFailure(
+                "STREAM_CALLBACK", diagnostic_code="EXECUTION_FENCE_CLOSED"
+            )
+
+    class Notifications:
+        def __init__(self) -> None:
+            self.failures: list[str] = []
+
+        def emit_failure(
+            self, error_code: str, _diagnostic_code: str | None = None
+        ) -> None:
+            self.failures.append(error_code)
+
+        def emit_recovered(self) -> None:
+            raise AssertionError("planned shutdown must not emit recovery")
+
+    notifications = Notifications()
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        holder_id="group-planned-shutdown-test",
+        stream_factory=StoppingStream,
+        notification_sink=notifications,
+    )
+
+    async def account(_connection, _contracts):
+        return "1", "key", "secret"
+
+    worker._account = account
+    await worker.run(stop)
+
+    assert notifications.failures == []
+
+
 def test_live_group_notification_sink_persists_formal_stream_failure(tmp_path):
     database, _ids, _settings = _prepare_live_group(tmp_path, "group_shadow")
     with database.session() as session:

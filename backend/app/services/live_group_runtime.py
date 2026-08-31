@@ -2308,6 +2308,9 @@ class LiveGroupExecutionWorker:
                             raise LiveExecutionError("execution_lease_lost")
                     attempt = 0
                 except GateStreamFailure as error:
+                    if stop.is_set():
+                        attempt = 0
+                        continue
                     if stream_acknowledged.is_set():
                         attempt = 0
                     if stable_recovery_task is not None:
