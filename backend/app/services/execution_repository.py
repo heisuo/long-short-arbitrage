@@ -6237,12 +6237,33 @@ class ExecutionRepository:
                 ],
             }
             try:
-                base_refill_limit = (
-                    None
-                    if candidate.purpose != "base_refill"
-                    else Decimal(
-                        candidate.calculation_evidence.target_reference_price
+                base_refill_reference = (
+                    Decimal(candidate.calculation_evidence.target_reference_price)
+                    if candidate.purpose == "base_refill"
+                    else None
+                )
+                base_refill_market = (
+                    base_refill_reference is not None
+                    and candidate.calculation_evidence.callback_price is not None
+                    and (
+                        (
+                            candidate.side == "buy"
+                            and Decimal(candidate.calculation_evidence.callback_price)
+                            < base_refill_reference
+                        )
+                        or (
+                            candidate.side == "sell"
+                            and Decimal(candidate.calculation_evidence.callback_price)
+                            > base_refill_reference
+                        )
                     )
+                )
+                # Once the executable price has crossed the frozen anchor, the
+                # resting GTC that originally owned this deficit should already
+                # have filled.  Recovery must catch up immediately: resubmitting
+                # the remote anchor can exceed Gate's mark-price deviation band.
+                base_refill_limit = (
+                    None if base_refill_market else base_refill_reference
                 )
                 prepared = self.prepare_ordinary_order_create(
                     run.id,
@@ -6281,7 +6302,10 @@ class ExecutionRepository:
                     market_engine_binding=binding,
                     limit_price=base_refill_limit,
                     time_in_force=(
-                        "gtc" if candidate.purpose == "base_refill" else "ioc"
+                        "gtc"
+                        if candidate.purpose == "base_refill"
+                        and not base_refill_market
+                        else "ioc"
                     ),
                 )
             except (

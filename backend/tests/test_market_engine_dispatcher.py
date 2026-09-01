@@ -911,6 +911,80 @@ def test_repository_base_refill_deltas_persist_atomic_cumulative_outcomes(
     assert all(item.receipt_payload_json is not None for item in outcomes)
 
 
+@pytest.mark.parametrize(
+    ("contract", "side", "callback_price"),
+    (
+        ("BTC_USDT", "buy", "100.000000000000000000"),
+        ("ETH_USDT", "sell", "102.000000000000000000"),
+    ),
+)
+def test_repository_uses_ioc_for_base_refill_after_anchor_was_already_crossed(
+    tmp_path,
+    contract,
+    side,
+    callback_price,
+) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    cycle_id = ids[f"{contract}:cycle"]
+    batch_id = ids[f"{contract}:batch:1"]
+    with database.session() as session:
+        base = session.get(VirtualBatch, batch_id)
+        base.original_quantity = Decimal("20")
+        base.remaining_quantity = Decimal("1")
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == cycle_id
+            )
+        )
+        runtime.rolling_base_batch_id = batch_id
+        runtime.rolling_base_reference_quantity = Decimal("20")
+        runtime.rolling_base_reference_average_price = Decimal("101")
+        session.commit()
+
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        f"gen-crossed-refill-{side}",
+        candidate(
+            candidate_id=f"cand-crossed-refill-{side}",
+            trigger_identity=f"trigger-crossed-refill-{side}",
+            purpose="base_refill",
+            contract=contract,
+            side=side,
+            quantity="19.000000000000000000",
+            reduce_only=False,
+            layer_no=1,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+            calculation_evidence=replace(
+                candidate().calculation_evidence,
+                callback_price=callback_price,
+                target_reference_price="101.000000000000000000",
+                batch_ids=(str(batch_id),),
+            ),
+        ),
+        holder_id="order-worker",
+    )
+
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == cycle_id
+            )
+        )
+        payload = json.loads(intent.payload_json)
+
+    assert order.kind == "ordinary"
+    assert order.trigger_price is None
+    assert payload["price"] == "0"
+    assert payload["tif"] == "ioc"
+    assert runtime.rolling_base_refill_order_id == order.id
+
+
 def test_repository_prepares_cancel_only_for_the_bound_refill_order(tmp_path) -> None:
     database, ids, repository = repository_context(
         tmp_path, canonical_namespace=True
