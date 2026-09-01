@@ -14110,7 +14110,10 @@ def _install_intent_dispatch_protocol():
             order = session.get(ManagedOrder, managed_order_id)
             if intent is None or order is None:
                 raise RepositoryNotFound("execution intent or managed order was not found")
-            if order.purpose == "cross_take_profit":
+            if (
+                order.purpose == "cross_take_profit"
+                and order.kind == "price_triggered"
+            ):
                 if not _cross_price_order_pair_ready_in_session(session, order):
                     raise StateConflict(
                         "cross take-profit pair is not ready for dispatch"

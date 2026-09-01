@@ -1769,10 +1769,12 @@ def test_repository_duplicate_rejects_changed_frozen_plan_without_mutation(
         assert session.scalar(select(func.count()).select_from(ExecutionIntent)) == 1
 
 
-def test_repository_same_symbol_plan_resolves_only_exact_installed_row(
+def test_repository_same_symbol_ioc_resolves_allocation_and_begins_dispatch(
     tmp_path,
 ) -> None:
-    database, ids, repository = repository_context(tmp_path)
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
     with database.session() as session:
         opposite = SideCycle(
             run_id=ids["BTC_USDT:run"],
@@ -1876,6 +1878,20 @@ def test_repository_same_symbol_plan_resolves_only_exact_installed_row(
             intent_id=f"intent:{prepared_value.intent_id}",
         ),
     )
+    permit = repository.begin_intent_dispatch(
+        prepared_value.intent_id,
+        prepared_value.managed_order_id,
+        "order-worker",
+        expected_intent_version=prepared_value.intent_version,
+        expected_order_version=prepared_value.managed_order_version,
+    )
+    dispatch = repository.inspect_intent_dispatch(permit)
+
+    assert dispatch.kind == "create_ordinary"
+    with database.session() as session:
+        assert session.get(ExecutionIntent, prepared_value.intent_id).status == (
+            "dispatching"
+        )
 
 
 def test_repository_dispatch_binding_preserves_full_frozen_candidate(tmp_path) -> None:
