@@ -13,9 +13,11 @@ from app.models import (
     ExecutionCycleRuntime,
     ExecutionQuantityLock,
     GroupTargetSelection,
+    SideCycle,
     StrategyGroup,
     VirtualBatch,
 )
+from app.services.execution_repository import ExecutionRepository
 from app.services.group_aggregation_repository import (
     FrozenCrossSymbolAllocation,
     CrossSymbolTrackingPlan,
@@ -114,6 +116,64 @@ def test_rebuildable_metric_checkpoint_does_not_advance_safety_version(tmp_path)
     assert persisted.version == group.version
     assert persisted.current_profit_rate == Decimal("20.392156862745098039")
     assert persisted.active_tier == 4
+
+
+def test_runtime_restart_resets_persisted_trailing_trackers(tmp_path) -> None:
+    database, ids = cross_symbol_context(tmp_path)
+    aggregation = GroupAggregationRepository(database)
+    tracked = aggregation.upsert_tracking_group(plan(ids))
+    tracked, fired = aggregation.advance_tracking_metrics(
+        tracked.id,
+        expected_version=tracked.version,
+        source_pnl_usdt=Decimal("0.04"),
+        target_pnl_usdt=Decimal("0"),
+        combined_pnl_usdt=Decimal("0.04"),
+        current_profit_rate=Decimal("2"),
+    )
+    assert fired is False
+    with database.session() as session:
+        strategy_group = session.get(StrategyGroup, ids["group"])
+        original_group_version = strategy_group.version
+        for cycle in session.scalars(select(SideCycle)).all():
+            cycle.armed = True
+            cycle.extremum_price = Decimal("90")
+            cycle.peak_profit_rate = Decimal("2")
+            cycle.active_tier = 1
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime).where(
+                    ExecutionCycleRuntime.side_cycle_id == cycle.id
+                )
+            )
+            runtime.replenishment_armed = True
+            runtime.replenishment_target_price = Decimal("90.9")
+            runtime.active_tier_snapshot = 1
+            runtime.take_profit_target_price = Decimal("101.7")
+            runtime.take_profit_peak_price = Decimal("102")
+        session.commit()
+
+    reset_count = ExecutionRepository(database).reset_group_trailing_trackers(
+        ids["group"]
+    )
+
+    assert reset_count >= 3
+    with database.session() as session:
+        assert session.get(StrategyGroup, ids["group"]).version == original_group_version
+        for cycle in session.scalars(select(SideCycle)).all():
+            assert cycle.armed is False
+            assert cycle.extremum_price is None
+            assert cycle.peak_profit_rate == Decimal("0")
+            assert cycle.active_tier is None
+        for runtime in session.scalars(select(ExecutionCycleRuntime)).all():
+            assert runtime.replenishment_armed is False
+            assert runtime.replenishment_target_price is None
+            assert runtime.active_tier_snapshot is None
+            assert runtime.take_profit_target_price is None
+            assert runtime.take_profit_peak_price is None
+        group = session.get(CrossSymbolAggregateGroup, tracked.id)
+        assert group.status == "tracking"
+        assert group.active_tier is None
+        assert group.peak_profit_rate == Decimal("0")
+        assert group.trigger_profit_rate is None
 
 
 def test_stale_metric_checkpoint_is_ignored_after_freeze(tmp_path) -> None:

@@ -1110,7 +1110,66 @@ fn strategy_audit_exposes_live_dynamic_layer_and_trigger_trackers() {
 }
 
 #[test]
-fn strategy_audit_uses_selected_target_plan_for_a_partial_rolling_base() {
+fn fresh_engine_generation_discards_persisted_trailing_extrema() {
+    let mut snapshot = same_symbol_aggregate_snapshot("gen-restart");
+    snapshot.cycles[0].armed = true;
+    snapshot.cycles[0].extremum_price = Some(fixed("90"));
+    snapshot.cycles[0].peak_profit_rate = fixed("5");
+    snapshot.cycles[0].active_tier = Some(4);
+    snapshot.cycle_trackers[0].replenishment_armed = true;
+    snapshot.cycle_trackers[0].replenishment_target_price = Some(fixed("90.9"));
+    snapshot.cycle_trackers[0].active_tier_snapshot = Some(4);
+    snapshot.cycle_trackers[0].take_profit_target_price = Some(fixed("104.5"));
+    snapshot.same_symbol_aggregate_groups[0].active_tier = Some(4);
+    snapshot.same_symbol_aggregate_groups[0].peak_profit_rate = fixed("5");
+    snapshot.same_symbol_aggregate_groups[0].trigger_price = Some(fixed("104.5"));
+
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+
+    let strategy = engine
+        .strategy_audits()
+        .unwrap()
+        .into_iter()
+        .find(|audit| audit.side == "long")
+        .unwrap();
+    assert!(!strategy.replenishment_armed);
+    assert_eq!(strategy.replenishment_peak, None);
+    assert_eq!(strategy.take_profit_tier, None);
+    assert_eq!(strategy.take_profit_peak_rate, fixed("0"));
+    assert_eq!(strategy.take_profit_callback_price, None);
+
+    let aggregate = engine.aggregate_audits().unwrap().remove(0);
+    assert_eq!(aggregate.active_tier, None);
+    assert_eq!(aggregate.peak_rate, fixed("0"));
+    assert_eq!(aggregate.trigger_rate, None);
+}
+
+#[test]
+fn first_quote_after_restart_becomes_the_new_replenishment_extremum() {
+    let mut snapshot = one_symbol_snapshot("gen-restart", "running", true);
+    snapshot.cycles[0].armed = true;
+    snapshot.cycles[0].extremum_price = Some(fixed("90"));
+    snapshot.cycle_trackers[0].replenishment_armed = true;
+    snapshot.cycle_trackers[0].replenishment_target_price = Some(fixed("90.9"));
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+
+    assert!(
+        engine
+            .process_batch(vec![bbo(1, "SOXL_USDT", "91", "91")])
+            .unwrap()
+            .is_empty(),
+        "the stale pre-restart extremum must not fire a replenishment"
+    );
+    let audit = engine.strategy_audits().unwrap().remove(0);
+    assert!(audit.replenishment_armed);
+    assert_eq!(audit.replenishment_peak, Some(fixed("91")));
+    assert_eq!(audit.replenishment_callback_price, Some(fixed("91.91")));
+}
+
+#[test]
+fn strategy_audit_discards_persisted_target_peak_on_restart() {
     let mut snapshot = terminal_cross_symbol_snapshot();
     snapshot.cycles[1].peak_profit_rate = fixed("5");
     snapshot.cycles[1].active_tier = Some(4);
@@ -1120,7 +1179,7 @@ fn strategy_audit_uses_selected_target_plan_for_a_partial_rolling_base() {
     let mut engine = StrategyEngine::new();
     engine.install_snapshot(snapshot).unwrap();
     let _ = engine
-        .process_batch(vec![bbo(1, "BTC_USDT", "95", "95")])
+        .process_batch(vec![bbo(1, "BTC_USDT", "110", "110")])
         .unwrap();
 
     let audit = engine
@@ -1129,11 +1188,8 @@ fn strategy_audit_uses_selected_target_plan_for_a_partial_rolling_base() {
         .into_iter()
         .find(|audit| audit.contract == "BTC_USDT" && audit.side == "long")
         .unwrap();
-    assert_eq!(audit.take_profit_tier, Some(4));
-    assert!(
-        audit.take_profit_callback_price.is_some(),
-        "selected target audit must use the executable rounded rolling-base plan"
-    );
+    assert_eq!(audit.take_profit_tier, None);
+    assert_eq!(audit.take_profit_callback_price, None);
 }
 
 #[test]
@@ -2899,8 +2955,6 @@ fn replenishment_respects_symbol_max_layers() {
 #[test]
 fn rolling_base_deficit_immediately_emits_a_resting_base_refill_candidate() {
     let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
-    snapshot.symbols[0].cross_first_order_aggregate_enabled = true;
-    snapshot.run_trackers[0].cross_first_order_aggregate_status = "enabled".to_owned();
     snapshot.positions[0].local_long_size = fixed("0.5");
     snapshot.positions[0].local_long_average_price = Some(fixed("100"));
     snapshot.positions[0].gate_long_size = Some(fixed("0.5"));
@@ -2917,6 +2971,158 @@ fn rolling_base_deficit_immediately_emits_a_resting_base_refill_candidate() {
     assert_eq!(candidates[0].quantity, fixed("0.5"));
     assert!(!candidates[0].reduce_only);
     assert_eq!(candidates[0].layer_no, 1);
+}
+
+#[test]
+fn incomplete_long_base_above_anchor_skips_refill_and_exits_actual_quantity() {
+    let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
+    snapshot.positions[0].local_long_size = fixed("0.5");
+    snapshot.positions[0].local_long_average_price = Some(fixed("100"));
+    snapshot.positions[0].gate_long_size = Some(fixed("0.5"));
+    snapshot.virtual_batches[0].remaining_quantity = fixed("0.5");
+    snapshot.contracts[0].quantity_min = fixed("0.1");
+    snapshot.contracts[0].quantity_step = fixed("0.1");
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+
+    assert!(
+        engine
+            .process_batch(vec![bbo(1, "SOXL_USDT", "105", "105")])
+            .unwrap()
+            .is_empty(),
+        "a profitable incomplete long base must not be refilled"
+    );
+    let candidates = engine
+        .process_batch(vec![bbo(2, "SOXL_USDT", "102", "102")])
+        .unwrap();
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "take_profit");
+    assert_eq!(candidates[0].side, "sell");
+    assert_eq!(candidates[0].quantity, fixed("0.5"));
+}
+
+#[test]
+fn incomplete_short_base_below_anchor_skips_refill_and_exits_actual_quantity() {
+    let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
+    snapshot.symbols[0].direction = "short".to_owned();
+    snapshot.cycles[0].side = "short".to_owned();
+    snapshot.positions[0].local_long_size = fixed("0");
+    snapshot.positions[0].local_long_average_price = None;
+    snapshot.positions[0].gate_long_size = Some(fixed("0"));
+    snapshot.positions[0].gate_long_entry_price = None;
+    snapshot.positions[0].local_short_size = fixed("0.5");
+    snapshot.positions[0].local_short_average_price = Some(fixed("100"));
+    snapshot.positions[0].gate_short_size = Some(fixed("0.5"));
+    snapshot.positions[0].gate_short_entry_price = Some(fixed("100"));
+    snapshot.virtual_batches[0].remaining_quantity = fixed("0.5");
+    snapshot.contracts[0].quantity_min = fixed("0.1");
+    snapshot.contracts[0].quantity_step = fixed("0.1");
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+
+    assert!(
+        engine
+            .process_batch(vec![bbo(1, "SOXL_USDT", "95", "95")])
+            .unwrap()
+            .is_empty(),
+        "a profitable incomplete short base must not be refilled"
+    );
+    let candidates = engine
+        .process_batch(vec![bbo(2, "SOXL_USDT", "98", "98")])
+        .unwrap();
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "take_profit");
+    assert_eq!(candidates[0].side, "buy");
+    assert_eq!(candidates[0].quantity, fixed("0.5"));
+}
+
+fn selected_long_with_tail(remaining_base: &str) -> StateSnapshot {
+    let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
+    snapshot.cross_symbol_aggregate_enabled = true;
+    snapshot.cycles[0].next_layer = 2;
+    snapshot.positions[0].local_long_size = fixed(if remaining_base == "2" { "3" } else { "2" });
+    snapshot.positions[0].local_long_average_price = Some(fixed("100"));
+    snapshot.positions[0].gate_long_size = Some(snapshot.positions[0].local_long_size);
+    snapshot.positions[0].gate_long_entry_price = Some(fixed("100"));
+    snapshot.virtual_batches[0].original_quantity = fixed("2");
+    snapshot.virtual_batches[0].remaining_quantity = fixed(remaining_base);
+    snapshot.cycle_trackers[0].rolling_base_reference_quantity = Some(fixed("2"));
+    snapshot.virtual_batches.push(VirtualBatchSnapshot {
+        id: 402,
+        cycle_id: 201,
+        sequence_no: 2,
+        layer_no: 1,
+        source_order_id: 602,
+        original_quantity: fixed("1"),
+        remaining_quantity: fixed("1"),
+        average_price: fixed("100"),
+    });
+    snapshot.target_selections.push(TargetSelectionSnapshot {
+        id: 701,
+        symbol_id: 1,
+        contract: "SOXL_USDT".to_owned(),
+        side: "long".to_owned(),
+        max_loss_layers: 2,
+        target_active_layers: 2,
+        candidate_digest: "1c7760efc5c2d7c327829e22d35409f91686645c0b4eb1fd147063048b341d55"
+            .to_owned(),
+        selection_seed: 0,
+        candidate_material: "SOXL_USDT:long".to_owned(),
+        target_reference_version: 1,
+        version: 1,
+    });
+    snapshot
+}
+
+#[test]
+fn selected_incomplete_base_on_profit_side_uses_tail_only_take_profit() {
+    let mut engine = StrategyEngine::new();
+    engine
+        .install_snapshot(selected_long_with_tail("1"))
+        .unwrap();
+
+    assert!(
+        engine
+            .process_batch(vec![bbo(1, "SOXL_USDT", "105", "105")])
+            .unwrap()
+            .is_empty()
+    );
+    let candidates = engine
+        .process_batch(vec![bbo(2, "SOXL_USDT", "102", "102")])
+        .unwrap();
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "take_profit");
+    assert_eq!(candidates[0].quantity, fixed("1"));
+    assert_eq!(candidates[0].calculation_evidence.batch_ids, vec!["402"]);
+}
+
+#[test]
+fn selected_full_base_on_profit_side_keeps_normal_aggregate_take_profit() {
+    let mut engine = StrategyEngine::new();
+    engine
+        .install_snapshot(selected_long_with_tail("2"))
+        .unwrap();
+
+    assert!(
+        engine
+            .process_batch(vec![bbo(1, "SOXL_USDT", "105", "105")])
+            .unwrap()
+            .is_empty()
+    );
+    let candidates = engine
+        .process_batch(vec![bbo(2, "SOXL_USDT", "102", "102")])
+        .unwrap();
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "take_profit");
+    assert_eq!(candidates[0].quantity, fixed("2"));
+    assert_eq!(
+        candidates[0].calculation_evidence.batch_ids,
+        vec!["401", "402"]
+    );
 }
 
 #[test]

@@ -2194,6 +2194,14 @@ class LiveGroupExecutionWorker:
                         if not lanes:
                             local_stop.set()
                             continue
+                        # Lane preparation completes managed-order/fill recovery.
+                        # Only after that durable reconciliation boundary do we
+                        # discard quote-derived extrema from the prior runtime.
+                        # The first fresh quote below therefore establishes the
+                        # new callback baseline for both Python and Rust modes.
+                        self._repository.reset_group_trailing_trackers(
+                            self._group_id
+                        )
                         lane_renewal = asyncio.create_task(
                             self._renew_lane_leases(
                                 lanes,

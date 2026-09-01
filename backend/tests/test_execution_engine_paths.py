@@ -332,7 +332,9 @@ def test_take_profit_order_has_priority_over_replenishment_write() -> None:
     assert decision.actions[0].purpose == "take_profit"
 
 
-def _capacity_state(side: Side, market: str) -> tuple:
+def _capacity_state(
+    side: Side, market: str, *, base_remaining: str = "8"
+) -> tuple:
     base_price, tail_price = (
         ("100", "90") if side is Side.LONG else ("100", "110")
     )
@@ -344,7 +346,7 @@ def _capacity_state(side: Side, market: str) -> tuple:
         rolling_base_reference_quantity=D("8"),
         rolling_base_reference_average_price=D(base_price),
         batches=(
-            batch(1, 1, "8", "8", base_price),
+            batch(1, 1, "8", base_remaining, base_price),
             batch(2, 2, "8", "8", tail_price),
         ),
     )
@@ -358,50 +360,74 @@ def _capacity_state(side: Side, market: str) -> tuple:
     return state, active
 
 
-def test_long_capacity_boundary_uses_aggregate_below_and_tail_only_above():
+def test_full_long_base_can_aggregate_on_both_sides_of_the_anchor():
     below, _ = _capacity_state(Side.LONG, "96")
     above, _ = _capacity_state(Side.LONG, "101")
 
-    aggregate = ExecutionEngine().decide(below).actions[0]
-    tail_only = ExecutionEngine().decide(above).actions[0]
+    below_action = ExecutionEngine().decide(below).actions[0]
+    above_action = ExecutionEngine().decide(above).actions[0]
 
-    assert aggregate.allocation_mode == "aggregate"
-    assert aggregate.base_allocation_quantity == D("4")
-    assert aggregate.quantity == D("12")
-    assert tail_only.allocation_mode == "tail_only"
-    assert tail_only.base_allocation_quantity == D("0")
-    assert tail_only.quantity == D("8")
+    assert below_action.allocation_mode == "aggregate"
+    assert below_action.base_allocation_quantity == D("4")
+    assert below_action.quantity == D("12")
+    assert above_action.allocation_mode == "aggregate"
+    assert above_action.base_allocation_quantity == D("4")
+    assert above_action.quantity == D("12")
 
 
-def test_short_capacity_boundary_mirrors_aggregate_and_tail_only():
+def test_full_short_base_can_aggregate_on_both_sides_of_the_anchor():
     above, _ = _capacity_state(Side.SHORT, "104")
     below, _ = _capacity_state(Side.SHORT, "99")
 
-    aggregate = ExecutionEngine().decide(above).actions[0]
-    tail_only = ExecutionEngine().decide(below).actions[0]
+    above_action = ExecutionEngine().decide(above).actions[0]
+    below_action = ExecutionEngine().decide(below).actions[0]
 
-    assert aggregate.allocation_mode == "aggregate"
-    assert aggregate.base_allocation_quantity == D("4")
-    assert tail_only.allocation_mode == "tail_only"
-    assert tail_only.base_allocation_quantity == D("0")
-    assert tail_only.quantity == D("8")
+    assert above_action.allocation_mode == "aggregate"
+    assert above_action.base_allocation_quantity == D("4")
+    assert below_action.allocation_mode == "aggregate"
+    assert below_action.base_allocation_quantity == D("4")
+    assert below_action.quantity == D("12")
 
 
-def test_capacity_boundary_equality_is_tail_only_for_both_sides():
-    long_equal, _ = _capacity_state(Side.LONG, "100.75")
-    short_equal, _ = _capacity_state(Side.SHORT, "99.25")
+def test_partial_long_base_on_profit_side_exits_tail_without_aggregation():
+    state, _ = _capacity_state(Side.LONG, "101", base_remaining="2")
+
+    action = ExecutionEngine().decide(state).actions[0]
+
+    assert action.allocation_mode == "tail_only"
+    assert action.base_allocation_quantity == D("0")
+    assert action.quantity == D("8")
+
+
+def test_partial_short_base_on_profit_side_exits_tail_without_aggregation():
+    state, _ = _capacity_state(Side.SHORT, "99", base_remaining="2")
+
+    action = ExecutionEngine().decide(state).actions[0]
+
+    assert action.allocation_mode == "tail_only"
+    assert action.base_allocation_quantity == D("0")
+    assert action.quantity == D("8")
+
+
+def test_partial_bases_at_the_anchor_refill_before_take_profit():
+    long_equal, _ = _capacity_state(
+        Side.LONG, "100", base_remaining="2"
+    )
+    short_equal, _ = _capacity_state(
+        Side.SHORT, "100", base_remaining="2"
+    )
 
     long_action = ExecutionEngine().decide(long_equal).actions[0]
     short_action = ExecutionEngine().decide(short_equal).actions[0]
 
-    assert long_action.allocation_mode == "tail_only"
-    assert short_action.allocation_mode == "tail_only"
-    assert long_action.base_allocation_quantity == D("0")
-    assert short_action.base_allocation_quantity == D("0")
+    assert long_action.purpose == "base_refill"
+    assert short_action.purpose == "base_refill"
+    assert long_action.quantity == D("6")
+    assert short_action.quantity == D("6")
 
 
-def test_tail_only_mode_does_not_revert_after_price_order_is_prepared():
-    state, side = _capacity_state(Side.LONG, "101")
+def test_tail_only_mode_stays_stable_while_price_remains_on_profit_side():
+    state, side = _capacity_state(Side.LONG, "101", base_remaining="2")
     first = ExecutionEngine().decide(state)
     action = first.actions[0]
     prepared = replace(
@@ -413,8 +439,8 @@ def test_tail_only_mode_does_not_revert_after_price_order_is_prepared():
         ),
     )
 
-    reversed_market = state.with_market(D("96"), state.now).with_side(prepared)
-    second = ExecutionEngine().decide(reversed_market)
+    still_profitable = state.with_market(D("101"), state.now).with_side(prepared)
+    second = ExecutionEngine().decide(still_profitable)
 
     assert not second.actions
     assert second.projection_for(Side.LONG).take_profit_tracker == (
@@ -552,7 +578,7 @@ def test_short_base_refill_uses_resting_gtc_at_frozen_anchor():
         batches=(batch(2, 1, "24", "8", "100"),),
     )
     state = replace(
-        empty_state("99"), cross_first_order_aggregate_enabled=True
+        empty_state("101"), cross_first_order_aggregate_enabled=True
     ).with_sides(
         SideExecutionState(side=Side.LONG, opening_pending=True), short
     )
@@ -620,7 +646,7 @@ def test_profitable_take_profit_cancels_resting_refill_before_reduction():
     assert decision.actions[0].managed_order_id == 88
 
 
-def test_unchanged_take_profit_does_not_block_missing_base_refill():
+def test_stale_take_profit_is_canceled_before_loss_side_base_refill():
     long = SideExecutionState(
         side=Side.LONG,
         next_layer=2,
@@ -635,17 +661,16 @@ def test_unchanged_take_profit_does_not_block_missing_base_refill():
         ),
     )
     state = replace(
-        empty_state("101"), cross_first_order_aggregate_enabled=True
+        empty_state("96"), cross_first_order_aggregate_enabled=True
     ).with_sides(long, SideExecutionState(side=Side.SHORT, opening_pending=True))
-    take_profit = ExecutionEngine().decide(state).actions[0]
     with_take_profit = replace(
         long,
         active_price_orders=(
             ActivePriceOrder(
                 89,
                 "take_profit",
-                take_profit.trigger_price,
-                take_profit.quantity,
+                D("95"),
+                D("7"),
             ),
         ),
     )
@@ -653,7 +678,9 @@ def test_unchanged_take_profit_does_not_block_missing_base_refill():
     decision = ExecutionEngine().decide(state.with_side(with_take_profit))
 
     assert len(decision.actions) == 1
-    assert decision.actions[0].purpose == "base_refill"
+    assert decision.actions[0] == CancelPriceOrderAction(
+        Side.LONG, 89, "take_profit"
+    )
 
 
 def _active_cross_group() -> ActiveCrossAggregateGroup:
@@ -1893,7 +1920,7 @@ def test_target_side_keeps_normal_same_side_aggregate_take_profit_while_bound():
     )
 
 
-def test_bound_target_take_profit_keeps_cross_capacity_metadata_when_phase_is_disabled():
+def test_full_bound_target_keeps_aggregate_metadata_when_phase_is_disabled():
     long, short = _max_depth_cross_sides()
     group = ActiveCrossAggregateGroup(
         id=82,
@@ -1951,8 +1978,8 @@ def test_bound_target_take_profit_keeps_cross_capacity_metadata_when_phase_is_di
         and item.purpose == "take_profit"
     )
 
-    assert action.allocation_mode == "tail_only"
-    assert action.base_allocation_quantity == D("0")
+    assert action.allocation_mode == "aggregate"
+    assert action.base_allocation_quantity == D("1")
 
 
 def test_bound_target_take_profit_replaces_known_order_with_invalid_allocation_metadata():
@@ -1971,8 +1998,8 @@ def test_bound_target_take_profit_replaces_known_order_with_invalid_allocation_m
             "take_profit",
             desired.trigger_price,
             desired.quantity,
-            allocation_mode="aggregate",
-            base_allocation_quantity=D("1"),
+            allocation_mode="tail_only",
+            base_allocation_quantity=D("0"),
             allocation_metadata_valid=True,
         ),
         ActivePriceOrder(
@@ -1980,8 +2007,8 @@ def test_bound_target_take_profit_replaces_known_order_with_invalid_allocation_m
             "take_profit",
             desired.trigger_price,
             desired.quantity,
-            allocation_mode="tail_only",
-            base_allocation_quantity=D("1"),
+            allocation_mode="aggregate",
+            base_allocation_quantity=desired.base_allocation_quantity + D("1"),
             allocation_metadata_valid=True,
         ),
     )
@@ -2010,8 +2037,8 @@ def test_bound_target_take_profit_keeps_known_order_with_matching_allocation_met
         "take_profit",
         desired.trigger_price,
         desired.quantity,
-        allocation_mode="tail_only",
-        base_allocation_quantity=D("0"),
+        allocation_mode=desired.allocation_mode,
+        base_allocation_quantity=desired.base_allocation_quantity,
         allocation_metadata_valid=True,
     )
 

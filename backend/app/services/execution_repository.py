@@ -2558,6 +2558,142 @@ class ExecutionRepository:
                 session.add(runtime)
             return self._detach(session, runtime)
 
+    def reset_group_trailing_trackers(self, strategy_group_id: int) -> int:
+        """Discard rebuildable callback extrema after a runtime restart.
+
+        Order/fill recovery runs before this boundary.  Durable inventory,
+        rolling-base references, and in-flight aggregate submissions are left
+        untouched; only quote-derived tracking state is cleared so the first
+        fresh quote becomes the new baseline.
+        """
+        group_id = _positive_int("strategy_group_id", strategy_group_id)
+        now = self._now()
+        changed = 0
+        with self._transaction() as session:
+            if session.get(StrategyGroup, group_id) is None:
+                raise RepositoryNotFound("strategy group was not found")
+            strategy_ids = tuple(
+                session.scalars(
+                    select(StrategyGroupSymbol.strategy_id).where(
+                        StrategyGroupSymbol.group_id == group_id
+                    )
+                ).all()
+            )
+            if strategy_ids:
+                run_ids = tuple(
+                    session.scalars(
+                        select(StrategyRun.id).where(
+                            StrategyRun.strategy_id.in_(strategy_ids),
+                            StrategyRun.status.in_(_PROTECTED_RUN_STATUSES),
+                        )
+                    ).all()
+                )
+            else:
+                run_ids = ()
+            cycles = (
+                list(
+                    session.scalars(
+                        select(SideCycle).where(SideCycle.run_id.in_(run_ids))
+                    ).all()
+                )
+                if run_ids
+                else []
+            )
+            cycle_ids = tuple(cycle.id for cycle in cycles)
+            for cycle in cycles:
+                if (
+                    cycle.armed
+                    or cycle.extremum_price is not None
+                    or cycle.peak_profit_rate != ZERO
+                    or cycle.active_tier is not None
+                ):
+                    cycle.armed = False
+                    cycle.extremum_price = None
+                    cycle.peak_profit_rate = ZERO
+                    cycle.active_tier = None
+                    cycle.version += 1
+                    cycle.updated_at = now
+                    changed += 1
+            runtimes = (
+                list(
+                    session.scalars(
+                        select(ExecutionCycleRuntime).where(
+                            ExecutionCycleRuntime.side_cycle_id.in_(cycle_ids)
+                        )
+                    ).all()
+                )
+                if cycle_ids
+                else []
+            )
+            for runtime in runtimes:
+                if (
+                    runtime.replenishment_armed
+                    or runtime.replenishment_target_price is not None
+                    or runtime.active_tier_snapshot is not None
+                    or runtime.take_profit_peak_price is not None
+                    or runtime.take_profit_target_price is not None
+                    or runtime.last_market_at is not None
+                ):
+                    runtime.replenishment_armed = False
+                    runtime.replenishment_target_price = None
+                    runtime.active_tier_snapshot = None
+                    runtime.take_profit_peak_price = None
+                    runtime.take_profit_target_price = None
+                    runtime.last_market_at = None
+                    runtime.version += 1
+                    runtime.updated_at = now
+                    changed += 1
+            if run_ids:
+                same_groups = list(
+                    session.scalars(
+                        select(CrossAggregateGroup).where(
+                            CrossAggregateGroup.run_id.in_(run_ids),
+                            CrossAggregateGroup.status == "planned",
+                        )
+                    ).all()
+                )
+                for aggregate in same_groups:
+                    if (
+                        aggregate.active_tier is not None
+                        or aggregate.peak_profit_rate != ZERO
+                        or aggregate.trigger_price is not None
+                    ):
+                        aggregate.active_tier = None
+                        aggregate.peak_profit_rate = ZERO
+                        aggregate.trigger_price = None
+                        aggregate.version += 1
+                        aggregate.updated_at = now
+                        changed += 1
+            cross_groups = list(
+                session.scalars(
+                    select(CrossSymbolAggregateGroup).where(
+                        CrossSymbolAggregateGroup.strategy_group_id == group_id,
+                        CrossSymbolAggregateGroup.status == "tracking",
+                    )
+                ).all()
+            )
+            for aggregate in cross_groups:
+                if (
+                    aggregate.active_tier is not None
+                    or aggregate.peak_profit_rate != ZERO
+                    or aggregate.trigger_profit_rate is not None
+                    or aggregate.source_projected_pnl_usdt != ZERO
+                    or aggregate.target_projected_pnl_usdt != ZERO
+                    or aggregate.combined_projected_pnl_usdt != ZERO
+                    or aggregate.current_profit_rate != ZERO
+                ):
+                    aggregate.active_tier = None
+                    aggregate.peak_profit_rate = ZERO
+                    aggregate.trigger_profit_rate = None
+                    aggregate.source_projected_pnl_usdt = ZERO
+                    aggregate.target_projected_pnl_usdt = ZERO
+                    aggregate.combined_projected_pnl_usdt = ZERO
+                    aggregate.current_profit_rate = ZERO
+                    aggregate.version += 1
+                    aggregate.updated_at = now
+                    changed += 1
+        return changed
+
     def initialize_rolling_base_reference(
         self,
         side_cycle_id: int,

@@ -62,6 +62,16 @@ def plan_base_refill(
     if not _is_step_aligned(deficit, step):
         raise ValueError("refill deficit must be aligned to size_step")
 
+    # A rolling base is only replenished from the loss side of its frozen
+    # reference.  Crossing the reference without a fill is an abnormal resume
+    # case: do not chase the market, and let the remaining real inventory exit
+    # on its own take-profit path.  Equality remains refill-eligible so a
+    # resting GTC can restore the exact deficit at the anchor.
+    if (side is Side.LONG and market > anchor) or (
+        side is Side.SHORT and market < anchor
+    ):
+        return None
+
     if side is Side.LONG:
         direction = "rise_to_or_above"
         crossed = market >= anchor

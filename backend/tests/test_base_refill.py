@@ -22,18 +22,40 @@ def test_long_two_remaining_arms_twenty_two_at_anchor():
     assert plan.market_already_crossed is False
 
 
-def test_short_refill_triggers_downward_and_detects_already_crossed_market():
-    waiting = plan_base_refill(
+def test_short_refill_is_planned_only_on_the_losing_side_of_the_anchor():
+    eligible = plan_base_refill(
         Side.SHORT, D("24"), D("8"), D("100"), D("110"), D("1")
     )
-    crossed = plan_base_refill(
+    profitable = plan_base_refill(
         Side.SHORT, D("24"), D("8"), D("100"), D("99"), D("1")
     )
 
-    assert waiting is not None and waiting.quantity == D("16")
-    assert waiting.trigger_direction == "fall_to_or_below"
-    assert waiting.market_already_crossed is False
-    assert crossed is not None and crossed.market_already_crossed is True
+    assert eligible is not None and eligible.quantity == D("16")
+    assert eligible.trigger_direction == "fall_to_or_below"
+    assert eligible.market_already_crossed is False
+    assert profitable is None
+
+
+def test_long_refill_is_not_planned_after_price_crosses_to_profit():
+    assert (
+        plan_base_refill(
+            Side.LONG, D("24"), D("8"), D("100"), D("101"), D("1")
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("side", "market"),
+    [(Side.LONG, "100"), (Side.SHORT, "100")],
+)
+def test_refill_is_still_allowed_exactly_at_the_anchor(side: Side, market: str):
+    plan = plan_base_refill(
+        side, D("24"), D("8"), D("100"), D(market), D("1")
+    )
+
+    assert plan is not None
+    assert plan.quantity == D("16")
 
 
 def test_full_reference_has_no_refill_plan():

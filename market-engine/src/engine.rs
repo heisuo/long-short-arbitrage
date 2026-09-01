@@ -928,6 +928,20 @@ impl InstalledState {
         })
     }
 
+    fn reset_trailing_trackers(&mut self) {
+        for runtime in self.cycles.values_mut() {
+            *runtime = CycleRuntime {
+                replenishment: ReplenishmentTracker::default(),
+                take_profit: TakeProfitTracker::default(),
+            };
+        }
+        for tracker in self.aggregates.values_mut() {
+            *tracker = TakeProfitTracker::default();
+        }
+        self.quotes.clear();
+        self.last_receive_sequence = None;
+    }
+
     fn preserve_runtime_from(&mut self, previous: &Self) {
         self.preserve_runtime_excluding(previous, &BTreeSet::new());
     }
@@ -1038,7 +1052,13 @@ impl StrategyEngine {
     }
 
     pub fn install_snapshot(&mut self, snapshot: StateSnapshot) -> Result<(), EngineFault> {
-        let installed = InstalledState::install(snapshot)?;
+        let runtime_restart = self.state.as_ref().is_none_or(|previous| {
+            previous.snapshot.engine_generation != snapshot.engine_generation
+        });
+        let mut installed = InstalledState::install(snapshot)?;
+        if runtime_restart {
+            installed.reset_trailing_trackers();
+        }
         if let Some(recovery) = &self.aggregate_recovery
             && !recovery.satisfied_by(&installed.snapshot)
         {
@@ -3100,22 +3120,15 @@ impl StrategyEngine {
                     continue;
                 }
 
-                if let Some(candidate) =
-                    self.evaluate_take_profit(&run, &cycle, &position, &metadata, &batches, event)?
+                if open_allowed
+                    && let Some(candidate) =
+                        self.evaluate_base_refill(&run, &cycle, &position, &metadata, event)?
                 {
                     result.push(candidate);
                     continue;
                 }
-                if open_allowed
-                    && let Some(candidate) = self.evaluate_base_refill(
-                        &run,
-                        &cycle,
-                        &position,
-                        &symbol,
-                        &metadata,
-                        &run_tracker,
-                        event,
-                    )?
+                if let Some(candidate) =
+                    self.evaluate_take_profit(&run, &cycle, &position, &metadata, &batches, event)?
                 {
                     result.push(candidate);
                     continue;
@@ -3134,25 +3147,14 @@ impl StrategyEngine {
         Ok(result)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn evaluate_base_refill(
         &self,
         run: &crate::state::StrategyRunSnapshot,
         cycle: &SideCycleSnapshot,
         position: &PositionSnapshot,
-        symbol: &crate::state::StrategySymbolSnapshot,
         metadata: &crate::state::ContractMetadataSnapshot,
-        run_tracker: &crate::state::RunTrackerSnapshot,
         event: &BboEvent,
     ) -> Result<Option<CandidateDraft>, EngineFault> {
-        if !symbol.cross_first_order_aggregate_enabled
-            || !matches!(
-                run_tracker.cross_first_order_aggregate_status.as_str(),
-                "enabled_waiting_cycle" | "enabled"
-            )
-        {
-            return Ok(None);
-        }
         let tracker = self
             .state
             .as_ref()
@@ -3189,6 +3191,13 @@ impl StrategyEngine {
         }
         let cycle_side = side(&cycle.side)?;
         let executable = operation_price(cycle_side, false, event.bid, event.ask);
+        let refill_zone = match cycle_side {
+            Side::Long => executable <= reference_price,
+            Side::Short => executable >= reference_price,
+        };
+        if !refill_zone {
+            return Ok(None);
+        }
         validate_contract_quantity(quantity, metadata.quantity_min, metadata.quantity_max)?;
         if quantity.scaled() % metadata.quantity_step.scaled() != 0 {
             return Err(EngineFault::Domain);
@@ -3230,14 +3239,8 @@ impl StrategyEngine {
         batches: &[VirtualBatch],
     ) -> Result<Option<StrategyTakeProfitPlan>, EngineFault> {
         let cycle_side = side(&cycle.side)?;
-        let selected_target = self
-            .state
-            .as_ref()
-            .ok_or(EngineFault::NotInstalled)?
-            .snapshot
-            .target_selections
-            .first()
-            .cloned();
+        let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+        let selected_target = state.snapshot.target_selections.first().cloned();
         if let Some(selection) = &selected_target
             && (selection.contract != run.contract || side(&selection.side)? != cycle_side)
         {
@@ -3246,16 +3249,50 @@ impl StrategyEngine {
             // an independent same-direction base aggregation.
             return Ok(None);
         }
+        let tracker = state
+            .snapshot
+            .cycle_trackers
+            .iter()
+            .find(|tracker| tracker.cycle_id == cycle.id)
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let incomplete_base_on_profit_side = match (
+            tracker.rolling_base_batch_id,
+            tracker.rolling_base_reference_quantity,
+            tracker.rolling_base_reference_average_price,
+            state.quotes.get(&run.contract),
+        ) {
+            (Some(batch_id), Some(reference_quantity), Some(reference_price), Some(quote)) => {
+                let base = batches
+                    .iter()
+                    .find(|batch| batch.id == batch_id)
+                    .ok_or(EngineFault::InvalidSnapshot)?;
+                let close = operation_price(cycle_side, true, quote.bid, quote.ask);
+                base.remaining_quantity < reference_quantity
+                    && match cycle_side {
+                        Side::Long => close > reference_price,
+                        Side::Short => close < reference_price,
+                    }
+            }
+            _ => false,
+        };
+        if incomplete_base_on_profit_side {
+            let tail = batches.last().ok_or(EngineFault::InvalidSnapshot)?;
+            return Ok(Some(StrategyTakeProfitPlan {
+                average: tail.average_price,
+                quantity: tail.remaining_quantity,
+                layer: if batches.len() == 1 {
+                    1
+                } else {
+                    u32::from(effective_aggregate_tail_layer(batches)?)
+                },
+                share: None,
+                target_reference_price: tracker
+                    .rolling_base_reference_average_price
+                    .unwrap_or(tail.average_price),
+                batch_ids: vec![tail.id.to_string()],
+            }));
+        }
         if let Some(selection) = selected_target {
-            let tracker = self
-                .state
-                .as_ref()
-                .ok_or(EngineFault::NotInstalled)?
-                .snapshot
-                .cycle_trackers
-                .iter()
-                .find(|tracker| tracker.cycle_id == cycle.id)
-                .ok_or(EngineFault::InvalidSnapshot)?;
             let reference_quantity = tracker
                 .rolling_base_reference_quantity
                 .ok_or(EngineFault::InvalidSnapshot)?;
@@ -3610,6 +3647,18 @@ impl StrategyEngine {
         let reference_price = tracker
             .rolling_base_reference_average_price
             .ok_or(EngineFault::InvalidSnapshot)?;
+        let order_side = side(&order.side)?;
+        let executable = operation_price(order_side, false, quote.bid, quote.ask);
+        let refill_zone = match order_side {
+            Side::Long => executable <= reference_price,
+            Side::Short => executable >= reference_price,
+        };
+        if refill_zone {
+            // The resting GTC is still valid and owns the missing inventory.
+            // Do not reduce overlapping inventory until it fills or the market
+            // crosses to the abnormal profit-side fallback.
+            return Ok(Vec::new());
+        }
         let batch_id = tracker
             .rolling_base_batch_id
             .ok_or(EngineFault::InvalidSnapshot)?;
@@ -3627,7 +3676,7 @@ impl StrategyEngine {
             self.position_for_cycle(order.cycle_id)?,
             "base_refill_cancel",
             &order.contract,
-            side(&order.side)?,
+            order_side,
             quantity,
             false,
             u32::from(order.layer_no.unwrap_or(1)),
@@ -3638,12 +3687,7 @@ impl StrategyEngine {
                 bid: quote.bid,
                 ask: quote.ask,
                 interval_peak: None,
-                callback_price: Some(operation_price(
-                    side(&order.side)?,
-                    false,
-                    quote.bid,
-                    quote.ask,
-                )),
+                callback_price: Some(executable),
                 actual_layer: None,
                 share: None,
                 source_value: None,

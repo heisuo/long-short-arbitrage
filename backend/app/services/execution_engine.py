@@ -969,15 +969,6 @@ class ExecutionEngine:
         else:
             replenishment = ReplenishmentTracker()
 
-        refill_enabled = (
-            (
-                state.cross_first_order_aggregate_enabled
-                and state.cross_first_order_aggregate_status
-                in {"enabled_waiting_cycle", "enabled"}
-            )
-            or self._selected_group_target_enabled(state, side_state.side)
-        )
-
         if suppress_base_refill and (refill_order := next(
             (
                 item
@@ -1001,38 +992,35 @@ class ExecutionEngine:
                 side_state.take_profit_tracker,
             )
 
-        if (
-            not refill_enabled
-            and (refill_order := next(
-                (
-                    item
-                    for item in side_state.active_price_orders
-                    if item.purpose == "base_refill"
-                ),
-                None,
-            ))
-            is not None
-        ):
-            if refill_order.is_triggered_child or refill_order.is_unknown:
-                return None, SideProjection(
-                    side_state,
-                    replenishment,
-                    side_state.take_profit_tracker,
-                )
-            return (
-                CancelPriceOrderAction(
-                    side_state.side,
-                    refill_order.managed_order_id,
-                    "base_refill",
-                ),
-                SideProjection(
-                    side_state,
-                    replenishment,
-                    side_state.take_profit_tracker,
-                ),
-            )
-
         active_batches = side_state.active_batches()
+        rolling_base = next(
+            (
+                batch
+                for batch in active_batches
+                if batch.id == side_state.rolling_base_batch_id
+            ),
+            None,
+        )
+        base_incomplete = (
+            rolling_base is not None
+            and side_state.rolling_base_reference_quantity is not None
+            and rolling_base.remaining_quantity
+            < side_state.rolling_base_reference_quantity
+        )
+        close_price = state.market.operation_price(
+            side_state.side, reduce_only=True
+        )
+        incomplete_base_on_profit_side = (
+            base_incomplete
+            and side_state.rolling_base_reference_average_price is not None
+            and (
+                close_price
+                > side_state.rolling_base_reference_average_price
+                if side_state.side is Side.LONG
+                else close_price
+                < side_state.rolling_base_reference_average_price
+            )
+        )
         active_refill_order = next(
             (
                 item
@@ -1042,14 +1030,6 @@ class ExecutionEngine:
             None,
         )
         if active_refill_order is not None:
-            rolling_base = next(
-                (
-                    batch
-                    for batch in active_batches
-                    if batch.id == side_state.rolling_base_batch_id
-                ),
-                None,
-            )
             if (
                 rolling_base is None
                 or side_state.rolling_base_reference_quantity is None
@@ -1065,17 +1045,19 @@ class ExecutionEngine:
                 state.contract_rules.size_step,
             )
             if refill is None:
-                action: ExternalAction | None = (
-                    None
-                    if (
-                        active_refill_order.is_triggered_child
-                        or active_refill_order.is_unknown
+                if (
+                    active_refill_order.is_triggered_child
+                    or active_refill_order.is_unknown
+                ):
+                    return None, SideProjection(
+                        side_state,
+                        replenishment,
+                        side_state.take_profit_tracker or TakeProfitTracker(),
                     )
-                    else CancelPriceOrderAction(
-                        side_state.side,
-                        active_refill_order.managed_order_id,
-                        "base_refill",
-                    )
+                action: ExternalAction | None = CancelPriceOrderAction(
+                    side_state.side,
+                    active_refill_order.managed_order_id,
+                    "base_refill",
                 )
             else:
                 refill_rule = (
@@ -1105,6 +1087,72 @@ class ExecutionEngine:
                     side_state.take_profit_tracker or TakeProfitTracker(),
                 )
 
+        if (
+            allow_base_refill_creation
+            and not suppress_base_refill
+            and active_refill_order is None
+            and side_state.rolling_base_batch_id is not None
+            and side_state.rolling_base_reference_quantity is not None
+            and side_state.rolling_base_reference_average_price is not None
+        ):
+            if rolling_base is None:
+                raise ValueError("rolling base reference has no active batch")
+            refill = plan_base_refill(
+                side_state.side,
+                side_state.rolling_base_reference_quantity,
+                rolling_base.remaining_quantity,
+                side_state.rolling_base_reference_average_price,
+                state.market.operation_price(side_state.side, reduce_only=False),
+                state.contract_rules.size_step,
+            )
+            if refill is not None:
+                existing_take_profit = next(
+                    (
+                        item
+                        for item in side_state.active_price_orders
+                        if item.purpose == "take_profit"
+                    ),
+                    None,
+                )
+                if existing_take_profit is not None:
+                    action = (
+                        None
+                        if (
+                            existing_take_profit.is_triggered_child
+                            or existing_take_profit.is_unknown
+                        )
+                        else CancelPriceOrderAction(
+                            side_state.side,
+                            existing_take_profit.managed_order_id,
+                            "take_profit",
+                        )
+                    )
+                    return action, SideProjection(
+                        side_state,
+                        replenishment,
+                        side_state.take_profit_tracker or TakeProfitTracker(),
+                    )
+                refill_rule = "gte" if side_state.side is Side.LONG else "lte"
+                refill_trigger = round_trigger_price(
+                    refill.trigger_price,
+                    state.contract_rules.price_tick,
+                    rule=refill_rule,
+                )
+                return CreateOrdinaryAction(
+                    side=side_state.side,
+                    quantity=refill.quantity,
+                    purpose="base_refill",
+                    reduce_only=False,
+                    layer_no=0,
+                    reference_version=side_state.rolling_base_reference_version,
+                    limit_price=refill_trigger,
+                    time_in_force="gtc",
+                ), SideProjection(
+                    side_state,
+                    replenishment,
+                    side_state.take_profit_tracker or TakeProfitTracker(),
+                )
+
         desired_tp: Decimal | None = None
         updated_tp = side_state.take_profit_tracker
         aggregate = None
@@ -1114,11 +1162,13 @@ class ExecutionEngine:
             and not (
                 require_target_take_profit_allocation
                 and len(active_batches) == 1
+                and not incomplete_base_on_profit_side
             )
         ):
             if len(active_batches) == 1:
                 target_is_this_side = (
-                    state.group_target_contract == state.contract
+                    not incomplete_base_on_profit_side
+                    and state.group_target_contract == state.contract
                     and state.group_target_side is side_state.side
                     and state.group_target_depth is not None
                 )
@@ -1151,6 +1201,24 @@ class ExecutionEngine:
                 monitoring_price = aggregate.virtual_average_price
                 exit_quantity = aggregate.actual_quantity
                 next_carry = ZERO
+                if (
+                    incomplete_base_on_profit_side
+                    and (
+                        require_target_take_profit_allocation
+                        or (
+                            state.cross_first_order_aggregate_enabled
+                            and state.cross_first_order_aggregate_status
+                            == "enabled"
+                        )
+                        or self._selected_group_target_enabled(
+                            state, side_state.side
+                        )
+                    )
+                ):
+                    tail = active_batches[-1]
+                    monitoring_price = tail.average_price
+                    exit_quantity = tail.remaining_quantity
+                    next_carry = None
             current_rate = profit_rate(
                 side_state.side,
                 monitoring_price,
@@ -1188,58 +1256,9 @@ class ExecutionEngine:
                     )
                 ):
                     tail = active_batches[-1]
-                    existing_take_profit = next(
-                        (
-                            order
-                            for order in side_state.active_price_orders
-                            if order.purpose == "take_profit"
-                        ),
-                        None,
-                    )
-                    keep_tail_only = (
-                        existing_take_profit is not None
-                        and existing_take_profit.quantity == tail.remaining_quantity
-                    )
-                    capacity_zone = (
-                        side_state.rolling_base_reference_average_price
-                        is not None
-                        and (
-                            desired_tp
-                            >= side_state.rolling_base_reference_average_price
-                            if side_state.side is Side.LONG
-                            else desired_tp
-                            <= side_state.rolling_base_reference_average_price
-                        )
-                    )
-                    if keep_tail_only or capacity_zone:
+                    if incomplete_base_on_profit_side:
                         allocation_mode = "tail_only"
                         base_allocation_quantity = ZERO
-                        monitoring_price = tail.average_price
-                        exit_quantity = tail.remaining_quantity
-                        next_carry = None
-                        tail_rate = profit_rate(
-                            side_state.side,
-                            monitoring_price,
-                            state.market.operation_price(
-                                side_state.side, reduce_only=True
-                            ),
-                        )
-                        updated_tp = advance_take_profit(
-                            updated_tp,
-                            tail_rate,
-                            state.take_profit_tiers,
-                        )
-                        assert updated_tp.trigger_rate is not None
-                        raw_trigger = trigger_price(
-                            side_state.side,
-                            monitoring_price,
-                            updated_tp.trigger_rate,
-                        )
-                        desired_tp = round_trigger_price(
-                            raw_trigger,
-                            state.contract_rules.price_tick,
-                            rule=tp_rule,
-                        )
                     else:
                         allocation_mode = "aggregate"
                         base_allocation_quantity = aggregate.actual_base_quantity
@@ -1256,6 +1275,7 @@ class ExecutionEngine:
                     base_allocation_quantity=base_allocation_quantity,
                     require_target_take_profit_allocation=(
                         require_target_take_profit_allocation
+                        and not incomplete_base_on_profit_side
                     ),
                 )
                 if tp_action is not None:
@@ -1264,74 +1284,13 @@ class ExecutionEngine:
                         take_profit_tracker=updated_tp,
                     )
                     if active_refill_order is not None:
-                        return CancelPriceOrderAction(
-                            side_state.side,
-                            active_refill_order.managed_order_id,
-                            "base_refill",
-                        ), SideProjection(
+                        return None, SideProjection(
                             projected,
                             replenishment,
                             updated_tp,
                             desired_take_profit_trigger=desired_tp,
                         )
                     return tp_action, SideProjection(
-                        projected,
-                        replenishment,
-                        updated_tp,
-                        desired_take_profit_trigger=desired_tp,
-                    )
-
-        if (
-            refill_enabled
-            and allow_base_refill_creation
-            and not suppress_base_refill
-            and active_refill_order is None
-            and side_state.rolling_base_batch_id is not None
-            and side_state.rolling_base_reference_quantity is not None
-            and side_state.rolling_base_reference_average_price is not None
-        ):
-            rolling_base = next(
-                (
-                    batch
-                    for batch in active_batches
-                    if batch.id == side_state.rolling_base_batch_id
-                ),
-                None,
-            )
-            if rolling_base is None:
-                raise ValueError("rolling base reference has no active batch")
-            refill = plan_base_refill(
-                side_state.side,
-                side_state.rolling_base_reference_quantity,
-                rolling_base.remaining_quantity,
-                side_state.rolling_base_reference_average_price,
-                state.market.operation_price(side_state.side, reduce_only=False),
-                state.contract_rules.size_step,
-            )
-            if refill is not None:
-                refill_rule = (
-                    "gte" if side_state.side is Side.LONG else "lte"
-                )
-                refill_trigger = round_trigger_price(
-                    refill.trigger_price,
-                    state.contract_rules.price_tick,
-                    rule=refill_rule,
-                )
-                refill_action = CreateOrdinaryAction(
-                    side=side_state.side,
-                    quantity=refill.quantity,
-                    purpose="base_refill",
-                    reduce_only=False,
-                    layer_no=0,
-                    reference_version=side_state.rolling_base_reference_version,
-                    limit_price=refill_trigger,
-                    time_in_force="gtc",
-                )
-                if refill_action is not None:
-                    projected = replace(
-                        side_state, take_profit_tracker=updated_tp
-                    )
-                    return refill_action, SideProjection(
                         projected,
                         replenishment,
                         updated_tp,
