@@ -2983,6 +2983,50 @@ fn resting_base_refill_does_not_block_a_new_grid_replenishment() {
 }
 
 #[test]
+fn same_symbol_tracking_does_not_block_a_new_grid_replenishment() {
+    let mut engine = StrategyEngine::new();
+    engine
+        .install_snapshot(same_symbol_aggregate_snapshot("gen-a"))
+        .unwrap();
+
+    let candidates = engine
+        .process_batch(vec![
+            bbo(1, "SOXL_USDT", "94", "94"),
+            bbo(2, "SOXL_USDT", "95", "95"),
+        ])
+        .unwrap();
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "replenishment");
+    assert_eq!(candidates[0].side, "buy");
+    assert!(!candidates[0].reduce_only);
+}
+
+#[test]
+fn same_symbol_tracking_does_not_block_a_rolling_base_refill() {
+    let mut snapshot = same_symbol_aggregate_snapshot("gen-a");
+    snapshot.symbols[0].cross_first_order_aggregate_enabled = true;
+    snapshot.run_trackers[0].cross_first_order_aggregate_status = "enabled".to_owned();
+    snapshot.virtual_batches[0].remaining_quantity = fixed("1");
+    snapshot.positions[0].local_long_size = fixed("1");
+    snapshot.positions[0].local_long_average_price = Some(fixed("100"));
+    snapshot.positions[0].gate_long_size = Some(fixed("1"));
+    snapshot.positions[0].gate_long_entry_price = Some(fixed("100"));
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+
+    let candidates = engine
+        .process_batch(vec![bbo(1, "SOXL_USDT", "100", "100")])
+        .unwrap();
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "base_refill");
+    assert_eq!(candidates[0].side, "buy");
+    assert_eq!(candidates[0].quantity, fixed("1"));
+    assert!(!candidates[0].reduce_only);
+}
+
+#[test]
 fn same_symbol_partial_allocations_emit_only_unapplied_inventory_and_fence_direct_exit() {
     let mut engine = StrategyEngine::new();
     engine

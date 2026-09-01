@@ -9939,6 +9939,105 @@ class ExecutionRepository:
             session.expunge(intent)
             return PreparedOrdinaryOrder(order=order, intent=intent)
 
+    def expire_prepared_market_engine_candidates(
+        self,
+        strategy_group_id: int,
+        active_engine_generation: str,
+    ) -> tuple[int, ...]:
+        """Release candidates persisted before a disconnected Rust acknowledgement.
+
+        A prepared ordinary intent has not crossed ``begin_intent_dispatch`` and
+        therefore has not acquired exchange authority.  Once a new engine
+        generation connects, an intent from an older generation can never receive
+        its Rust acknowledgement; keeping it prepared would turn it into a
+        permanent pending-order lock in every later snapshot.
+        """
+
+        strategy_group_id = _positive_int(
+            "strategy_group_id", strategy_group_id
+        )
+        active_engine_generation = _bounded_text(
+            "active_engine_generation",
+            active_engine_generation,
+            maximum=128,
+        )
+        now = self._now()
+        expired: list[int] = []
+        with self._transaction() as session:
+            group = session.get(StrategyGroup, strategy_group_id)
+            if group is None:
+                raise RepositoryNotFound("strategy group was not found")
+            rows = session.execute(
+                select(ExecutionIntent, ManagedOrder)
+                .join(
+                    ManagedOrder,
+                    ExecutionIntent.managed_order_id == ManagedOrder.id,
+                )
+                .join(StrategyRun, ExecutionIntent.run_id == StrategyRun.id)
+                .join(
+                    StrategyGroupSymbol,
+                    StrategyRun.strategy_id == StrategyGroupSymbol.strategy_id,
+                )
+                .where(
+                    StrategyGroupSymbol.group_id == strategy_group_id,
+                    StrategyRun.api_connection_id == group.api_connection_id,
+                    ExecutionIntent.kind == "create_ordinary",
+                    ExecutionIntent.status == "prepared",
+                    ManagedOrder.kind == "ordinary",
+                    ManagedOrder.status == "prepared",
+                    ManagedOrder.gate_order_id.is_(None),
+                )
+                .order_by(ExecutionIntent.id)
+            ).all()
+            for intent, order in rows:
+                try:
+                    payload = json.loads(intent.payload_json)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                raw_binding = payload.get("market_engine_binding")
+                if raw_binding is None:
+                    continue
+                try:
+                    binding = _market_engine_binding(raw_binding)
+                except (RepositoryValidationError, TypeError, ValueError) as error:
+                    raise StateConflict(
+                        "prepared market engine candidate binding conflicts"
+                    ) from error
+                if binding["strategy_group_id"] != strategy_group_id:
+                    raise StateConflict(
+                        "prepared market engine candidate group conflicts"
+                    )
+                if binding["engine_generation"] == active_engine_generation:
+                    continue
+                _require_intent_order_link(intent, order)
+                intent.status = "failed"
+                intent.error_code = "market_engine_candidate_generation_expired"
+                intent.version += 1
+                intent.updated_at = now
+                order.status = "failed"
+                order.version += 1
+                order.updated_at = now
+                if order.purpose == "base_refill":
+                    runtime = session.scalar(
+                        select(ExecutionCycleRuntime).where(
+                            ExecutionCycleRuntime.side_cycle_id
+                            == order.side_cycle_id
+                        )
+                    )
+                    if runtime is None:
+                        raise RepositoryNotFound(
+                            "rolling base runtime was not found"
+                        )
+                    if runtime.rolling_base_refill_order_id == order.id:
+                        runtime.rolling_base_refill_order_id = None
+                        runtime.rolling_base_reference_version += 1
+                        runtime.version += 1
+                        runtime.updated_at = now
+                expired.append(intent.id)
+        return tuple(expired)
+
     def complete_ordinary_cancel_dispatch(
         self,
         binding: IntentDispatchBinding,

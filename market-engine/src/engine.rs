@@ -213,6 +213,7 @@ impl ResourceScope {
 struct SnapshotLock {
     scope: ResourceScope,
     allowed_owner: Option<AggregateId>,
+    blocks_open_orders: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2507,6 +2508,7 @@ impl StrategyEngine {
             self.snapshot_locks.push(SnapshotLock {
                 scope,
                 allowed_owner: Some(id),
+                blocks_open_orders: false,
             });
         }
         for order in &state.snapshot.pending_order_locks {
@@ -2533,6 +2535,7 @@ impl StrategyEngine {
             self.snapshot_locks.push(SnapshotLock {
                 scope,
                 allowed_owner: None,
+                blocks_open_orders: true,
             });
         }
         for leg in &state.snapshot.cross_symbol_legs {
@@ -2550,6 +2553,7 @@ impl StrategyEngine {
                 self.snapshot_locks.push(SnapshotLock {
                     scope,
                     allowed_owner: None,
+                    blocks_open_orders: true,
                 });
             }
         }
@@ -2567,6 +2571,7 @@ impl StrategyEngine {
                 self.snapshot_locks.push(SnapshotLock {
                     scope,
                     allowed_owner: (lock.status == "active").then_some(id),
+                    blocks_open_orders: true,
                 });
             }
         }
@@ -2869,6 +2874,7 @@ impl StrategyEngine {
         self.snapshot_locks.push(SnapshotLock {
             scope,
             allowed_owner: None,
+            blocks_open_orders: true,
         });
         self.resnapshot_request = Some(request);
         Ok(())
@@ -3008,35 +3014,21 @@ impl StrategyEngine {
                 if !direction_allows(&symbol.direction, cycle_side) {
                     continue;
                 }
-                let aggregate_owned = self
+                let cross_symbol_owned = self
                     .state
                     .as_ref()
                     .ok_or(EngineFault::NotInstalled)?
                     .snapshot
-                    .same_symbol_aggregate_groups
+                    .cross_symbol_aggregate_groups
                     .iter()
                     .any(|group| {
                         matches!(
                             group.status.as_str(),
-                            "planned" | "prepared" | "active" | "draining"
-                        ) && (group.initiator_cycle_id == cycle.id
-                            || group.opposite_cycle_id == cycle.id)
-                    })
-                    || self
-                        .state
-                        .as_ref()
-                        .ok_or(EngineFault::NotInstalled)?
-                        .snapshot
-                        .cross_symbol_aggregate_groups
-                        .iter()
-                        .any(|group| {
-                            matches!(
-                                group.status.as_str(),
-                                "tracking" | "prepared" | "submitting" | "draining"
-                            ) && (group.source_cycle_id == cycle.id
-                                || group.target_cycle_id == cycle.id)
-                        });
-                if aggregate_owned {
+                            "tracking" | "prepared" | "submitting" | "draining"
+                        ) && (group.source_cycle_id == cycle.id
+                            || group.target_cycle_id == cycle.id)
+                    });
+                if cross_symbol_owned {
                     continue;
                 }
                 let open_allowed =
@@ -4328,13 +4320,22 @@ impl StrategyEngine {
                 .first()
                 .map(|draft| draft.scope.clone())
                 .ok_or(EngineFault::CandidateConflict)?;
+            let opens_inventory = group.iter().all(|draft| {
+                !draft.candidate.reduce_only
+                    && matches!(
+                        draft.candidate.purpose.as_str(),
+                        "initial" | "replenishment" | "base_refill"
+                    )
+            });
             if group.iter().any(|draft| draft.scope != scope)
                 || self.snapshot_locks.iter().any(|lock| {
                     let owner_bypass = matches!(
                         (lock.allowed_owner, &conflict),
                         (Some(owner), ConflictKey::Aggregate(id)) if owner == *id
                     );
-                    lock.scope.overlaps(&scope) && !owner_bypass
+                    lock.scope.overlaps(&scope)
+                        && !owner_bypass
+                        && !(opens_inventory && !lock.blocks_open_orders)
                 })
                 || self
                     .pending

@@ -717,6 +717,44 @@ def test_repository_direct_preparation_is_idempotent_and_version_rejection_is_em
         ) == counts
 
 
+def test_repository_expires_prepared_market_engine_ordinary_candidate_from_old_generation(
+    tmp_path,
+) -> None:
+    database, ids, repository = repository_context(tmp_path)
+    prepared = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-old",
+        candidate(
+            candidate_id="cand-expired",
+            trigger_identity="trigger-expired",
+            contract="BTC_USDT",
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+        ),
+        holder_id="order-worker",
+    )
+
+    assert (
+        repository.expire_prepared_market_engine_candidates(
+            ids["group"], "gen-old"
+        )
+        == ()
+    )
+    expired = repository.expire_prepared_market_engine_candidates(
+        ids["group"], "gen-new"
+    )
+
+    assert expired == (prepared.intent_id,)
+    with database.session() as session:
+        intent = session.get(ExecutionIntent, prepared.intent_id)
+        order = session.get(ManagedOrder, prepared.managed_order_id)
+        assert intent.status == "failed"
+        assert intent.error_code == "market_engine_candidate_generation_expired"
+        assert order.status == "failed"
+        assert order.gate_order_id is None
+
+
 def test_repository_entry_completion_persists_atomic_direct_recovery_outcome(
     tmp_path,
 ) -> None:

@@ -494,6 +494,10 @@ async def test_new_generation_ready_snapshot_absorbs_prior_pending_recovery(
             events.append("close")
 
     class Repository:
+        def expire_prepared_market_engine_candidates(self, group, generation):
+            events.append(("expire", group, generation))
+            return (3678,)
+
         def pending_market_engine_recovery_outcomes(self, group, generation):
             events.append(("outcomes", group, generation))
             return ()
@@ -521,13 +525,14 @@ async def test_new_generation_ready_snapshot_absorbs_prior_pending_recovery(
     )
 
     assert isinstance(connected, Client)
-    assert events[0:4] == [
+    assert events[0:5] == [
         "connect",
+        ("expire", ids["group"], "gen-new"),
         "ready",
         ("outcomes", ids["group"], None),
         ("pending", ids["group"], None),
     ]
-    assert events[4] == (
+    assert events[5] == (
         "absorbed",
         91,
         {
@@ -615,6 +620,7 @@ async def test_connect_installs_identical_snapshot_into_rust_and_shadow_runtime(
     )
     worker._market_engine_shadow_runtime = ShadowRuntime()
     worker._repository = SimpleNamespace(
+        expire_prepared_market_engine_candidates=lambda *_args: (),
         pending_market_engine_recovery_outcomes=lambda *_args: (),
         pending_market_engine_recovery_batches=lambda *_args: (),
     )
