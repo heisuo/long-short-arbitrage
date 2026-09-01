@@ -3948,6 +3948,28 @@ class ExecutionRepository:
                 if capture_receipt:
                     return None
                 return self._detach(session, group)
+            if capture_receipt and delta == ZERO:
+                terminal_outcome = session.scalar(
+                    select(MarketEngineRecoveryOutcomeRecord).where(
+                        MarketEngineRecoveryOutcomeRecord.candidate_intent_id
+                        == market_engine_intent.id,
+                        MarketEngineRecoveryOutcomeRecord.managed_order_id
+                        == order.id,
+                        MarketEngineRecoveryOutcomeRecord.outcome_kind == "fill",
+                        MarketEngineRecoveryOutcomeRecord.cumulative_quantity
+                        == order.filled_quantity,
+                        MarketEngineRecoveryOutcomeRecord.terminal.is_(True),
+                    )
+                )
+                if terminal_outcome is not None:
+                    self._persist_market_engine_recovery_outcome_in_session(
+                        session,
+                        intent=market_engine_intent,
+                        order=order,
+                        outcome_kind="fill",
+                        terminal=True,
+                    )
+                    return None
             if capture_receipt:
                 prior_candidate_fills = session.scalar(
                     select(func.count(ExecutionIntent.id)).where(

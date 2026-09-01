@@ -2272,6 +2272,27 @@ def test_repository_finalizes_same_symbol_fill_with_exact_terminal_proof(
     )
     assert receipt is not None and receipt.terminal is True
     with database.session() as session:
+        advanced_group = session.get(CrossAggregateGroup, group_id)
+        advanced_group.version += 1
+        session.commit()
+
+    replay = repository.apply_prepared_same_symbol_fill(
+        prepared_value.managed_order_id,
+        Decimal("0"),
+        "order-terminal-after-peer-leg",
+        expected_group_version=group_version,
+        frozen_allocations=(
+            FrozenSameSymbolAllocation(
+                allocation_id=allocation_id,
+                batch_id=ids["BTC_USDT:batch:1"],
+                planned_quantity=Decimal("1"),
+                applied_quantity=Decimal("0"),
+            ),
+        ),
+        candidate_namespace="me:same:root-1",
+    )
+    assert replay is None
+    with database.session() as session:
         run = session.get(StrategyRun, ids["BTC_USDT:run"])
         session.add(
             PositionAuditSnapshot(
