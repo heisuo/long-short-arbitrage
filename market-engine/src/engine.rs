@@ -671,6 +671,15 @@ pub struct EngineStrategyAudit {
     pub take_profit_callback_price: Option<Fixed18>,
 }
 
+struct StrategyTakeProfitPlan {
+    average: Fixed18,
+    quantity: Fixed18,
+    layer: u32,
+    share: Option<Fixed18>,
+    target_reference_price: Fixed18,
+    batch_ids: Vec<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct EngineAggregateAudit {
     pub kind: String,
@@ -1291,7 +1300,12 @@ impl StrategyEngine {
                 .iter()
                 .find(|symbol| symbol.id == run.symbol_id)
                 .ok_or(EngineFault::InvalidSnapshot)?;
-            let symbol_share = symbol.first_order_share;
+            let metadata = state
+                .snapshot
+                .contracts
+                .iter()
+                .find(|metadata| metadata.contract == run.contract)
+                .ok_or(EngineFault::InvalidSnapshot)?;
             let cycle_side = side(&cycle.side)?;
             let batches = self.active_batches(cycle.id)?;
             let dynamic_layer = match state.quotes.get(&run.contract).copied() {
@@ -1327,18 +1341,14 @@ impl StrategyEngine {
                 Some(_) => Some(0),
                 None => None,
             };
-            let take_profit_callback_price = runtime.take_profit.trigger_rate.and_then(|trigger| {
-                let average = match batches.as_slice() {
-                    [] => return None,
-                    [batch] => batch.average_price,
-                    _ => {
-                        select_aggregate_slice(&batches, symbol_share)
-                            .ok()?
-                            .average_price
-                    }
-                };
-                trigger_price_for_rate(cycle_side, average, trigger).ok()
-            });
+            let take_profit_callback_price = match runtime.take_profit.trigger_rate {
+                Some(trigger) => self
+                    .take_profit_plan(run, cycle, metadata, &batches)?
+                    .and_then(|plan| {
+                        trigger_price_for_rate(cycle_side, plan.average, trigger).ok()
+                    }),
+                None => None,
+            };
             audits.push(EngineStrategyAudit {
                 contract: run.contract.clone(),
                 side: cycle.side.clone(),
@@ -3212,17 +3222,14 @@ impl StrategyEngine {
         )?))
     }
 
-    fn evaluate_take_profit(
-        &mut self,
+    fn take_profit_plan(
+        &self,
         run: &crate::state::StrategyRunSnapshot,
         cycle: &SideCycleSnapshot,
-        position: &PositionSnapshot,
         metadata: &crate::state::ContractMetadataSnapshot,
         batches: &[VirtualBatch],
-        event: &BboEvent,
-    ) -> Result<Option<CandidateDraft>, EngineFault> {
+    ) -> Result<Option<StrategyTakeProfitPlan>, EngineFault> {
         let cycle_side = side(&cycle.side)?;
-        let close = operation_price(cycle_side, true, event.bid, event.ask);
         let selected_target = self
             .state
             .as_ref()
@@ -3239,113 +3246,135 @@ impl StrategyEngine {
             // an independent same-direction base aggregation.
             return Ok(None);
         }
-        let (average, quantity, layer, share, target_reference_price, batch_ids) =
-            if let Some(selection) = selected_target {
-                let tracker = self
-                    .state
-                    .as_ref()
-                    .ok_or(EngineFault::NotInstalled)?
-                    .snapshot
-                    .cycle_trackers
-                    .iter()
-                    .find(|tracker| tracker.cycle_id == cycle.id)
-                    .ok_or(EngineFault::InvalidSnapshot)?;
-                let reference_quantity = tracker
-                    .rolling_base_reference_quantity
-                    .ok_or(EngineFault::InvalidSnapshot)?;
-                let reference_price = tracker
-                    .rolling_base_reference_average_price
-                    .ok_or(EngineFault::InvalidSnapshot)?;
-                let rolling_base_batch_id = tracker
-                    .rolling_base_batch_id
-                    .ok_or(EngineFault::InvalidSnapshot)?;
-                if batches.len() == 1 {
-                    let batch = &batches[0];
-                    if batch.id != rolling_base_batch_id {
-                        return Err(EngineFault::InvalidSnapshot);
-                    }
-                    (
-                        reference_price,
-                        batch.remaining_quantity,
-                        u32::from(selection.max_loss_layers),
-                        Some(crate::domain::cross_symbol::aggregate_share(
-                            selection.max_loss_layers,
-                        )?),
-                        reference_price,
-                        vec![batch.id.to_string()],
-                    )
-                } else {
-                    let plan = plan_rounded_aggregate_exit(
-                        batches,
-                        selection.max_loss_layers,
-                        rolling_base_batch_id,
-                        reference_quantity,
-                        metadata.quantity_step,
-                    )?;
-                    let mut ids = plan
-                        .allocations
-                        .iter()
-                        .map(|allocation| allocation.batch_id.to_string())
-                        .collect::<Vec<_>>();
-                    ids.push(plan.tail_batch_id.to_string());
-                    ids.sort();
-                    ids.dedup();
-                    (
-                        plan.virtual_average_price,
-                        plan.actual_quantity,
-                        u32::from(selection.max_loss_layers),
-                        Some(plan.selection_share),
-                        reference_price,
-                        ids,
-                    )
-                }
-            } else if batches.len() == 1 {
+        if let Some(selection) = selected_target {
+            let tracker = self
+                .state
+                .as_ref()
+                .ok_or(EngineFault::NotInstalled)?
+                .snapshot
+                .cycle_trackers
+                .iter()
+                .find(|tracker| tracker.cycle_id == cycle.id)
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            let reference_quantity = tracker
+                .rolling_base_reference_quantity
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            let reference_price = tracker
+                .rolling_base_reference_average_price
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            let rolling_base_batch_id = tracker
+                .rolling_base_batch_id
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            if batches.len() == 1 {
                 let batch = &batches[0];
-                (
-                    batch.average_price,
-                    batch.remaining_quantity,
-                    1_u32,
-                    None,
-                    batch.average_price,
-                    vec![batch.id.to_string()],
-                )
-            } else {
-                let symbol_share = self
-                    .state
-                    .as_ref()
-                    .and_then(|state| {
+                if batch.id != rolling_base_batch_id {
+                    return Err(EngineFault::InvalidSnapshot);
+                }
+                return Ok(Some(StrategyTakeProfitPlan {
+                    average: reference_price,
+                    quantity: batch.remaining_quantity,
+                    layer: u32::from(selection.max_loss_layers),
+                    share: Some(crate::domain::cross_symbol::aggregate_share(
+                        selection.max_loss_layers,
+                    )?),
+                    target_reference_price: reference_price,
+                    batch_ids: vec![batch.id.to_string()],
+                }));
+            }
+            let plan = plan_rounded_aggregate_exit(
+                batches,
+                selection.max_loss_layers,
+                rolling_base_batch_id,
+                reference_quantity,
+                metadata.quantity_step,
+            )?;
+            let mut batch_ids = plan
+                .allocations
+                .iter()
+                .map(|allocation| allocation.batch_id.to_string())
+                .collect::<Vec<_>>();
+            batch_ids.push(plan.tail_batch_id.to_string());
+            batch_ids.sort();
+            batch_ids.dedup();
+            return Ok(Some(StrategyTakeProfitPlan {
+                average: plan.virtual_average_price,
+                quantity: plan.actual_quantity,
+                layer: u32::from(selection.max_loss_layers),
+                share: Some(plan.selection_share),
+                target_reference_price: reference_price,
+                batch_ids,
+            }));
+        }
+        if batches.len() == 1 {
+            let batch = &batches[0];
+            return Ok(Some(StrategyTakeProfitPlan {
+                average: batch.average_price,
+                quantity: batch.remaining_quantity,
+                layer: 1,
+                share: None,
+                target_reference_price: batch.average_price,
+                batch_ids: vec![batch.id.to_string()],
+            }));
+        }
+        let symbol_share = self
+            .state
+            .as_ref()
+            .and_then(|state| {
+                state
+                    .snapshot
+                    .runs
+                    .iter()
+                    .find(|item| item.id == run.id)
+                    .and_then(|run| {
                         state
                             .snapshot
-                            .runs
+                            .symbols
                             .iter()
-                            .find(|item| item.id == run.id)
-                            .and_then(|run| {
-                                state
-                                    .snapshot
-                                    .symbols
-                                    .iter()
-                                    .find(|symbol| symbol.id == run.symbol_id)
-                            })
+                            .find(|symbol| symbol.id == run.symbol_id)
                     })
-                    .map(|symbol| symbol.first_order_share)
-                    .ok_or(EngineFault::InvalidSnapshot)?;
-                let slice = match select_aggregate_slice(batches, symbol_share) {
-                    Ok(slice) => slice,
-                    Err(DomainError::NonRepresentable) => return Ok(None),
-                    Err(error) => return Err(error.into()),
-                };
-                (
-                    slice.average_price,
-                    slice.quantity,
-                    u32::from(effective_aggregate_tail_layer(batches)?),
-                    Some(slice.selection_share),
-                    slice.average_price,
-                    vec![
-                        slice.base_batch_id.to_string(),
-                        slice.tail_batch_id.to_string(),
-                    ],
-                )
-            };
+            })
+            .map(|symbol| symbol.first_order_share)
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let slice = match select_aggregate_slice(batches, symbol_share) {
+            Ok(slice) => slice,
+            Err(DomainError::NonRepresentable) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Some(StrategyTakeProfitPlan {
+            average: slice.average_price,
+            quantity: slice.quantity,
+            layer: u32::from(effective_aggregate_tail_layer(batches)?),
+            share: Some(slice.selection_share),
+            target_reference_price: slice.average_price,
+            batch_ids: vec![
+                slice.base_batch_id.to_string(),
+                slice.tail_batch_id.to_string(),
+            ],
+        }))
+    }
+
+    fn evaluate_take_profit(
+        &mut self,
+        run: &crate::state::StrategyRunSnapshot,
+        cycle: &SideCycleSnapshot,
+        position: &PositionSnapshot,
+        metadata: &crate::state::ContractMetadataSnapshot,
+        batches: &[VirtualBatch],
+        event: &BboEvent,
+    ) -> Result<Option<CandidateDraft>, EngineFault> {
+        let cycle_side = side(&cycle.side)?;
+        let close = operation_price(cycle_side, true, event.bid, event.ask);
+        let Some(plan) = self.take_profit_plan(run, cycle, metadata, batches)? else {
+            return Ok(None);
+        };
+        let StrategyTakeProfitPlan {
+            average,
+            quantity,
+            layer,
+            share,
+            target_reference_price,
+            batch_ids,
+        } = plan;
         let rate = profit_rate(cycle_side, average, close)?;
         let rules = self
             .state

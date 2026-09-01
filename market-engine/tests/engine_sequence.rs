@@ -1110,6 +1110,33 @@ fn strategy_audit_exposes_live_dynamic_layer_and_trigger_trackers() {
 }
 
 #[test]
+fn strategy_audit_uses_selected_target_plan_for_a_partial_rolling_base() {
+    let mut snapshot = terminal_cross_symbol_snapshot();
+    snapshot.cycles[1].peak_profit_rate = fixed("5");
+    snapshot.cycles[1].active_tier = Some(4);
+    snapshot.cycle_trackers[1].active_tier_snapshot = Some(4);
+    snapshot.cycle_trackers[1].take_profit_target_price = Some(fixed("95"));
+
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+    let _ = engine
+        .process_batch(vec![bbo(1, "BTC_USDT", "95", "95")])
+        .unwrap();
+
+    let audit = engine
+        .strategy_audits()
+        .unwrap()
+        .into_iter()
+        .find(|audit| audit.contract == "BTC_USDT" && audit.side == "long")
+        .unwrap();
+    assert_eq!(audit.take_profit_tier, Some(4));
+    assert!(
+        audit.take_profit_callback_price.is_some(),
+        "selected target audit must use the executable rounded rolling-base plan"
+    );
+}
+
+#[test]
 fn global_sequence_drives_interleaved_contracts_and_nonconflicting_candidates() {
     let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
     add_btc_short(&mut snapshot);
