@@ -1146,6 +1146,41 @@ fn fresh_engine_generation_discards_persisted_trailing_extrema() {
 }
 
 #[test]
+fn equivalent_same_generation_resnapshot_preserves_hot_take_profit_extremum() {
+    let snapshot = one_symbol_snapshot("gen-a", "running", true);
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot.clone()).unwrap();
+
+    assert!(
+        engine
+            .process_batch(vec![bbo(9, "SOXL_USDT", "105", "105")])
+            .unwrap()
+            .is_empty()
+    );
+    let before = engine.strategy_audits().unwrap().remove(0);
+    assert_eq!(before.take_profit_tier, Some(4));
+    assert_eq!(before.take_profit_peak_rate, fixed("5"));
+
+    let mut refreshed = snapshot;
+    refreshed.state_version = 2;
+    engine.install_snapshot(refreshed).unwrap();
+
+    let after = engine.strategy_audits().unwrap().remove(0);
+    assert_eq!(after.take_profit_tier, Some(4));
+    assert_eq!(after.take_profit_peak_rate, fixed("5"));
+    assert_eq!(after.take_profit_callback_price, Some(fixed("104.5")));
+
+    engine
+        .seed_quotes(vec![bbo(1, "SOXL_USDT", "106", "106")])
+        .unwrap();
+    let candidates = engine
+        .process_batch(vec![bbo(2, "SOXL_USDT", "104", "104")])
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "take_profit");
+}
+
+#[test]
 fn first_quote_after_restart_becomes_the_new_replenishment_extremum() {
     let mut snapshot = one_symbol_snapshot("gen-restart", "running", true);
     snapshot.cycles[0].armed = true;

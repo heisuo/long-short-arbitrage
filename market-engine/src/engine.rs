@@ -946,6 +946,27 @@ impl InstalledState {
         self.preserve_runtime_excluding(previous, &BTreeSet::new());
     }
 
+    fn preserve_trailing_trackers_from(&mut self, previous: &Self) {
+        for (id, tracker) in &previous.cycles {
+            if let Some(next) = self.cycles.get_mut(id) {
+                *next = *tracker;
+            }
+        }
+        for (id, tracker) in &previous.aggregates {
+            if let Some(next) = self.aggregates.get_mut(id) {
+                *next = *tracker;
+            }
+        }
+    }
+
+    fn runtime_snapshot_equivalent(&self, previous: &Self) -> bool {
+        let mut current = self.snapshot.as_ref().clone();
+        let prior = previous.snapshot.as_ref();
+        current.config_version = prior.config_version;
+        current.state_version = prior.state_version;
+        current == *prior
+    }
+
     fn preserve_runtime_excluding(&mut self, previous: &Self, excluded_cycles: &BTreeSet<u64>) {
         self.quotes = previous
             .quotes
@@ -1052,12 +1073,21 @@ impl StrategyEngine {
     }
 
     pub fn install_snapshot(&mut self, snapshot: StateSnapshot) -> Result<(), EngineFault> {
-        let runtime_restart = self.state.as_ref().is_none_or(|previous| {
+        let previous = self.state.as_ref();
+        let runtime_restart = previous.is_none_or(|previous| {
             previous.snapshot.engine_generation != snapshot.engine_generation
         });
         let mut installed = InstalledState::install(snapshot)?;
         if runtime_restart {
             installed.reset_trailing_trackers();
+        } else if let Some(previous) = previous
+            && installed.runtime_snapshot_equivalent(previous)
+        {
+            // Re-installing an equivalent authoritative snapshot within one
+            // engine generation is a control-plane synchronization, not a
+            // strategy restart. Keep quote-derived extrema so a callback
+            // cannot be moved away while price is already retracing.
+            installed.preserve_trailing_trackers_from(previous);
         }
         if let Some(recovery) = &self.aggregate_recovery
             && !recovery.satisfied_by(&installed.snapshot)
