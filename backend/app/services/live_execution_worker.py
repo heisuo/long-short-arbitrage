@@ -435,13 +435,14 @@ class LiveStrategyWorker:
         await self._client.aclose()
 
     def market_engine_dispatch_dependencies(self):
-        """Expose the existing one-shot ordinary dispatch authority to group Rust mode."""
+        """Expose one-shot ordinary and price-order authority to group Rust mode."""
 
         if self._runtime_mode != "group_websocket":
             raise LiveExecutionError("market_engine_lane_runtime_conflicts")
         return (
             self._repository,
             self._ordinary,
+            self._price,
             self._holder,
             self.recover_market_engine_base_refill_cancel,
         )
@@ -459,7 +460,7 @@ class LiveStrategyWorker:
                 raise LiveExecutionError("market_engine_refill_cancel_order_missing")
             if (
                 order.purpose != "base_refill"
-                or order.kind != "ordinary"
+                or order.kind != "price_triggered"
                 or order.reduce_only
                 or order.status not in {"filled", "canceled"}
                 or order.terminal_fill_quantity is None

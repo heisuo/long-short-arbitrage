@@ -2572,8 +2572,11 @@ impl StrategyEngine {
             });
         }
         for order in &state.snapshot.pending_order_locks {
-            if order.purpose == "base_refill" && order.kind == "ordinary" && !order.reduce_only {
-                // A resting base-refill GTC restores already budgeted rolling-base
+            if order.purpose == "base_refill"
+                && order.kind == "price_triggered"
+                && !order.reduce_only
+            {
+                // A resting base-refill trigger restores already budgeted rolling-base
                 // inventory.  Its tracker binding prevents a duplicate refill, while
                 // later grid layers must remain able to open if price keeps moving
                 // adversely.  Inventory reductions still emit an explicit cancel
@@ -3222,8 +3225,8 @@ impl StrategyEngine {
         let cycle_side = side(&cycle.side)?;
         let executable = operation_price(cycle_side, false, event.bid, event.ask);
         let refill_zone = match cycle_side {
-            Side::Long => executable <= reference_price,
-            Side::Short => executable >= reference_price,
+            Side::Long => executable < reference_price,
+            Side::Short => executable > reference_price,
         };
         if !refill_zone {
             return Ok(None);
@@ -3605,7 +3608,7 @@ impl StrategyEngine {
         }
     }
 
-    /// A resting base-refill GTC must become terminal before any overlapping
+    /// A resting base-refill trigger must become terminal before any overlapping
     /// inventory reduction is submitted.  Emit one cancel candidate at a time;
     /// the authoritative post-cancel snapshot preserves the already advanced
     /// tracker peak and the next quote can safely rebuild the reduction plan.
@@ -3650,7 +3653,7 @@ impl StrategyEngine {
             .ok_or(EngineFault::InvalidSnapshot)?;
         if order.cycle_id != tracker.cycle_id
             || order.purpose != "base_refill"
-            || order.kind != "ordinary"
+            || order.kind != "price_triggered"
             || order.reduce_only
             || !matches!(
                 order.status.as_str(),
@@ -3684,7 +3687,7 @@ impl StrategyEngine {
             Side::Short => executable >= reference_price,
         };
         if refill_zone {
-            // The resting GTC is still valid and owns the missing inventory.
+            // The resting trigger is still valid and owns the missing inventory.
             // Do not reduce overlapping inventory until it fills or the market
             // crosses to the abnormal profit-side fallback.
             return Ok(Vec::new());
@@ -3709,7 +3712,7 @@ impl StrategyEngine {
             order_side,
             quantity,
             false,
-            u32::from(order.layer_no.unwrap_or(1)),
+            u32::from(order.layer_no.unwrap_or(1).max(1)),
             &cancel_event,
             tracker.rolling_base_reference_version,
             CalculationEvidence {

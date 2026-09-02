@@ -2988,7 +2988,7 @@ fn replenishment_respects_symbol_max_layers() {
 }
 
 #[test]
-fn rolling_base_deficit_immediately_emits_a_resting_base_refill_candidate() {
+fn rolling_base_deficit_below_anchor_emits_a_resting_base_refill_candidate() {
     let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
     snapshot.positions[0].local_long_size = fixed("0.5");
     snapshot.positions[0].local_long_average_price = Some(fixed("100"));
@@ -2999,13 +2999,34 @@ fn rolling_base_deficit_immediately_emits_a_resting_base_refill_candidate() {
     let mut engine = StrategyEngine::new();
     engine.install_snapshot(snapshot).unwrap();
     let candidates = engine
-        .process_batch(vec![bbo(1, "SOXL_USDT", "100", "100")])
+        .process_batch(vec![bbo(1, "SOXL_USDT", "99.9", "99.9")])
         .unwrap();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].purpose, "base_refill");
     assert_eq!(candidates[0].quantity, fixed("0.5"));
     assert!(!candidates[0].reduce_only);
     assert_eq!(candidates[0].layer_no, 1);
+}
+
+#[test]
+fn rolling_base_deficit_exactly_at_anchor_waits_for_a_clean_trigger_side() {
+    let mut snapshot = one_symbol_snapshot("gen-a", "running", true);
+    snapshot.positions[0].local_long_size = fixed("0.5");
+    snapshot.positions[0].local_long_average_price = Some(fixed("100"));
+    snapshot.positions[0].gate_long_size = Some(fixed("0.5"));
+    snapshot.virtual_batches[0].remaining_quantity = fixed("0.5");
+    snapshot.contracts[0].quantity_min = fixed("0.1");
+    snapshot.contracts[0].quantity_step = fixed("0.1");
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+
+    assert!(
+        engine
+            .process_batch(vec![bbo(1, "SOXL_USDT", "100", "100")])
+            .unwrap()
+            .is_empty(),
+        "Gate requires an upward trigger to be armed strictly below its anchor"
+    );
 }
 
 #[test]
@@ -3291,13 +3312,13 @@ fn take_profit_cancels_a_resting_base_refill_before_reducing_inventory() {
         contract: "SOXL_USDT".to_owned(),
         side: "long".to_owned(),
         purpose: "base_refill".to_owned(),
-        kind: "ordinary".to_owned(),
+        kind: "price_triggered".to_owned(),
         client_tag: "t-refill-open".to_owned(),
         status: "open".to_owned(),
         requested_quantity: fixed("0.5"),
         filled_quantity: fixed("0"),
         reduce_only: false,
-        layer_no: Some(1),
+        layer_no: Some(0),
         version: 1,
         aggregate_owner: None,
         intents: vec![],
@@ -3336,13 +3357,13 @@ fn resting_base_refill_does_not_block_a_new_grid_replenishment() {
         contract: "SOXL_USDT".to_owned(),
         side: "long".to_owned(),
         purpose: "base_refill".to_owned(),
-        kind: "ordinary".to_owned(),
+        kind: "price_triggered".to_owned(),
         client_tag: "t-refill-open".to_owned(),
         status: "open".to_owned(),
         requested_quantity: fixed("0.5"),
         filled_quantity: fixed("0"),
         reduce_only: false,
-        layer_no: Some(1),
+        layer_no: Some(0),
         version: 1,
         aggregate_owner: None,
         intents: vec![],

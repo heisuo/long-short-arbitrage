@@ -1071,9 +1071,15 @@ class LiveGroupExecutionWorker:
             ):
                 raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ROUTE")
             dependencies = lane.worker.market_engine_dispatch_dependencies()
-            if not isinstance(dependencies, tuple) or len(dependencies) != 4:
+            if not isinstance(dependencies, tuple) or len(dependencies) != 5:
                 raise MarketEngineClientFailure("MARKET_ENGINE_CANDIDATE_ROUTE")
-            repository, coordinator, holder_id, post_cancel_recovery = dependencies
+            (
+                repository,
+                coordinator,
+                price_coordinator,
+                holder_id,
+                post_cancel_recovery,
+            ) = dependencies
             dispatcher = MarketEngineDispatcher(
                 strategy_group_id=self._group_id,
                 engine_generation=generation,
@@ -1081,6 +1087,7 @@ class LiveGroupExecutionWorker:
                 repository=repository,
                 market_engine_client=client,
                 ordinary_coordinator=coordinator,
+                price_order_coordinator=price_coordinator,
                 execution_fence=execution_fence,
                 private_execution_ready=private_execution_ready.is_set,
                 wall_clock_ms=lambda: int(

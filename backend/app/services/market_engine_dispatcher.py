@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
 from app.services.gate_client import GateApiError, GateOutcomeUnknown
+from app.services.gate_trading_client import GatePriceTriggerCrossed
 from app.services.market_engine_protocol import (
     CandidatePrepared,
     EngineFrame,
@@ -111,6 +112,7 @@ class MarketEngineDispatcher:
         wall_clock_ms: Callable[[], int],
         resnapshot_coordinator: Callable[[object], object] | None = None,
         post_cancel_recovery: Callable[[int], object] | None = None,
+        price_order_coordinator=None,
     ) -> None:
         if type(strategy_group_id) is not int or strategy_group_id <= 0:
             raise ValueError("strategy group id is invalid")
@@ -147,6 +149,19 @@ class MarketEngineDispatcher:
         self._repository = repository
         self._client = market_engine_client
         self._coordinator = ordinary_coordinator
+        self._price_coordinator = (
+            ordinary_coordinator
+            if price_order_coordinator is None
+            else price_order_coordinator
+        )
+        if price_order_coordinator is not None:
+            for method in ("create_price_order", "cancel_price_order"):
+                if not callable(
+                    getattr(price_order_coordinator, method, None)
+                ):
+                    raise ValueError(
+                        f"dispatcher dependency {method} is unavailable"
+                    )
         self._fence = execution_fence
         self._private_ready = private_execution_ready
         self._wall_clock_ms = wall_clock_ms
@@ -313,9 +328,28 @@ class MarketEngineDispatcher:
         observed = None
         try:
             if candidate.purpose == "base_refill_cancel":
-                observed = await self._coordinator.cancel_ordinary_order(permit)
+                observed = await self._price_coordinator.cancel_price_order(
+                    permit
+                )
+            elif candidate.purpose == "base_refill":
+                observed = await self._price_coordinator.create_price_order(
+                    permit
+                )
             else:
                 observed = await self._coordinator.create_ordinary_order(permit)
+        except GatePriceTriggerCrossed:
+            await self._client.report_dispatch_result(
+                candidate.candidate_id,
+                intent_identity,
+                "definitive_failure",
+            )
+            self._repository.clear_terminal_base_refill_binding(
+                prepared.managed_order_id
+            )
+            await self._coordinate_direct_resnapshot()
+            return MarketEngineDispatchOutcome(
+                "definitive_failure", intent_identity
+            )
         except GateOutcomeUnknown:
             await self._client.report_dispatch_result(
                 candidate.candidate_id, intent_identity, "unknown"
@@ -329,6 +363,9 @@ class MarketEngineDispatcher:
             )
             if candidate.purpose == "base_refill":
                 try:
+                    self._repository.release_rejected_base_refill_price_order(
+                        prepared.managed_order_id
+                    )
                     await self._coordinate_direct_resnapshot()
                 except Exception:
                     self._fence.poison("MARKET_ENGINE_REFILL_RESNAPSHOT_FAILED")
@@ -354,9 +391,7 @@ class MarketEngineDispatcher:
                 )
                 raise
             needs_resnapshot = True
-        elif candidate.purpose == "base_refill" and getattr(
-            observed, "lifecycle_state", None
-        ) in {"open", "partially_filled"}:
+        elif candidate.purpose == "base_refill":
             needs_resnapshot = True
         if needs_resnapshot:
             try:

@@ -1428,11 +1428,13 @@ class _RoutedLaneWorker:
         self.name = name
         self.repository = SimpleNamespace(name=f"repo-{name}")
         self.coordinator = SimpleNamespace(name=f"ordinary-{name}")
+        self.price_coordinator = SimpleNamespace(name=f"price-{name}")
 
     def market_engine_dispatch_dependencies(self):
         return (
             self.repository,
             self.coordinator,
+            self.price_coordinator,
             f"holder-{self.name}",
             self.recover_market_engine_base_refill_cancel,
         )
@@ -1513,6 +1515,7 @@ async def test_production_candidate_router_uses_only_exact_current_running_contr
     routed = _RoutedDispatcher.instances[0]
     assert routed.kwargs["repository"].name == "repo-btc"
     assert routed.kwargs["ordinary_coordinator"].name == "ordinary-btc"
+    assert routed.kwargs["price_order_coordinator"].name == "price-btc"
     assert routed.kwargs["holder_id"] == "holder-btc"
     assert routed.frames == [frame]
 

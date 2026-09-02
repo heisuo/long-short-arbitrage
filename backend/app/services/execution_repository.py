@@ -11,7 +11,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_EVEN
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN
 from fractions import Fraction
 import hashlib
 import json
@@ -3802,14 +3802,22 @@ class ExecutionRepository:
                 .where(ExecutionFill.managed_order_id == order.id)
                 .limit(1)
             ) is not None
-            is_bound = session.scalar(
-                select(ExecutionCycleRuntime.id)
+            runtime = session.scalar(
+                select(ExecutionCycleRuntime)
                 .where(
                     ExecutionCycleRuntime.rolling_base_refill_order_id
                     == order.id
                 )
                 .limit(1)
-            ) is not None
+            )
+            try:
+                material = json.loads(intent.payload_json)
+                market_engine_owned = (
+                    isinstance(material, dict)
+                    and material.get("market_engine_binding") is not None
+                )
+            except (TypeError, ValueError):
+                market_engine_owned = False
             if (
                 order.purpose != "base_refill"
                 or order.kind != "price_triggered"
@@ -3826,7 +3834,7 @@ class ExecutionRepository:
                 or order.terminal_fill_quantity is not None
                 or order.average_fill_price is not None
                 or has_fill
-                or is_bound
+                or (runtime is not None and not market_engine_owned)
             ):
                 raise StateConflict(
                     "base refill price rejection evidence conflicts"
@@ -3835,6 +3843,11 @@ class ExecutionRepository:
             order.terminal_fill_quantity = ZERO
             order.version += 1
             order.updated_at = now
+            if runtime is not None:
+                runtime.rolling_base_refill_order_id = None
+                runtime.rolling_base_reference_version += 1
+                runtime.version += 1
+                runtime.updated_at = now
             return self._detach(session, order)
 
     def update_cross_aggregate_tracker(
@@ -5970,18 +5983,19 @@ class ExecutionRepository:
                             or order.run_id != run.id
                             or order.side_cycle_id != cycle.id
                             or order.side != position_side
-                            or order.kind != "ordinary"
+                            or order.kind != "price_triggered"
                             or order.purpose != "base_refill"
                             or order.reduce_only
                             or order.status
                             not in {"submitted", "open", "partially_filled"}
-                            or order.gate_order_id is None
+                            or order.gate_price_order_id is None
+                            or order.gate_order_id is not None
                             or order.requested_quantity - order.filled_quantity
                             != quantity
                         ):
                             reject("base_refill_cancel_conflict")
                         try:
-                            intent = self.prepare_ordinary_order_cancel(
+                            intent = self.prepare_price_order_cancel(
                                 run.id,
                                 order.id,
                                 idempotency_key=idempotency_key,
@@ -6263,83 +6277,103 @@ class ExecutionRepository:
                 ],
             }
             try:
-                base_refill_reference = (
-                    Decimal(candidate.calculation_evidence.target_reference_price)
-                    if candidate.purpose == "base_refill"
-                    else None
-                )
-                base_refill_market = (
-                    base_refill_reference is not None
-                    and candidate.calculation_evidence.callback_price is not None
-                    and (
-                        (
-                            candidate.side == "buy"
-                            and Decimal(candidate.calculation_evidence.callback_price)
-                            < base_refill_reference
-                        )
-                        or (
-                            candidate.side == "sell"
-                            and Decimal(candidate.calculation_evidence.callback_price)
-                            > base_refill_reference
+                if candidate.purpose == "base_refill":
+                    if refill_price is None or price_step is None:
+                        reject("contract_price")
+                    rounding = (
+                        ROUND_CEILING
+                        if candidate.side == "buy"
+                        else ROUND_FLOOR
+                    )
+                    trigger_price = (
+                        refill_price / price_step
+                    ).to_integral_value(rounding=rounding) * price_step
+                    existing_order = (
+                        None
+                        if existing_intent is None
+                        else session.get(
+                            ManagedOrder,
+                            existing_intent.managed_order_id,
                         )
                     )
-                )
-                # Once the executable price has crossed the frozen anchor, the
-                # resting GTC that originally owned this deficit should already
-                # have filled.  Recovery must catch up immediately: resubmitting
-                # the remote anchor can exceed Gate's mark-price deviation band.
-                base_refill_limit = (
-                    None if base_refill_market else base_refill_reference
-                )
-                if (
-                    base_refill_limit is not None
-                    and price_step is not None
-                    and base_refill_limit % price_step != ZERO
-                ):
-                    reject("contract_price")
-                prepared = self.prepare_ordinary_order_create(
-                    run.id,
-                    cycle.id,
-                    expected_run_version=run.version,
-                    operation=operation,
-                    purpose=(
-                        "cross_take_profit"
-                        if same_symbol_binding is not None
-                        else (
-                            "take_profit"
-                            if candidate.purpose == "cross_take_profit"
-                            else candidate.purpose
+                    if existing_order is not None:
+                        attempt_no = existing_order.attempt_no
+                    else:
+                        latest_refill = session.scalar(
+                            select(ManagedOrder)
+                            .where(
+                                ManagedOrder.run_id == run.id,
+                                ManagedOrder.side_cycle_id == cycle.id,
+                                ManagedOrder.side == position_side,
+                                ManagedOrder.kind == "price_triggered",
+                                ManagedOrder.purpose == "base_refill",
+                                ManagedOrder.layer_no == 0,
+                            )
+                            .order_by(
+                                ManagedOrder.attempt_no.desc(),
+                                ManagedOrder.id.desc(),
+                            )
+                            .limit(1)
                         )
-                    ),
-                    client_tag=client_tag,
-                    requested_quantity=quantity,
-                    reduce_only=candidate.reduce_only,
-                    idempotency_key=idempotency_key,
-                    layer_no=layer_no,
-                    cross_aggregate_group_id=(
-                        None
-                        if same_symbol_binding is None
-                        else same_symbol_binding[0]
-                    ),
-                    cross_aggregate_leg=(
-                        None
-                        if same_symbol_binding is None
-                        else same_symbol_binding[1]
-                    ),
-                    cross_aggregate_group_version=(
-                        None
-                        if same_symbol_binding is None
-                        else same_symbol_binding[2]
-                    ),
-                    market_engine_binding=binding,
-                    limit_price=base_refill_limit,
-                    time_in_force=(
-                        "gtc"
-                        if candidate.purpose == "base_refill"
-                        and not base_refill_market
-                        else "ioc"
-                    ),
-                )
+                        attempt_no = (
+                            1
+                            if latest_refill is None
+                            else latest_refill.attempt_no + 1
+                        )
+                    prepared = self.prepare_price_order_create(
+                        run.id,
+                        cycle.id,
+                        expected_run_version=run.version,
+                        operation=f"{position_side}_base_refill",
+                        purpose="base_refill",
+                        client_tag=client_tag,
+                        requested_quantity=quantity,
+                        trigger_price=trigger_price,
+                        expiration=86400,
+                        max_trade_age_seconds=300,
+                        full_close=False,
+                        idempotency_key=idempotency_key,
+                        layer_no=0,
+                        attempt_no=attempt_no,
+                        market_engine_binding=binding,
+                    )
+                else:
+                    prepared = self.prepare_ordinary_order_create(
+                        run.id,
+                        cycle.id,
+                        expected_run_version=run.version,
+                        operation=operation,
+                        purpose=(
+                            "cross_take_profit"
+                            if same_symbol_binding is not None
+                            else (
+                                "take_profit"
+                                if candidate.purpose == "cross_take_profit"
+                                else candidate.purpose
+                            )
+                        ),
+                        client_tag=client_tag,
+                        requested_quantity=quantity,
+                        reduce_only=candidate.reduce_only,
+                        idempotency_key=idempotency_key,
+                        layer_no=layer_no,
+                        cross_aggregate_group_id=(
+                            None
+                            if same_symbol_binding is None
+                            else same_symbol_binding[0]
+                        ),
+                        cross_aggregate_leg=(
+                            None
+                            if same_symbol_binding is None
+                            else same_symbol_binding[1]
+                        ),
+                        cross_aggregate_group_version=(
+                            None
+                            if same_symbol_binding is None
+                            else same_symbol_binding[2]
+                        ),
+                        market_engine_binding=binding,
+                    )
             except (
                 ArithmeticError,
                 IdempotencyConflict,
@@ -7934,6 +7968,7 @@ class ExecutionRepository:
         cross_aggregate_group_version: int | None = None,
         allocation_mode: str | None = None,
         base_allocation_quantity: Decimal | None = None,
+        market_engine_binding: object | None = None,
     ) -> PreparedPriceOrder:
         """Atomically prepare one price-triggered order and create intent."""
 
@@ -7969,6 +8004,10 @@ class ExecutionRepository:
                 "layer_no must be null or an integer from 0 to 31"
             )
         attempt_no = _positive_int("attempt_no", attempt_no)
+        if market_engine_binding is not None:
+            market_engine_binding = _market_engine_binding(
+                market_engine_binding
+            )
         if allocation_mode is None:
             if base_allocation_quantity is not None:
                 raise RepositoryValidationError(
@@ -8428,6 +8467,8 @@ class ExecutionRepository:
                 payload["base_allocation_quantity"] = str(
                     base_allocation_quantity
                 )
+            if market_engine_binding is not None:
+                payload["market_engine_binding"] = market_engine_binding
             payload_json = _canonical_json_object("intent payload", payload)
             if existing_intent is None:
                 intent = ExecutionIntent(

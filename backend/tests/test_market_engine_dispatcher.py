@@ -56,6 +56,7 @@ from app.services.market_engine_protocol import (
     PreparedAggregateAllocationBinding,
 )
 from app.services.gate_client import GateOutcomeUnknown
+from app.services.gate_trading_client import GatePriceTriggerCrossed
 from tests.cross_symbol_fixtures import NOW, cross_symbol_context
 
 
@@ -106,6 +107,7 @@ class Repository:
         self.prepared = prepared
         self.prepare_calls = 0
         self.begin_calls = 0
+        self.cleared_refills = []
 
     def prepare_market_engine_candidate(self, *args, **kwargs):
         self.prepare_calls += 1
@@ -116,6 +118,9 @@ class Repository:
     def begin_intent_dispatch(self, *args, **kwargs):
         self.begin_calls += 1
         return object()
+
+    def clear_terminal_base_refill_binding(self, order_id):
+        self.cleared_refills.append(order_id)
 
 
 class Client:
@@ -164,6 +169,8 @@ class Coordinator:
         self.calls = []
         self.create_calls = []
         self.cancel_calls = []
+        self.price_create_calls = []
+        self.price_cancel_calls = []
 
     async def create_ordinary_order(self, permit):
         self.calls.append(permit)
@@ -175,6 +182,20 @@ class Coordinator:
     async def cancel_ordinary_order(self, permit):
         self.calls.append(permit)
         self.cancel_calls.append(permit)
+        if self.error is not None:
+            raise self.error
+        return object()
+
+    async def create_price_order(self, permit):
+        self.calls.append(permit)
+        self.price_create_calls.append(permit)
+        if self.error is not None:
+            raise self.error
+        return object()
+
+    async def cancel_price_order(self, permit):
+        self.calls.append(permit)
+        self.price_cancel_calls.append(permit)
         if self.error is not None:
             raise self.error
         return object()
@@ -201,6 +222,7 @@ def dispatcher(
     now_ms=lambda: NOW_MS + 100,
     resnapshot_coordinator=None,
     post_cancel_recovery=None,
+    price_coordinator=None,
 ):
     return MarketEngineDispatcher(
         strategy_group_id=7,
@@ -209,12 +231,84 @@ def dispatcher(
         repository=repository,
         market_engine_client=client,
         ordinary_coordinator=coordinator,
+        price_order_coordinator=price_coordinator or coordinator,
         execution_fence=fence or ExecutionFence(),
         private_execution_ready=private_ready,
         wall_clock_ms=now_ms,
         resnapshot_coordinator=resnapshot_coordinator,
         post_cancel_recovery=post_cancel_recovery,
     )
+
+
+@pytest.mark.asyncio
+async def test_base_refill_arms_gate_price_parent_without_immediate_market_order() -> None:
+    repository = Repository(prepared())
+    client = Client()
+    ordinary = Coordinator()
+    price = Coordinator()
+    resnapshots = []
+
+    async def resnapshot(request):
+        resnapshots.append(request)
+
+    value = candidate(
+        purpose="base_refill",
+        calculation_evidence=replace(
+            candidate().calculation_evidence,
+            callback_price="100.000000000000000000",
+            target_reference_price="101.000000000000000000",
+            batch_ids=("401",),
+        ),
+    )
+
+    outcome = await dispatcher(
+        repository,
+        client,
+        ordinary,
+        price_coordinator=price,
+        resnapshot_coordinator=resnapshot,
+    ).handle(frame(value))
+
+    assert outcome.status == "submitted"
+    assert ordinary.create_calls == []
+    assert len(price.price_create_calls) == 1
+    assert len(resnapshots) == 1
+
+
+@pytest.mark.asyncio
+async def test_crossed_base_refill_trigger_is_not_chased_at_market() -> None:
+    repository = Repository(prepared())
+    client = Client()
+    ordinary = Coordinator()
+    price = Coordinator(GatePriceTriggerCrossed("already crossed"))
+    resnapshots = []
+
+    async def resnapshot(request):
+        resnapshots.append(request)
+
+    value = candidate(
+        purpose="base_refill",
+        calculation_evidence=replace(
+            candidate().calculation_evidence,
+            callback_price="100.000000000000000000",
+            target_reference_price="101.000000000000000000",
+            batch_ids=("401",),
+        ),
+    )
+
+    outcome = await dispatcher(
+        repository,
+        client,
+        ordinary,
+        price_coordinator=price,
+        resnapshot_coordinator=resnapshot,
+    ).handle(frame(value))
+
+    assert outcome.status == "definitive_failure"
+    assert ordinary.create_calls == []
+    assert len(price.price_create_calls) == 1
+    assert repository.cleared_refills == [51]
+    assert len(resnapshots) == 1
 
 
 @pytest.mark.asyncio
@@ -350,8 +444,17 @@ async def test_direct_candidate_batch_evidence_does_not_require_aggregate_plan(
     repository = Repository(prepared())
     client = Client()
     coordinator = Coordinator()
+    resnapshots = []
 
-    outcome = await dispatcher(repository, client, coordinator).handle(frame(value))
+    async def resnapshot(request):
+        resnapshots.append(request)
+
+    outcome = await dispatcher(
+        repository,
+        client,
+        coordinator,
+        resnapshot_coordinator=resnapshot,
+    ).handle(frame(value))
 
     assert outcome.status == "submitted"
     assert repository.prepare_calls == repository.begin_calls == 1
@@ -392,7 +495,8 @@ async def test_refill_cancel_dispatches_delete_recovers_and_resnapshots() -> Non
 
     assert outcome.status == "submitted"
     assert coordinator.create_calls == []
-    assert len(coordinator.cancel_calls) == 1
+    assert coordinator.cancel_calls == []
+    assert len(coordinator.price_cancel_calls) == 1
     assert recovered == [51]
     assert len(client.resnapshot_requests) == len(resnapshots) == 1
     assert client.results == [("cand-7", "intent:41", "submitted")]
@@ -1042,10 +1146,11 @@ def test_repository_base_refill_deltas_persist_atomic_cumulative_outcomes(
         order = session.get(ManagedOrder, prepared_value.managed_order_id)
         intent = session.get(ExecutionIntent, prepared_value.intent_id)
         order.status = "open"
+        order.gate_price_order_id = "8500"
         order.gate_order_id = "8501"
         order.gate_order_id_format_version = 1
         intent.status = "confirmed"
-        intent.gate_order_id = "8501"
+        intent.gate_order_id = "8500"
         intent.gate_order_id_format_version = 1
         session.commit()
 
@@ -1053,7 +1158,7 @@ def test_repository_base_refill_deltas_persist_atomic_cumulative_outcomes(
         ids["BTC_USDT:cycle"],
         prepared_value.managed_order_id,
         "85001",
-        1,
+        0,
         Decimal("10"),
         Decimal("100"),
         Decimal("0"),
@@ -1063,7 +1168,7 @@ def test_repository_base_refill_deltas_persist_atomic_cumulative_outcomes(
         ids["BTC_USDT:cycle"],
         prepared_value.managed_order_id,
         "85002",
-        1,
+        0,
         Decimal("9"),
         Decimal("101"),
         Decimal("0"),
@@ -1102,7 +1207,7 @@ def test_repository_base_refill_deltas_persist_atomic_cumulative_outcomes(
         ("ETH_USDT", "sell", "102.000000000000000000"),
     ),
 )
-def test_repository_uses_ioc_for_base_refill_after_anchor_was_already_crossed(
+def test_repository_arms_anchor_triggered_base_refill_instead_of_immediate_ioc(
     tmp_path,
     contract,
     side,
@@ -1162,14 +1267,18 @@ def test_repository_uses_ioc_for_base_refill_after_anchor_was_already_crossed(
         )
         payload = json.loads(intent.payload_json)
 
-    assert order.kind == "ordinary"
-    assert order.trigger_price is None
-    assert payload["price"] == "0"
+    assert order.kind == "price_triggered"
+    assert order.trigger_price == Decimal("101")
+    assert intent.kind == "create_price_triggered"
+    assert payload["order_kind"] == "price_triggered"
+    assert payload["trigger_price"] == "101"
+    assert payload["rule"] == (1 if side == "buy" else 2)
+    assert payload["initial_price"] == "0"
     assert payload["tif"] == "ioc"
     assert runtime.rolling_base_refill_order_id == order.id
 
 
-def test_repository_allows_off_tick_base_refill_anchor_after_it_was_crossed(
+def test_repository_rounds_off_tick_long_base_refill_anchor_upward(
     tmp_path,
 ) -> None:
     database, ids, repository = repository_context(
@@ -1221,8 +1330,10 @@ def test_repository_allows_off_tick_base_refill_anchor_after_it_was_crossed(
         intent = session.get(ExecutionIntent, prepared_value.intent_id)
         payload = json.loads(intent.payload_json)
 
-    assert order.kind == "ordinary"
-    assert payload["price"] == "0"
+    assert order.kind == "price_triggered"
+    assert order.trigger_price == Decimal("117.78578948")
+    assert payload["trigger_price"] == "117.78578948"
+    assert payload["rule"] == 1
     assert payload["tif"] == "ioc"
 
 
@@ -1262,9 +1373,8 @@ def test_repository_prepares_cancel_only_for_the_bound_refill_order(tmp_path) ->
         order = session.get(ManagedOrder, refill.managed_order_id)
         intent = session.get(ExecutionIntent, refill.intent_id)
         order.status = "open"
-        order.gate_order_id = "8599"
-        order.gate_order_id_format_version = 1
-        intent.status = "submitted"
+        order.gate_price_order_id = "8599"
+        intent.status = "confirmed"
         intent.gate_order_id = "8599"
         intent.gate_order_id_format_version = 1
         session.commit()
@@ -1302,8 +1412,67 @@ def test_repository_prepares_cancel_only_for_the_bound_refill_order(tmp_path) ->
                 ExecutionCycleRuntime.side_cycle_id == ids["BTC_USDT:cycle"]
             )
         )
-    assert cancel_intent.kind == "cancel_ordinary"
+    assert cancel_intent.kind == "cancel_price_triggered"
     assert runtime.rolling_base_refill_order_id == refill.managed_order_id
+
+
+def test_repository_releases_rejected_bound_market_engine_refill(tmp_path) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    with database.session() as session:
+        session.get(
+            VirtualBatch, ids["BTC_USDT:batch:1"]
+        ).original_quantity = Decimal("20")
+        session.commit()
+    refill = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-refill-rejected",
+        candidate(
+            candidate_id="cand-refill-rejected",
+            trigger_identity="trigger-refill-rejected",
+            purpose="base_refill",
+            contract="BTC_USDT",
+            side="buy",
+            quantity="19.000000000000000000",
+            reduce_only=False,
+            layer_no=1,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+            calculation_evidence=replace(
+                candidate().calculation_evidence,
+                target_reference_price="101.000000000000000000",
+                batch_ids=(str(ids["BTC_USDT:batch:1"]),),
+            ),
+        ),
+        holder_id="order-worker",
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, refill.managed_order_id)
+        intent = session.get(ExecutionIntent, refill.intent_id)
+        order.status = "failed"
+        order.version += 1
+        intent.status = "failed"
+        intent.error_code = "gate_price_create_rejected"
+        intent.version += 1
+        session.commit()
+
+    released = repository.release_rejected_base_refill_price_order(
+        refill.managed_order_id
+    )
+
+    with database.session() as session:
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id
+                == ids["BTC_USDT:cycle"]
+            )
+        )
+    assert released.status == "canceled"
+    assert released.terminal_fill_quantity == Decimal("0")
+    assert runtime.rolling_base_refill_order_id is None
+    assert runtime.rolling_base_reference_version == 2
 
 
 def test_repository_base_refill_same_cumulative_terminal_is_a_distinct_idempotent_outcome(
@@ -1346,29 +1515,21 @@ def test_repository_base_refill_same_cumulative_terminal_is_a_distinct_idempoten
     with database.session() as session:
         order = session.get(ManagedOrder, prepared_value.managed_order_id)
         intent = session.get(ExecutionIntent, prepared_value.intent_id)
-        order.status = "submitted"
+        order.status = "partially_filled"
+        order.gate_price_order_id = "8500"
         order.gate_order_id = "8502"
         order.gate_order_id_format_version = 1
         order.version += 1
-        intent.status = "submitted"
-        intent.gate_order_id = "8502"
+        intent.status = "confirmed"
+        intent.gate_order_id = "8500"
         intent.gate_order_id_format_version = 1
         intent.version += 1
         session.commit()
-        order_version = order.version
-
-    repository.apply_ordinary_order_lifecycle_snapshot(
-        prepared_value.managed_order_id,
-        expected_version=order_version,
-        gate_order_id="8502",
-        order_status="partially_filled",
-        cumulative_filled_quantity=Decimal("3"),
-    )
     repository.record_fill(
         ids["BTC_USDT:cycle"],
         prepared_value.managed_order_id,
         "85021",
-        1,
+        0,
         Decimal("3"),
         Decimal("103"),
         Decimal("0"),
@@ -1381,16 +1542,11 @@ def test_repository_base_refill_same_cumulative_terminal_is_a_distinct_idempoten
         "execution-fill:85021",
     )
     with database.session() as session:
-        first_version = session.get(
-            ManagedOrder, prepared_value.managed_order_id
-        ).version
-    repository.apply_ordinary_order_lifecycle_snapshot(
-        prepared_value.managed_order_id,
-        expected_version=first_version,
-        gate_order_id="8502",
-        order_status="canceled",
-        cumulative_filled_quantity=Decimal("3"),
-    )
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        order.status = "canceled"
+        order.terminal_fill_quantity = Decimal("3")
+        order.version += 1
+        session.commit()
     repository.apply_confirmed_base_refill(
         prepared_value.managed_order_id,
         Decimal("3"),
