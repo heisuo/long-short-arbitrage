@@ -831,6 +831,152 @@ async def test_candidate_claim_requires_exact_frame_and_is_consumed_once() -> No
 
 
 @pytest.mark.asyncio
+async def test_public_ws_resnapshot_accepts_candidate_sequence_restart() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    events = client.events()
+    before = replace(_candidate("cand-before-ws-reconnect"), quote_sequence=100)
+    reader.feed_data(
+        encode_frame(
+            order_candidate(
+                _header("123e4567-e89b-12d3-a456-426614174060"),
+                before,
+            )
+        )
+    )
+    assert (await anext(events)).order_candidate == before
+
+    request = ResnapshotRequest(
+        request_id="rs:public-ws-sequence-restart:1",
+        reason="public_ws_reconnect",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=None,
+        transition=None,
+    )
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174061",
+                    sent_at=1_786_330_923_124,
+                ),
+                request,
+            )
+        )
+    )
+    assert (await anext(events)).resnapshot_request == request
+
+    install = asyncio.create_task(client.install_snapshot(_snapshot()))
+    await asyncio.sleep(0)
+    reader.feed_data(
+        _health(
+            ready=False,
+            resnapshot_reason=None,
+            message_id="123e4567-e89b-12d3-a456-426614174062",
+            sent_at=1_786_330_923_125,
+            ws_generation=2,
+            plan_epoch=2,
+            gate_plan_epoch=2,
+        )
+    )
+    assert (await anext(events)).message_type == "engine_health"
+    reader.feed_data(
+        _ready(
+            message_id="123e4567-e89b-12d3-a456-426614174063",
+            sent_at=1_786_330_923_126,
+            ws_generation=2,
+        )
+    )
+    await install
+
+    after = _candidate("cand-after-ws-reconnect")
+    reader.feed_data(
+        encode_frame(
+            order_candidate(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174064",
+                    sent_at=1_786_330_923_127,
+                ),
+                after,
+            )
+        )
+    )
+
+    assert (await anext(events)).order_candidate == after
+    fence.assert_open()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_same_ws_generation_resnapshot_still_rejects_candidate_sequence_regression() -> None:
+    client, reader, _writer, fence = await _connected_client()
+    events = client.events()
+    before = replace(_candidate("cand-before-version-resnapshot"), quote_sequence=100)
+    reader.feed_data(
+        encode_frame(
+            order_candidate(
+                _header("123e4567-e89b-12d3-a456-426614174065"),
+                before,
+            )
+        )
+    )
+    assert (await anext(events)).order_candidate == before
+
+    request = ResnapshotRequest(
+        request_id="rs:same-ws-sequence-regression:1",
+        reason="version_gap",
+        engine_generation="gen-1",
+        strategy_group_id=7,
+        expected_config_version=4,
+        expected_state_version=9,
+        aggregate=None,
+        transition=None,
+    )
+    reader.feed_data(
+        encode_frame(
+            resnapshot_required(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174066",
+                    sent_at=1_786_330_923_124,
+                ),
+                request,
+            )
+        )
+    )
+    assert (await anext(events)).resnapshot_request == request
+
+    install = asyncio.create_task(client.install_snapshot(_snapshot()))
+    await asyncio.sleep(0)
+    reader.feed_data(
+        _ready(
+            message_id="123e4567-e89b-12d3-a456-426614174067",
+            sent_at=1_786_330_923_125,
+            ws_generation=1,
+        )
+    )
+    await install
+    after = _candidate("cand-after-version-resnapshot")
+    reader.feed_data(
+        encode_frame(
+            order_candidate(
+                _header(
+                    "123e4567-e89b-12d3-a456-426614174068",
+                    sent_at=1_786_330_923_126,
+                ),
+                after,
+            )
+        )
+    )
+
+    with pytest.raises(MarketEngineClientFailure, match="MARKET_ENGINE_PROTOCOL"):
+        await anext(events)
+    with pytest.raises(ExecutionFenceClosed, match="MARKET_ENGINE_PROTOCOL"):
+        fence.assert_open()
+
+
+@pytest.mark.asyncio
 async def test_candidate_prepared_waits_for_exact_ack_not_socket_drain() -> None:
     client, reader, writer, fence = await _connected_client()
     prepared = CandidatePrepared(

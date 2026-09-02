@@ -5826,6 +5826,8 @@ class ExecutionRepository:
                 or quantity % metadata.order_size_step != ZERO
             ):
                 reject("contract_quantity")
+            refill_price = None
+            price_step = None
             if candidate.purpose == "base_refill":
                 try:
                     precision = int(metadata.price_precision)
@@ -5839,7 +5841,6 @@ class ExecutionRepository:
                     precision < 0
                     or precision > 18
                     or refill_price <= ZERO
-                    or refill_price % price_step != ZERO
                 ):
                     reject("contract_price")
             authority = self._execution_authority
@@ -6265,6 +6266,12 @@ class ExecutionRepository:
                 base_refill_limit = (
                     None if base_refill_market else base_refill_reference
                 )
+                if (
+                    base_refill_limit is not None
+                    and price_step is not None
+                    and base_refill_limit % price_step != ZERO
+                ):
+                    reject("contract_price")
                 prepared = self.prepare_ordinary_order_create(
                     run.id,
                     cycle.id,

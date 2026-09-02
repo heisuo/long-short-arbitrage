@@ -1369,6 +1369,13 @@ class MarketEngineClient:
             raise MarketEngineClientFailure("MARKET_ENGINE_PROTOCOL")
         if ws_generation < self._last_ws_generation:
             raise MarketEngineClientFailure("MARKET_ENGINE_RUST_FAULT")
+        if (
+            self._ready_ws_generation is None
+            or ws_generation > self._ready_ws_generation
+        ):
+            # Gate receive sequences are scoped to one public WebSocket
+            # generation and restart from one after a reconnect.
+            self._last_candidate_quote_sequence = 0
         self._invalidate_candidate_claims()
         self._ready_ws_generation = ws_generation
         self._last_ws_generation = ws_generation

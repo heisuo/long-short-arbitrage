@@ -985,6 +985,63 @@ def test_repository_uses_ioc_for_base_refill_after_anchor_was_already_crossed(
     assert runtime.rolling_base_refill_order_id == order.id
 
 
+def test_repository_allows_off_tick_base_refill_anchor_after_it_was_crossed(
+    tmp_path,
+) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    cycle_id = ids["BTC_USDT:cycle"]
+    batch_id = ids["BTC_USDT:batch:1"]
+    with database.session() as session:
+        base = session.get(VirtualBatch, batch_id)
+        base.original_quantity = Decimal("20")
+        base.remaining_quantity = Decimal("19")
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == cycle_id
+            )
+        )
+        runtime.rolling_base_batch_id = batch_id
+        runtime.rolling_base_reference_quantity = Decimal("20")
+        runtime.rolling_base_reference_average_price = Decimal("117.785789473684210526")
+        session.commit()
+
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-crossed-off-tick-refill-buy",
+        candidate(
+            candidate_id="cand-crossed-off-tick-refill-buy",
+            trigger_identity="trigger-crossed-off-tick-refill-buy",
+            purpose="base_refill",
+            contract="BTC_USDT",
+            side="buy",
+            quantity="1.000000000000000000",
+            reduce_only=False,
+            layer_no=1,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+            calculation_evidence=replace(
+                candidate().calculation_evidence,
+                callback_price="107.140000000000000000",
+                target_reference_price="117.785789473684210526",
+                batch_ids=(str(batch_id),),
+            ),
+        ),
+        holder_id="order-worker",
+    )
+
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        payload = json.loads(intent.payload_json)
+
+    assert order.kind == "ordinary"
+    assert payload["price"] == "0"
+    assert payload["tif"] == "ioc"
+
+
 def test_repository_prepares_cancel_only_for_the_bound_refill_order(tmp_path) -> None:
     database, ids, repository = repository_context(
         tmp_path, canonical_namespace=True
