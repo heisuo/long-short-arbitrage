@@ -3241,14 +3241,6 @@ impl StrategyEngine {
         let cycle_side = side(&cycle.side)?;
         let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
         let selected_target = state.snapshot.target_selections.first().cloned();
-        if let Some(selection) = &selected_target
-            && (selection.contract != run.contract || side(&selection.side)? != cycle_side)
-        {
-            // Every non-target tail is owned by the same-contract cross-side or
-            // cross-contract aggregate coordinator.  It must never fall back to
-            // an independent same-direction base aggregation.
-            return Ok(None);
-        }
         let tracker = state
             .snapshot
             .cycle_trackers
@@ -3291,6 +3283,14 @@ impl StrategyEngine {
                     .unwrap_or(tail.average_price),
                 batch_ids: vec![tail.id.to_string()],
             }));
+        }
+        if let Some(selection) = &selected_target
+            && (selection.contract != run.contract || side(&selection.side)? != cycle_side)
+        {
+            // A complete non-target tail is owned by the same-contract cross-side
+            // or cross-contract aggregate coordinator.  The incomplete-base
+            // profit-side fallback above must remain independently executable.
+            return Ok(None);
         }
         if let Some(selection) = selected_target {
             let reference_quantity = tracker

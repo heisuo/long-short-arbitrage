@@ -3099,6 +3099,118 @@ fn selected_incomplete_base_on_profit_side_uses_tail_only_take_profit() {
     assert_eq!(candidates[0].calculation_evidence.batch_ids, vec!["402"]);
 }
 
+fn selected_long_with_short_base(remaining_base: &str, with_tail: bool) -> StateSnapshot {
+    let mut snapshot = same_symbol_aggregate_snapshot("gen-a");
+    snapshot.same_symbol_aggregate_groups.clear();
+    snapshot.same_symbol_allocations.clear();
+    snapshot.aggregate_dependencies.clear();
+    snapshot.cross_symbol_aggregate_enabled = true;
+    snapshot.symbols[0].replenishment_enabled = false;
+
+    snapshot.cycles[0].last_fill_price = Some(fixed("120"));
+    snapshot.cycle_trackers[0].rolling_base_reference_average_price = Some(fixed("120"));
+    snapshot.virtual_batches[0].average_price = fixed("120");
+    snapshot.positions[0].local_long_average_price = Some(fixed("120"));
+    snapshot.positions[0].gate_long_entry_price = Some(fixed("120"));
+
+    snapshot.cycle_trackers[1].rolling_base_reference_quantity = Some(fixed("2"));
+    snapshot.virtual_batches[1].original_quantity = fixed("2");
+    snapshot.virtual_batches[1].remaining_quantity = fixed(remaining_base);
+    snapshot.positions[0].local_short_size = fixed("2");
+    snapshot.positions[0].local_short_average_price =
+        Some(fixed(if with_tail { "105" } else { "110" }));
+    snapshot.positions[0].gate_short_size = Some(snapshot.positions[0].local_short_size);
+    snapshot.positions[0].gate_short_entry_price = snapshot.positions[0].local_short_average_price;
+    if with_tail {
+        snapshot.virtual_batches.push(VirtualBatchSnapshot {
+            id: 403,
+            cycle_id: 202,
+            sequence_no: 2,
+            layer_no: 1,
+            source_order_id: 603,
+            original_quantity: fixed("1"),
+            remaining_quantity: fixed("1"),
+            average_price: fixed("100"),
+        });
+    }
+    snapshot.target_selections.push(TargetSelectionSnapshot {
+        id: 701,
+        symbol_id: 1,
+        contract: "SOXL_USDT".to_owned(),
+        side: "long".to_owned(),
+        max_loss_layers: 2,
+        target_active_layers: 1,
+        candidate_digest: "1c7760efc5c2d7c327829e22d35409f91686645c0b4eb1fd147063048b341d55"
+            .to_owned(),
+        selection_seed: 0,
+        candidate_material: "SOXL_USDT:long".to_owned(),
+        target_reference_version: 1,
+        version: 1,
+    });
+    snapshot
+}
+
+#[test]
+fn unselected_incomplete_short_base_on_profit_side_uses_tail_only_take_profit() {
+    let mut engine = StrategyEngine::new();
+    engine
+        .install_snapshot(selected_long_with_short_base("1", true))
+        .unwrap();
+
+    assert!(
+        engine
+            .process_batch(vec![bbo(1, "SOXL_USDT", "90", "90")])
+            .unwrap()
+            .is_empty()
+    );
+    let short_audit = engine
+        .strategy_audits()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.side == "short")
+        .unwrap();
+    assert_eq!(short_audit.take_profit_tier, Some(4));
+
+    let candidates = engine
+        .process_batch(vec![bbo(2, "SOXL_USDT", "92", "92")])
+        .unwrap();
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "take_profit");
+    assert_eq!(candidates[0].side, "buy");
+    assert_eq!(candidates[0].quantity, fixed("1"));
+    assert_eq!(candidates[0].calculation_evidence.batch_ids, vec!["403"]);
+}
+
+#[test]
+fn complete_non_target_short_remains_owned_by_aggregate_coordinator() {
+    let mut engine = StrategyEngine::new();
+    engine
+        .install_snapshot(selected_long_with_short_base("2", false))
+        .unwrap();
+
+    assert!(
+        engine
+            .process_batch(vec![bbo(1, "SOXL_USDT", "90", "90")])
+            .unwrap()
+            .is_empty()
+    );
+    let short_audit = engine
+        .strategy_audits()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.side == "short")
+        .unwrap();
+    assert_eq!(short_audit.take_profit_tier, None);
+
+    assert!(
+        engine
+            .process_batch(vec![bbo(2, "SOXL_USDT", "92", "92")])
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn selected_full_base_on_profit_side_keeps_normal_aggregate_take_profit() {
     let mut engine = StrategyEngine::new();
