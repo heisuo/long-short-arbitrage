@@ -717,6 +717,98 @@ def test_repository_direct_preparation_is_idempotent_and_version_rejection_is_em
         ) == counts
 
 
+def test_repository_allocates_rust_single_batch_take_profit_layer_one(
+    tmp_path,
+) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    with database.session() as session:
+        batches = list(
+            session.scalars(
+                select(VirtualBatch)
+                .where(
+                    VirtualBatch.side_cycle_id == ids["BTC_USDT:cycle"]
+                )
+                .order_by(VirtualBatch.sequence_no)
+            )
+        )
+        first, sole = batches
+        first.remaining_quantity = Decimal("0")
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id
+                == ids["BTC_USDT:cycle"]
+            )
+        )
+        runtime.rolling_base_batch_id = sole.id
+        runtime.rolling_base_reference_quantity = Decimal("2")
+        runtime.rolling_base_reference_average_price = sole.average_price
+        audit = session.scalar(
+            select(PositionAuditSnapshot)
+            .where(
+                PositionAuditSnapshot.run_id == ids["BTC_USDT:run"]
+            )
+            .order_by(PositionAuditSnapshot.id.desc())
+        )
+        audit.local_long_size = audit.gate_long_size = Decimal("2")
+        audit.local_long_average_price = audit.gate_long_entry_price = (
+            sole.average_price
+        )
+        session.commit()
+        sole_id = sole.id
+
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-single-batch",
+        candidate(
+            candidate_id="cand-single-batch",
+            trigger_identity="trigger-single-batch",
+            purpose="take_profit",
+            contract="BTC_USDT",
+            side="sell",
+            quantity="2.000000000000000000",
+            reduce_only=True,
+            layer_no=1,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+            calculation_evidence=replace(
+                candidate().calculation_evidence,
+                batch_ids=(str(sole_id),),
+            ),
+        ),
+        holder_id="order-worker",
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.status = "filled"
+        order.gate_order_id = "880041"
+        order.gate_order_id_format_version = 1
+        order.filled_quantity = order.requested_quantity
+        order.terminal_fill_quantity = order.requested_quantity
+        order.average_fill_price = Decimal("103")
+        order.version += 1
+        intent.status = "confirmed"
+        intent.gate_order_id = "880041"
+        intent.gate_order_id_format_version = 1
+        intent.version += 1
+        session.commit()
+
+    result = repository.allocate_executable_batch_exit(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        Decimal("2"),
+        size_step=Decimal("1"),
+        allow_partial_market_engine=True,
+    )
+
+    assert result.cycle.status == "running"
+    assert result.cycle.next_layer == 1
+    assert all(item.remaining_quantity == Decimal("0") for item in result.batches)
+
+
 def test_repository_expires_prepared_market_engine_ordinary_candidate_from_old_generation(
     tmp_path,
 ) -> None:
@@ -814,6 +906,98 @@ def test_repository_entry_completion_persists_atomic_direct_recovery_outcome(
     assert outcomes[0].post_position_version == 2
     assert outcomes[0].post_state_version == 2
     assert outcomes[0].receipt_payload_json is not None
+
+
+def test_repository_normalizes_rust_initial_layer_one_on_completion(
+    tmp_path,
+) -> None:
+    database, ids, repository = repository_context(
+        tmp_path, canonical_namespace=True
+    )
+    with database.session() as session:
+        for batch in session.scalars(
+            select(VirtualBatch).where(
+                VirtualBatch.side_cycle_id == ids["BTC_USDT:cycle"]
+            )
+        ):
+            batch.remaining_quantity = Decimal("0")
+        cycle = session.get(SideCycle, ids["BTC_USDT:cycle"])
+        cycle.next_layer = 1
+        cycle.last_fill_price = None
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id
+                == ids["BTC_USDT:cycle"]
+            )
+        )
+        runtime.rolling_base_batch_id = None
+        runtime.rolling_base_reference_quantity = None
+        runtime.rolling_base_reference_average_price = None
+        audit = session.scalar(
+            select(PositionAuditSnapshot)
+            .where(
+                PositionAuditSnapshot.run_id == ids["BTC_USDT:run"]
+            )
+            .order_by(PositionAuditSnapshot.id.desc())
+        )
+        audit.local_long_size = audit.gate_long_size = Decimal("0")
+        audit.local_long_average_price = audit.gate_long_entry_price = None
+        session.commit()
+
+    prepared_value = repository.prepare_market_engine_candidate(
+        ids["group"],
+        "gen-initial",
+        candidate(
+            candidate_id="cand-initial",
+            trigger_identity="trigger-initial",
+            purpose="initial",
+            contract="BTC_USDT",
+            side="buy",
+            quantity="2.000000000000000000",
+            reduce_only=False,
+            layer_no=1,
+            config_version=1,
+            position_version=1,
+            aggregate_group_version=1,
+        ),
+        holder_id="order-worker",
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        intent = session.get(ExecutionIntent, prepared_value.intent_id)
+        order.status = "open"
+        order.gate_order_id = "8402"
+        order.gate_order_id_format_version = 1
+        intent.status = "confirmed"
+        intent.gate_order_id = "8402"
+        intent.gate_order_id_format_version = 1
+        session.commit()
+
+    repository.record_fill(
+        ids["BTC_USDT:cycle"],
+        prepared_value.managed_order_id,
+        "84002",
+        1,
+        Decimal("2"),
+        Decimal("99"),
+        Decimal("0"),
+        occurred_at=NOW,
+    )
+    result = repository.apply_entry_order_completion(
+        ids["BTC_USDT:cycle"], prepared_value.managed_order_id
+    )
+
+    assert result.cycle.next_layer == 1
+    assert result.cycle.last_fill_price == Decimal("99")
+    with database.session() as session:
+        order = session.get(ManagedOrder, prepared_value.managed_order_id)
+        batch = session.scalar(
+            select(VirtualBatch).where(
+                VirtualBatch.source_order_id == order.id
+            )
+        )
+        assert order.layer_no == 0
+        assert batch.layer_no == 0
 
 
 def test_repository_base_refill_deltas_persist_atomic_cumulative_outcomes(

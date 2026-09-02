@@ -4798,6 +4798,35 @@ class ExecutionRepository:
                 raise RepositoryNotFound(
                     "entry completion cycle, runtime, order, or batch was not found"
                 )
+            create_intent = _market_engine_create_intent_for_order(
+                session, order
+            )
+            if (
+                create_intent is not None
+                and order.purpose == "initial"
+                and order.layer_no == 1
+                and batch.layer_no == 1
+            ):
+                try:
+                    create_payload = json.loads(create_intent.payload_json)
+                    binding = _market_engine_binding(
+                        create_payload.get("market_engine_binding")
+                    )
+                except (
+                    AttributeError,
+                    RepositoryValidationError,
+                    TypeError,
+                    ValueError,
+                ):
+                    raise StateConflict(
+                        "market-engine initial binding is invalid"
+                    ) from None
+                if binding["aggregate_plan"] is not None:
+                    raise StateConflict(
+                        "market-engine initial binding conflicts"
+                    )
+                order.layer_no = 0
+                batch.layer_no = 0
             positive_terminal_fill = (
                 order.terminal_fill_quantity == order.filled_quantity
                 and order.filled_quantity > ZERO
@@ -4869,10 +4898,6 @@ class ExecutionRepository:
                     "average_fill_price": str(order.average_fill_price),
                 },
             )
-            create_intent = _market_engine_create_intent_for_order(
-                session, order
-            )
-
             def persist_market_engine_outcome() -> None:
                 if create_intent is None:
                     return
@@ -12216,7 +12241,9 @@ class ExecutionRepository:
                     raise AllocationConflict(
                         "take-profit exit conflicts with an unresolved base refill"
                     )
-                if order.layer_no != 0:
+                if order.layer_no != 0 and not (
+                    allow_partial_market_engine and order.layer_no == 1
+                ):
                     raise AllocationConflict(
                         "take-profit order conflicts with current take-profit mode"
                     )
