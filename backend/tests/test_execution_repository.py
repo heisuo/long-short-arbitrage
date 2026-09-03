@@ -376,9 +376,7 @@ def test_base_refill_binding_and_confirmed_fill_are_versioned_and_idempotent(
     assert bound.rolling_base_refill_order_id == order_id
     assert applied.rolling_base_reference_quantity == Decimal("24")
     assert partially_applied.rolling_base_refill_order_id == order_id
-    assert applied.rolling_base_reference_average_price == Decimal(
-        "99.991666666666666666"
-    )
+    assert applied.rolling_base_reference_average_price == Decimal("100")
     assert applied.rolling_base_refill_order_id is None
     assert replayed.rolling_base_reference_version == (
         applied.rolling_base_reference_version

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
+from decimal import Decimal
 from fractions import Fraction
 
 from .pricing import validated_execution_decimal
@@ -95,32 +95,18 @@ def rebuild_reference(
     fill_quantity: Decimal,
     fill_average_price: Decimal,
 ) -> RebuiltBaseReference:
-    """Rebuild a rolling reference from confirmed quantity and actual fill VWAP."""
+    """Restore confirmed quantity while preserving the rolling base anchor."""
     old_qty = validated_execution_decimal("old_quantity", old_quantity)
     old_price = validated_execution_decimal(
         "old_average_price", old_average_price
     )
     fill_qty = validated_execution_decimal("fill_quantity", fill_quantity)
-    fill_price = validated_execution_decimal(
+    validated_execution_decimal(
         "fill_average_price", fill_average_price
     )
-    combined_fraction = Fraction(old_qty) + Fraction(fill_qty)
-    weighted_fraction = (
-        Fraction(old_qty) * Fraction(old_price)
-        + Fraction(fill_qty) * Fraction(fill_price)
-    )
-    average_fraction = weighted_fraction / combined_fraction
-    with localcontext(Context(prec=60, rounding=ROUND_HALF_EVEN)):
-        average = (
-            Decimal(average_fraction.numerator) / Decimal(
-                average_fraction.denominator
-            )
-        ).quantize(Decimal("0.000000000000000001"))
     return RebuiltBaseReference(
         quantity=validated_execution_decimal(
             "rebuilt reference quantity", old_qty + fill_qty
         ),
-        average_price=validated_execution_decimal(
-            "rebuilt reference average price", average
-        ),
+        average_price=old_price,
     )

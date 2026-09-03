@@ -67,23 +67,23 @@ def test_full_reference_has_no_refill_plan():
     )
 
 
-def test_confirmed_fill_uses_actual_vwap_and_excludes_fees():
+def test_confirmed_fill_preserves_the_frozen_anchor_price():
     rebuilt = rebuild_reference(D("2"), D("100"), D("22"), D("100.05"))
 
     assert rebuilt.quantity == D("24")
-    assert rebuilt.average_price == D("100.045833333333333333")
+    assert rebuilt.average_price == D("100")
 
 
-def test_partial_fills_rebuild_the_current_reference_repeatedly():
+def test_partial_fills_restore_quantity_without_moving_the_frozen_anchor():
     first = rebuild_reference(D("2"), D("100"), D("10"), D("100.1"))
     second = rebuild_reference(
         first.quantity, first.average_price, D("12"), D("99.9")
     )
 
     assert first.quantity == D("12")
-    assert first.average_price == D("100.083333333333333333")
+    assert first.average_price == D("100")
     assert second.quantity == D("24")
-    assert second.average_price == D("99.991666666666666666")
+    assert second.average_price == D("100")
 
 
 @pytest.mark.parametrize(
