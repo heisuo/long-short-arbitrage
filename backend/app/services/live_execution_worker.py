@@ -1817,9 +1817,22 @@ class LiveStrategyWorker:
         self._private_stage_position_events = position_events
         self._private_stage_notifications = notifications
         try:
-            recovery = await self._reconciler.recover_fills(
-                FillRecoveryRequest("usdt", run.contract)
-            )
+            recovery_delays = iter((0.25, 0.5, 1.0))
+            while True:
+                recovery = await self._reconciler.recover_fills(
+                    FillRecoveryRequest("usdt", run.contract)
+                )
+                if recovery.status == "completed":
+                    break
+                if recovery.code != "fill_snapshot_discrepancy":
+                    break
+                delay = next(recovery_delays, None)
+                if delay is None:
+                    break
+                # A just-filled IOC can briefly appear in only one of Gate's
+                # account-wide and contract-scoped order views.  Re-read that
+                # bounded, read-only snapshot before treating it as corruption.
+                await self._sleep(delay)
             if recovery.status != "completed":
                 raise LiveExecutionError(
                     f"private_fill_recovery_{recovery.status}"

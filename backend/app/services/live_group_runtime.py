@@ -866,6 +866,12 @@ class LiveGroupExecutionWorker:
         def stopping() -> bool:
             return any(item.is_set() for item in stops)
 
+        async def cancel_and_reap(tasks: tuple[asyncio.Task[object], ...]) -> None:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
         async def wait_private_ready() -> bool:
             if private_execution_ready is None:
                 return not stopping()
@@ -873,13 +879,14 @@ class LiveGroupExecutionWorker:
                 return not stopping()
             ready_task = asyncio.create_task(private_execution_ready.wait())
             stop_tasks = tuple(asyncio.create_task(item.wait()) for item in stops)
-            done, pending = await asyncio.wait(
-                (ready_task, *stop_tasks),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            tasks = (ready_task, *stop_tasks)
+            try:
+                done, _pending = await asyncio.wait(
+                    tasks,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                await cancel_and_reap(tasks)
             return ready_task in done and private_execution_ready.is_set() and not stopping()
 
         iterator = client.events().__aiter__()
@@ -887,13 +894,14 @@ class LiveGroupExecutionWorker:
             while not stopping():
                 event_task = asyncio.create_task(iterator.__anext__())
                 stop_tasks = tuple(asyncio.create_task(item.wait()) for item in stops)
-                done, pending = await asyncio.wait(
-                    (event_task, *stop_tasks),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
+                tasks = (event_task, *stop_tasks)
+                try:
+                    done, _pending = await asyncio.wait(
+                        tasks,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    await cancel_and_reap(tasks)
                 if stopping() or event_task not in done:
                     return
                 try:
@@ -1329,7 +1337,17 @@ class LiveGroupExecutionWorker:
                     execution_fence.poison("MARKET_ENGINE_EVENT_STREAM_STOPPED")
                     raise GateStreamFailure("MARKET_ENGINE_EVENT_STREAM_STOPPED")
             if group_task in done:
-                await group_task
+                try:
+                    await group_task
+                except ExecutionFenceClosed as error:
+                    planned_restart = (
+                        local_stop.is_set()
+                        and execution_fence.reason
+                        == "GROUP_CONFIG_RESTART_REQUIRED"
+                        and str(error) == "GROUP_CONFIG_RESTART_REQUIRED"
+                    )
+                    if not planned_restart:
+                        raise
         finally:
             local_stop.set()
             tasks = (

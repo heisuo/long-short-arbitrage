@@ -138,6 +138,53 @@ async def test_group_private_recovery_uncertainty_pauses_before_further_trading(
 
 
 @pytest.mark.asyncio
+async def test_group_private_retries_transient_fill_snapshot_discrepancy() -> None:
+    worker = object.__new__(LiveStrategyWorker)
+    worker._runtime_mode = "group_websocket"
+    worker._assert_group_private_order_identity = lambda *_args: None
+    worker._apply_group_ordinary_lifecycle_event = lambda *_args: None
+    worker._private_stage_position_events = None
+    worker._private_stage_notifications = None
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    class Reconciler:
+        async def recover_fills(self, _request):
+            calls.append("recover")
+            if len(calls) == 1:
+                return CoordinationResult(
+                    "pause_required", "recover_fills", "fill_snapshot_discrepancy"
+                )
+            return CoordinationResult("completed", "recover_fills", "fills_ingested")
+
+    async def sleep(delay):
+        sleeps.append(delay)
+
+    async def process(_run_id):
+        calls.append("process")
+
+    worker._reconciler = Reconciler()
+    worker._sleep = sleep
+    worker._process_completed_orders = process
+    event = GateStreamEvent(
+        kind="private",
+        channel="futures.positions",
+        event="update",
+        occurred_at=NOW,
+        contract="BTC_USDT",
+        identifier="position-1",
+    )
+
+    stage = await worker.stage_group_private_event(
+        StrategyRun(id=7, contract="BTC_USDT"), event
+    )
+
+    assert stage.run_id == 7
+    assert calls == ["recover", "recover", "process"]
+    assert sleeps == [0.25]
+
+
+@pytest.mark.asyncio
 async def test_group_private_manual_order_is_rejected_before_recovery(tmp_path) -> None:
     database, _repository, _namespace, (run_id, _cycles) = _runtime_fixture(
         tmp_path

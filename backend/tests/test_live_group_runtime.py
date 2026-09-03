@@ -1192,6 +1192,67 @@ async def test_shadow_runtime_finalizes_unmatched_observations_on_normal_exit() 
 
 
 @pytest.mark.asyncio
+async def test_planned_group_restart_does_not_escape_market_engine_attempt() -> None:
+    owner = object.__new__(LiveGroupExecutionWorker)
+    local_stop = asyncio.Event()
+    fence = ExecutionFence()
+
+    class GroupWorker:
+        async def run(self, _stop):
+            fence.poison("GROUP_CONFIG_RESTART_REQUIRED")
+            local_stop.set()
+            raise ExecutionFenceClosed("GROUP_CONFIG_RESTART_REQUIRED")
+
+        async def synchronize_market_engine(self, callback):
+            return await callback()
+
+    async def consume(**_kwargs):
+        await asyncio.Event().wait()
+
+    owner._consume_market_engine = consume
+
+    await owner._run_group_with_market_engine(
+        worker=GroupWorker(),
+        client=SimpleNamespace(),
+        mode="rust",
+        local_stop=local_stop,
+        execution_fence=fence,
+        private_execution_ready=asyncio.Event(),
+        stop_events=(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_market_engine_consumer_cancellation_reaps_pending_event_task() -> None:
+    owner = object.__new__(LiveGroupExecutionWorker)
+    started = asyncio.Event()
+    finalized = asyncio.Event()
+
+    class Client:
+        async def events(self):
+            try:
+                started.set()
+                await asyncio.Event().wait()
+                yield SimpleNamespace(message_type="health")
+            finally:
+                finalized.set()
+
+    task = asyncio.create_task(
+        owner._consume_market_engine(
+            client=Client(),
+            mode="rust",
+            local_stop=asyncio.Event(),
+            execution_fence=ExecutionFence(),
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=0.1)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    await asyncio.wait_for(finalized.wait(), timeout=0.1)
+
+
+@pytest.mark.asyncio
 async def test_shadow_authoritative_resnapshot_releases_candidate_for_a_second_match() -> None:
     owner = object.__new__(LiveGroupExecutionWorker)
     local_stop = asyncio.Event()
