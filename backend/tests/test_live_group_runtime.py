@@ -2555,6 +2555,61 @@ async def test_group_runtime_resets_reconnect_backoff_after_stream_is_ready(
 
 
 @pytest.mark.asyncio
+async def test_group_runtime_resets_trailing_trackers_only_once_across_reconnects(
+    tmp_path, monkeypatch
+) -> None:
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    stop = asyncio.Event()
+    attempts = 0
+
+    class ReconnectingStream:
+        async def observe(self, *, on_ready, **_kwargs):
+            nonlocal attempts
+            attempts += 1
+            on_ready()
+            if attempts == 2:
+                stop.set()
+            raise GateStreamFailure("STREAM_DISCONNECTED")
+
+    class Notifications:
+        def emit_failure(
+            self, _error_code: str, _diagnostic_code: str | None = None
+        ) -> None:
+            return None
+
+    monkeypatch.setattr(
+        live_group_runtime_module, "reconnect_delay", lambda _attempt: 0.001
+    )
+    worker = LiveGroupExecutionWorker(
+        settings=settings,
+        database=database,
+        authority=build_execution_authority(settings),
+        holder_id="group-tracker-reset-once-test",
+        stream_factory=ReconnectingStream,
+        lane_factory=lambda **kwargs: _Lane(**kwargs),
+        notification_sink=Notifications(),
+    )
+    reset_calls = 0
+    reset = worker._repository.reset_group_trailing_trackers
+
+    def count_reset(group_id: int) -> int:
+        nonlocal reset_calls
+        reset_calls += 1
+        return reset(group_id)
+
+    worker._repository.reset_group_trailing_trackers = count_reset
+
+    async def account(_connection, _contracts):
+        return "1", "key", "secret"
+
+    worker._account = account
+    await worker.run(stop)
+
+    assert attempts == 2
+    assert reset_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_group_runtime_suppresses_failure_when_disconnect_recovers_stably(
     tmp_path, monkeypatch
 ):

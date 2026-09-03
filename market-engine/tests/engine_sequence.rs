@@ -1110,7 +1110,7 @@ fn strategy_audit_exposes_live_dynamic_layer_and_trigger_trackers() {
 }
 
 #[test]
-fn fresh_engine_generation_discards_persisted_trailing_extrema() {
+fn fresh_engine_generation_hydrates_authoritative_trailing_extrema() {
     let mut snapshot = same_symbol_aggregate_snapshot("gen-restart");
     snapshot.cycles[0].armed = true;
     snapshot.cycles[0].extremum_price = Some(fixed("90"));
@@ -1133,16 +1133,16 @@ fn fresh_engine_generation_discards_persisted_trailing_extrema() {
         .into_iter()
         .find(|audit| audit.side == "long")
         .unwrap();
-    assert!(!strategy.replenishment_armed);
-    assert_eq!(strategy.replenishment_peak, None);
-    assert_eq!(strategy.take_profit_tier, None);
-    assert_eq!(strategy.take_profit_peak_rate, fixed("0"));
-    assert_eq!(strategy.take_profit_callback_price, None);
+    assert!(strategy.replenishment_armed);
+    assert_eq!(strategy.replenishment_peak, Some(fixed("90")));
+    assert_eq!(strategy.take_profit_tier, Some(4));
+    assert_eq!(strategy.take_profit_peak_rate, fixed("5"));
+    assert_eq!(strategy.take_profit_callback_price, Some(fixed("104.5")));
 
     let aggregate = engine.aggregate_audits().unwrap().remove(0);
-    assert_eq!(aggregate.active_tier, None);
-    assert_eq!(aggregate.peak_rate, fixed("0"));
-    assert_eq!(aggregate.trigger_rate, None);
+    assert_eq!(aggregate.active_tier, Some(4));
+    assert_eq!(aggregate.peak_rate, fixed("5"));
+    assert_eq!(aggregate.trigger_rate, Some(fixed("4.5")));
 }
 
 #[test]
@@ -1181,7 +1181,7 @@ fn equivalent_same_generation_resnapshot_preserves_hot_take_profit_extremum() {
 }
 
 #[test]
-fn first_quote_after_restart_becomes_the_new_replenishment_extremum() {
+fn first_quote_after_hydrated_restart_can_fire_the_existing_replenishment() {
     let mut snapshot = one_symbol_snapshot("gen-restart", "running", true);
     snapshot.cycles[0].armed = true;
     snapshot.cycles[0].extremum_price = Some(fixed("90"));
@@ -1190,21 +1190,16 @@ fn first_quote_after_restart_becomes_the_new_replenishment_extremum() {
     let mut engine = StrategyEngine::new();
     engine.install_snapshot(snapshot).unwrap();
 
-    assert!(
-        engine
-            .process_batch(vec![bbo(1, "SOXL_USDT", "91", "91")])
-            .unwrap()
-            .is_empty(),
-        "the stale pre-restart extremum must not fire a replenishment"
-    );
-    let audit = engine.strategy_audits().unwrap().remove(0);
-    assert!(audit.replenishment_armed);
-    assert_eq!(audit.replenishment_peak, Some(fixed("91")));
-    assert_eq!(audit.replenishment_callback_price, Some(fixed("91.91")));
+    let candidates = engine
+        .process_batch(vec![bbo(1, "SOXL_USDT", "91", "91")])
+        .unwrap();
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "replenishment");
 }
 
 #[test]
-fn strategy_audit_discards_persisted_target_peak_on_restart() {
+fn strategy_audit_hydrates_persisted_target_peak_on_restart() {
     let mut snapshot = terminal_cross_symbol_snapshot();
     snapshot.cycles[1].peak_profit_rate = fixed("5");
     snapshot.cycles[1].active_tier = Some(4);
@@ -1213,18 +1208,15 @@ fn strategy_audit_discards_persisted_target_peak_on_restart() {
 
     let mut engine = StrategyEngine::new();
     engine.install_snapshot(snapshot).unwrap();
-    let _ = engine
-        .process_batch(vec![bbo(1, "BTC_USDT", "110", "110")])
-        .unwrap();
-
     let audit = engine
         .strategy_audits()
         .unwrap()
         .into_iter()
         .find(|audit| audit.contract == "BTC_USDT" && audit.side == "long")
         .unwrap();
-    assert_eq!(audit.take_profit_tier, None);
-    assert_eq!(audit.take_profit_callback_price, None);
+    assert_eq!(audit.take_profit_tier, Some(4));
+    assert_eq!(audit.take_profit_peak_rate, fixed("5"));
+    assert!(audit.take_profit_callback_price.is_some());
 }
 
 #[test]

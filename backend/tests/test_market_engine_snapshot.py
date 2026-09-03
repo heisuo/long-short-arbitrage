@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -46,6 +47,7 @@ from app.services.strategy_groups import (
     request_symbol_state,
     update_strategy_group_symbol,
 )
+import app.services.live_group_runtime as live_group_runtime_module
 from app.schemas.strategy_groups import StrategyGroupSymbolUpdate
 
 
@@ -636,6 +638,88 @@ def test_snapshot_contains_every_symbol_required_for_execution(snapshot_context)
     assert snapshot.quantity_locks[0].contract == "SOXL_USDT"
     assert all(value == str(Decimal(value)) for value in snapshot.decimal_values())
     assert all("e" not in value.lower() for value in snapshot.decimal_values())
+
+
+def test_automatic_reconnect_restores_compatible_market_engine_trackers(
+    snapshot_context,
+) -> None:
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "engine-next")
+    cycle = snapshot.cycles[0]
+    run = next(item for item in snapshot.runs if item.id == cycle.run_id)
+    aggregate = snapshot.cross_symbol_aggregate_groups[0]
+    checkpoint = SimpleNamespace(
+        config_version=snapshot.config_version,
+        state_version=snapshot.state_version,
+        strategy_audits=(
+            {
+                "contract": run.contract,
+                "side": cycle.side,
+                "dynamic_layer": 2,
+                "replenishment_armed": True,
+                "replenishment_peak": "90.000000000000000000",
+                "replenishment_callback_price": "90.900000000000000000",
+                "take_profit_tier": 1,
+                "take_profit_peak_rate": "2.000000000000000000",
+                "take_profit_callback_price": "101.500000000000000000",
+            },
+        ),
+        aggregate_audits=(
+            {
+                "kind": "cross_symbol",
+                "aggregate_group_id": aggregate.id,
+                "source_contract": aggregate.source_contract,
+                "source_side": aggregate.source_side,
+                "target_contract": aggregate.target_contract,
+                "target_side": aggregate.target_side,
+                "current_rate": "2.000000000000000000",
+                "active_tier": 1,
+                "peak_rate": "2.000000000000000000",
+                "callback_price": None,
+                "trigger_rate": "1.500000000000000000",
+            },
+        ),
+    )
+
+    resumed = live_group_runtime_module._resume_market_engine_tracking(
+        snapshot, checkpoint
+    )
+
+    resumed_cycle = next(item for item in resumed.cycles if item.id == cycle.id)
+    resumed_tracker = next(
+        item for item in resumed.cycle_trackers if item.cycle_id == cycle.id
+    )
+    assert resumed_cycle.armed is True
+    assert resumed_cycle.extremum_price == "90.000000000000000000"
+    assert resumed_cycle.active_tier == 1
+    assert resumed_cycle.peak_profit_rate == "2.000000000000000000"
+    assert resumed_tracker.replenishment_armed is True
+    assert resumed_tracker.replenishment_target_price == "90.900000000000000000"
+    assert resumed_tracker.active_tier_snapshot == 1
+    assert resumed_tracker.take_profit_target_price == "101.500000000000000000"
+    resumed_aggregate = resumed.cross_symbol_aggregate_groups[0]
+    assert resumed_aggregate.current_profit_rate == "2.000000000000000000"
+    assert resumed_aggregate.active_tier == 1
+    assert resumed_aggregate.peak_profit_rate == "2.000000000000000000"
+    assert resumed_aggregate.trigger_profit_rate == "1.500000000000000000"
+
+
+def test_automatic_reconnect_rejects_stale_market_engine_tracker_checkpoint(
+    snapshot_context,
+) -> None:
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "engine-next")
+    checkpoint = SimpleNamespace(
+        config_version=snapshot.config_version,
+        state_version=snapshot.state_version - 1,
+        strategy_audits=(),
+        aggregate_audits=(),
+    )
+
+    assert (
+        live_group_runtime_module._resume_market_engine_tracking(snapshot, checkpoint)
+        == snapshot
+    )
 
 
 def test_terminal_order_with_submitted_create_intent_is_not_a_pending_lock(

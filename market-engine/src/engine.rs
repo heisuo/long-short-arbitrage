@@ -928,20 +928,6 @@ impl InstalledState {
         })
     }
 
-    fn reset_trailing_trackers(&mut self) {
-        for runtime in self.cycles.values_mut() {
-            *runtime = CycleRuntime {
-                replenishment: ReplenishmentTracker::default(),
-                take_profit: TakeProfitTracker::default(),
-            };
-        }
-        for tracker in self.aggregates.values_mut() {
-            *tracker = TakeProfitTracker::default();
-        }
-        self.quotes.clear();
-        self.last_receive_sequence = None;
-    }
-
     fn preserve_runtime_from(&mut self, previous: &Self) {
         self.preserve_runtime_excluding(previous, &BTreeSet::new());
     }
@@ -1074,13 +1060,8 @@ impl StrategyEngine {
 
     pub fn install_snapshot(&mut self, snapshot: StateSnapshot) -> Result<(), EngineFault> {
         let previous = self.state.as_ref();
-        let runtime_restart = previous.is_none_or(|previous| {
-            previous.snapshot.engine_generation != snapshot.engine_generation
-        });
         let mut installed = InstalledState::install(snapshot)?;
-        if runtime_restart {
-            installed.reset_trailing_trackers();
-        } else if let Some(previous) = previous
+        if let Some(previous) = previous
             && installed.runtime_snapshot_equivalent(previous)
         {
             // Re-installing an equivalent authoritative snapshot within one

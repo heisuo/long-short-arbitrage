@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import inspect
 import json
 import re
 import time
-from typing import Callable, Protocol
+from typing import Callable, Mapping, Protocol
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -112,6 +112,122 @@ _MARKET_ENGINE_CANDIDATE_STATES = frozenset(
 _MARKET_ENGINE_REDUCE_ONLY_PURPOSES = frozenset(
     {"take_profit", "cross_take_profit", "emergency_close"}
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _MarketEngineTrackerCheckpoint:
+    config_version: int
+    state_version: int
+    strategy_audits: tuple[Mapping[str, object], ...]
+    aggregate_audits: tuple[Mapping[str, object], ...]
+
+
+def _resume_market_engine_tracking(snapshot, checkpoint):
+    """Overlay one compatible in-process Rust tracker checkpoint on a snapshot."""
+
+    if (
+        checkpoint is None
+        or checkpoint.config_version != snapshot.config_version
+        or checkpoint.state_version != snapshot.state_version
+    ):
+        return snapshot
+    run_contracts = {item.id: item.contract for item in snapshot.runs}
+    strategy_audits = {
+        (item.get("contract"), item.get("side")): item
+        for item in checkpoint.strategy_audits
+    }
+    cycle_audits = {
+        item.id: strategy_audits.get((run_contracts.get(item.run_id), item.side))
+        for item in snapshot.cycles
+    }
+    cycles = tuple(
+        replace(
+            item,
+            armed=bool(audit["replenishment_armed"]),
+            extremum_price=audit["replenishment_peak"],
+            peak_profit_rate=audit["take_profit_peak_rate"],
+            active_tier=audit["take_profit_tier"],
+        )
+        if (audit := cycle_audits[item.id]) is not None
+        else item
+        for item in snapshot.cycles
+    )
+    cycle_trackers = tuple(
+        replace(
+            item,
+            replenishment_armed=bool(audit["replenishment_armed"]),
+            replenishment_target_price=audit["replenishment_callback_price"],
+            active_tier_snapshot=audit["take_profit_tier"],
+            take_profit_target_price=audit["take_profit_callback_price"],
+        )
+        if (audit := cycle_audits.get(item.cycle_id)) is not None
+        else item
+        for item in snapshot.cycle_trackers
+    )
+    aggregate_audits = {
+        (item.get("kind"), item.get("aggregate_group_id")): item
+        for item in checkpoint.aggregate_audits
+    }
+
+    def matching_same_symbol_audit(item):
+        audit = aggregate_audits.get(("same_symbol", item.id))
+        if audit is None:
+            return None
+        contract = run_contracts.get(item.run_id)
+        opposite_side = "short" if item.initiator_side == "long" else "long"
+        if (
+            audit.get("source_contract") != contract
+            or audit.get("target_contract") != contract
+            or audit.get("source_side") != item.initiator_side
+            or audit.get("target_side") != opposite_side
+        ):
+            return None
+        return audit
+
+    same_symbol_groups = tuple(
+        replace(
+            item,
+            active_tier=audit["active_tier"],
+            peak_profit_rate=audit["peak_rate"],
+            trigger_price=audit["callback_price"],
+        )
+        if (audit := matching_same_symbol_audit(item)) is not None
+        else item
+        for item in snapshot.same_symbol_aggregate_groups
+    )
+
+    def matching_cross_symbol_audit(item):
+        audit = aggregate_audits.get(("cross_symbol", item.id))
+        if audit is None:
+            return None
+        if (
+            audit.get("source_contract") != item.source_contract
+            or audit.get("target_contract") != item.target_contract
+            or audit.get("source_side") != item.source_side
+            or audit.get("target_side") != item.target_side
+        ):
+            return None
+        return audit
+
+    cross_symbol_groups = tuple(
+        replace(
+            item,
+            current_profit_rate=audit["current_rate"],
+            active_tier=audit["active_tier"],
+            peak_profit_rate=audit["peak_rate"],
+            trigger_profit_rate=audit["trigger_rate"],
+        )
+        if (audit := matching_cross_symbol_audit(item)) is not None
+        else item
+        for item in snapshot.cross_symbol_aggregate_groups
+    )
+    return replace(
+        snapshot,
+        cycles=cycles,
+        cycle_trackers=cycle_trackers,
+        same_symbol_aggregate_groups=same_symbol_groups,
+        cross_symbol_aggregate_groups=cross_symbol_groups,
+    )
 
 
 class _ShadowLifecycleCoordinator:
@@ -466,6 +582,9 @@ class LiveGroupExecutionWorker:
             if settings.market_engine_mode in {"shadow", "rust"}
             else None
         )
+        self._market_engine_tracker_checkpoint: (
+            _MarketEngineTrackerCheckpoint | None
+        ) = None
 
     async def aclose(self) -> None:
         """Lanes and stream clients are scoped and closed inside ``run``."""
@@ -579,7 +698,9 @@ class LiveGroupExecutionWorker:
         except Exception:
             self._disqualify_market_engine_shadow("rust_observer")
 
-    def _observe_market_engine_audit(self, event: object) -> None:
+    def _observe_market_engine_audit(
+        self, event: object, client: object | None = None
+    ) -> None:
         audit = getattr(self, "_market_engine_audit", None)
         if audit is None or getattr(event, "message_type", None) not in {
             "engine_health",
@@ -588,6 +709,27 @@ class LiveGroupExecutionWorker:
             return
         try:
             audit.observe_frame(event)
+            payload = getattr(event, "payload", None)
+            if (
+                getattr(event, "message_type", None) == "engine_health"
+                and isinstance(payload, Mapping)
+                and payload.get("ready") is True
+                and payload.get("faults") == []
+                and client is not None
+            ):
+                config_version, state_version = client.snapshot_floor
+                self._market_engine_tracker_checkpoint = (
+                    _MarketEngineTrackerCheckpoint(
+                        config_version=config_version,
+                        state_version=state_version,
+                        strategy_audits=tuple(
+                            dict(item) for item in payload["strategy_audits"]
+                        ),
+                        aggregate_audits=tuple(
+                            dict(item) for item in payload["aggregate_audits"]
+                        ),
+                    )
+                )
         except Exception:
             if self._settings.market_engine_mode == "shadow":
                 self._disqualify_market_engine_shadow("audit_checkpoint")
@@ -608,6 +750,7 @@ class LiveGroupExecutionWorker:
         *,
         execution_fence: ExecutionFence,
         generation: str,
+        tracker_checkpoint: _MarketEngineTrackerCheckpoint | None = None,
     ):
         client = self._market_engine_client_factory(
             strategy_group_id=self._group_id,
@@ -636,6 +779,7 @@ class LiveGroupExecutionWorker:
             snapshot = self._market_engine_snapshot_builder.build(
                 self._group_id, generation
             )
+            snapshot = _resume_market_engine_tracking(snapshot, tracker_checkpoint)
             await client.install_snapshot(snapshot)
             self._install_market_engine_shadow_snapshot(snapshot)
             lifecycle = getattr(self, "_market_engine_shadow_lifecycle", None)
@@ -781,7 +925,7 @@ class LiveGroupExecutionWorker:
                                 "market engine resnapshot guard returned a value"
                             )
                     continue
-                self._observe_market_engine_audit(event)
+                self._observe_market_engine_audit(event, client)
                 if mode == "shadow":
                     if (
                         getattr(event, "message_type", None) == "order_candidate"
@@ -1991,6 +2135,7 @@ class LiveGroupExecutionWorker:
     async def run(self, stop: asyncio.Event) -> None:
         if not isinstance(stop, asyncio.Event):
             raise ValueError("live group stop event is invalid")
+        self._market_engine_tracker_checkpoint = None
         if not self._repository.acquire_lease(
             _GLOBAL_LEASE,
             self._holder,
@@ -2017,6 +2162,7 @@ class LiveGroupExecutionWorker:
         incident_diagnostic_code: str | None = None
         incident_alert_task: asyncio.Task[None] | None = None
         stable_recovery_task: asyncio.Task[None] | None = None
+        tracking_reset_complete = False
 
         def emit_incident_failure() -> None:
             nonlocal incident_notified
@@ -2201,14 +2347,14 @@ class LiveGroupExecutionWorker:
                         if not lanes:
                             local_stop.set()
                             continue
-                        # Lane preparation completes managed-order/fill recovery.
-                        # Only after that durable reconciliation boundary do we
-                        # discard quote-derived extrema from the prior runtime.
-                        # The first fresh quote below therefore establishes the
-                        # new callback baseline for both Python and Rust modes.
-                        self._repository.reset_group_trailing_trackers(
-                            self._group_id
-                        )
+                        # The cold-start reset belongs to this complete worker
+                        # run, not to its internal stream reconnect attempts.
+                        # Reconnects restore the latest compatible Rust audit.
+                        if not tracking_reset_complete:
+                            self._repository.reset_group_trailing_trackers(
+                                self._group_id
+                            )
+                            tracking_reset_complete = True
                         lane_renewal = asyncio.create_task(
                             self._renew_lane_leases(
                                 lanes,
@@ -2296,6 +2442,11 @@ class LiveGroupExecutionWorker:
                             market_engine_client = await self._connect_market_engine(
                                 execution_fence=execution_fence,
                                 generation=generation,
+                                tracker_checkpoint=(
+                                    self._market_engine_tracker_checkpoint
+                                    if tracking_reset_complete
+                                    else None
+                                ),
                             )
                             market_engine_control["client"] = market_engine_client
                             candidate_handler = self._market_engine_candidate_handler
