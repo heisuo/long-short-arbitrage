@@ -245,6 +245,25 @@ fn bbo_contract(contract: &str, bid: &str, ask: &str, update_id: u64) -> String 
     .to_string()
 }
 
+fn empty_book(update_id: u64) -> String {
+    serde_json::json!({
+        "time": 1_786_330_923,
+        "time_ms": 1_786_330_923_223_u64,
+        "channel": "futures.book_ticker",
+        "event": "update",
+        "result": {
+            "t": 1_786_330_923_223_u64,
+            "u": update_id,
+            "s": "SOXL_USDT",
+            "b": "",
+            "B": "0",
+            "a": "101",
+            "A": "3.5"
+        }
+    })
+    .to_string()
+}
+
 fn add_empty_contract(state: &mut StateSnapshot, contract: &str, offset: u64) {
     state.desired_contracts.push(contract.to_owned());
     state.desired_contracts.sort();
@@ -1601,6 +1620,67 @@ async fn ping_timeout_reconnects_with_new_ws_generation_and_requires_resnapshot(
         unreachable!();
     };
     assert_eq!(payload["ws_generation"], 2);
+
+    drop(control);
+    assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));
+}
+
+#[tokio::test]
+async fn documented_empty_book_reconnects_without_terminating_the_engine() {
+    let path = socket_path("empty-book-reconnect");
+    let (connector, mut gates) = fake_gate_connections(2);
+    let mut first_gate = gates.remove(0);
+    let mut second_gate = gates.remove(0);
+    let task = tokio::spawn(run_with_connector(config(&path), Arc::new(connector)));
+    let mut control = connect(&path).await;
+    send_handshake(&mut control, snapshot("gen-1", true)).await;
+    let request = first_gate.outbound.recv().await.unwrap();
+    assert!(matches!(request, GateTransportMessage::Text(_)));
+    first_gate
+        .inbound
+        .send(GateTransportMessage::Text(ack("subscribe", "success")))
+        .await
+        .unwrap();
+    first_gate
+        .inbound
+        .send(GateTransportMessage::Text(bbo("100", "101", 1)))
+        .await
+        .unwrap();
+    let _ = next_message(&mut control, "engine_ready").await;
+
+    first_gate
+        .inbound
+        .send(GateTransportMessage::Text(empty_book(2)))
+        .await
+        .unwrap();
+    let request = typed_resnapshot_before_reason_health(&mut control, "public_ws_reconnect").await;
+    assert_eq!(request.reason, "public_ws_reconnect");
+    write_frame(
+        &mut control,
+        &ClientFrame {
+            header: header(3),
+            message: ClientMessage::StateSnapshot(Box::new(snapshot("gen-1", true))),
+        },
+    )
+    .await;
+    let request = second_gate.outbound.recv().await.unwrap();
+    assert!(matches!(request, GateTransportMessage::Text(_)));
+    second_gate
+        .inbound
+        .send(GateTransportMessage::Text(ack("subscribe", "success")))
+        .await
+        .unwrap();
+    second_gate
+        .inbound
+        .send(GateTransportMessage::Text(bbo("100", "101", 1)))
+        .await
+        .unwrap();
+    let ready = next_message(&mut control, "engine_ready").await;
+    let EngineMessage::EngineReady(payload) = ready.message else {
+        unreachable!();
+    };
+    assert_eq!(payload["ws_generation"], 2);
+    assert!(!task.is_finished());
 
     drop(control);
     assert_eq!(task.await.unwrap(), Err(ServerFault::ControlDisconnected));

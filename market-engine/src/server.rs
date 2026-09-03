@@ -2256,7 +2256,12 @@ async fn gate_loop(
                                     awaiting_pong = None;
                                 }
                                 GateTransportMessage::Text(raw) => {
-                                    match gate.decode_text(&raw, received_at).map_err(gate_fault)? {
+                                    let decoded = match gate.decode_text(&raw, received_at) {
+                                        Ok(decoded) => decoded,
+                                        Err(error) => return Err(gate_fault(error)),
+                                    };
+                                    match decoded {
+                                        GateInbound::ReconnectRequired => break true,
                                         GateInbound::ApplicationPong => awaiting_pong = None,
                                         GateInbound::SubscriptionAcknowledged(_action) => {
                                             let latest = plan_rx.borrow().desired.clone();

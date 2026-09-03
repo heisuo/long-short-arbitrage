@@ -102,6 +102,7 @@ pub enum GateInbound {
     Bbo(BboEvent),
     SubscriptionAcknowledged(SubscriptionAction),
     ApplicationPong,
+    ReconnectRequired,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -257,6 +258,24 @@ impl GatePublicStream {
             {
                 Ok(GateInbound::ApplicationPong)
             }
+            ("futures.system", "update")
+                if envelope.payload.is_none() && envelope.error.is_none() =>
+            {
+                let notification: SystemNotification =
+                    serde_json::from_value(envelope.result.ok_or(GateFault::Protocol)?)
+                        .map_err(|_| GateFault::Protocol)?;
+                if notification.kind != "upgrade"
+                    || notification.message.is_empty()
+                    || notification.message.len() > 1_024
+                    || notification
+                        .data
+                        .as_ref()
+                        .is_some_and(|value| !value.is_object())
+                {
+                    return Err(GateFault::Protocol);
+                }
+                Ok(GateInbound::ReconnectRequired)
+            }
             _ => Err(GateFault::Protocol),
         }
     }
@@ -345,11 +364,27 @@ impl GatePublicStream {
             || update.update_id == 0
             || update.exchange_time_ms == 0
             || update.exchange_time_ms > i64::MAX as u64
-            || update.bid <= zero
-            || update.ask <= zero
+        {
+            return Err(GateFault::Protocol);
+        }
+        let bid_empty = update.bid.is_none() && update.bid_size == zero;
+        let ask_empty = update.ask.is_none() && update.ask_size == zero;
+        if bid_empty || ask_empty {
+            if (update.bid.is_none() != (update.bid_size == zero))
+                || (update.ask.is_none() != (update.ask_size == zero))
+            {
+                return Err(GateFault::Protocol);
+            }
+            return Ok(GateInbound::ReconnectRequired);
+        }
+        let (Some(bid), Some(ask)) = (update.bid, update.ask) else {
+            return Err(GateFault::Protocol);
+        };
+        if bid <= zero
+            || ask <= zero
             || update.bid_size <= zero
             || update.ask_size <= zero
-            || update.bid > update.ask
+            || bid > ask
         {
             return Err(GateFault::Protocol);
         }
@@ -370,8 +405,8 @@ impl GatePublicStream {
         Ok(GateInbound::Bbo(BboEvent {
             receive_sequence,
             contract,
-            bid: update.bid,
-            ask: update.ask,
+            bid,
+            ask,
             exchange_time_ms: update.exchange_time_ms,
             received_at,
         }))
@@ -449,17 +484,60 @@ struct BookTicker {
     #[serde(rename = "t")]
     exchange_time_ms: u64,
     #[serde(rename = "u")]
+    #[serde(deserialize_with = "deserialize_gate_u64")]
     update_id: u64,
     #[serde(rename = "s")]
     contract: String,
-    #[serde(rename = "b", deserialize_with = "deserialize_gate_fixed18")]
-    bid: Fixed18,
+    #[serde(rename = "b", deserialize_with = "deserialize_gate_optional_fixed18")]
+    bid: Option<Fixed18>,
     #[serde(rename = "B", deserialize_with = "deserialize_gate_fixed18")]
     bid_size: Fixed18,
-    #[serde(rename = "a", deserialize_with = "deserialize_gate_fixed18")]
-    ask: Fixed18,
+    #[serde(rename = "a", deserialize_with = "deserialize_gate_optional_fixed18")]
+    ask: Option<Fixed18>,
     #[serde(rename = "A", deserialize_with = "deserialize_gate_fixed18")]
     ask_size: Fixed18,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SystemNotification {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(rename = "msg")]
+    message: String,
+    #[serde(default)]
+    data: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GateUnsigned {
+    Integer(u64),
+    Text(String),
+}
+
+fn deserialize_gate_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match GateUnsigned::deserialize(deserializer)? {
+        GateUnsigned::Integer(value) => Ok(value),
+        GateUnsigned::Text(value) => value.parse().map_err(serde::de::Error::custom),
+    }
+}
+
+fn deserialize_gate_optional_fixed18<'de, D>(deserializer: D) -> Result<Option<Fixed18>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    if raw.is_empty() {
+        Ok(None)
+    } else {
+        Fixed18::parse(&raw)
+            .map(Some)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 fn deserialize_gate_fixed18<'de, D>(deserializer: D) -> Result<Fixed18, D::Error>

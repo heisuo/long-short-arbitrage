@@ -70,6 +70,10 @@ class GateStreamProtocolError(RuntimeError):
     """A local request or remote message is outside the observer contract."""
 
 
+class GateStreamReconnect(RuntimeError):
+    """Gate sent a validated transient frame that requires a clean reconnect."""
+
+
 @dataclass(frozen=True, slots=True)
 class GateStreamEvent:
     kind: EventKind
@@ -516,6 +520,20 @@ def decode_gate_message(raw: str | bytes) -> tuple[GateStreamEvent, ...]:
         if event != "" or message.get("result") is not None:
             raise _protocol_error()
         return (_event(kind="pong", channel=channel, event=event, occurred_at=occurred_at),)
+    if channel == "futures.system":
+        result = _result_object(message)
+        if (
+            event != "update"
+            or not set(result) <= {"type", "msg", "data"}
+            or _bounded_text(result.get("type"), allowed=frozenset({"upgrade"}))
+            != "upgrade"
+            or not isinstance(result.get("msg"), str)
+            or not 1 <= len(cast(str, result["msg"])) <= 1_024
+            or "\x00" in cast(str, result["msg"])
+            or ("data" in result and not isinstance(result["data"], dict))
+        ):
+            raise _protocol_error()
+        raise GateStreamReconnect("Gate requested WebSocket reconnect")
     if channel not in ALLOWED_CHANNELS:
         raise _protocol_error()
     if event == "subscribe":
@@ -527,6 +545,26 @@ def decode_gate_message(raw: str | bytes) -> tuple[GateStreamEvent, ...]:
 
     if channel == "futures.book_ticker":
         item = _result_object(message)
+        bid_size = _decimal(item.get("B"), field="best bid size")
+        ask_size = _decimal(item.get("A"), field="best ask size")
+        bid_empty = item.get("b") == ""
+        ask_empty = item.get("a") == ""
+        if bid_empty or ask_empty:
+            _timestamp_ms(item.get("t"))
+            _canonical_contract(item.get("s"))
+            _canonical_id(item.get("u"), field="book update id")
+            if (
+                bid_size < 0
+                or ask_size < 0
+                or bid_empty != (bid_size == 0)
+                or ask_empty != (ask_size == 0)
+            ):
+                raise _protocol_error()
+            if not bid_empty:
+                _positive_decimal(item.get("b"), field="best bid")
+            if not ask_empty:
+                _positive_decimal(item.get("a"), field="best ask")
+            raise GateStreamReconnect("Gate order book is temporarily one-sided")
         return (
             _event(
                 kind="book_ticker",

@@ -10,6 +10,7 @@ import json
 import pytest
 
 from app.services.gate_stream_protocol import (
+    GateStreamReconnect,
     GateStreamProtocolError,
     MarketSnapshotStore,
     build_ping,
@@ -442,6 +443,38 @@ def test_private_execution_decimals_accept_official_json_numbers() -> None:
     assert order.payload["price"] == Decimal("0")
     assert order.payload["fill_price"] == Decimal("121.86")
     assert fill.payload["price"] == Decimal("121.86")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        _message(
+            "futures.system",
+            "update",
+            {
+                "type": "upgrade",
+                "msg": "The connection will soon be closed for a service upgrade.",
+            },
+        ),
+        _message(
+            "futures.book_ticker",
+            "update",
+            {
+                "t": NOW_MS,
+                "u": 2_517_661_076,
+                "s": "SOXL_USDT",
+                "b": "",
+                "B": "0",
+                "a": "101",
+                "A": "3.5",
+            },
+        ),
+    ],
+    ids=["service-upgrade", "documented-empty-book"],
+)
+def test_documented_transient_gate_frames_request_reconnect(raw: str) -> None:
+    with pytest.raises(GateStreamReconnect):
+        decode_gate_message(raw)
 
 
 @pytest.mark.parametrize(

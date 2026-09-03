@@ -139,6 +139,60 @@ fn decoder_rejects_invalid_or_non_bbo_messages_without_spending_a_sequence() {
 }
 
 #[test]
+fn documented_empty_book_and_service_upgrade_request_a_clean_reconnect() {
+    let mut stream = GatePublicStream::new();
+    stream
+        .replace_contracts_at(contracts(&["SOXL_USDT"]), 1_786_330_923)
+        .unwrap();
+    stream
+        .decode_text(&ack("subscribe", "success", &["SOXL_USDT"]), RECEIVED_AT)
+        .unwrap();
+    let empty_book = serde_json::json!({
+        "time": 1_786_330_923,
+        "time_ms": 1_786_330_923_223_u64,
+        "channel": "futures.book_ticker",
+        "event": "update",
+        "result": {
+            "t": 1_786_330_923_223_u64,
+            "u": 2_517_661_076_u64,
+            "s": "SOXL_USDT",
+            "b": "",
+            "B": "0",
+            "a": "101",
+            "A": "3.5"
+        }
+    })
+    .to_string();
+    let service_upgrade = serde_json::json!({
+        "time": 1_786_330_923,
+        "time_ms": 1_786_330_923_223_u64,
+        "channel": "futures.system",
+        "event": "update",
+        "result": {
+            "type": "upgrade",
+            "msg": "The connection will soon be closed for a service upgrade."
+        }
+    })
+    .to_string();
+
+    assert_eq!(
+        stream.decode_text(&empty_book, RECEIVED_AT),
+        Ok(GateInbound::ReconnectRequired)
+    );
+    assert_eq!(
+        stream.decode_text(&service_upgrade, RECEIVED_AT),
+        Ok(GateInbound::ReconnectRequired)
+    );
+    let GateInbound::Bbo(event) = stream
+        .decode_text(&bbo("SOXL_USDT", "100", "101", RECEIVED_AT), RECEIVED_AT)
+        .unwrap()
+    else {
+        panic!("expected BBO after transient reconnect signal");
+    };
+    assert_eq!(event.receive_sequence, 1);
+}
+
+#[test]
 fn decoder_rejects_exchange_timestamp_rollback_per_contract_only() {
     let mut stream = GatePublicStream::new();
     stream

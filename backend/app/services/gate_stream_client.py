@@ -16,6 +16,7 @@ from typing import Any
 from websockets.asyncio.client import connect
 
 from app.services.gate_stream_protocol import (
+    GateStreamReconnect,
     GateStreamProtocolError,
     GateStreamEvent,
     MarketSnapshotStore,
@@ -291,50 +292,50 @@ class GateStreamClient:
             timeout = max(0.0, deadline - now)
             recv_task = asyncio.create_task(websocket.recv())
             stop_task = asyncio.create_task(stop.wait())
-            done, _pending = await asyncio.wait(
-                {recv_task, stop_task},
-                timeout=timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if stop_task in done and stop_task.result():
+            try:
+                done, _pending = await asyncio.wait(
+                    {recv_task, stop_task},
+                    timeout=timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if stop_task in done and stop_task.result():
+                    return
+                if recv_task in done:
+                    raw = recv_task.result()
+                    events = self._decode_received(raw)
+                    last_valid = loop.time()
+                    ping_sent_at = None
+                    next_ping = last_valid + probe_interval
+                    if events:
+                        for event in events:
+                            accepted = store.apply(event)
+                            # Private account events are an execution evidence
+                            # stream, not a latest-value market snapshot.  Two
+                            # distinct orders can legitimately share Gate's
+                            # second-level timestamp, so snapshot coalescing must
+                            # never suppress their identity/recovery callbacks.
+                            if (
+                                (accepted or event.kind == "private")
+                                and on_event is not None
+                            ):
+                                await _invoke_callback(on_event, event)
+                        message_at = max(event.occurred_at for event in events)
+                        if latest_event_at is None or message_at > latest_event_at:
+                            latest_event_at = message_at
+                        await _invoke_callback(on_message, latest_event_at)
+                    continue
+                now = loop.time()
+                if (
+                    ping_sent_at is not None
+                    and now - ping_sent_at >= self._ack_timeout
+                ):
+                    raise GateStreamFailure("STREAM_STALE")
+                if ping_sent_at is None and now >= next_ping:
+                    await websocket.send(build_ping(now_seconds=self._now_seconds()))
+                    ping_sent_at = now
+            finally:
                 await _cancel_task(recv_task)
-                return
-            if recv_task in done:
                 await _cancel_task(stop_task)
-                raw = recv_task.result()
-                events = self._decode_received(raw)
-                last_valid = loop.time()
-                ping_sent_at = None
-                next_ping = last_valid + probe_interval
-                if events:
-                    for event in events:
-                        accepted = store.apply(event)
-                        # Private account events are an execution evidence
-                        # stream, not a latest-value market snapshot.  Two
-                        # distinct orders can legitimately share Gate's
-                        # second-level timestamp, so snapshot coalescing must
-                        # never suppress their identity/recovery callbacks.
-                        if (
-                            (accepted or event.kind == "private")
-                            and on_event is not None
-                        ):
-                            await _invoke_callback(on_event, event)
-                    message_at = max(event.occurred_at for event in events)
-                    if latest_event_at is None or message_at > latest_event_at:
-                        latest_event_at = message_at
-                    await _invoke_callback(on_message, latest_event_at)
-                continue
-            await _cancel_task(recv_task)
-            await _cancel_task(stop_task)
-            now = loop.time()
-            if (
-                ping_sent_at is not None
-                and now - ping_sent_at >= self._ack_timeout
-            ):
-                raise GateStreamFailure("STREAM_STALE")
-            if ping_sent_at is None and now >= next_ping:
-                await websocket.send(build_ping(now_seconds=self._now_seconds()))
-                ping_sent_at = now
 
     async def observe(
         self,
@@ -399,6 +400,10 @@ class GateStreamClient:
             raise
         except GateStreamFailure:
             raise
+        except GateStreamReconnect:
+            raise GateStreamFailure(
+                "STREAM_DISCONNECTED", diagnostic_code="SERVICE_UPGRADE"
+            ) from None
         except GateStreamProtocolError:
             raise GateStreamFailure("STREAM_PROTOCOL") from None
         except Exception as error:

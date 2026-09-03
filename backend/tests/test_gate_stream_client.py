@@ -568,6 +568,68 @@ async def test_gate_subscription_error_and_disconnect_are_local_stable_codes() -
     assert "remote secret" not in str(caught.value)
 
 
+@pytest.mark.asyncio
+async def test_service_upgrade_is_a_recoverable_disconnect() -> None:
+    upgrade = _message(
+        "futures.system",
+        "update",
+        {
+            "type": "upgrade",
+            "msg": "The connection will soon be closed for a service upgrade.",
+        },
+    )
+    client, _connector = _client(
+        FakeSocket(_acks(include_public_channels=False) + [upgrade])
+    )
+
+    with pytest.raises(GateStreamFailure) as caught:
+        await _observe(
+            client,
+            asyncio.Event(),
+            include_public_channels=False,
+        )
+
+    assert caught.value.code == "STREAM_DISCONNECTED"
+    assert caught.value.diagnostic_code == "SERVICE_UPGRADE"
+
+
+@pytest.mark.asyncio
+async def test_cancelling_observer_reaps_pending_receive_task() -> None:
+    class CancellationSocket(FakeSocket):
+        def __init__(self) -> None:
+            super().__init__(_acks(include_public_channels=False))
+            self.pending_started = asyncio.Event()
+            self.pending_cancelled = asyncio.Event()
+
+        async def recv(self) -> str:
+            if not self.messages.empty():
+                return await super().recv()
+            self.pending_started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                self.pending_cancelled.set()
+
+    socket = CancellationSocket()
+    client, _connector = _client(socket)
+    ready = asyncio.Event()
+    observer = asyncio.create_task(
+        _observe(
+            client,
+            asyncio.Event(),
+            on_ready=ready.set,
+            include_public_channels=False,
+        )
+    )
+    await ready.wait()
+    await socket.pending_started.wait()
+
+    observer.cancel()
+    await asyncio.gather(observer, return_exceptions=True)
+
+    await asyncio.wait_for(socket.pending_cancelled.wait(), timeout=0.05)
+
+
 def test_reconnect_schedule_is_bounded() -> None:
     assert [reconnect_delay(attempt) for attempt in range(8)] == [
         1.0,
