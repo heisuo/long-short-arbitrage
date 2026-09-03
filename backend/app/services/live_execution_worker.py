@@ -1324,28 +1324,121 @@ class LiveStrategyWorker:
             if runtime is not None:
                 runtime.cross_first_order_aggregate_status = "disabled"
 
+    @staticmethod
+    def _is_group_owned_base_refill(
+        session, order: ManagedOrder, *, require_active_binding: bool = True
+    ) -> bool:
+        if (
+            order.purpose != "base_refill"
+            or order.kind != "price_triggered"
+            or order.reduce_only
+            or order.cross_aggregate_group_id is not None
+            or order.cross_aggregate_leg is not None
+        ):
+            return False
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == order.side_cycle_id
+            )
+        )
+        intents = list(
+            session.scalars(
+                select(ExecutionIntent)
+                .where(
+                    ExecutionIntent.managed_order_id == order.id,
+                    ExecutionIntent.kind == "create_price_triggered",
+                )
+                .order_by(ExecutionIntent.id)
+                .limit(2)
+            )
+        )
+        if (
+            runtime is None
+            or (
+                require_active_binding
+                and runtime.rolling_base_refill_order_id != order.id
+            )
+            or len(intents) != 1
+            or not intents[0].idempotency_key.startswith("market-engine:")
+            or intents[0].gate_order_id != order.gate_price_order_id
+        ):
+            return False
+        try:
+            payload = json.loads(intents[0].payload_json)
+        except (TypeError, ValueError):
+            return False
+        binding = (
+            payload.get("market_engine_binding")
+            if isinstance(payload, dict)
+            else None
+        )
+        return (
+            isinstance(binding, dict)
+            and type(binding.get("strategy_group_id")) is int
+            and binding["strategy_group_id"] > 0
+            and isinstance(binding.get("engine_generation"), str)
+            and bool(binding["engine_generation"])
+        )
+
     def _assert_group_has_no_live_price_orders(self, run_id: int) -> None:
         with self._database.session() as session:
-            conflict = session.scalar(
-                select(ManagedOrder.id)
-                .where(
-                    ManagedOrder.run_id == run_id,
-                    ManagedOrder.kind == "price_triggered",
-                    ManagedOrder.status.in_(
-                        (
-                            "prepared",
-                            "submitted",
-                            "open",
-                            "partially_filled",
-                            "cancel_pending",
-                            "unknown",
-                        )
-                    ),
+            active = list(
+                session.scalars(
+                    select(ManagedOrder)
+                    .where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.kind == "price_triggered",
+                        ManagedOrder.status.in_(
+                            (
+                                "prepared",
+                                "submitted",
+                                "open",
+                                "partially_filled",
+                                "cancel_pending",
+                                "unknown",
+                            )
+                        ),
+                    )
+                    .order_by(ManagedOrder.id)
                 )
-                .limit(1)
+            )
+            conflict = next(
+                (
+                    order.id
+                    for order in active
+                    if not self._is_group_owned_base_refill(session, order)
+                ),
+                None,
             )
         if conflict is not None:
             raise LiveExecutionError("legacy_price_order_present")
+
+    def _assert_group_private_autoorder_identity(
+        self, run_id: int, event: GateStreamEvent
+    ) -> None:
+        if event.channel != "futures.autoorders":
+            return
+        if not isinstance(event.identifier, str) or not event.identifier:
+            raise LiveExecutionError("private_autoorder_identity_missing")
+        with self._database.session() as session:
+            orders = list(
+                session.scalars(
+                    select(ManagedOrder)
+                    .where(
+                        ManagedOrder.run_id == run_id,
+                        ManagedOrder.gate_price_order_id == event.identifier,
+                    )
+                    .limit(2)
+                )
+            )
+            owned = (
+                len(orders) == 1
+                and self._is_group_owned_base_refill(
+                    session, orders[0], require_active_binding=False
+                )
+            )
+        if not owned:
+            raise LiveExecutionError("private_autoorder_conflict")
 
     async def prepare_group_lane(
         self,
@@ -1365,7 +1458,9 @@ class LiveStrategyWorker:
         self._disable_legacy_cross_for_group_run(run.id)
         self._assert_group_has_no_live_price_orders(run.id)
         await self._resume_prepared_orders(run.id)
+        await self._reconcile_price_orders(run)
         await self._process_completed_orders(run.id)
+        self._assert_group_has_no_live_price_orders(run.id)
         await self._assert_position_ledger_match(run.id)
         self._group_contract = await self._client.get_contract("usdt", run.contract)
         self._group_restore_next_quote = True
@@ -1800,11 +1895,9 @@ class LiveStrategyWorker:
             "futures.balances",
         }:
             raise LiveExecutionError("private_channel_unsupported")
-        # Group WebSocket mode never owns Gate price-triggered orders.  Seeing
-        # an auto-order update after startup means account state is no longer
-        # proven and must pause the whole group.
         if event.channel == "futures.autoorders":
-            raise LiveExecutionError("private_autoorder_conflict")
+            self._assert_group_private_autoorder_identity(run.id, event)
+            await self._reconcile_price_orders(run)
         self._assert_group_private_order_identity(run.id, event)
         self._apply_group_ordinary_lifecycle_event(run, event)
         if (

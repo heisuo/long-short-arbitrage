@@ -208,6 +208,200 @@ async def test_group_private_manual_order_is_rejected_before_recovery(tmp_path) 
             await worker.apply_group_private_event(run, event)
 
 
+def _bind_open_market_engine_base_refill(
+    database, namespace, run_id, cycle_id, *, gate_price_order_id="991"
+):
+    with database.session() as session:
+        base_order = ManagedOrder(
+            run_id=run_id,
+            side_cycle_id=cycle_id,
+            side="long",
+            source_namespace=namespace,
+            purpose="initial",
+            kind="ordinary",
+            client_tag="t-owned-refill-base",
+            gate_order_id="990",
+            status="filled",
+            requested_quantity=Decimal("20"),
+            filled_quantity=Decimal("20"),
+            terminal_fill_quantity=Decimal("20"),
+            average_fill_price=Decimal("101"),
+            reduce_only=False,
+            layer_no=0,
+            attempt_no=1,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(base_order)
+        session.flush()
+        base_batch = VirtualBatch(
+            side_cycle_id=cycle_id,
+            sequence_no=1,
+            layer_no=0,
+            source_order_id=base_order.id,
+            original_quantity=Decimal("20"),
+            remaining_quantity=Decimal("1"),
+            average_price=Decimal("101"),
+            opened_at=NOW,
+        )
+        session.add(base_batch)
+        session.flush()
+        order = ManagedOrder(
+            run_id=run_id,
+            side_cycle_id=cycle_id,
+            side="long",
+            source_namespace=namespace,
+            purpose="base_refill",
+            kind="price_triggered",
+            client_tag="t-rust-owned-refill",
+            gate_price_order_id=gate_price_order_id,
+            status="open",
+            requested_quantity=Decimal("19"),
+            filled_quantity=Decimal("0"),
+            reduce_only=False,
+            layer_no=0,
+            attempt_no=1,
+            trigger_price=Decimal("101"),
+            created_at=NOW,
+            updated_at=NOW,
+        )
+        session.add(order)
+        session.flush()
+        session.add(
+            ExecutionIntent(
+                run_id=run_id,
+                managed_order_id=order.id,
+                side="long",
+                kind="create_price_triggered",
+                idempotency_key="market-engine:owned-refill",
+                payload_json=json.dumps(
+                    {
+                        "market_engine_binding": {
+                            "engine_generation": "gen-owned-refill",
+                            "strategy_group_id": 1,
+                        }
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                status="submitted",
+                gate_order_id=gate_price_order_id,
+                gate_order_id_format_version=1,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == cycle_id
+            )
+        )
+        runtime.rolling_base_batch_id = base_batch.id
+        runtime.rolling_base_reference_quantity = Decimal("20")
+        runtime.rolling_base_reference_average_price = Decimal("101")
+        runtime.rolling_base_refill_order_id = order.id
+        session.commit()
+        return order.id
+
+
+def test_group_rust_startup_allows_its_bound_base_refill_price_order(tmp_path) -> None:
+    database, _repository, namespace, (run_id, cycles) = _runtime_fixture(
+        tmp_path
+    )
+    _bind_open_market_engine_base_refill(
+        database, namespace, run_id, cycles["long"]
+    )
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+
+    worker._assert_group_has_no_live_price_orders(run_id)
+
+
+@pytest.mark.asyncio
+async def test_group_private_owned_base_refill_autoorder_reconciles(tmp_path) -> None:
+    database, _repository, namespace, (run_id, cycles) = _runtime_fixture(
+        tmp_path
+    )
+    _bind_open_market_engine_base_refill(
+        database, namespace, run_id, cycles["long"]
+    )
+    worker = object.__new__(LiveStrategyWorker)
+    worker._runtime_mode = "group_websocket"
+    worker._database = database
+    worker._private_stage_position_events = None
+    worker._private_stage_notifications = None
+    calls = []
+
+    async def reconcile(run):
+        calls.append(("price", run.id))
+
+    class Reconciler:
+        async def recover_fills(self, _request):
+            calls.append(("fills", run_id))
+            return CoordinationResult("completed", "recover_fills", "fills_ingested")
+
+    async def process(observed_run_id):
+        calls.append(("process", observed_run_id))
+
+    worker._reconcile_price_orders = reconcile
+    worker._reconciler = Reconciler()
+    worker._process_completed_orders = process
+    event = GateStreamEvent(
+        kind="private",
+        channel="futures.autoorders",
+        event="update",
+        occurred_at=NOW,
+        contract="SOXL_USDT",
+        identifier="991",
+    )
+    with database.session() as session:
+        run = session.get(StrategyRun, run_id)
+        session.expunge(run)
+
+    stage = await worker.stage_group_private_event(run, event)
+
+    assert stage.run_id == run_id
+    assert calls == [
+        ("price", run_id),
+        ("fills", run_id),
+        ("process", run_id),
+    ]
+
+
+def test_group_private_accepts_duplicate_terminal_owned_base_refill_autoorder(
+    tmp_path,
+) -> None:
+    database, _repository, namespace, (run_id, cycles) = _runtime_fixture(
+        tmp_path
+    )
+    order_id = _bind_open_market_engine_base_refill(
+        database, namespace, run_id, cycles["long"]
+    )
+    with database.session() as session:
+        order = session.get(ManagedOrder, order_id)
+        order.status = "canceled"
+        order.terminal_fill_quantity = Decimal("0")
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == cycles["long"]
+            )
+        )
+        runtime.rolling_base_refill_order_id = None
+        session.commit()
+    worker = object.__new__(LiveStrategyWorker)
+    worker._database = database
+    event = GateStreamEvent(
+        kind="private",
+        channel="futures.autoorders",
+        event="update",
+        occurred_at=NOW,
+        contract="SOXL_USDT",
+        identifier="991",
+    )
+
+    worker._assert_group_private_autoorder_identity(run_id, event)
+
+
 @pytest.mark.asyncio
 async def test_bound_group_rust_lane_forbids_legacy_single_lane_fill_finalize() -> None:
     worker = object.__new__(LiveStrategyWorker)
