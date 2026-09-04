@@ -1935,7 +1935,12 @@ class LiveStrategyWorker:
             recovery_delays = iter((0.25, 0.5, 1.0))
             while True:
                 recovery = await self._reconciler.recover_fills(
-                    FillRecoveryRequest("usdt", run.contract)
+                    # Like bootstrap, an idle/recovered account may have a
+                    # watermark older than one day. Still require a complete
+                    # bounded snapshot; never jump the watermark past fills.
+                    FillRecoveryRequest(
+                        "usdt", run.contract, max_lookback_seconds=2_592_000
+                    )
                 )
                 if recovery.status == "completed":
                     break

@@ -10974,7 +10974,9 @@ class ExecutionRepository:
                     not in {
                         "initial",
                         "replenishment",
+                        "base_refill",
                         "take_profit",
+                        "cross_take_profit",
                         "emergency_close",
                     }
                 ):
