@@ -86,7 +86,18 @@ _PROTECTED = ("starting", "running", "paused", "reconciling", "error")
 
 
 class LiveExecutionError(RuntimeError):
-    pass
+    @property
+    def diagnostic_code(self) -> str | None:
+        # Only fixed internal codes may cross the credential-safe error boundary.
+        known = {
+            "private_order_lifecycle_unknown", "private_order_lifecycle_conflicts",
+            "private_order_identity_invalid", "private_order_identity_missing",
+            "private_order_identity_conflict", "private_autoorder_conflict",
+            "private_channel_unsupported", "private_fill_recovery_pause_required",
+            "private_fill_recovery_manual_recovery", "market_engine_private_stage_reentered",
+        }
+        code = self.args[0] if len(self.args) == 1 else None
+        return code.upper() if isinstance(code, str) and code in known else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1861,14 +1872,25 @@ class LiveStrategyWorker:
         ):
             raise LiveExecutionError("private_order_lifecycle_conflicts")
         cumulative = abs(size) - abs(left)
-        if exchange_status == "open" and finish_as in {None, ""}:
+        if exchange_status == "open" and finish_as in {None, "", "_new", "_update"}:
             lifecycle = "open" if cumulative == 0 else "partially_filled"
-        elif exchange_status == "finished" and finish_as == "filled" and left == 0:
+        elif exchange_status == "finished" and finish_as in {"filled", "_update"} and left == 0:
             lifecycle = "filled"
         elif exchange_status == "finished" and finish_as in {"cancelled", "ioc"}:
             lifecycle = "filled" if left == 0 else "canceled"
         else:
             raise LiveExecutionError("private_order_lifecycle_unknown")
+        if (
+            lifecycle in {"open", "partially_filled"}
+            and order.status in {"filled", "canceled"}
+            and gate_order_id == order.gate_order_id
+            and order.terminal_fill_quantity == order.filled_quantity
+            and cumulative <= order.filled_quantity
+        ):
+            # REST fill recovery may finish an IOC before its queued _new/_update
+            # message is handled. Preserve the exact terminal state; the caller
+            # still performs fill recovery and position reconciliation afterward.
+            return
         self._repository.apply_ordinary_order_lifecycle_snapshot(
             order.id,
             expected_version=order.version,

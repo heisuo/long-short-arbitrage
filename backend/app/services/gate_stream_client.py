@@ -48,6 +48,9 @@ class GateStreamFailure(RuntimeError):
 def exception_diagnostic_code(error: BaseException) -> str:
     """Return bounded exception metadata without copying exception messages."""
 
+    explicit = getattr(error, "diagnostic_code", None)
+    if isinstance(explicit, str) and _DIAGNOSTIC_CODE_RE.fullmatch(explicit):
+        return explicit
     name = type(error).__name__
     words = re.sub(r"(?<!^)(?=[A-Z])", "_", name).upper()
     safe_name = re.sub(r"[^A-Z0-9_]", "_", words).strip("_") or "EXCEPTION"
