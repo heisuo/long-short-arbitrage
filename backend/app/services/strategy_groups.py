@@ -46,7 +46,7 @@ class StrategyGroupConflict(StrategyGroupError):
     pass
 
 
-def load_strategy_group(session: Session, group_id: int) -> StrategyGroup:
+def load_strategy_group(session: Session, group_id: int, *, include_removed: bool = False) -> StrategyGroup:
     group = session.scalar(
         select(StrategyGroup)
         .options(
@@ -58,6 +58,8 @@ def load_strategy_group(session: Session, group_id: int) -> StrategyGroup:
     )
     if group is None:
         raise StrategyGroupError("策略组不存在")
+    if group.removed_at is not None and not include_removed:
+        raise StrategyGroupConflict("策略组已删除，历史记录仍可查看")
     return group
 
 

@@ -84,14 +84,15 @@ afterEach(() => {
 
 
 test('position audit shows latest Gate/local comparison and event timeline', async () => {
-  window.history.pushState({}, '', '/position-audit')
+  window.history.pushState({}, '', '/position-audit/groups/7')
   vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
     const path = String(input)
+    if (path.endsWith('/api/strategy-groups/7')) return json({ id: 7, name: '测试审计组', status: 'running', symbols: [] })
     if (path.endsWith('/api/auth/status')) return json({ initialized: true, authenticated: true })
     if (path.endsWith('/api/auth/session')) return json({ authenticated: true, csrf_token: 'csrf' })
     if (path.endsWith('/api/worker/status')) return json({ enabled: true, phase: 'observing', online: true, environment: 'live', observer_only: false })
-    if (path.endsWith('/api/position-audit/latest')) return json(latest)
-    if (path.endsWith('/api/position-audit/layers')) return json(layers)
+    if (path.includes('/api/position-audit/latest')) return json(latest)
+    if (path.includes('/api/position-audit/layers')) return json(layers)
     if (path.includes('/api/position-audit/history')) return json(firstHistory)
     return json({})
   }))
@@ -127,16 +128,17 @@ test('position audit shows latest Gate/local comparison and event timeline', asy
 
 
 test('position audit applies filters and loads the next cursor page', async () => {
-  window.history.pushState({}, '', '/position-audit')
+  window.history.pushState({}, '', '/position-audit/groups/7')
   const requested: string[] = []
   vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
     const path = String(input)
+    if (path.endsWith('/api/strategy-groups/7')) return json({ id: 7, name: '测试审计组', status: 'running', symbols: [] })
     requested.push(path)
     if (path.endsWith('/api/auth/status')) return json({ initialized: true, authenticated: true })
     if (path.endsWith('/api/auth/session')) return json({ authenticated: true, csrf_token: 'csrf' })
     if (path.endsWith('/api/worker/status')) return json({ enabled: true, phase: 'observing', online: true, environment: 'live', observer_only: false })
-    if (path.endsWith('/api/position-audit/latest')) return json(latest)
-    if (path.endsWith('/api/position-audit/layers')) return json(layers)
+    if (path.includes('/api/position-audit/latest')) return json(latest)
+    if (path.includes('/api/position-audit/layers')) return json(layers)
     if (path.includes('cursor=next-page')) return json({ items: [{ ...latest[0], id: 1, contract: 'BTC_USDT', consistency_status: 'matched' }], next_cursor: null })
     if (path.includes('/api/position-audit/history')) return json(firstHistory)
     return json({})
@@ -157,7 +159,7 @@ test('position audit applies filters and loads the next cursor page', async () =
 
 
 test('position audit renders cross aggregate lifecycle states', async () => {
-  window.history.pushState({}, '', '/position-audit')
+  window.history.pushState({}, '', '/position-audit/groups/7')
   const baseCross = {
     configured_enabled: true,
     runtime_status: 'enabled',
@@ -208,11 +210,12 @@ test('position audit renders cross aggregate lifecycle states', async () => {
   }))
   vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
     const path = String(input)
+    if (path.endsWith('/api/strategy-groups/7')) return json({ id: 7, name: '测试审计组', status: 'running', symbols: [] })
     if (path.endsWith('/api/auth/status')) return json({ initialized: true, authenticated: true })
     if (path.endsWith('/api/auth/session')) return json({ authenticated: true, csrf_token: 'csrf' })
     if (path.endsWith('/api/worker/status')) return json({ enabled: true, phase: 'observing', online: true, environment: 'live', observer_only: false })
-    if (path.endsWith('/api/position-audit/latest')) return json([])
-    if (path.endsWith('/api/position-audit/layers')) return json(stateLayers)
+    if (path.includes('/api/position-audit/latest')) return json([])
+    if (path.includes('/api/position-audit/layers')) return json(stateLayers)
     if (path.includes('/api/position-audit/history')) return json({ items: [], next_cursor: null })
     return json({})
   }))
@@ -226,7 +229,7 @@ test('position audit renders cross aggregate lifecycle states', async () => {
 
 
 test('position audit renders one unified target, all three modes, and GTC refill', async () => {
-  window.history.pushState({}, '', '/position-audit')
+  window.history.pushState({}, '', '/position-audit/groups/7')
   const target = {
     contract: 'SNDK_USDT',
     side: 'long',
@@ -263,11 +266,12 @@ test('position audit renders one unified target, all three modes, and GTC refill
   }]
   vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
     const path = String(input)
+    if (path.endsWith('/api/strategy-groups/7')) return json({ id: 7, name: '测试审计组', status: 'running', symbols: [] })
     if (path.endsWith('/api/auth/status')) return json({ initialized: true, authenticated: true })
     if (path.endsWith('/api/auth/session')) return json({ authenticated: true, csrf_token: 'csrf' })
     if (path.endsWith('/api/worker/status')) return json({ enabled: true, phase: 'observing', online: true, environment: 'live', observer_only: false })
-    if (path.endsWith('/api/position-audit/latest')) return json([])
-    if (path.endsWith('/api/position-audit/layers')) return json(runs)
+    if (path.includes('/api/position-audit/latest')) return json([])
+    if (path.includes('/api/position-audit/layers')) return json(runs)
     if (path.includes('/api/position-audit/history')) return json({ items: [], next_cursor: null })
     return json({})
   }))
@@ -284,14 +288,15 @@ test('position audit renders one unified target, all three modes, and GTC refill
 
 
 test('position audit has a clear empty state', async () => {
-  window.history.pushState({}, '', '/position-audit')
+  window.history.pushState({}, '', '/position-audit/groups/7')
   vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
     const path = String(input)
+    if (path.endsWith('/api/strategy-groups/7')) return json({ id: 7, name: '测试审计组', status: 'running', symbols: [] })
     if (path.endsWith('/api/auth/status')) return json({ initialized: true, authenticated: true })
     if (path.endsWith('/api/auth/session')) return json({ authenticated: true, csrf_token: 'csrf' })
     if (path.endsWith('/api/worker/status')) return json({ enabled: false, phase: 'stopped', online: false, environment: 'testnet', observer_only: true })
-    if (path.endsWith('/api/position-audit/latest')) return json([])
-    if (path.endsWith('/api/position-audit/layers')) return json([])
+    if (path.includes('/api/position-audit/latest')) return json([])
+    if (path.includes('/api/position-audit/layers')) return json([])
     if (path.includes('/api/position-audit/history')) return json({ items: [], next_cursor: null })
     return json({})
   }))
@@ -304,7 +309,7 @@ test('position audit has a clear empty state', async () => {
 
 
 test('position audit shows cross-symbol profit without a virtual cross-symbol price', async () => {
-  window.history.pushState({}, '', '/position-audit')
+  window.history.pushState({}, '', '/position-audit/groups/7')
   const groupedLayers = [{
     strategy_id: 2,
     strategy_name: 'ETH_USDT',
@@ -341,11 +346,12 @@ test('position audit shows cross-symbol profit without a virtual cross-symbol pr
   }]
   vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
     const path = String(input)
+    if (path.endsWith('/api/strategy-groups/7')) return json({ id: 7, name: '测试审计组', status: 'running', symbols: [] })
     if (path.endsWith('/api/auth/status')) return json({ initialized: true, authenticated: true })
     if (path.endsWith('/api/auth/session')) return json({ authenticated: true, csrf_token: 'csrf' })
     if (path.endsWith('/api/worker/status')) return json({ enabled: true, phase: 'observing', online: true, environment: 'live', observer_only: false })
-    if (path.endsWith('/api/position-audit/latest')) return json([])
-    if (path.endsWith('/api/position-audit/layers')) return json(groupedLayers)
+    if (path.includes('/api/position-audit/latest')) return json([])
+    if (path.includes('/api/position-audit/layers')) return json(groupedLayers)
     if (path.includes('/api/position-audit/history')) return json({ items: [], next_cursor: null })
     return json({})
   }))
@@ -528,8 +534,9 @@ test('engine audit separates live tracking from collapsed diagnostics without lo
   }]
   vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
     const path = String(input)
-    if (path.endsWith('/api/position-audit/latest')) return json([])
-    if (path.endsWith('/api/position-audit/layers')) return json(engineRuns)
+    if (path.endsWith('/api/strategy-groups/7')) return json({ id: 7, name: '测试审计组', status: 'running', symbols: [] })
+    if (path.includes('/api/position-audit/latest')) return json([])
+    if (path.includes('/api/position-audit/layers')) return json(engineRuns)
     if (path.includes('/api/position-audit/history')) return json({ items: [], next_cursor: null })
     return json({})
   }))
@@ -605,11 +612,12 @@ test('position audit keeps engine polling at exactly 1000ms', async () => {
   let historyRequests = 0
   vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
     const path = String(input)
-    if (path.endsWith('/api/position-audit/layers')) {
+    if (path.endsWith('/api/strategy-groups/7')) return json({ id: 7, name: '测试审计组', status: 'running', symbols: [] })
+    if (path.includes('/api/position-audit/layers')) {
       layerRequests += 1
       return json([])
     }
-    if (path.endsWith('/api/position-audit/latest')) {
+    if (path.includes('/api/position-audit/latest')) {
       latestRequests += 1
       return json([])
     }

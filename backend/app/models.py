@@ -318,6 +318,7 @@ class StrategyGroup(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(160))
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     api_connection_id: Mapped[int] = mapped_column(
         ForeignKey("api_connections.id", ondelete="RESTRICT"), index=True
     )

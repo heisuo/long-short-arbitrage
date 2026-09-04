@@ -514,3 +514,9 @@ input:focus, select:focus { border-color: var(--teal); box-shadow: 0 0 0 3px rgb
   .position-audit-filters .button { width: 100%; }
 }
 @media (max-width: 520px) { .metrics-grid { grid-template-columns: 1fr; } .auth-card { padding: 28px 22px; } .page-heading h1 { font-size: 27px; } }
+.audit-group-directory { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 18px; }
+.audit-group-card { padding: 22px; }
+.audit-group-card .panel__heading { align-items: start; flex-wrap: wrap; gap: 12px; }
+.audit-group-symbols { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 24px; }
+.audit-group-symbols span { padding: 7px 10px; border-radius: 7px; background: var(--bg-soft, #edf4f2); font-size: 12px; }
+.strategy-group-card__status { flex-wrap: wrap; }

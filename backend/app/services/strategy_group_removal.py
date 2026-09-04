@@ -13,6 +13,32 @@ from app.models import (
 from app.services.strategy_groups import StrategyGroupConflict, load_strategy_group
 
 
+def removable_group(session: Session, group_id: int):
+    group = load_strategy_group(session, group_id)
+    if group.status in {'running', 'start_requested', 'paused'}:
+        raise StrategyGroupConflict('策略组必须完全停止后才能删除；删除不会自动平仓')
+    for item in group.symbols:
+        removable_symbol(session, group_id, item.id)
+    signature = (group.version, group.config_version, tuple((s.id, s.version) for s in group.symbols))
+    return group, signature
+
+
+def remove_group(session: Session, group_id: int, *, expected_signature):
+    group, signature = removable_group(session, group_id)
+    if signature != expected_signature:
+        raise StrategyGroupConflict('检查期间策略组发生变化，请重试')
+    removed_at = datetime.now(timezone.utc)
+    for symbol in group.symbols:
+        symbol.removed_at = symbol.removed_at or removed_at
+        symbol.replenishment_enabled = symbol.source_enabled = symbol.target_enabled = False
+        symbol.version += 1
+    group.removed_at = removed_at
+    group.status = 'disabled'
+    group.version += 1
+    group.config_version += 1
+    return group
+
+
 def removable_symbol(session: Session, group_id: int, symbol_id: int):
     group = load_strategy_group(session, group_id)
     symbol = next((item for item in group.symbols if item.id == symbol_id), None)

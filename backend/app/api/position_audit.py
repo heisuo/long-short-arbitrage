@@ -1057,11 +1057,27 @@ def _decode_cursor(cursor: str) -> tuple[datetime, int]:
         raise HTTPException(status_code=422, detail="仓位审计游标无效") from error
 
 
+def _group_strategy_scope(db: Session, group_id: int | None, ungrouped: bool):
+    if ungrouped:
+        if group_id is not None:
+            raise HTTPException(status_code=422, detail="策略组和未分组筛选不能同时使用")
+        return select(StrategyConfig.id).where(StrategyConfig.id.notin_(select(StrategyGroupSymbol.strategy_id)))
+    if group_id is None:
+        return None
+    if db.get(StrategyGroup, group_id) is None:
+        raise HTTPException(status_code=404, detail="策略组不存在")
+    # Keep archived membership: historical fills must remain in their original group.
+    return select(StrategyGroupSymbol.strategy_id).where(StrategyGroupSymbol.group_id == group_id)
+
+
 @router.get("/latest", response_model=list[PositionAuditSnapshotResponse])
 def latest_position_audits(
+    group_id: int | None = Query(default=None, ge=1),
+    ungrouped: bool = False,
     _current: UserSession = Depends(get_current_session),
     db: Session = Depends(get_db_session),
 ) -> list[PositionAuditSnapshotResponse]:
+    scope = _group_strategy_scope(db, group_id, ungrouped)
     ranked = (
         select(
             PositionAuditSnapshot.id.label("snapshot_id"),
@@ -1082,6 +1098,7 @@ def latest_position_audits(
         .where(
             StrategyRun.desired_state == "running",
             StrategyRun.status.in_(_ACTIVE_RUN_STATUSES),
+            True if scope is None else StrategyRun.strategy_id.in_(scope),
         )
         .subquery()
     )
@@ -1097,10 +1114,13 @@ def latest_position_audits(
 
 @router.get("/layers", response_model=list[PositionLayerRunResponse])
 def current_position_layers(
+    group_id: int | None = Query(default=None, ge=1),
+    ungrouped: bool = False,
     _current: UserSession = Depends(get_current_session),
     settings: Settings = Depends(get_app_settings),
     db: Session = Depends(get_db_session),
 ) -> list[PositionLayerRunResponse]:
+    scope = _group_strategy_scope(db, group_id, ungrouped)
     runs = list(
         db.execute(
             select(StrategyRun, StrategyConfig)
@@ -1108,6 +1128,7 @@ def current_position_layers(
             .where(
                 StrategyRun.status.in_(_ACTIVE_RUN_STATUSES),
                 StrategyRun.desired_state == "running",
+                True if scope is None else StrategyRun.strategy_id.in_(scope),
             )
             .order_by(StrategyConfig.id, StrategyRun.id)
         ).all()
@@ -1308,6 +1329,8 @@ def current_position_layers(
 
 @router.get("/history", response_model=PositionAuditHistoryResponse)
 def position_audit_history(
+    group_id: int | None = Query(default=None, ge=1),
+    ungrouped: bool = False,
     contract: str | None = Query(default=None, pattern=r"^[A-Z0-9]{2,21}_[A-Z0-9]{2,20}$"),
     run_id: int | None = Query(default=None, ge=1),
     consistency_status: str | None = Query(
@@ -1318,7 +1341,10 @@ def position_audit_history(
     _current: UserSession = Depends(get_current_session),
     db: Session = Depends(get_db_session),
 ) -> PositionAuditHistoryResponse:
+    scope = _group_strategy_scope(db, group_id, ungrouped)
     query = select(PositionAuditSnapshot)
+    if scope is not None:
+        query = query.where(PositionAuditSnapshot.strategy_id.in_(scope))
     if contract is not None:
         query = query.where(PositionAuditSnapshot.contract == contract)
     if run_id is not None:

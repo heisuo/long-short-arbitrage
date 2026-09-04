@@ -16,7 +16,7 @@ from app.schemas.strategy_groups import (
 from app.services.audit import add_audit_log
 from app.api.gate import _gate_client, _connection, _upstream_error
 from app.services.gate_client import GateApiError
-from app.services.strategy_group_removal import removable_symbol, check_exchange_empty, remove_symbol
+from app.services.strategy_group_removal import removable_symbol, check_exchange_empty, remove_symbol, removable_group, remove_group
 from app.services.strategy_groups import (
     StrategyGroupConflict,
     StrategyGroupError,
@@ -49,12 +49,14 @@ def _commit(session: Session) -> None:
 
 @router.get("", response_model=list[StrategyGroupResponse])
 def list_groups(
+    include_removed: bool = False,
     _current: UserSession = Depends(get_current_session),
     db: Session = Depends(get_db_session),
 ) -> list[StrategyGroup]:
     return list(
         db.scalars(
             select(StrategyGroup)
+            .where(True if include_removed else StrategyGroup.removed_at.is_(None))
             .options(
                 selectinload(StrategyGroup.symbols),
                 selectinload(StrategyGroup.replenishment_rules),
@@ -95,9 +97,34 @@ def get_group(
     db: Session = Depends(get_db_session),
 ) -> StrategyGroup:
     try:
-        return load_strategy_group(db, group_id)
+        return load_strategy_group(db, group_id, include_removed=True)
     except StrategyGroupError as error:
         raise _error(error) from error
+
+
+@router.delete("/{group_id}", status_code=204)
+async def delete_group(
+    group_id: int, request: Request,
+    current=Depends(require_csrf), db: Session = Depends(get_db_session),
+):
+    try:
+        group, signature = removable_group(db, group_id)
+        actor_id, connection_id = current.user_id, group.api_connection_id
+        contracts = [item.contract for item in group.symbols]
+        async with _gate_client(request, _connection(db, connection_id)) as client:
+            db.rollback()
+            for contract in contracts:
+                await check_exchange_empty(client, contract)
+        with request.app.state.database.immediate_session() as session:
+            stored = remove_group(session, group_id, expected_signature=signature)
+            add_audit_log(session, event_type='strategy_group.remove', result='success',
+                          actor_user_id=actor_id, resource_type='strategy_group', resource_id=stored.id,
+                          detail={'contracts': contracts, 'history_preserved': True})
+    except GateApiError as error:
+        raise _upstream_error(error) from None
+    except StrategyGroupError as error:
+        raise _error(error) from None
+    return Response(status_code=204)
 
 
 @router.patch("/{group_id}", response_model=StrategyGroupResponse)

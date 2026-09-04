@@ -14,6 +14,7 @@ import { AuditLogsPage } from './pages/AuditLogsPage'
 import { NotificationSettingsPage } from './pages/NotificationSettingsPage'
 import { ArbitrageStatisticsPage } from './pages/ArbitrageStatisticsPage'
 import { SecuritySettingsPage } from './pages/SecuritySettingsPage'
+import { PositionAuditGroupsPage, PositionAuditGroupPage } from './pages/PositionAuditGroupsPage'
 import { PositionAuditPage } from './pages/PositionAuditPage'
 import { PositionRecordsPage } from './pages/PositionRecordsPage'
 
@@ -30,7 +31,9 @@ function AppContent() {
         <Route path="contracts" element={<ContractsPage />} />
         <Route path="strategies" element={<StrategiesPage />} />
         <Route path="statistics" element={<ArbitrageStatisticsPage />} />
-        <Route path="position-audit" element={<PositionAuditPage />} />
+        <Route path="position-audit" element={<PositionAuditGroupsPage />} />
+        <Route path="position-audit/groups/:groupId" element={<PositionAuditGroupPage />} />
+        <Route path="position-audit/legacy" element={<PositionAuditPage ungrouped />} />
         <Route path="position-records" element={<PositionRecordsPage />} />
         <Route path="strategies/new" element={<StrategyEditorPage />} />
         <Route path="strategies/:strategyId" element={<StrategyEditorPage />} />

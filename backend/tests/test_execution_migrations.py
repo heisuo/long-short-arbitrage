@@ -239,7 +239,7 @@ def test_execution_head_migrates_empty_database_with_frozen_schema_and_metadata_
         BASELINE_TABLE_NAMES | EXECUTION_TABLE_NAMES | {"alembic_version"}
     )
     with database.engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "20260904_25"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "20260904_26"
         assert connection.exec_driver_sql(
             "SELECT count(*) FROM strategy_configs "
             "WHERE cross_first_order_aggregate_enabled <> 0"
@@ -308,7 +308,7 @@ def test_database_migrate_accepts_deployed_take_profit_peak_revision(tmp_path):
     with database.engine.connect() as connection:
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-        ).scalar_one() == "20260904_25"
+        ).scalar_one() == "20260904_26"
         assert trading_connection_schema_mismatch(connection) is None
 
 
@@ -682,7 +682,7 @@ def test_terminal_fill_guard_upgrade_accepts_revision_03_without_terminal_histor
         command.upgrade(config, "head")
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-            ).scalar_one() == "20260904_25"
+            ).scalar_one() == "20260904_26"
         assert "terminal_fill_guard" in {
             row[1]
             for row in connection.exec_driver_sql("PRAGMA table_info(managed_orders)")
@@ -2314,7 +2314,7 @@ def test_cross_symbol_allocation_plan_downgrade_refuses_unapplied_plan(tmp_path)
 
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-        ).scalar_one() == "20260904_25"
+        ).scalar_one() == "20260904_26"
         assert "planned_quantity" in {
             item["name"]
             for item in inspect(connection).get_columns(
@@ -2631,7 +2631,7 @@ def test_market_engine_recovery_downgrade_refuses_unabsorbed_work_without_ddl_ch
 
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-        ).scalar_one() == "20260904_25"
+        ).scalar_one() == "20260904_26"
         assert {
             "market_engine_recovery_outcomes",
             "market_engine_recovery_batches",
@@ -2716,7 +2716,7 @@ def test_documented_settings_migration_command_upgrades_unversioned_legacy_datab
     with database.engine.connect() as connection:
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
-        ).scalar_one() == "20260904_25"
+        ).scalar_one() == "20260904_26"
 
 
 def test_sqlite_online_backup_captures_committed_uncheckpointed_wal(tmp_path):
@@ -2854,7 +2854,7 @@ def test_migrate_is_idempotent(tmp_path):
 
     with database.engine.connect() as connection:
         revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-    assert revision == "20260904_25"
+    assert revision == "20260904_26"
 
 
 def test_migrate_rejects_versioned_database_with_a_missing_baseline_table(tmp_path):
@@ -3064,7 +3064,7 @@ def test_alembic_cli_uses_database_url_from_an_arbitrary_working_directory(tmp_p
     )
 
     assert upgrade.returncode == 0
-    assert "20260904_25" in current.stdout
+    assert "20260904_26" in current.stdout
     assert "No new upgrade operations detected." in check.stdout
 
 

@@ -2819,7 +2819,7 @@ def trigger_audit_health_schema_mismatch(connection: Connection) -> str | None:
     )
 
 
-def price_depth_schema_mismatch(connection: Connection, *, include_symbol_removal: bool = False) -> str | None:
+def price_depth_schema_mismatch(connection: Connection, *, include_symbol_removal: bool = False, include_group_removal: bool = False) -> str | None:
     metadata = _cross_symbol_aggregate_metadata(
         include_selection_seed=True,
         include_candidate_material=True,
@@ -2838,6 +2838,10 @@ def price_depth_schema_mismatch(connection: Connection, *, include_symbol_remova
     managed_orders = metadata.tables["managed_orders"]
     if include_symbol_removal:
         metadata.tables["strategy_group_symbols"].append_column(
+            Column("removed_at", DateTime(timezone=True), nullable=True)
+        )
+    if include_group_removal:
+        metadata.tables["strategy_groups"].append_column(
             Column("removed_at", DateTime(timezone=True), nullable=True)
         )
     historical_layer = next(
@@ -2869,7 +2873,11 @@ def symbol_removal_schema_mismatch(connection: Connection) -> str | None:
     return price_depth_schema_mismatch(connection, include_symbol_removal=True)
 
 
-trading_connection_schema_mismatch = symbol_removal_schema_mismatch
+def group_removal_schema_mismatch(connection: Connection) -> str | None:
+    return price_depth_schema_mismatch(connection, include_symbol_removal=True, include_group_removal=True)
+
+
+trading_connection_schema_mismatch = group_removal_schema_mismatch
 
 
 SchemaValidator = Callable[[Connection], str | None]
@@ -2902,4 +2910,5 @@ REVISION_SCHEMA_VALIDATORS: dict[str, SchemaValidator] = {
     "20260829_23": market_engine_recovery_schema_mismatch,
     "20260831_24": price_depth_schema_mismatch,
     "20260904_25": symbol_removal_schema_mismatch,
+    "20260904_26": group_removal_schema_mismatch,
 }

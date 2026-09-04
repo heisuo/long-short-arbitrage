@@ -18,7 +18,7 @@ function setup(extra?: (path: string, init?: RequestInit) => Promise<Response> |
     if (path.endsWith('/connections')) return json([{ id: 1, name: 'Gate', status: 'valid' }])
     if (path.includes('/gate/contracts')) return json({ items: catalog, is_stale: false, synced_at: '2026-09-04T08:00:00Z' })
     if (path.endsWith('/strategy-groups/7')) return json(group)
-    if (path.endsWith('/strategy-groups')) return json([group])
+    if (path.split('?')[0].endsWith('/strategy-groups')) return json([group])
     if (path.endsWith('/strategies')) return json([{ id: 11, name: '兼容 BTC', symbol: 'BTC_USDT' }, { id: 12, name: '兼容 ETH', symbol: 'ETH_USDT' }])
     return json([])
   }))
@@ -81,4 +81,67 @@ test('start refuses unsaved role changes instead of starting the old configurati
   fireEvent.click(screen.getByRole('button', { name: '启动' }))
   expect(await screen.findByRole('alert')).toHaveTextContent('先保存')
   expect(commands).toEqual([])
+})
+
+test('whole-group delete is visible, refuses running groups and removes stopped group card', async () => {
+  let deleted = false
+  const stopped = { ...group, id: 8, name: '停止组', status: 'draft', symbols: [{ ...eth, id: 3 }] }
+  setup((path, init) => {
+    if (init?.method === 'DELETE') { expect(path).toBe('/api/strategy-groups/8'); deleted = true; return Promise.resolve(new Response(null, { status: 204 })) }
+    if (path.split('?')[0].endsWith('/strategy-groups')) return json(deleted ? [group] : [group, stopped])
+  })
+  vi.spyOn(window, 'confirm').mockReturnValue(true)
+  window.history.pushState({}, '', '/strategies')
+  render(<App />)
+  expect(await screen.findByRole('button', { name: '删除策略组 主套利组' })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: '删除策略组 停止组' }))
+  await waitFor(() => expect(screen.queryByText('停止组')).not.toBeInTheDocument())
+})
+
+test('audit opens group directory then sends only group-scoped requests including history pagination', async () => {
+  const requests: string[] = []
+  setup((path) => {
+    if (path.includes('/position-audit/')) {
+      requests.push(path)
+      if (path.includes('/history')) return json({ items: [], next_cursor: path.includes('cursor=') ? null : 'next-page' })
+      return json([])
+    }
+  })
+  window.history.pushState({}, '', '/position-audit')
+  render(<App />)
+  fireEvent.click(await screen.findByRole('link', { name: '查看审计 主套利组' }))
+  await screen.findByLabelText('合约筛选')
+  fireEvent.change(screen.getByLabelText('合约筛选'), { target: { value: 'BTC_USDT' } })
+  fireEvent.click(screen.getByRole('button', { name: '应用筛选' }))
+  await waitFor(() => expect(requests.some(path => path.includes('contract=BTC_USDT'))).toBe(true))
+  fireEvent.click(screen.getByRole('button', { name: '加载更多' }))
+  await waitFor(() => expect(requests.some(path => path.includes('cursor=next-page'))).toBe(true))
+  expect(requests.length).toBeGreaterThanOrEqual(4)
+  expect(requests.every(path => new URL(path, 'http://test').searchParams.get('group_id') === '7')).toBe(true)
+})
+
+test('archived groups remain in audit directory but do not reappear as legacy strategies', async () => {
+  setup(path => path.split('?')[0].endsWith('/strategy-groups') ? json([{ ...group, removed_at: '2026-09-04T10:00:00Z' }]) : undefined)
+  window.history.pushState({}, '', '/strategies')
+  const view = render(<App />)
+  expect(await screen.findByText('还没有多币种策略组')).toBeInTheDocument()
+  expect(screen.queryByText('兼容 BTC')).not.toBeInTheDocument()
+  view.unmount()
+  window.history.pushState({}, '', '/position-audit')
+  render(<App />)
+  expect(await screen.findByRole('link', { name: '查看审计 主套利组' })).toBeInTheDocument()
+  expect(screen.getByText('已删除 · 历史保留')).toBeInTheDocument()
+})
+
+test('legacy audit entry requests only ungrouped history instead of all groups', async () => {
+  const requests: string[] = []
+  setup(path => {
+    if (path.includes('/position-audit/')) { requests.push(path); return json(path.includes('/history') ? { items: [], next_cursor: null } : []) }
+  })
+  window.history.pushState({}, '', '/position-audit')
+  render(<App />)
+  fireEvent.click(await screen.findByRole('link', { name: '未分组旧策略审计' }))
+  await screen.findByLabelText('合约筛选')
+  expect(requests.length).toBeGreaterThanOrEqual(3)
+  expect(requests.every(path => new URL(path, 'http://test').searchParams.get('ungrouped') === 'true')).toBe(true)
 })

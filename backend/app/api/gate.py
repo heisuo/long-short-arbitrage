@@ -1,8 +1,11 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from decimal import InvalidOperation
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import OperationalError
+from starlette.concurrency import run_in_threadpool
 
 from app.api.dependencies import get_current_session, get_db_session, require_csrf
 from app.models import ApiConnection, ContractCache, UserSession
@@ -114,22 +117,30 @@ async def refresh_contracts(
     db: Session = Depends(get_db_session),
 ) -> ContractRefreshResponse:
     connection = _connection(db, connection_id)
+    environment, actor_id = connection.environment, current.user_id
     try:
         async with _gate_client(request, connection) as client:
+            # Credentials have been copied into the client. End the request's
+            # read snapshot before a network wait and concurrent worker writes.
+            db.rollback()
             contracts = await client.get_contracts()
     except GateApiError as error:
         raise _upstream_error(error) from error
-    synced_at = cache_contracts(db, connection.environment, contracts)
-    add_audit_log(
-        db,
-        event_type="contracts.refresh",
-        result="success",
-        actor_user_id=current.user_id,
-        resource_type="api_connection",
-        resource_id=connection.id,
-        detail={"count": len(contracts), "environment": connection.environment},
-    )
-    db.commit()
+
+    def store_catalog():
+        with request.app.state.database.immediate_session() as session:
+            synced_at = cache_contracts(session, environment, contracts)
+            add_audit_log(session, event_type="contracts.refresh", result="success",
+                          actor_user_id=actor_id, resource_type="api_connection",
+                          resource_id=connection_id, detail={"count": len(contracts), "environment": environment})
+        return synced_at
+
+    try:
+        synced_at = await run_in_threadpool(store_catalog)
+    except (InvalidOperation, ValueError, TypeError):
+        raise HTTPException(status_code=502, detail="Gate 合约目录数据异常，已保留旧目录") from None
+    except OperationalError:
+        raise HTTPException(status_code=503, detail="合约目录暂时忙，请稍后刷新；旧目录已保留") from None
     return ContractRefreshResponse(count=len(contracts), synced_at=synced_at.isoformat())
 
 

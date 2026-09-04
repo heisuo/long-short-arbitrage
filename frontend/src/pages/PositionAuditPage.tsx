@@ -1,5 +1,6 @@
 import { Database, ListChecks, RefreshCw, Scale, ServerCog } from 'lucide-react'
 import { FormEvent, useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 
 import { apiRequest } from '../api/client'
 import { StatusBadge } from '../components/StatusBadge'
@@ -459,7 +460,7 @@ function LatestCard({ item }: { item: PositionAudit }) {
   </article>
 }
 
-export function PositionAuditPage() {
+export function PositionAuditPage({ groupId, groupName, archived = false, ungrouped = false }: { groupId?: number; groupName?: string; archived?: boolean; ungrouped?: boolean } = {}) {
   const [latest, setLatest] = useState<PositionAudit[]>([])
   const [layers, setLayers] = useState<LayerRun[]>([])
   const [history, setHistory] = useState<PositionAudit[]>([])
@@ -471,9 +472,12 @@ export function PositionAuditPage() {
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState('')
+  const scopedPath = (endpoint: string) => `/position-audit/${endpoint}${groupId ? `?group_id=${groupId}` : ungrouped ? '?ungrouped=true' : ''}`
 
   const historyPath = (cursor: string | null, contractFilter = appliedContract, statusFilter = appliedConsistency) => {
     const params = new URLSearchParams({ limit: '50' })
+    if (groupId) params.set('group_id', String(groupId))
+    if (ungrouped) params.set('ungrouped', 'true')
     if (contractFilter) params.set('contract', contractFilter)
     if (statusFilter) params.set('consistency_status', statusFilter)
     if (cursor) params.set('cursor', cursor)
@@ -485,8 +489,8 @@ export function PositionAuditPage() {
     setError('')
     try {
       const [latestRows, layerRows, timeline] = await Promise.all([
-        apiRequest<PositionAudit[]>('/position-audit/latest'),
-        apiRequest<LayerRun[]>('/position-audit/layers'),
+        apiRequest<PositionAudit[]>(scopedPath('latest')),
+        apiRequest<LayerRun[]>(scopedPath('layers')),
         apiRequest<HistoryResponse>(historyPath(null, contractFilter, statusFilter)),
       ])
       setLatest(latestRows)
@@ -503,14 +507,18 @@ export function PositionAuditPage() {
   useEffect(() => {
     void refresh('', '')
     let cancelled = false
+    let inFlight = false
     const timer = window.setInterval(async () => {
+      if (inFlight || archived) return
+      inFlight = true
       try {
         const [latestRows, layerRows] = await Promise.all([
-          apiRequest<PositionAudit[]>('/position-audit/latest'),
-          apiRequest<LayerRun[]>('/position-audit/layers'),
+          apiRequest<PositionAudit[]>(scopedPath('latest')),
+          apiRequest<LayerRun[]>(scopedPath('layers')),
         ])
         if (!cancelled) { setLatest(latestRows); setLayers(layerRows) }
       } catch { /* Preserve the last proven snapshot; manual refresh shows errors. */ }
+      finally { inFlight = false }
     }, 1_000)
     return () => { cancelled = true; window.clearInterval(timer) }
   }, [])
@@ -540,8 +548,9 @@ export function PositionAuditPage() {
   }
 
   return <main className="page position-audit-page">
+    {(groupId || ungrouped) && <Link className="back-link" to="/position-audit">← 返回策略组列表</Link>}
     <div className="page-heading">
-      <div><span className="eyebrow">POSITION AUDIT</span><h1>仓位审计</h1><p>按业务事件保存 Gate 双向实际仓位与本地批次账本，方便复盘和核对。</p></div>
+      <div><span className="eyebrow">POSITION AUDIT{groupId ? ` / 策略组 #${groupId}` : ''}</span><h1>仓位审计</h1><p>{ungrouped ? '未分组旧策略 · 不包含任何策略组的数据' : groupName ? `${groupName} · 仅展示本组数据${archived ? ' · 已删除，历史保留' : ''}` : '按业务事件保存 Gate 双向实际仓位与本地批次账本，方便复盘和核对。'}</p></div>
       <button className="button button--secondary" onClick={() => void refresh()} disabled={loading}><RefreshCw size={16} className={loading ? 'spin' : ''} />刷新记录</button>
     </div>
     <div className="security-banner position-audit-mode"><ListChecks size={19} /><div><strong>逐层仓位实时展示，事件历史继续永久留痕。</strong><p>上方逐层账本每 1 秒读取一次；下方时间线只记录成交、恢复、循环切换和异常等业务事件。</p></div></div>

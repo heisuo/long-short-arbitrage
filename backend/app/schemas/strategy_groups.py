@@ -93,6 +93,7 @@ class StrategyGroupResponse(BaseModel):
 
     id: int
     name: str
+    removed_at: datetime | None = None
     api_connection_id: int
     cross_symbol_aggregate_enabled: bool
     config_version: int

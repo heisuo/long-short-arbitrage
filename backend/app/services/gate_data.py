@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, insert, select
 from sqlalchemy.orm import Session
 
 from app.core.security import SecretBox
@@ -36,14 +36,14 @@ def cache_contracts(
     raw_contracts: list[dict[str, Any]],
 ) -> datetime:
     synced_at = datetime.now(timezone.utc)
-    session.execute(delete(ContractCache).where(ContractCache.environment == environment))
+    rows = []
     for item in raw_contracts:
         symbol = str(item.get("name") or item.get("contract") or "")
         if not symbol:
             continue
         status = "delisting" if item.get("in_delisting") is True else str(item.get("status", "unknown"))
-        session.add(
-            ContractCache(
+        rows.append(
+            dict(
                 environment=environment,
                 settle="usdt",
                 symbol=symbol,
@@ -60,7 +60,10 @@ def cache_contracts(
                 synced_at=synced_at,
             )
         )
-    session.commit()
+    # The caller owns a fresh, short write transaction including the audit entry.
+    session.execute(delete(ContractCache).where(ContractCache.environment == environment))
+    if rows:
+        session.execute(insert(ContractCache), rows)
     return synced_at
 
 

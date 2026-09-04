@@ -5,10 +5,11 @@ import { Link } from 'react-router-dom'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../auth/AuthProvider'
 import { StatusBadge } from '../components/StatusBadge'
+import { DeleteStrategyGroupButton } from '../components/DeleteStrategyGroupButton'
 
 type LegacyStrategy = { id: number; name: string; symbol: string; cycle_mode: string; leverage: string; base_margin_usdt: string; max_layers: number; status: string; opening_double_enabled: boolean }
 type GroupSymbol = { id: number; strategy_id: number; contract: string; leverage: string; base_margin_usdt: string; lifecycle_state: string; replenishment_enabled: boolean; source_enabled: boolean; target_enabled: boolean; removed_at?: string | null }
-type StrategyGroup = { id: number; name: string; api_connection_id: number; cross_symbol_aggregate_enabled: boolean; config_version: number; status: string; version: number; symbols: GroupSymbol[] }
+type StrategyGroup = { id: number; name: string; api_connection_id: number; cross_symbol_aggregate_enabled: boolean; config_version: number; status: string; version: number; symbols: GroupSymbol[]; removed_at?: string | null }
 
 const symbolStatusLabel: Record<string, string> = {
   stopped: '已停止', start_requested: '启动中', running: '运行中',
@@ -34,12 +35,12 @@ export function StrategiesPage() {
 
   const load = useCallback(async () => {
     const [groupResult, legacyResult] = await Promise.allSettled([
-      apiRequest<StrategyGroup[]>('/strategy-groups'),
+      apiRequest<StrategyGroup[]>('/strategy-groups?include_removed=true'),
       apiRequest<LegacyStrategy[]>('/strategies'),
     ])
     if (groupResult.status === 'fulfilled' && Array.isArray(groupResult.value)) {
       const owned = new Set(groupResult.value.flatMap((group) => group.symbols.map((symbol) => symbol.strategy_id)))
-      setGroups(groupResult.value.map((group) => ({ ...group, symbols: group.symbols.filter((symbol) => !symbol.removed_at) })))
+      setGroups(groupResult.value.filter((group) => !group.removed_at).map((group) => ({ ...group, symbols: group.symbols.filter((symbol) => !symbol.removed_at) })))
       if (legacyResult.status === 'fulfilled' && Array.isArray(legacyResult.value)) setLegacy(legacyResult.value.filter((item) => !owned.has(item.id)))
     }
     if (groupResult.status === 'rejected' && legacyResult.status === 'rejected') {
@@ -66,7 +67,7 @@ export function StrategiesPage() {
     {error && <div className="form-error" role="alert">{error}</div>}
     <section className="strategy-group-list">
       {groups.map((group) => <article className="panel strategy-group-card" key={group.id}>
-        <div className="panel__heading"><div><span className="eyebrow">策略组 #{group.id} · 配置 v{group.config_version}</span><h2>{group.name}</h2><p>{group.cross_symbol_aggregate_enabled ? '跨币种首仓聚合已启用' : '仅执行各币种独立策略'}</p></div><div className="strategy-group-card__status"><StatusBadge tone={tone(group.status)}>{group.status}</StatusBadge><Link className="icon-button" aria-label={`编辑 ${group.name}`} to={`/strategy-groups/${group.id}`}><Pencil size={16} /></Link></div></div>
+        <div className="panel__heading"><div><span className="eyebrow">策略组 #{group.id} · 配置 v{group.config_version}</span><h2>{group.name}</h2><p>{group.cross_symbol_aggregate_enabled ? '跨币种首仓聚合已启用' : '仅执行各币种独立策略'}</p></div><div className="strategy-group-card__status"><StatusBadge tone={tone(group.status)}>{group.status}</StatusBadge><Link className="icon-button" aria-label={`编辑 ${group.name}`} to={`/strategy-groups/${group.id}`}><Pencil size={16} /></Link><Link className="button button--secondary button--small" to={`/position-audit/groups/${group.id}`}>仓位审计</Link><DeleteStrategyGroupButton id={group.id} name={group.name} disabled={busy !== null || ['running', 'start_requested', 'paused'].includes(group.status) || group.symbols.some(symbol => symbol.lifecycle_state !== 'stopped')} onDeleted={() => void load()} onError={setError} /></div></div>
         <div className="data-table-wrap"><table className="data-table strategy-group-table"><thead><tr><th>合约</th><th>杠杆 / 首单</th><th>跨币种角色</th><th>状态</th><th>独立操作</th></tr></thead><tbody>{group.symbols.map((symbol) => {
           const canStart = ['stopped', 'error'].includes(symbol.lifecycle_state)
           const active = ['start_requested', 'running', 'exit_only_requested', 'exit_only'].includes(symbol.lifecycle_state)

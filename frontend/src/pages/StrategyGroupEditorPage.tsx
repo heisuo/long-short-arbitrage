@@ -6,6 +6,7 @@ import { apiRequest } from '../api/client'
 import { useAuth } from '../auth/AuthProvider'
 import { ReplenishmentTable } from '../components/ReplenishmentTable'
 import { TakeProfitTiers } from '../components/TakeProfitTiers'
+import { DeleteStrategyGroupButton } from '../components/DeleteStrategyGroupButton'
 import { DEFAULT_TIERS, defaultRules, ReplenishmentRule, TakeProfitTier } from '../domain/strategyDefaults'
 
 type Connection = { id: number; name: string; status: string }
@@ -28,6 +29,7 @@ type GroupDetail = {
   api_connection_id: number
   cross_symbol_aggregate_enabled: boolean
   status: string
+  removed_at?: string | null
   symbols: Array<Omit<GroupSymbol, 'leverage' | 'base_margin_usdt'> & { leverage: string; base_margin_usdt: string }>
   replenishment_rules: Array<Record<keyof ReplenishmentRule, string | number>>
   take_profit_tiers: Array<Record<keyof TakeProfitTier, string | number>>
@@ -153,6 +155,7 @@ export function StrategyGroupEditorPage() {
     return contracts.filter((item) => item.symbol.replace(/_/g, '').includes(query.replace(/_/g, '')))
   }, [contracts, search])
   const running = symbols.some((item) => item.id && item.lifecycle_state !== 'stopped' && item.lifecycle_state !== 'error')
+  const archived = Boolean(original.current?.removed_at)
 
   function toggleContract(contract: string, checked: boolean) {
     if (checked) {
@@ -295,15 +298,18 @@ export function StrategyGroupEditorPage() {
         <p>一个策略组管理多个币种；补仓和止盈共用，杠杆、首仓与启停独立。</p>
       </div>
       <div><span className="draft-state"><span />{status === 'running' ? '策略组运行中' : '策略组配置'}</span>
-        <button type="submit" form="strategy-group-form" className="button button--primary" disabled={saving || busySymbol !== null || (editing && !original.current)}>
+        {editing && <Link className="button button--secondary" to={`/position-audit/groups/${groupId}`}>仓位审计</Link>}
+        {editing && !archived && <DeleteStrategyGroupButton id={Number(groupId)} name={form.name} disabled={saving || busySymbol !== null || !original.current || ['running', 'start_requested', 'paused'].includes(status) || symbols.some(item => item.id && item.lifecycle_state !== 'stopped')} onDeleted={() => navigate('/strategies')} onError={setError} />}
+        <button type="submit" form="strategy-group-form" className="button button--primary" disabled={archived || saving || busySymbol !== null || (editing && !original.current)}>
           <Save size={16} />{saving ? '保存中…' : '保存策略组'}
         </button>
       </div>
     </div>
     {error && <div className="form-error page-error" role="alert">{error}</div>}
+    {archived && <div className="group-notice">策略组已删除，配置只读；历史数据可在仓位审计中查看。</div>}
     {notice && <div className="group-notice" role="status"><Check size={17} />{notice}</div>}
     <form id="strategy-group-form" className="editor-layout" onSubmit={save}>
-      <fieldset className="group-form-fields" disabled={saving || busySymbol !== null || (editing && !original.current)}>
+      <fieldset className="group-form-fields" disabled={archived || saving || busySymbol !== null || (editing && !original.current)}>
         <section className="config-section">
           <div className="config-section__heading"><div><span className="section-index">01</span><div><h2>策略组设置</h2><p>组内使用同一 Gate 账户，统一选择聚合目标。</p></div></div></div>
           <div className="form-grid">
