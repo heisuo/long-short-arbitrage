@@ -358,7 +358,8 @@ test('position audit shows cross-symbol profit without a virtual cross-symbol pr
 })
 
 
-test('position audit renders Rust shadow and active engine evidence on each layer card', async () => {
+test('engine audit separates live tracking from collapsed diagnostics without losing evidence or price precision', async () => {
+  const user = userEvent.setup()
   const candidate = {
     candidate_id: 'cand-1',
     trigger_identity: 'trigger-1',
@@ -415,8 +416,8 @@ test('position audit renders Rust shadow and active engine evidence on each laye
     batch_duration_us_max: 88,
     buffer_depth: 2,
     buffer_high_water: 7,
-    bid: '101.1',
-    ask: '101.2',
+    bid: '101.100000000000000000',
+    ask: '101.200000000000000000',
     quote_received_at: '2026-08-29T05:00:00Z',
     dynamic_layer: null,
     trigger_zone: null,
@@ -431,6 +432,15 @@ test('position audit renders Rust shadow and active engine evidence on each laye
       take_profit_tier: null,
       take_profit_peak_rate: '0',
       take_profit_callback_price: null,
+    }, {
+      side: 'short' as const,
+      dynamic_layer: 2,
+      replenishment_armed: false,
+      replenishment_peak: null,
+      replenishment_callback_price: null,
+      take_profit_tier: 1,
+      take_profit_peak_rate: '1.25',
+      take_profit_callback_price: '100.230000000000000000',
     }],
     aggregate_audits: [{
       kind: 'cross_symbol' as const,
@@ -476,6 +486,11 @@ test('position audit renders Rust shadow and active engine evidence on each laye
       promotion_eligible: null,
       engine_generation: 'gen-8',
       subscriptions: ['RUST_USDT'],
+      side_audits: [],
+      aggregate_audits: [],
+      cross_target_contract: null,
+      cross_selection_share: null,
+      cross_current_pnl_rate: null,
       latest_candidate: null,
       faults: ['quote stale'],
     },
@@ -493,6 +508,9 @@ test('position audit renders Rust shadow and active engine evidence on each laye
       status: 'failed',
       engine_generation: 'gen-9',
       subscriptions: ['FAILED_USDT'],
+      bid: '0.00000000000000012300',
+      ask: '12345678901234567890.123400',
+      execution_fence_open: false,
       latest_candidate: null,
       faults: ['public websocket failed'],
     },
@@ -520,32 +538,58 @@ test('position audit renders Rust shadow and active engine evidence on each laye
 
   const shadowCard = (await screen.findByRole('heading', { name: 'SHADOW_USDT' })).closest('article')
   expect(shadowCard).not.toBeNull()
-  expect(within(shadowCard as HTMLElement).getByText('Rust Shadow')).toBeInTheDocument()
+  expect(within(shadowCard as HTMLElement).getByText('Rust 影子')).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText('影子不匹配')).toBeInTheDocument()
+  const shadowScope = within(shadowCard as HTMLElement)
+  const diagnostics = shadowScope.getByText('技术详情').closest('details')!
+  expect(diagnostics).not.toHaveAttribute('open')
+  expect(shadowScope.getByText(/代次 gen-7/)).not.toBeVisible()
+  expect(shadowScope.getByRole('alert')).toHaveTextContent('shadow candidate differs')
+  expect(shadowScope.getByRole('alert').closest('details')).toBeNull()
+  expect(shadowScope.getByText('101.1')).toBeVisible()
+  expect(shadowScope.getByText('101.2')).toBeVisible()
+  const longTracking = shadowScope.getByRole('region', { name: '多仓追踪' })
+  expect(longTracking).toHaveTextContent('动态浮亏第 7 层')
+  expect(within(longTracking).getByText('补仓追踪').parentElement).toHaveTextContent('已进入')
+  expect(within(longTracking).getByText('峰值价格').parentElement).toHaveTextContent('94')
+  expect(within(longTracking).getAllByText('回调下单价')[0].parentElement).toHaveTextContent('94.94')
+  const shortTracking = shadowScope.getByRole('region', { name: '空仓追踪' })
+  expect(within(shortTracking).getByText('补仓追踪').parentElement).toHaveTextContent('未进入')
+  expect(within(shortTracking).getByText('止盈追踪').parentElement).toHaveTextContent('第 1 档')
+  expect(within(shortTracking).getByText('100.23')).toBeVisible()
+  const aggregation = shadowScope.getByRole('region', { name: '聚合信息' })
+  expect(aggregation).toHaveTextContent('SHADOW_USDT 多仓 → BTC_USDT 空仓')
+  expect(aggregation).toHaveTextContent('1.25%')
+  expect(aggregation).toHaveTextContent('5%')
+  await user.click(shadowScope.getByText('技术详情'))
+  expect(diagnostics).toHaveAttribute('open')
   expect(within(shadowCard as HTMLElement).getByText(/代次 gen-7.*健康标记 否.*不可推广/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/最后即时求值.*本次 3 事件 \/ 19.*累计 12 事件.*P50 21.*P99 77.*Max 88/)).toBeInTheDocument()
-  expect(within(shadowCard as HTMLElement).getByText(/买一 101.1.*卖一 101.2.*WS #9.*订阅 SHADOW_USDT/)).toBeInTheDocument()
+  expect(within(diagnostics).getByText(/WS #9.*订阅 SHADOW_USDT/)).toBeVisible()
   expect(within(shadowCard as HTMLElement).getByText(/缓冲 2\/16384.*高水位 7.*排队 P99 31.*求值 P99 77.*栅栏 开放/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/动态第 — 层.*触发区 —.*峰值 —.*回调下单 —/)).toBeInTheDocument()
-  expect(within(shadowCard as HTMLElement).getByText(/多仓.*动态浮亏第 7 层.*补仓追踪 已进入.*补仓峰值 94.*补仓回调价 94.94.*止盈档位 未进入/)).toBeInTheDocument()
-  expect(within(shadowCard as HTMLElement).getByText(/跨币聚合 #9.*SHADOW_USDT 多.*BTC_USDT 空.*当前盈亏 1.25%.*动态第 7 层.*比例 5%.*止盈档位 第 1 档.*峰值 2%.*触发收益 1.7%/)).toBeInTheDocument()
-  expect(within(shadowCard as HTMLElement).getByText(/跨币种目标 BTC_USDT.*比例 5%.*盈亏 1.25%/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/最近候选（历史证据）.*cand-1.*trigger-1.*take_profit.*sell 3 张.*Reduce-only/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/报价 #81.*触发 103.*Bid 101.1.*Ask 101.2.*区间峰值 104.*回调 103/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/实际层级 4.*比例 5%.*源价值 300.*目标参考价 60000/)).toBeInTheDocument()
   expect(within(shadowCard as HTMLElement).getByText(/舍入前 3.4.*舍入后 3.*批次 10, 11.*cross_symbol.*source/)).toBeInTheDocument()
-  expect(within(shadowCard as HTMLElement).getByText(/故障 shadow candidate differs/)).toBeInTheDocument()
+  await user.click(shadowScope.getByText('技术详情'))
+  expect(diagnostics).not.toHaveAttribute('open')
 
   const rustCard = screen.getByRole('heading', { name: 'RUST_USDT' }).closest('article')
   expect(rustCard).not.toBeNull()
-  expect(within(rustCard as HTMLElement).getByText('Rust Active')).toBeInTheDocument()
+  expect(within(rustCard as HTMLElement).getByText('Rust 实盘')).toBeInTheDocument()
   expect(within(rustCard as HTMLElement).getByText('数据过期')).toBeInTheDocument()
-  expect(within(rustCard as HTMLElement).getByText(/代次 gen-8.*推广待定/)).toBeInTheDocument()
-  expect(within(rustCard as HTMLElement).getByText('暂无候选')).toBeInTheDocument()
+  expect(within(rustCard as HTMLElement).queryByText('推广待定')).not.toBeInTheDocument()
+  expect(within(rustCard as HTMLElement).getByText('暂无聚合目标')).toBeVisible()
+  expect(within(rustCard as HTMLElement).getByText('暂无多仓追踪数据')).toBeVisible()
+  expect(within(rustCard as HTMLElement).getByText('暂无候选')).not.toBeVisible()
 
   const failedCard = screen.getByRole('heading', { name: 'FAILED_USDT' }).closest('article')
   expect(failedCard).not.toBeNull()
   expect(within(failedCard as HTMLElement).getByText('失败')).toBeInTheDocument()
+  expect(within(failedCard as HTMLElement).getByText('0.000000000000000123')).toBeVisible()
+  expect(within(failedCard as HTMLElement).getByText('12345678901234567890.1234')).toBeVisible()
+  expect(within(failedCard as HTMLElement).getByText('执行通道已暂停')).toBeVisible()
 
   const pythonCard = screen.getByRole('heading', { name: 'PYTHON_USDT' }).closest('article')
   expect(pythonCard).not.toBeNull()
