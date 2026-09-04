@@ -57,3 +57,16 @@ aggregation formulas, symbol configuration, frontend, or Python decision ownersh
 Rollback: stop worker and engine, retag the saved Rust image to
 `gate-quant-market-engine:local`, recreate the engine, then start the worker only
 after reconciliation. Do not restore an old database over later live fills.
+
+## Deployed result
+
+- Fix commit: `ddf33de`; deployment completed 2026-09-04 21:15:40 Asia/Shanghai.
+- Rust runtime image: `sha256:0ab825efa10d22161e98ce53fbf13df5ff3793a2254d342f20f5e569fb6fd2bd`.
+- Running executable SHA-256 matches the isolated tested build:
+  `3499459cbb48838c62e89180c3f3e7d915703ef9cb73a6c4bf2c4bf81b893c09`.
+- At 21:16:12, run 12 was running with no error. Modes remained
+  `live / group_websocket / rust`; API and web were not restarted.
+- Fresh Rust health: ready, execution fence open, no resnapshot reason/fault,
+  plan epoch 1. Long profit tracking and short replenishment tracking were active.
+- This fault-stop restart initializes from current quotes; it does not backfill
+  historical missed trades. No new real fill was required to validate the repair.
