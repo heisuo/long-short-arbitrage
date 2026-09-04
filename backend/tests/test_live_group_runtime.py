@@ -2527,15 +2527,18 @@ async def test_group_shadow_computes_selection_without_opening_execution_lanes(t
 
 
 @pytest.mark.asyncio
-async def test_group_runtime_notifies_when_live_stream_pauses(tmp_path):
+@pytest.mark.parametrize("error_code", [
+    "STREAM_PROTOCOL", "PRIVATE_EVENT_CONSUMER",
+    "MARKET_ENGINE_PROTOCOL", "MARKET_ENGINE_FILL_ACK_TIMEOUT",
+])
+async def test_group_runtime_notifies_when_live_stream_pauses(tmp_path, error_code):
     database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
     stop = asyncio.Event()
 
     class FailingStream:
         async def observe(self, *, on_ready, **_kwargs):
             on_ready()
-            stop.set()
-            raise GateStreamFailure("STREAM_PROTOCOL")
+            raise GateStreamFailure(error_code)
 
     class Notifications:
         failures: list[str] = []
@@ -2544,6 +2547,7 @@ async def test_group_runtime_notifies_when_live_stream_pauses(tmp_path):
             self, error_code: str, _diagnostic_code: str | None = None
         ) -> None:
             self.failures.append(error_code)
+            stop.set()
 
     notifications = Notifications()
     worker = LiveGroupExecutionWorker(
@@ -2561,7 +2565,7 @@ async def test_group_runtime_notifies_when_live_stream_pauses(tmp_path):
     worker._account = account
     await worker.run(stop)
 
-    assert notifications.failures == ["STREAM_PROTOCOL"]
+    assert notifications.failures == [error_code]
 
 
 @pytest.mark.asyncio
@@ -2671,8 +2675,15 @@ async def test_group_runtime_resets_trailing_trackers_only_once_across_reconnect
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error_code", [
+    "STREAM_DISCONNECTED", "STREAM_STALE",
+    "MARKET_ENGINE_CONNECT_FAILED", "MARKET_ENGINE_CONNECT_TIMEOUT",
+    "MARKET_ENGINE_HANDSHAKE_TIMEOUT", "MARKET_ENGINE_EOF",
+    "MARKET_ENGINE_READ_FAILED", "MARKET_ENGINE_WRITE_FAILED",
+    "MARKET_ENGINE_WRITE_TIMEOUT", "MARKET_ENGINE_HEALTH_TIMEOUT",
+])
 async def test_group_runtime_suppresses_failure_when_disconnect_recovers_stably(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, caplog, error_code
 ):
     database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
     stop = asyncio.Event()
@@ -2684,7 +2695,7 @@ async def test_group_runtime_suppresses_failure_when_disconnect_recovers_stably(
             generations += 1
             on_ready()
             if generations == 1:
-                raise GateStreamFailure("STREAM_DISCONNECTED")
+                raise GateStreamFailure(error_code)
             await asyncio.sleep(0.3)
             stop.set()
 
@@ -2735,11 +2746,13 @@ async def test_group_runtime_suppresses_failure_when_disconnect_recovers_stably(
     assert generations == 2
     assert notifications.failures == []
     assert notifications.recoveries == 0
+    assert error_code in caplog.text
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error_code", ["STREAM_DISCONNECTED", "MARKET_ENGINE_HANDSHAKE_TIMEOUT"])
 async def test_group_runtime_emits_one_failure_for_sustained_stream_flapping(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, error_code
 ):
     database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
     stop = asyncio.Event()
@@ -2753,7 +2766,7 @@ async def test_group_runtime_emits_one_failure_for_sustained_stream_flapping(
             await asyncio.sleep(0.006)
             if generations >= 5:
                 stop.set()
-            raise GateStreamFailure("STREAM_DISCONNECTED")
+            raise GateStreamFailure(error_code)
 
     class Notifications:
         def __init__(self) -> None:
@@ -2800,7 +2813,7 @@ async def test_group_runtime_emits_one_failure_for_sustained_stream_flapping(
     await worker.run(stop)
 
     assert generations == 5
-    assert notifications.failures == ["STREAM_DISCONNECTED"]
+    assert notifications.failures == [error_code]
     assert notifications.recoveries == 0
 
 
@@ -3047,7 +3060,8 @@ async def test_group_runtime_suppresses_callback_failure_during_planned_shutdown
     assert notifications.failures == []
 
 
-def test_live_group_notification_sink_persists_formal_stream_failure(tmp_path):
+@pytest.mark.parametrize("error_code", ["STREAM_PROTOCOL", "MARKET_ENGINE_HANDSHAKE_TIMEOUT"])
+def test_live_group_notification_sink_persists_formal_stream_failure(tmp_path, error_code):
     database, _ids, _settings = _prepare_live_group(tmp_path, "group_shadow")
     with database.session() as session:
         session.add(
@@ -3062,7 +3076,7 @@ def test_live_group_notification_sink_persists_formal_stream_failure(tmp_path):
         session.commit()
 
     sink = live_group_runtime_module.LiveGroupNotificationSink(database)
-    sink.emit_failure("STREAM_PROTOCOL")
+    sink.emit_failure(error_code)
 
     with database.session() as session:
         event = session.scalar(select(NotificationOutbox))
@@ -3071,8 +3085,11 @@ def test_live_group_notification_sink_persists_formal_stream_failure(tmp_path):
     assert event.category == "network"
     assert event.environment == "live"
     assert event.event_code == "live_group_stream_disconnected"
-    assert "STREAM_PROTOCOL" in event.body
+    assert error_code in event.body
     assert event.status == "pending"
+    if error_code == "MARKET_ENGINE_HANDSHAKE_TIMEOUT":
+        assert "持续未恢复" in event.title
+        assert "60秒" in event.body
 
 
 def test_live_group_notification_sink_persists_stable_stream_recovery(tmp_path):

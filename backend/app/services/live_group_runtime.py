@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import inspect
 import json
+import logging
 import re
 import time
 from typing import Callable, Mapping, Protocol
@@ -79,6 +80,7 @@ from app.services.worker_runtime import WorkerRuntimeRepository
 
 
 _GLOBAL_LEASE = "execution-observer"
+_LOGGER = logging.getLogger(__name__)
 _USER_ID_RE = re.compile(r"[1-9][0-9]{0,18}\Z")
 _STREAM_ERROR_RE = re.compile(r"[A-Z0-9_]{1,80}\Z")
 _SERVICE_STREAM_FAILURES = frozenset(
@@ -93,9 +95,17 @@ _SERVICE_STREAM_FAILURES = frozenset(
     }
 )
 _DEBOUNCED_NETWORK_STREAM_FAILURES = frozenset(
-    {"STREAM_DISCONNECTED", "STREAM_STALE"}
+    {
+        "STREAM_DISCONNECTED", "STREAM_STALE",
+        "MARKET_ENGINE_CONNECT_FAILED", "MARKET_ENGINE_CONNECT_TIMEOUT",
+        "MARKET_ENGINE_HANDSHAKE_TIMEOUT", "MARKET_ENGINE_EOF",
+        "MARKET_ENGINE_READ_FAILED", "MARKET_ENGINE_WRITE_FAILED",
+        "MARKET_ENGINE_WRITE_TIMEOUT", "MARKET_ENGINE_HEALTH_TIMEOUT",
+    }
 )
-_STREAM_INCIDENT_ALERT_SECONDS = 15.0
+# Quietly retry transport interruptions; protocol, callbacks and uncertain fill
+# acknowledgements deliberately remain outside this notification-only grace period.
+_STREAM_INCIDENT_ALERT_SECONDS = 60.0
 _STREAM_STABLE_RECOVERY_SECONDS = 15.0
 _ACTIVE_SYMBOL_STATES = frozenset(
     {
@@ -423,6 +433,7 @@ class LiveGroupNotificationSink:
             f"；诊断：{diagnostic_label}" if diagnostic_label is not None else ""
         )
         callback_failure = safe_code in _SERVICE_STREAM_FAILURES
+        recovery_overdue = safe_code in _DEBOUNCED_NETWORK_STREAM_FAILURES
         with self._database.session() as session:
             enqueue_notification(
                 session,
@@ -438,16 +449,21 @@ class LiveGroupNotificationSink:
                     headline=(
                         "行情处理回调暂停"
                         if callback_failure
-                        else "Gate 实盘行情暂停"
+                        else "实盘连接持续未恢复" if recovery_overdue
+                        else "实盘连接异常"
                     ),
                     summary=(
                         f"本地行情处理回调异常：{safe_code}{diagnostic_suffix}"
                         if callback_failure
+                        else f"连接已持续{int(_STREAM_INCIDENT_ALERT_SECONDS)}秒未稳定恢复：{safe_code}{diagnostic_suffix}"
+                        if recovery_overdue
                         else f"Gate 实盘行情连接异常：{safe_code}{diagnostic_suffix}"
                     ),
                     action=(
                         "执行器已安全停写并等待进程恢复，请检查服务错误日志"
                         if callback_failure
+                        else "自动恢复仍在继续；未恢复前暂停发送交易指令，请检查连接与服务"
+                        if recovery_overdue
                         else "执行器已暂停开平仓并自动重新连接，请关注恢复状态"
                     ),
                     evictable=True,
@@ -2510,6 +2526,10 @@ class LiveGroupExecutionWorker:
                         error_code=error.code,
                     )
                     if error.code in _DEBOUNCED_NETWORK_STREAM_FAILURES:
+                        _LOGGER.warning(
+                            "Live group connection interrupted; automatic recovery pending: %s",
+                            error.code,
+                        )
                         incident_error_code = error.code
                         incident_diagnostic_code = error.diagnostic_code
                         if not incident_active:
