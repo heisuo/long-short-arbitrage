@@ -1,3 +1,4 @@
+from datetime import datetime
 from decimal import Decimal
 
 from pydantic import (
@@ -80,6 +81,7 @@ class StrategyGroupSymbolResponse(BaseModel):
     source_enabled: bool
     target_enabled: bool
     version: int
+    removed_at: datetime | None = None
 
     @field_serializer("leverage", "base_margin_usdt")
     def serialize_decimal(self, value: Decimal) -> str:

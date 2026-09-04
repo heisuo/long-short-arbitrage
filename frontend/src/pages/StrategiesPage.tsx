@@ -7,7 +7,7 @@ import { useAuth } from '../auth/AuthProvider'
 import { StatusBadge } from '../components/StatusBadge'
 
 type LegacyStrategy = { id: number; name: string; symbol: string; cycle_mode: string; leverage: string; base_margin_usdt: string; max_layers: number; status: string; opening_double_enabled: boolean }
-type GroupSymbol = { id: number; strategy_id: number; contract: string; leverage: string; base_margin_usdt: string; lifecycle_state: string; replenishment_enabled: boolean; source_enabled: boolean; target_enabled: boolean }
+type GroupSymbol = { id: number; strategy_id: number; contract: string; leverage: string; base_margin_usdt: string; lifecycle_state: string; replenishment_enabled: boolean; source_enabled: boolean; target_enabled: boolean; removed_at?: string | null }
 type StrategyGroup = { id: number; name: string; api_connection_id: number; cross_symbol_aggregate_enabled: boolean; config_version: number; status: string; version: number; symbols: GroupSymbol[] }
 
 const symbolStatusLabel: Record<string, string> = {
@@ -37,8 +37,11 @@ export function StrategiesPage() {
       apiRequest<StrategyGroup[]>('/strategy-groups'),
       apiRequest<LegacyStrategy[]>('/strategies'),
     ])
-    if (groupResult.status === 'fulfilled' && Array.isArray(groupResult.value)) setGroups(groupResult.value)
-    if (legacyResult.status === 'fulfilled' && Array.isArray(legacyResult.value)) setLegacy(legacyResult.value)
+    if (groupResult.status === 'fulfilled' && Array.isArray(groupResult.value)) {
+      const owned = new Set(groupResult.value.flatMap((group) => group.symbols.map((symbol) => symbol.strategy_id)))
+      setGroups(groupResult.value.map((group) => ({ ...group, symbols: group.symbols.filter((symbol) => !symbol.removed_at) })))
+      if (legacyResult.status === 'fulfilled' && Array.isArray(legacyResult.value)) setLegacy(legacyResult.value.filter((item) => !owned.has(item.id)))
+    }
     if (groupResult.status === 'rejected' && legacyResult.status === 'rejected') {
       setError(groupResult.reason instanceof Error ? groupResult.reason.message : '策略读取失败')
     } else setError('')

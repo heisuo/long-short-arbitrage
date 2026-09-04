@@ -397,6 +397,8 @@ class StrategyGroupSymbol(Base, TimestampMixin):
         Integer, default=1, server_default=text("1")
     )
 
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     group: Mapped[StrategyGroup] = relationship(back_populates="symbols")
     strategy: Mapped[StrategyConfig] = relationship()
 

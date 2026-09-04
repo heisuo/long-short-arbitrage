@@ -50,7 +50,7 @@ router = APIRouter(prefix="/strategies", tags=["strategy configuration"])
 _ACTIVE_RUN_STATUSES = ("starting", "running", "paused", "reconciling", "error")
 
 
-def _strategy(db: Session, strategy_id: int) -> StrategyConfig:
+def _strategy(db: Session, strategy_id: int, *, for_update: bool = True) -> StrategyConfig:
     item = db.scalar(
         select(StrategyConfig)
         .options(
@@ -61,6 +61,8 @@ def _strategy(db: Session, strategy_id: int) -> StrategyConfig:
     )
     if item is None:
         raise HTTPException(status_code=404, detail="策略不存在")
+    if for_update and db.scalar(select(StrategyGroupSymbol.id).where(StrategyGroupSymbol.strategy_id == strategy_id).limit(1)) is not None:
+        raise HTTPException(status_code=409, detail="策略组成员必须通过策略组管理，不能使用旧版单币种操作")
     return item
 
 
@@ -129,7 +131,7 @@ def get_strategy(
     _current: UserSession = Depends(get_current_session),
     db: Session = Depends(get_db_session),
 ) -> StrategyConfig:
-    return _strategy(db, strategy_id)
+    return _strategy(db, strategy_id, for_update=False)
 
 
 @router.patch("/{strategy_id}", response_model=StrategyResponse)

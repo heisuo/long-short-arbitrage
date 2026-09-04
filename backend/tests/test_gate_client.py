@@ -527,6 +527,7 @@ def test_client_has_no_exchange_write_surface():
         "get_main_api_keys",
         "get_contracts",
         "get_positions",
+        "get_open_orders",
         "test_connection",
     }
 

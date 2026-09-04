@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -14,6 +14,9 @@ from app.schemas.strategy_groups import (
     StrategyGroupUpdate,
 )
 from app.services.audit import add_audit_log
+from app.api.gate import _gate_client, _connection, _upstream_error
+from app.services.gate_client import GateApiError
+from app.services.strategy_group_removal import removable_symbol, check_exchange_empty, remove_symbol
 from app.services.strategy_groups import (
     StrategyGroupConflict,
     StrategyGroupError,
@@ -177,6 +180,30 @@ def update_symbol(
     )
     _commit(db)
     return symbol
+
+
+@router.delete("/{group_id}/symbols/{symbol_id}", status_code=204)
+async def delete_symbol(
+    group_id: int, symbol_id: int, request: Request,
+    current=Depends(require_csrf), db: Session = Depends(get_db_session),
+):
+    try:
+        group, symbol = removable_symbol(db, group_id, symbol_id)
+        expected_version, actor_id = symbol.version, current.user_id
+        async with _gate_client(request, _connection(db, group.api_connection_id)) as client:
+            await check_exchange_empty(client, symbol.contract)
+        # Do not hold a database write lock while waiting for the exchange.
+        # Recheck under the same serialized write lock used by the executor.
+        with request.app.state.database.immediate_session() as session:
+            stored = remove_symbol(session, group_id, symbol_id, expected_version=expected_version)
+            add_audit_log(session, event_type='strategy_group.symbol.remove', result='success',
+                          actor_user_id=actor_id, resource_type='strategy_group_symbol', resource_id=stored.id,
+                          detail={'group_id': group_id, 'contract': stored.contract, 'history_preserved': True})
+    except GateApiError as error:
+        raise _upstream_error(error) from None
+    except StrategyGroupError as error:
+        raise _error(error) from None
+    return Response(status_code=204)
 
 
 def _command(group_id: int, symbol_id: int, state: str, current, db):

@@ -187,11 +187,25 @@ def _add_symbol(
     rules: list[ReplenishmentRuleSchema],
     tiers: list[TakeProfitTierSchema],
 ) -> StrategyGroupSymbol:
-    if len(group.symbols) >= 30:
+    if sum(item.removed_at is None for item in group.symbols) >= 30:
         raise StrategyGroupConflict("一个策略组最多包含 30 个币种")
-    if any(item.contract == payload.contract for item in group.symbols):
+    existing = next((item for item in group.symbols if item.contract == payload.contract), None)
+    if existing is not None and existing.removed_at is None:
         raise StrategyGroupConflict("策略组已包含该合约")
     _validate_symbol(session, connection, payload)
+    if existing is not None:
+        # Reuse ownership identity so old fills/audits remain attached to it.
+        existing.removed_at = None
+        existing.leverage = payload.leverage
+        existing.base_margin_usdt = payload.base_margin_usdt
+        existing.replenishment_enabled = payload.replenishment_enabled
+        existing.source_enabled = payload.source_enabled
+        existing.target_enabled = payload.target_enabled
+        existing.version += 1
+        existing.strategy.leverage = payload.leverage
+        existing.strategy.base_margin_usdt = payload.base_margin_usdt
+        session.flush()
+        return existing
     legacy = StrategyConfig(
         name=f"{group.name} · {payload.contract}",
         api_connection_id=connection.id,
@@ -280,6 +294,8 @@ def update_strategy_group_symbol(
     symbol = next((item for item in group.symbols if item.id == symbol_id), None)
     if symbol is None:
         raise StrategyGroupError("策略组币种不存在")
+    if symbol.removed_at is not None:
+        raise StrategyGroupConflict("币种已移除，请先通过搜索重新添加")
     connection = _connection(session, group.api_connection_id)
     leverage = payload.leverage if payload.leverage is not None else symbol.leverage
     margin = (
@@ -393,6 +409,8 @@ def request_symbol_state(
     symbol = next((item for item in group.symbols if item.id == symbol_id), None)
     if symbol is None:
         raise StrategyGroupError("策略组币种不存在")
+    if symbol.removed_at is not None:
+        raise StrategyGroupConflict("币种已移除，请先通过搜索重新添加")
     if requested_state == "start_requested":
         conflict = session.scalar(
             select(StrategyGroup.id)

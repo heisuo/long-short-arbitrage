@@ -1001,10 +1001,25 @@ class GateReadOnlyClient:
         )
 
     async def get_contracts(self, settle: str = "usdt") -> list[dict[str, Any]]:
-        result = await self._get(f"/futures/{settle}/contracts", authenticated=False)
-        if not isinstance(result, list):
-            raise GateApiError(502, "INVALID_RESPONSE", "contracts response is not a list")
-        return result
+        contracts: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        page_size = 100  # Gate validates an explicit limit in (0, 100].
+        for _ in range(500):
+            result = await self._get(
+                f"/futures/{settle}/contracts", authenticated=False,
+                params={"limit": str(page_size), "offset": str(len(contracts))},
+            )
+            if not isinstance(result, list):
+                raise _invalid_response("contracts response is not a list")
+            for item in result:
+                name = item.get("name") if isinstance(item, dict) else None
+                if not isinstance(name, str) or not name or name in seen:
+                    raise _invalid_response("contract pagination is incomplete or repeated")
+                seen.add(name)
+                contracts.append(item)
+            if len(result) < page_size:
+                return contracts
+        raise _invalid_response("contract pagination exceeded bounds")
 
     async def get_account(self, settle: str = "usdt") -> dict[str, Any]:
         result = await self._get(f"/futures/{settle}/accounts", authenticated=True)
@@ -1016,6 +1031,18 @@ class GateReadOnlyClient:
         result = await self._get(f"/futures/{settle}/positions", authenticated=True)
         if not isinstance(result, list):
             raise GateApiError(502, "INVALID_RESPONSE", "positions response is not a list")
+        return result
+
+    async def get_open_orders(self, contract: str, *, price_triggered: bool = False) -> list[dict[str, Any]]:
+        # A non-empty first page is enough to reject configuration removal.
+        # This is a read-only check, never a cancel/close operation.
+        endpoint = "price_orders" if price_triggered else "orders"
+        result = await self._get(
+            f"/futures/usdt/{endpoint}", authenticated=True,
+            params={"contract": contract, "status": "open", "limit": "100"},
+        )
+        if not isinstance(result, list):
+            raise _invalid_response("open orders response is not a list")
         return result
 
     async def get_api_key_detail(self) -> dict[str, Any]:

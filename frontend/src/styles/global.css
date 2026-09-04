@@ -253,6 +253,29 @@ input:focus, select:focus { border-color: var(--teal); box-shadow: 0 0 0 3px rgb
 .contract-picker label input { grid-row: span 2; width: auto; }
 .contract-picker label span { color: #29423e; font-weight: 800; }
 .contract-picker label small { color: var(--muted); }
+.group-management-page .editor-layout { display: block; }
+.group-management-page .toggle-row { position: relative; }
+.group-management-page .toggle-row input { width: 1px; height: 1px; left: 0; top: 0; }
+.group-form-fields, .group-shared-fields { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: 20px; }
+.group-notice { display: flex; align-items: center; gap: 8px; padding: 12px 16px; margin-bottom: 18px; border: 1px solid #bcded8; border-radius: 10px; background: #eff9f7; color: #177f72; }
+.group-search-toolbar { display: flex; align-items: center; gap: 12px; }
+.group-search { display: flex; align-items: center; gap: 8px; flex: 1; color: var(--muted); }
+.group-search input { width: 100%; }
+.group-catalog-meta { color: var(--muted); font-size: 12px; line-height: 1.7; margin: 12px 0; }
+.group-search-results { max-height: 250px; overflow-y: auto; overscroll-behavior: contain; }
+.group-search-results label { min-height: 45px; }
+.group-search-results label:has(input:disabled) { opacity: .65; }
+.group-symbol-editor { min-width: 820px; }
+.group-symbol-editor input[type='number'] { width: 110px; min-width: 75px; }
+.group-symbol-editor input[type='checkbox'] { width: auto; }
+.group-symbol-editor small { display: block; margin-top: 6px; }
+.group-symbol-editor .strategy-actions { flex-wrap: wrap; gap: 6px; }
+.group-shared-fields:disabled input { opacity: .65; cursor: not-allowed; }
+@media (max-width: 700px) {
+  .group-search-toolbar { align-items: stretch; flex-direction: column; }
+  .group-search-toolbar > button { align-self: flex-end; }
+  .group-management-page .config-section { padding: 16px; }
+}
 .strategy-group-table input[type='number'] { min-width: 90px; padding: 8px 9px; }
 .strategy-group-table input[type='checkbox'] { width: auto; }
 .positive { color: #098978 !important; }
