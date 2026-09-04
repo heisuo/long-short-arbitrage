@@ -953,6 +953,70 @@ impl InstalledState {
         current == *prior
     }
 
+    fn refill_cancel_snapshot_equivalent(&self, previous: &Self) -> bool {
+        let mut current = self.snapshot.as_ref().clone();
+        let prior = previous.snapshot.as_ref();
+        if current.state_version < prior.state_version {
+            return false;
+        }
+        current.state_version = prior.state_version;
+        let mut canceled = BTreeSet::new();
+        for tracker in &mut current.cycle_trackers {
+            let Some(old) = prior.cycle_trackers.iter().find(|old| old.id == tracker.id) else {
+                return false;
+            };
+            if tracker == old {
+                continue;
+            }
+            let Some(order_id) = old.rolling_base_refill_order_id else {
+                return false;
+            };
+            if tracker.rolling_base_refill_order_id.is_some()
+                || old.version.checked_add(1) != Some(tracker.version)
+                || old.rolling_base_reference_version.checked_add(1)
+                    != Some(tracker.rolling_base_reference_version)
+                || !prior.pending_order_locks.iter().any(|order| {
+                    order.id == order_id
+                        && order.cycle_id == old.cycle_id
+                        && order.purpose == "base_refill"
+                        && !order.reduce_only
+                })
+            {
+                return false;
+            }
+            let mut normalized = tracker.clone();
+            normalized.rolling_base_refill_order_id = Some(order_id);
+            normalized.rolling_base_reference_version = old.rolling_base_reference_version;
+            normalized.version = old.version;
+            if normalized != *old {
+                return false;
+            }
+            *tracker = normalized;
+            canceled.insert(order_id);
+        }
+        if canceled.is_empty() {
+            return false;
+        }
+        let remaining = prior
+            .pending_order_locks
+            .iter()
+            .filter(|order| !canceled.contains(&order.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if current.pending_order_locks != remaining {
+            return false;
+        }
+        current.pending_order_locks = prior.pending_order_locks.clone();
+        // A fresh account audit may have a new row id, but inventory, prices,
+        // position versions, references and every other strategy field must match.
+        for position in &mut current.positions {
+            if let Some(old) = prior.positions.iter().find(|old| old.id == position.id) {
+                position.gate_observation_id = old.gate_observation_id;
+            }
+        }
+        current == *prior
+    }
+
     fn preserve_runtime_excluding(&mut self, previous: &Self, excluded_cycles: &BTreeSet<u64>) {
         self.quotes = previous
             .quotes
@@ -1062,12 +1126,15 @@ impl StrategyEngine {
         let previous = self.state.as_ref();
         let mut installed = InstalledState::install(snapshot)?;
         if let Some(previous) = previous
-            && installed.runtime_snapshot_equivalent(previous)
+            && (installed.runtime_snapshot_equivalent(previous)
+                || installed.refill_cancel_snapshot_equivalent(previous))
         {
             // Re-installing an equivalent authoritative snapshot within one
             // engine generation is a control-plane synchronization, not a
             // strategy restart. Keep quote-derived extrema so a callback
-            // cannot be moved away while price is already retracing.
+            // cannot be moved away while price is already retracing. A proven
+            // no-inventory-change refill cancellation must keep that same peak
+            // so the next quote can finish the exit instead of rearming a refill.
             installed.preserve_trailing_trackers_from(previous);
         }
         if let Some(recovery) = &self.aggregate_recovery
@@ -3134,15 +3201,15 @@ impl StrategyEngine {
                     continue;
                 }
 
-                if open_allowed
-                    && let Some(candidate) =
-                        self.evaluate_base_refill(&run, &cycle, &position, &metadata, event)?
+                if let Some(candidate) =
+                    self.evaluate_take_profit(&run, &cycle, &position, &metadata, &batches, event)?
                 {
                     result.push(candidate);
                     continue;
                 }
-                if let Some(candidate) =
-                    self.evaluate_take_profit(&run, &cycle, &position, &metadata, &batches, event)?
+                if open_allowed
+                    && let Some(candidate) =
+                        self.evaluate_base_refill(&run, &cycle, &position, &metadata, event)?
                 {
                     result.push(candidate);
                     continue;
@@ -3598,6 +3665,38 @@ impl StrategyEngine {
         drafts: Vec<CandidateDraft>,
         event: &BboEvent,
     ) -> Result<Vec<CandidateDraft>, EngineFault> {
+        if !drafts.iter().any(|draft| draft.candidate.reduce_only) {
+            return Ok(drafts);
+        }
+        // Different cycles/aggregates can legitimately fire on the same quote.
+        // Only legs of the SAME conflict group must share their resource scope.
+        let mut groups: BTreeMap<ConflictKey, Vec<CandidateDraft>> = BTreeMap::new();
+        for draft in drafts {
+            groups
+                .entry(draft.conflict.clone())
+                .or_default()
+                .push(draft);
+        }
+        let mut result = Vec::new();
+        let mut canceled_orders = BTreeSet::new();
+        for group in groups.into_values() {
+            for draft in self.replace_reduction_group_with_base_refill_cancel(group, event)? {
+                if let Some(order_id) = draft.candidate.cancel_managed_order_id
+                    && !canceled_orders.insert(order_id)
+                {
+                    continue;
+                }
+                result.push(draft);
+            }
+        }
+        Ok(result)
+    }
+
+    fn replace_reduction_group_with_base_refill_cancel(
+        &self,
+        drafts: Vec<CandidateDraft>,
+        event: &BboEvent,
+    ) -> Result<Vec<CandidateDraft>, EngineFault> {
         if drafts.is_empty() || !drafts.iter().any(|draft| draft.candidate.reduce_only) {
             return Ok(drafts);
         }
@@ -3663,16 +3762,9 @@ impl StrategyEngine {
             .ok_or(EngineFault::InvalidSnapshot)?;
         let order_side = side(&order.side)?;
         let executable = operation_price(order_side, false, quote.bid, quote.ask);
-        let refill_zone = match order_side {
-            Side::Long => executable <= reference_price,
-            Side::Short => executable >= reference_price,
-        };
-        if refill_zone {
-            // The resting trigger is still valid and owns the missing inventory.
-            // Do not reduce overlapping inventory until it fills or the market
-            // crosses to the abnormal profit-side fallback.
-            return Ok(Vec::new());
-        }
+        // A valid resting refill is not a reason to suppress a triggered exit.
+        // Cancel it first on either side of the anchor; Python confirms terminal
+        // status and reconciles any race fills before installing fresh inventory.
         let batch_id = tracker
             .rolling_base_batch_id
             .ok_or(EngineFault::InvalidSnapshot)?;
@@ -4403,6 +4495,11 @@ impl StrategyEngine {
         let mut accepted_groups = Vec::new();
         let mut accepted_scopes: Vec<ResourceScope> = Vec::new();
         for (conflict, group) in grouped {
+            // Refill cancels intentionally bypass their own durable order lock,
+            // so resource scopes alone cannot prevent repeated cancel requests.
+            if self.conflicts.contains_key(&conflict) {
+                continue;
+            }
             let scope = group
                 .first()
                 .map(|draft| draft.scope.clone())

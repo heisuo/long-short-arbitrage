@@ -3376,6 +3376,216 @@ fn resting_base_refill_does_not_block_a_new_grid_replenishment() {
 }
 
 #[test]
+fn simultaneous_long_profit_and_short_add_are_independent_candidates() {
+    let mut snapshot = same_symbol_aggregate_snapshot("gen-a");
+    snapshot.same_symbol_aggregate_groups.clear();
+    snapshot.same_symbol_allocations.clear();
+    snapshot.aggregate_dependencies.clear();
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+    assert!(
+        engine
+            .process_batch(vec![bbo(1, "SOXL_USDT", "120", "120")])
+            .unwrap()
+            .is_empty()
+    );
+    let candidates = engine
+        .process_batch(vec![bbo(2, "SOXL_USDT", "118", "118")])
+        .unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(
+        candidates
+            .iter()
+            .any(|c| c.purpose == "take_profit" && c.side == "sell" && c.reduce_only)
+    );
+    assert!(
+        candidates
+            .iter()
+            .any(|c| c.purpose == "replenishment" && c.side == "sell" && !c.reduce_only)
+    );
+    assert!(!engine.requires_resnapshot());
+    assert!(
+        engine
+            .process_batch(vec![bbo(3, "SOXL_USDT", "117.9", "117.9")])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn loss_side_refill_snapshot() -> StateSnapshot {
+    let mut snapshot = selected_long_with_tail("1");
+    snapshot.virtual_batches[0].average_price = fixed("150");
+    snapshot.cycle_trackers[0].rolling_base_reference_average_price = Some(fixed("150"));
+    snapshot.positions[0].local_long_average_price = Some(fixed("125"));
+    snapshot.positions[0].gate_long_entry_price = Some(fixed("125"));
+    snapshot.cycle_trackers[0].rolling_base_refill_order_id = Some(951);
+    snapshot.pending_order_locks.push(PendingOrderLockSnapshot {
+        id: 951,
+        run_id: 101,
+        cycle_id: 201,
+        contract: "SOXL_USDT".to_owned(),
+        side: "long".to_owned(),
+        purpose: "base_refill".to_owned(),
+        kind: "price_triggered".to_owned(),
+        client_tag: "t-refill-open".to_owned(),
+        status: "open".to_owned(),
+        requested_quantity: fixed("1"),
+        filled_quantity: fixed("0"),
+        reduce_only: false,
+        layer_no: Some(0),
+        version: 1,
+        aggregate_owner: None,
+        intents: vec![],
+    });
+    snapshot
+}
+
+#[test]
+fn triggered_profit_below_base_anchor_cancels_refill_without_waiting_for_anchor() {
+    let mut engine = StrategyEngine::new();
+    engine
+        .install_snapshot(loss_side_refill_snapshot())
+        .unwrap();
+    assert!(
+        engine
+            .process_batch(vec![bbo(1, "SOXL_USDT", "130", "130")])
+            .unwrap()
+            .is_empty()
+    );
+    let candidates = engine
+        .process_batch(vec![bbo(2, "SOXL_USDT", "129", "129")])
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "base_refill_cancel");
+    assert_eq!(candidates[0].cancel_managed_order_id, Some(951));
+    // A cancel must not be duplicated on every subsequent quote while awaiting confirmation.
+    assert!(
+        engine
+            .process_batch(vec![bbo(3, "SOXL_USDT", "128.9", "128.9")])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn confirmed_refill_cancel_preserves_profit_callback_and_does_not_reopen_refill() {
+    let mut snapshot = loss_side_refill_snapshot();
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot.clone()).unwrap();
+    engine
+        .process_batch(vec![bbo(1, "SOXL_USDT", "130", "130")])
+        .unwrap();
+    engine
+        .process_batch(vec![bbo(2, "SOXL_USDT", "129", "129")])
+        .unwrap();
+    // Authoritative no-fill cancel: inventory unchanged, only the terminal order binding advances.
+    snapshot.state_version += 1;
+    snapshot.pending_order_locks.clear();
+    snapshot.cycle_trackers[0].rolling_base_refill_order_id = None;
+    snapshot.cycle_trackers[0].rolling_base_reference_version += 1;
+    snapshot.cycle_trackers[0].version += 1;
+    engine.install_snapshot(snapshot).unwrap();
+    let candidates = engine
+        .process_batch(vec![bbo(3, "SOXL_USDT", "128.9", "128.9")])
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].purpose, "take_profit");
+    assert!(candidates[0].reduce_only);
+    assert_eq!(candidates[0].quantity, fixed("2"));
+    assert_eq!(
+        candidates[0].calculation_evidence.batch_ids,
+        vec!["401", "402"]
+    );
+}
+
+#[test]
+fn refill_cancel_does_not_suppress_an_independent_short_add() {
+    let mut snapshot = loss_side_refill_snapshot();
+    let both = same_symbol_aggregate_snapshot("gen-a");
+    snapshot.symbols[0].direction = "both".to_owned();
+    snapshot.cycles.push(both.cycles[1].clone());
+    let mut tracker = both.cycle_trackers[1].clone();
+    tracker.rolling_base_batch_id = Some(403);
+    snapshot.cycle_trackers.push(tracker);
+    let mut batch = both.virtual_batches[1].clone();
+    batch.id = 403;
+    snapshot.virtual_batches.push(batch);
+    snapshot.positions[0].local_short_size = fixed("1");
+    snapshot.positions[0].gate_short_size = Some(fixed("1"));
+    snapshot.positions[0].local_short_average_price = Some(fixed("110"));
+    snapshot.positions[0].gate_short_entry_price = Some(fixed("110"));
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+    assert!(
+        engine
+            .process_batch(vec![bbo(1, "SOXL_USDT", "130", "130")])
+            .unwrap()
+            .is_empty()
+    );
+    let candidates = engine
+        .process_batch(vec![bbo(2, "SOXL_USDT", "128", "128")])
+        .unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(
+        candidates
+            .iter()
+            .any(|c| c.purpose == "base_refill_cancel" && c.cancel_managed_order_id == Some(951))
+    );
+    assert!(
+        candidates
+            .iter()
+            .any(|c| c.purpose == "replenishment" && c.side == "sell")
+    );
+    assert!(!engine.requires_resnapshot());
+}
+
+#[test]
+fn refill_cancel_snapshot_with_new_generation_does_not_restore_old_peak() {
+    let mut snapshot = loss_side_refill_snapshot();
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot.clone()).unwrap();
+    engine
+        .process_batch(vec![bbo(1, "SOXL_USDT", "130", "130")])
+        .unwrap();
+    snapshot.engine_generation = "gen-b".to_owned();
+    snapshot.pending_order_locks.clear();
+    snapshot.cycle_trackers[0].rolling_base_refill_order_id = None;
+    snapshot.cycle_trackers[0].rolling_base_reference_version += 1;
+    snapshot.cycle_trackers[0].version += 1;
+    engine.install_snapshot(snapshot).unwrap();
+    assert_eq!(
+        engine.strategy_audits().unwrap()[0].take_profit_peak_rate,
+        fixed("0")
+    );
+}
+
+#[test]
+fn refill_cancel_snapshot_with_inventory_change_does_not_restore_old_peak() {
+    let mut snapshot = loss_side_refill_snapshot();
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot.clone()).unwrap();
+    engine
+        .process_batch(vec![bbo(1, "SOXL_USDT", "130", "130")])
+        .unwrap();
+    snapshot.pending_order_locks.clear();
+    snapshot.cycle_trackers[0].rolling_base_refill_order_id = None;
+    snapshot.cycle_trackers[0].rolling_base_reference_version += 1;
+    snapshot.cycle_trackers[0].version += 1;
+    snapshot.virtual_batches[0].remaining_quantity = fixed("2");
+    snapshot.positions[0].local_long_size = fixed("3");
+    snapshot.positions[0].gate_long_size = Some(fixed("3"));
+    snapshot.positions[0].local_long_average_price = Some(fixed("133.333333333333333333"));
+    snapshot.positions[0].gate_long_entry_price = Some(fixed("133.333333333333333333"));
+    snapshot.positions[0].position_version += 1;
+    snapshot.runs[0].position_version += 1;
+    engine.install_snapshot(snapshot).unwrap();
+    assert_eq!(
+        engine.strategy_audits().unwrap()[0].take_profit_peak_rate,
+        fixed("0")
+    );
+}
+
+#[test]
 fn same_symbol_tracking_does_not_block_a_new_grid_replenishment() {
     let mut engine = StrategyEngine::new();
     engine
@@ -3409,7 +3619,7 @@ fn same_symbol_tracking_does_not_block_a_rolling_base_refill() {
     engine.install_snapshot(snapshot).unwrap();
 
     let candidates = engine
-        .process_batch(vec![bbo(1, "SOXL_USDT", "100", "100")])
+        .process_batch(vec![bbo(1, "SOXL_USDT", "99", "99")])
         .unwrap();
 
     assert_eq!(candidates.len(), 1);
