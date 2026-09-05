@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import hashlib
 import json
 from types import SimpleNamespace
 from uuid import uuid4
@@ -640,14 +641,32 @@ def test_snapshot_contains_every_symbol_required_for_execution(snapshot_context)
     assert all("e" not in value.lower() for value in snapshot.decimal_values())
 
 
+def _reconnect_strategy_audit(contract, side, dynamic_layer=1, *, basis_layer=1):
+    return {
+        "contract": contract,
+        "side": side,
+        "dynamic_layer": dynamic_layer,
+        "take_profit_basis_layer": basis_layer,
+        "replenishment_armed": False,
+        "replenishment_peak": None,
+        "replenishment_callback_price": None,
+        "take_profit_tier": None,
+        "take_profit_peak_rate": "0.000000000000000000",
+        "take_profit_callback_price": None,
+    }
+
+
+@pytest.mark.parametrize("dynamic_layer", [0, 1, 3])
 def test_automatic_reconnect_restores_compatible_market_engine_trackers(
-    snapshot_context,
+    snapshot_context, dynamic_layer,
 ) -> None:
     database, ids, _secrets = snapshot_context
     snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "engine-next")
     cycle = snapshot.cycles[0]
     run = next(item for item in snapshot.runs if item.id == cycle.run_id)
     aggregate = snapshot.cross_symbol_aggregate_groups[0]
+    selection = snapshot.target_selections[0]
+    assert selection.max_loss_layers == 2
     checkpoint = SimpleNamespace(
         config_version=snapshot.config_version,
         state_version=snapshot.state_version,
@@ -663,6 +682,9 @@ def test_automatic_reconnect_restores_compatible_market_engine_trackers(
                 "take_profit_peak_rate": "2.000000000000000000",
                 "take_profit_callback_price": "101.500000000000000000",
             },
+            _reconnect_strategy_audit(
+                selection.contract, selection.side, dynamic_layer, basis_layer=1,
+            ),
         ),
         aggregate_audits=(
             {
@@ -702,19 +724,89 @@ def test_automatic_reconnect_restores_compatible_market_engine_trackers(
     assert resumed_aggregate.active_tier == 1
     assert resumed_aggregate.peak_profit_rate == "2.000000000000000000"
     assert resumed_aggregate.trigger_profit_rate == "1.500000000000000000"
+    assert resumed.target_selections == (replace(selection, max_loss_layers=1),)
+    assert MarketEngineSnapshotBuilder(database).build(
+        ids["group"], "engine-db-check"
+    ).target_selections == snapshot.target_selections
+    header = FrameHeader(
+        protocol_version=1, engine_generation=resumed.engine_generation,
+        strategy_group_id=resumed.strategy_group_id, message_id=str(uuid4()), sent_at=1,
+    )
+    decoded = decode_client_frame(encode_frame(state_snapshot_frame(header, resumed))[4:])
+    assert decoded.payload["target_selections"][0]["max_loss_layers"] == 1
 
 
+@pytest.mark.parametrize("selected_side", ["long", "short"])
+@pytest.mark.parametrize("audit_matches", [True, False])
+def test_automatic_reconnect_selection_layers_match_contract_and_side(
+    snapshot_context, selected_side, audit_matches,
+):
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "engine-next")
+    old_selection = snapshot.target_selections[0]
+    material = f"{old_selection.contract}:{selected_side}"
+    selection = replace(
+        old_selection, side=selected_side, selection_seed=0,
+        candidate_material=material,
+        candidate_digest=hashlib.sha256(material.encode("ascii")).hexdigest(),
+    )
+    snapshot = replace(snapshot, target_selections=(selection,))
+    other_side = "short" if selected_side == "long" else "long"
+    audits = [
+        _reconnect_strategy_audit(selection.contract, other_side, 3, basis_layer=3),
+        _reconnect_strategy_audit("BTC_USDT", selected_side, 4, basis_layer=4),
+    ]
+    if audit_matches:
+        audits.append(_reconnect_strategy_audit(selection.contract, selected_side, 1))
+    checkpoint = SimpleNamespace(
+        config_version=snapshot.config_version, state_version=snapshot.state_version,
+        strategy_audits=tuple(audits), aggregate_audits=(),
+    )
+
+    resumed = live_group_runtime_module._resume_market_engine_tracking(snapshot, checkpoint)
+
+    expected = replace(selection, max_loss_layers=1) if audit_matches else selection
+    assert resumed.target_selections == (expected,)
+
+
+@pytest.mark.parametrize("basis_layer", [None, 0, -1, 32, True, "1", 1.0, "missing"])
+def test_automatic_reconnect_keeps_selection_for_missing_or_invalid_basis_layers(
+    snapshot_context, basis_layer,
+):
+    database, ids, _secrets = snapshot_context
+    snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "engine-next")
+    selection = snapshot.target_selections[0]
+    audit = _reconnect_strategy_audit(
+        selection.contract, selection.side, dynamic_layer=3, basis_layer=basis_layer,
+    )
+    if basis_layer == "missing":
+        audit.pop("take_profit_basis_layer")
+    checkpoint = SimpleNamespace(
+        config_version=snapshot.config_version, state_version=snapshot.state_version,
+        strategy_audits=(audit,), aggregate_audits=(),
+    )
+
+    resumed = live_group_runtime_module._resume_market_engine_tracking(snapshot, checkpoint)
+
+    assert resumed.target_selections == snapshot.target_selections
+
+
+@pytest.mark.parametrize("version_field", ["config_version", "state_version"])
 def test_automatic_reconnect_rejects_stale_market_engine_tracker_checkpoint(
-    snapshot_context,
+    snapshot_context, version_field,
 ) -> None:
     database, ids, _secrets = snapshot_context
     snapshot = MarketEngineSnapshotBuilder(database).build(ids["group"], "engine-next")
+    selection = snapshot.target_selections[0]
     checkpoint = SimpleNamespace(
         config_version=snapshot.config_version,
-        state_version=snapshot.state_version - 1,
-        strategy_audits=(),
+        state_version=snapshot.state_version,
+        strategy_audits=(
+            _reconnect_strategy_audit(selection.contract, selection.side, 1),
+        ),
         aggregate_audits=(),
     )
+    setattr(checkpoint, version_field, getattr(checkpoint, version_field) - 1)
 
     assert (
         live_group_runtime_module._resume_market_engine_tracking(snapshot, checkpoint)

@@ -529,6 +529,15 @@ class GroupCrossSymbolCoordinator:
                     continue
                 close_price = self._close_price(source, quote)
                 direction = Decimal("1") if source.side == "long" else Decimal("-1")
+                if (
+                    source.active_layers == 1
+                    and source.tail_batch_id == source.reference_batch_id
+                    and source.tail_quantity < source.reference_quantity
+                    and direction * (close_price - source.reference_price) > ZERO
+                ):
+                    # A sole partial base past its frozen reference exits its real
+                    # remainder alone. The cleanup below also releases tracking.
+                    continue
                 source_pnl = (
                     direction
                     * source.tail_quantity

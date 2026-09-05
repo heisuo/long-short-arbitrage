@@ -664,3 +664,100 @@ async def test_unsafe_minimum_target_contract_never_blocks_normal_take_profit(
 
     assert coordinator.refresh() == ()
     assert coordinator.active_source_batch_ids() == frozenset()
+
+
+@pytest.mark.parametrize("existing_tracking", (False, True))
+@pytest.mark.parametrize(
+    "side,remaining,entry,bid,ask,expected_count",
+    (
+        pytest.param("long", "1", "100", "110", "111", 0, id="partial-long-profit"),
+        pytest.param("short", "1", "100", "89", "90", 0, id="partial-short-profit"),
+        pytest.param("long", "2", "100", "110", "111", 1, id="full-long-profit"),
+        pytest.param("short", "2", "100", "89", "90", 1, id="full-short-profit"),
+        # The real batch can be profitable while its frozen reference still loses.
+        pytest.param("long", "1", "80", "95", "96", 1, id="partial-long-reference-loss"),
+        pytest.param("short", "1", "120", "104", "105", 1, id="partial-short-reference-loss"),
+        # The executable close, not the opposite BBO or latest trade, is decisive.
+        pytest.param("long", "1", "80", "100", "101", 1, id="partial-long-reference-equal"),
+        pytest.param("short", "1", "120", "99", "100", 1, id="partial-short-reference-equal"),
+    ),
+)
+@pytest.mark.asyncio
+async def test_single_base_cross_source_respects_partial_reference_profit_exception(
+    tmp_path, side, remaining, entry, bid, ask, expected_count, existing_tracking
+):
+    database, ids = cross_symbol_context(tmp_path)
+    source_contract = "BTC_USDT" if side == "long" else "ETH_USDT"
+    target_contract = "ETH_USDT" if side == "long" else "BTC_USDT"
+    with database.session() as session:
+        for contract, multiplier in ((source_contract, "0.01"), (target_contract, "0.001")):
+            session.add(
+                ContractCache(
+                    environment="live",
+                    settle="usdt",
+                    symbol=contract,
+                    status="trading",
+                    quanto_multiplier=Decimal(multiplier),
+                    order_size_min=Decimal("1"),
+                    order_size_step=Decimal("1"),
+                    leverage_max=Decimal("100"),
+                    synced_at=NOW,
+                )
+            )
+        cycle = session.get(SideCycle, ids[f"{source_contract}:cycle"])
+        base = session.get(VirtualBatch, ids[f"{source_contract}:batch:1"])
+        base.original_quantity = Decimal("2")
+        base.remaining_quantity = Decimal(remaining)
+        base.average_price = Decimal(entry)
+        session.get(VirtualBatch, ids[f"{source_contract}:batch:2"]).remaining_quantity = Decimal("0")
+        runtime = session.scalar(
+            select(ExecutionCycleRuntime).where(
+                ExecutionCycleRuntime.side_cycle_id == cycle.id
+            )
+        )
+        runtime.rolling_base_reference_quantity = Decimal("2")
+        runtime.rolling_base_reference_average_price = Decimal("100")
+        session.commit()
+
+    hub = LiveMarketHub(
+        {"ETH_USDT", "BTC_USDT"},
+        stale_after=timedelta(seconds=3),
+        clock=lambda: NOW,
+    )
+    target_bid, target_ask = ("110", "111") if side == "long" else ("89", "90")
+    await hub.publish(market("trade", target_contract, price=target_bid))
+    await hub.publish(market("book_ticker", target_contract, bid=target_bid, ask=target_ask))
+    await hub.publish(market("trade", source_contract, price="110" if side == "long" else "90"))
+    await hub.publish(market("book_ticker", source_contract, bid=bid, ask=ask))
+    coordinator = GroupCrossSymbolCoordinator(
+        database=database,
+        repository=GroupAggregationRepository(database),
+        market_hub=hub,
+        strategy_group_id=ids["group"],
+    )
+
+    previous_id = None
+    if existing_tracking:
+        with database.session() as session:
+            session.get(VirtualBatch, base.id).remaining_quantity = Decimal("2")
+            session.commit()
+        (previous,) = coordinator.refresh()
+        previous_id = previous.id
+        with database.session() as session:
+            session.get(VirtualBatch, base.id).remaining_quantity = Decimal(remaining)
+            session.commit()
+
+    groups = coordinator.refresh()
+
+    assert len(groups) == expected_count
+    if expected_count:
+        assert groups[0].source_batch_id == base.id
+        assert groups[0].source_quantity == Decimal(remaining)
+        assert groups[0].target_contract == target_contract
+        assert coordinator.active_source_batch_ids() == {base.id}
+    else:
+        assert coordinator.active_source_batch_ids() == frozenset()
+        with database.session() as session:
+            assert session.get(VirtualBatch, base.id).remaining_quantity == Decimal("1")
+            if previous_id is not None:
+                assert session.get(CrossSymbolAggregateGroup, previous_id).status == "canceled"

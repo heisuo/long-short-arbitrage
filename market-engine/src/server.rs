@@ -104,7 +104,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
-            evaluation_mode: EvaluationMode::MicroBatch,
+            evaluation_mode: EvaluationMode::EventDriven,
             market_buffer_capacity: 16_384,
             control_queue_capacity: 256,
             candidate_queue_capacity: 256,

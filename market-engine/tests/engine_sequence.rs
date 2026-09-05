@@ -4255,3 +4255,347 @@ fn same_contract_selection_falls_back_to_normal_same_symbol_exit() {
     assert_eq!(candidates[0].purpose, "take_profit");
     assert!(candidates[0].calculation_evidence.share.is_none());
 }
+
+fn current_depth_aggregate_snapshot(short: bool) -> StateSnapshot {
+    let mut snapshot = selected_long_with_tail("2");
+    snapshot.virtual_batches[0].original_quantity = fixed("20");
+    snapshot.virtual_batches[0].remaining_quantity = fixed("20");
+    snapshot.virtual_batches[1].original_quantity = fixed("20");
+    snapshot.virtual_batches[1].remaining_quantity = fixed("20");
+    snapshot.virtual_batches[1].average_price = fixed(if short { "120" } else { "80" });
+    snapshot.cycle_trackers[0].rolling_base_reference_quantity = Some(fixed("20"));
+    snapshot.cycles[0].last_fill_price = Some(snapshot.virtual_batches[1].average_price);
+    let position = &mut snapshot.positions[0];
+    if short {
+        snapshot.symbols[0].direction = "short".to_owned();
+        snapshot.cycles[0].side = "short".to_owned();
+        let selection = &mut snapshot.target_selections[0];
+        selection.side = "short".to_owned();
+        selection.candidate_material = "SOXL_USDT:short".to_owned();
+        selection.candidate_digest = market_engine::domain::cross_symbol::target_identity_digest(&[
+            market_engine::domain::cross_symbol::TargetIdentity {
+                contract: "SOXL_USDT".to_owned(),
+                side: market_engine::domain::Side::Short,
+            },
+        ]);
+        position.local_long_size = fixed("0");
+        position.local_long_average_price = None;
+        position.gate_long_size = Some(fixed("0"));
+        position.gate_long_entry_price = None;
+        position.local_short_size = fixed("40");
+        position.local_short_average_price = Some(fixed("110"));
+        position.gate_short_size = Some(fixed("40"));
+        position.gate_short_entry_price = Some(fixed("110"));
+    } else {
+        position.local_long_size = fixed("40");
+        position.local_long_average_price = Some(fixed("90"));
+        position.gate_long_size = Some(fixed("40"));
+        position.gate_long_entry_price = Some(fixed("90"));
+    }
+    snapshot.validate().unwrap();
+    snapshot
+}
+
+#[test]
+fn regression_same_direction_uses_current_depth_for_long_and_short_quantities() {
+    for (short, peak, callback, order_side) in [
+        (false, "90", "89", "sell"),
+        (true, "110", "111", "buy"),
+    ] {
+        let mut engine = StrategyEngine::new();
+        engine.install_snapshot(current_depth_aggregate_snapshot(short)).unwrap();
+        assert!(engine.process_batch(vec![bbo(1, "SOXL_USDT", peak, peak)]).unwrap().is_empty());
+        assert_eq!(engine.strategy_audits().unwrap()[0].dynamic_layer, Some(1));
+        let candidates = engine.process_batch(vec![bbo(2, "SOXL_USDT", callback, callback)]).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].side, order_side);
+        assert_eq!(candidates[0].calculation_evidence.actual_layer, Some(1));
+        assert_eq!(candidates[0].calculation_evidence.share, Some(fixed("0.5")));
+        assert_eq!(candidates[0].quantity, fixed("30"));
+    }
+}
+
+#[test]
+fn regression_same_direction_depth_change_discards_the_old_profit_peak() {
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(current_depth_aggregate_snapshot(false)).unwrap();
+    assert!(engine.process_batch(vec![bbo(1, "SOXL_USDT", "90", "90")]).unwrap().is_empty());
+    assert!(engine.strategy_audits().unwrap()[0].take_profit_peak_rate > fixed("0"));
+    assert!(engine.process_batch(vec![bbo(2, "SOXL_USDT", "75", "75")]).unwrap().is_empty());
+    let audit = &engine.strategy_audits().unwrap()[0];
+    assert_eq!(audit.dynamic_layer, Some(3));
+    assert_eq!(audit.take_profit_peak_rate, fixed("0"));
+    assert_eq!(audit.take_profit_tier, None);
+}
+
+fn incomplete_cross_source_snapshot(short: bool, prepared: bool) -> StateSnapshot {
+    let mut snapshot = active_cross_symbol_snapshot();
+    if !prepared {
+        snapshot.cross_symbol_aggregate_groups[0].status = "tracking".to_owned();
+        snapshot.quantity_locks.clear();
+    }
+    snapshot.virtual_batches[0].original_quantity = fixed("2");
+    snapshot.cycle_trackers[0].rolling_base_reference_quantity = Some(fixed("2"));
+    if short {
+        snapshot.symbols[0].direction = "short".to_owned();
+        snapshot.cycles[0].side = "short".to_owned();
+        snapshot.cross_symbol_aggregate_groups[0].source_side = "short".to_owned();
+        snapshot.cross_symbol_legs.iter_mut().find(|leg| leg.role == "source").unwrap().side = "short".to_owned();
+        if let Some(lock) = snapshot.quantity_locks.iter_mut().find(|lock| lock.role == "source") {
+            lock.side = "short".to_owned();
+        }
+        let position = &mut snapshot.positions[0];
+        position.local_long_size = fixed("0");
+        position.local_long_average_price = None;
+        position.gate_long_size = Some(fixed("0"));
+        position.gate_long_entry_price = None;
+        position.local_short_size = fixed("1");
+        position.local_short_average_price = Some(fixed("100"));
+        position.gate_short_size = Some(fixed("1"));
+        position.gate_short_entry_price = Some(fixed("100"));
+    }
+    snapshot.validate().unwrap();
+    snapshot
+}
+
+#[test]
+fn regression_incomplete_profitable_cross_source_exits_actual_long_and_short_inventory() {
+    for (short, peak, callback, order_side) in [
+        (false, "110", "108", "sell"),
+        (true, "90", "92", "buy"),
+    ] {
+        let mut engine = StrategyEngine::new();
+        engine.install_snapshot(incomplete_cross_source_snapshot(short, false)).unwrap();
+        let mut candidates = Vec::new();
+        for event in [
+            bbo(1, "BTC_USDT", "85", "85"),
+            bbo(2, "SOXL_USDT", peak, peak),
+            bbo(3, "SOXL_USDT", callback, callback),
+        ] {
+            candidates.extend(engine.process_batch(vec![event]).unwrap());
+        }
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].contract, "SOXL_USDT");
+        assert_eq!(candidates[0].side, order_side);
+        assert_eq!(candidates[0].purpose, "take_profit");
+        assert_eq!(candidates[0].quantity, fixed("1"));
+        assert!(candidates[0].aggregate_plan.is_none());
+        let source_audit = engine.strategy_audits().unwrap().into_iter()
+            .find(|audit| audit.contract == "SOXL_USDT").unwrap();
+        assert_eq!(serde_json::to_value(source_audit).unwrap()["take_profit_basis_layer"], serde_json::Value::Null);
+    }
+}
+
+#[test]
+fn regression_incomplete_profitable_source_preserves_prepared_aggregate_ownership() {
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(incomplete_cross_source_snapshot(false, true)).unwrap();
+    let mut candidates = Vec::new();
+    for event in [
+        bbo(1, "BTC_USDT", "85", "85"),
+        bbo(2, "SOXL_USDT", "110", "110"),
+        bbo(3, "SOXL_USDT", "108", "108"),
+    ] {
+        candidates.extend(engine.process_batch(vec![event]).unwrap());
+    }
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().all(|candidate| candidate.purpose == "cross_take_profit"));
+}
+
+#[test]
+fn regression_cross_partial_fill_preserves_tracking_without_duplicate_dispatch() {
+    let mut snapshot = active_cross_symbol_snapshot();
+    snapshot.cross_symbol_aggregate_groups[0].status = "draining".to_owned();
+    snapshot.virtual_batches[1].remaining_quantity = fixed("1");
+    snapshot.virtual_batches[2].remaining_quantity = fixed("1");
+    snapshot.positions[1].local_long_size = fixed("2");
+    snapshot.positions[1].gate_long_size = Some(fixed("2"));
+    let target_leg = snapshot.cross_symbol_legs.iter_mut().find(|leg| leg.role == "target").unwrap();
+    target_leg.filled_quantity = fixed("23");
+    target_leg.average_fill_price = Some(fixed("100"));
+    target_leg.status = "partially_filled".to_owned();
+    snapshot.quantity_locks.iter_mut().find(|lock| lock.role == "target").unwrap().consumed_quantity = fixed("23");
+    snapshot.cross_symbol_allocations.extend([
+        CrossSymbolAllocationSnapshot {
+            id: 1002, aggregate_group_id: 7, leg_id: 802, batch_id: 402,
+            planned_quantity: fixed("24"), applied_quantity: fixed("23"),
+        },
+        CrossSymbolAllocationSnapshot {
+            id: 1003, aggregate_group_id: 7, leg_id: 802, batch_id: 403,
+            planned_quantity: fixed("1"), applied_quantity: fixed("0"),
+        },
+    ]);
+    snapshot.validate().unwrap();
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+    let mut candidates = Vec::new();
+    for event in [
+        bbo(1, "SOXL_USDT", "100", "100"),
+        bbo(2, "BTC_USDT", "85", "85"),
+        bbo(3, "SOXL_USDT", "110", "110"),
+        bbo(4, "SOXL_USDT", "108", "108"),
+    ] {
+        candidates.extend(engine.process_batch(vec![event]).unwrap());
+    }
+    assert!(!engine.requires_resnapshot());
+    // The partially filled leg has not reached a reconciled terminal state.
+    // Its durable execution fence must still prevent a second order.
+    assert!(candidates.is_empty());
+    assert!(engine.pending_candidate_ids().is_empty());
+    let audit = &engine.aggregate_audits().unwrap()[0];
+    assert_eq!(audit.current_rate, Some(fixed("4.25")));
+    assert_eq!(audit.peak_rate, fixed("6.25"));
+}
+
+#[test]
+fn regression_partial_base_with_distinct_cross_source_tail_keeps_aggregate_ownership() {
+    let mut snapshot = incomplete_cross_source_snapshot(false, false);
+    snapshot.cycles[0].next_layer = 2;
+    snapshot.positions[0].local_long_size = fixed("2");
+    snapshot.positions[0].gate_long_size = Some(fixed("2"));
+    snapshot.virtual_batches.push(VirtualBatchSnapshot {
+        id: 404,
+        cycle_id: 201,
+        sequence_no: 2,
+        layer_no: 1,
+        source_order_id: 604,
+        original_quantity: fixed("1"),
+        remaining_quantity: fixed("1"),
+        average_price: fixed("100"),
+    });
+    snapshot.cross_symbol_aggregate_groups[0].source_batch_id = 404;
+    snapshot.validate().unwrap();
+    let mut engine = StrategyEngine::new();
+    engine.install_snapshot(snapshot).unwrap();
+    let mut candidates = Vec::new();
+    for event in [
+        bbo(1, "BTC_USDT", "85", "85"),
+        bbo(2, "SOXL_USDT", "110", "110"),
+        bbo(3, "SOXL_USDT", "108", "108"),
+    ] {
+        candidates.extend(engine.process_batch(vec![event]).unwrap());
+    }
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().all(|candidate| candidate.purpose == "cross_take_profit"));
+}
+
+#[test]
+fn regression_same_direction_restored_current_depth_peak_survives_reconnect() {
+    let mut warm = StrategyEngine::new();
+    warm.install_snapshot(current_depth_aggregate_snapshot(false)).unwrap();
+    assert!(warm.process_batch(vec![bbo(1, "SOXL_USDT", "90", "90")]).unwrap().is_empty());
+    let audit = &warm.strategy_audits().unwrap()[0];
+    assert_eq!(audit.dynamic_layer, Some(1));
+    assert!(audit.take_profit_peak_rate > fixed("0"));
+
+    // Python overlays the matched checkpoint's current depth together with its
+    // trailing peak; the durable selection may still have the preceding depth.
+    let mut snapshot = current_depth_aggregate_snapshot(false);
+    snapshot.cycles[0].peak_profit_rate = audit.take_profit_peak_rate;
+    snapshot.cycles[0].active_tier = audit.take_profit_tier;
+    snapshot.cycle_trackers[0].active_tier_snapshot = audit.take_profit_tier;
+    snapshot.cycle_trackers[0].take_profit_target_price = audit.take_profit_callback_price;
+    snapshot.target_selections[0].max_loss_layers = audit.dynamic_layer.unwrap();
+    snapshot.validate().unwrap();
+    let mut restored = StrategyEngine::new();
+    restored.install_snapshot(snapshot.clone()).unwrap();
+    let candidates = restored.process_batch(vec![bbo(1, "SOXL_USDT", "89", "89")]).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].quantity, fixed("30"));
+    assert_eq!(candidates[0].calculation_evidence.interval_peak, Some(audit.take_profit_peak_rate));
+
+    let mut changed = StrategyEngine::new();
+    changed.install_snapshot(snapshot).unwrap();
+    assert!(changed.process_batch(vec![bbo(1, "SOXL_USDT", "89.8", "89.8")]).unwrap().is_empty());
+    assert_eq!(changed.strategy_audits().unwrap()[0].take_profit_peak_rate, audit.take_profit_peak_rate);
+    assert!(changed.process_batch(vec![bbo(2, "SOXL_USDT", "75", "75")]).unwrap().is_empty());
+    assert_eq!(changed.strategy_audits().unwrap()[0].take_profit_peak_rate, fixed("0"));
+}
+
+#[test]
+fn regression_seed_quotes_only_invalidates_an_incompatible_restored_profit_basis() {
+    let mut warm = StrategyEngine::new();
+    warm.install_snapshot(current_depth_aggregate_snapshot(false)).unwrap();
+    assert!(warm.process_batch(vec![bbo(1, "SOXL_USDT", "90", "90")]).unwrap().is_empty());
+    let audit = &warm.strategy_audits().unwrap()[0];
+    assert!(audit.take_profit_peak_rate > fixed("0"));
+    let mut snapshot = current_depth_aggregate_snapshot(false);
+    snapshot.cycles[0].peak_profit_rate = audit.take_profit_peak_rate;
+    snapshot.cycles[0].active_tier = audit.take_profit_tier;
+    snapshot.cycle_trackers[0].active_tier_snapshot = audit.take_profit_tier;
+    snapshot.cycle_trackers[0].take_profit_target_price = audit.take_profit_callback_price;
+    snapshot.target_selections[0].max_loss_layers = 1;
+    snapshot.validate().unwrap();
+
+    // Startup seed data must neither raise the old peak nor fire a callback.
+    // It must also not publish an old N=1 peak labelled with a new N=3 basis.
+    for (price, depth, preserves_peak) in [("95", 1, true), ("89", 1, true), ("75", 3, false)] {
+        let mut engine = StrategyEngine::new();
+        engine.install_snapshot(snapshot.clone()).unwrap();
+        engine.seed_quotes(vec![bbo(1, "SOXL_USDT", price, price)]).unwrap();
+        assert!(!engine.requires_resnapshot());
+        assert!(engine.pending_candidate_ids().is_empty());
+        let seeded = &engine.strategy_audits().unwrap()[0];
+        assert_eq!(seeded.dynamic_layer, Some(depth));
+        if preserves_peak {
+            assert_eq!(seeded.take_profit_peak_rate, audit.take_profit_peak_rate);
+            assert_eq!(seeded.take_profit_tier, audit.take_profit_tier);
+            assert_eq!(seeded.take_profit_callback_price, audit.take_profit_callback_price);
+        } else {
+            assert_eq!(seeded.take_profit_peak_rate, fixed("0"));
+            assert_eq!(seeded.take_profit_tier, None);
+            assert_eq!(seeded.take_profit_callback_price, None);
+
+            // A second reconnect consumes exactly this health checkpoint.
+            let mut resumed = snapshot.clone();
+            resumed.cycles[0].peak_profit_rate = seeded.take_profit_peak_rate;
+            resumed.cycles[0].active_tier = seeded.take_profit_tier;
+            resumed.cycle_trackers[0].active_tier_snapshot = seeded.take_profit_tier;
+            resumed.cycle_trackers[0].take_profit_target_price = seeded.take_profit_callback_price;
+            resumed.target_selections[0].max_loss_layers = seeded.dynamic_layer.unwrap();
+            let mut reconnected = StrategyEngine::new();
+            reconnected.install_snapshot(resumed).unwrap();
+            assert!(reconnected.process_batch(vec![bbo(1, "SOXL_USDT", "74.9", "74.9")]).unwrap().is_empty());
+            assert!(!reconnected.requires_resnapshot());
+        }
+    }
+}
+
+#[test]
+fn regression_zero_depth_reconnect_restores_the_explicit_profit_basis_layer() {
+    let mut warm = StrategyEngine::new();
+    warm.install_snapshot(current_depth_aggregate_snapshot(false)).unwrap();
+    assert!(warm.process_batch(vec![bbo(1, "SOXL_USDT", "90", "90")]).unwrap().is_empty());
+    let audit = &warm.strategy_audits().unwrap()[0];
+    let mut snapshot = current_depth_aggregate_snapshot(false);
+    snapshot.cycles[0].peak_profit_rate = audit.take_profit_peak_rate;
+    snapshot.cycles[0].active_tier = audit.take_profit_tier;
+    snapshot.cycle_trackers[0].active_tier_snapshot = audit.take_profit_tier;
+    snapshot.cycle_trackers[0].take_profit_target_price = audit.take_profit_callback_price;
+    snapshot.target_selections[0].max_loss_layers = 1;
+    let mut seeded = StrategyEngine::new();
+    seeded.install_snapshot(snapshot).unwrap();
+    seeded.seed_quotes(vec![bbo(1, "SOXL_USDT", "105", "105")]).unwrap();
+    let seeded_audit = &seeded.strategy_audits().unwrap()[0];
+    assert_eq!(seeded_audit.dynamic_layer, Some(0));
+    assert_eq!(seeded_audit.take_profit_peak_rate, audit.take_profit_peak_rate);
+    let checkpoint = serde_json::to_value(seeded_audit).unwrap();
+    assert_eq!(checkpoint["take_profit_basis_layer"], serde_json::json!(1));
+
+    // The durable selection still says N=2. Restore the peak's explicit N=1,
+    // not dynamic N=0, before the second engine consumes its first callback.
+    let mut resumed = current_depth_aggregate_snapshot(false);
+    resumed.cycles[0].peak_profit_rate = seeded_audit.take_profit_peak_rate;
+    resumed.cycles[0].active_tier = seeded_audit.take_profit_tier;
+    resumed.cycle_trackers[0].active_tier_snapshot = seeded_audit.take_profit_tier;
+    resumed.cycle_trackers[0].take_profit_target_price = seeded_audit.take_profit_callback_price;
+    resumed.target_selections[0].max_loss_layers =
+        u8::try_from(checkpoint["take_profit_basis_layer"].as_u64().unwrap()).unwrap();
+    let mut reconnected = StrategyEngine::new();
+    reconnected.install_snapshot(resumed).unwrap();
+    let candidates = reconnected.process_batch(vec![bbo(1, "SOXL_USDT", "89", "89")]).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].quantity, fixed("30"));
+    assert_eq!(candidates[0].calculation_evidence.actual_layer, Some(1));
+    assert_eq!(candidates[0].calculation_evidence.interval_peak, Some(audit.take_profit_peak_rate));
+}

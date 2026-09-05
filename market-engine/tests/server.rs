@@ -494,10 +494,10 @@ fn config(path: &Path) -> ServerConfig {
 }
 
 #[test]
-fn evaluation_mode_is_explicit_and_defaults_to_micro_batch() {
+fn evaluation_mode_is_explicit_and_defaults_to_event_driven() {
     assert_eq!(
         ServerConfig::default().evaluation_mode,
-        EvaluationMode::MicroBatch
+        EvaluationMode::EventDriven
     );
     assert_eq!(
         EvaluationMode::parse("event_driven"),
@@ -874,11 +874,13 @@ async fn pre_ready_quote_seeds_the_engine_without_triggering_until_a_later_bbo()
 }
 
 #[tokio::test]
-async fn event_driven_candidate_does_not_wait_for_the_micro_batch_timer() {
+async fn default_mode_candidate_does_not_wait_for_the_micro_batch_timer() {
     let path = socket_path("event-driven-candidate");
     let mut gate = fake_gate();
-    let mut server_config = config(&path);
-    server_config.evaluation_mode = EvaluationMode::EventDriven;
+    let server_config = ServerConfig {
+        socket_path: path.clone(),
+        ..ServerConfig::default()
+    };
     let task = tokio::spawn(run_with_connector(
         server_config,
         Arc::new(gate.connector.clone()),

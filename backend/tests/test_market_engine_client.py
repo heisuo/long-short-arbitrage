@@ -80,7 +80,8 @@ def test_symbol_quote_audit_accepts_exact_subscribed_bbo() -> None:
     )
 
 
-def test_strategy_audit_validation_requires_consistent_live_trackers() -> None:
+@pytest.mark.parametrize("basis_layer", ["absent", None, 1, 31])
+def test_strategy_audit_validation_requires_consistent_live_trackers(basis_layer) -> None:
     audit = {
         "contract": "SOXL_USDT",
         "side": "long",
@@ -92,6 +93,8 @@ def test_strategy_audit_validation_requires_consistent_live_trackers() -> None:
         "take_profit_peak_rate": "0.000000000000000000",
         "take_profit_callback_price": None,
     }
+    if basis_layer != "absent":
+        audit["take_profit_basis_layer"] = basis_layer
     assert _valid_strategy_audit(audit, ["SOXL_USDT"])
     assert not _valid_strategy_audit(
         {**audit, "replenishment_armed": False}, ["SOXL_USDT"]
@@ -108,6 +111,23 @@ def test_strategy_audit_validation_requires_consistent_live_trackers() -> None:
         },
         ["SOXL_USDT"],
     )
+
+
+@pytest.mark.parametrize("extra_fields", [
+    {"take_profit_basis_layer": 0}, {"take_profit_basis_layer": -1},
+    {"take_profit_basis_layer": 32}, {"take_profit_basis_layer": True},
+    {"take_profit_basis_layer": 1.0}, {"take_profit_basis_layer": "1"},
+    {"take_profit_basis_layer": 1, "unknown_basis_field": 1},
+])
+def test_strategy_audit_rejects_invalid_basis_layer_or_unrecognized_fields(extra_fields):
+    audit = {
+        "contract": "SOXL_USDT", "side": "long", "dynamic_layer": 0,
+        "replenishment_armed": False, "replenishment_peak": None,
+        "replenishment_callback_price": None, "take_profit_tier": None,
+        "take_profit_peak_rate": "0.000000000000000000",
+        "take_profit_callback_price": None, **extra_fields,
+    }
+    assert not _valid_strategy_audit(audit, ["SOXL_USDT"])
 
 
 def test_aggregate_audit_validation_distinguishes_price_and_rate_callbacks() -> None:

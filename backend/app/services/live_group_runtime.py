@@ -36,7 +36,7 @@ from app.services.cross_symbol_price_index import CrossSymbolPriceIndex
 from app.services.execution_authority import ExecutionAuthority
 from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
 from app.services.execution_repository import ExecutionRepository
-from app.services.gate_client import GateReadOnlyClient
+from app.services.gate_client import GateApiError, GateReadOnlyClient
 from app.services.gate_stream_client import (
     LIVE_WS_URL,
     GateStreamClient,
@@ -96,6 +96,7 @@ _SERVICE_STREAM_FAILURES = frozenset(
 )
 _DEBOUNCED_NETWORK_STREAM_FAILURES = frozenset(
     {
+        "ACCOUNT_REST_FAILED",
         "STREAM_DISCONNECTED", "STREAM_STALE",
         "MARKET_ENGINE_CONNECT_FAILED", "MARKET_ENGINE_CONNECT_TIMEOUT",
         "MARKET_ENGINE_HANDSHAKE_TIMEOUT", "MARKET_ENGINE_EOF",
@@ -146,6 +147,16 @@ def _resume_market_engine_tracking(snapshot, checkpoint):
         (item.get("contract"), item.get("side")): item
         for item in checkpoint.strategy_audits
     }
+    # Restore the exact basis of the peak, which may differ from the current
+    # dynamic layer after a zero-layer fallback. Older audits omit this field.
+    target_selections = tuple(
+        replace(item, max_loss_layers=audit["take_profit_basis_layer"])
+        if (audit := strategy_audits.get((item.contract, item.side))) is not None
+        and type(audit.get("take_profit_basis_layer")) is int
+        and 1 <= audit["take_profit_basis_layer"] <= 31
+        else item
+        for item in snapshot.target_selections
+    )
     cycle_audits = {
         item.id: strategy_audits.get((run_contracts.get(item.run_id), item.side))
         for item in snapshot.cycles
@@ -237,6 +248,7 @@ def _resume_market_engine_tracking(snapshot, checkpoint):
         cycle_trackers=cycle_trackers,
         same_symbol_aggregate_groups=same_symbol_groups,
         cross_symbol_aggregate_groups=cross_symbol_groups,
+        target_selections=target_selections,
     )
 
 
@@ -2290,7 +2302,6 @@ class LiveGroupExecutionWorker:
                         continue
                     break
                 contracts = tuple(sorted(item.contract for item in active_symbols))
-                account = await self._account(connection, contracts)
                 hub = LiveMarketHub(
                     set(contracts),
                     stale_after=timedelta(
@@ -2347,6 +2358,21 @@ class LiveGroupExecutionWorker:
                 stream_acknowledged = asyncio.Event()
                 market_engine_client = None
                 try:
+                    try:
+                        account = await self._account(connection, contracts)
+                    except GateApiError as error:
+                        # Retry only transient read failures in this same run.
+                        # INVALID_RESPONSE also uses HTTP 502 locally, but is a
+                        # protocol failure and must retain the fatal path.
+                        if (
+                            error.status_code not in {408, 429, 500, 502, 503, 504}
+                            or error.label == "INVALID_RESPONSE"
+                        ):
+                            raise
+                        execution_fence.poison("ACCOUNT_REST_FAILED")
+                        raise GateStreamFailure("ACCOUNT_REST_FAILED") from None
+                    if stop.is_set() or lost.is_set() or local_stop.is_set():
+                        continue
                     if self._settings.execution_runtime_mode == "group_shadow":
                         coordinator = GroupCrossSymbolCoordinator(
                             database=self._database,

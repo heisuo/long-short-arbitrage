@@ -293,7 +293,7 @@ def _valid_strategy_audit(value: object, subscriptions: list[str]) -> bool:
     }
     if (
         not isinstance(value, dict)
-        or set(value) != fields
+        or set(value) not in (fields, fields | {"take_profit_basis_layer"})
         or not isinstance(value.get("contract"), str)
         or value["contract"] not in subscriptions
         or value.get("side") not in {"long", "short"}
@@ -302,6 +302,13 @@ def _valid_strategy_audit(value: object, subscriptions: list[str]) -> bool:
             and (
                 type(value["dynamic_layer"]) is not int
                 or not 0 <= value["dynamic_layer"] <= 31
+            )
+        )
+        or (
+            value.get("take_profit_basis_layer") is not None
+            and (
+                type(value["take_profit_basis_layer"]) is not int
+                or not 1 <= value["take_profit_basis_layer"] <= 31
             )
         )
         or type(value.get("replenishment_armed")) is not bool

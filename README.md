@@ -82,7 +82,7 @@ docker compose up --build -d market-engine api worker web
 
 ### Rust 行情策略引擎
 
-Compose 的 `market-engine` 是 release-only、非 root 容器，只挂载独立 Unix socket 卷，不挂载 SQLite，也不接收 `APP_MASTER_KEY`、Gate API Key 或 Secret。Worker 对该卷为只读挂载；API/Web 不接触它。`.env` 通过 `MARKET_ENGINE_MODE=python|shadow|rust` 明确选择决策模式，并通过 `MARKET_ENGINE_EVALUATION_MODE=event_driven|micro_batch` 选择 Rust 求值方式；`event_driven` 为逐条 BBO 即时求值，`micro_batch` 仅作为 100 ms 回滚模式。`python` 保持原路径，`shadow` 仍由 Python 唯一下单并严格比对 Rust 候选，`rust` 才由 Rust 产生候选并经 Python 安全校验后提交。任何 Rust 断开、健康超时、代际/版本缺口、队列溢出或未知下单结果都会停写，不会自动回退到另一条决策路径。
+Compose 的 `market-engine` 是 release-only、非 root 容器，只挂载独立 Unix socket 卷，不挂载 SQLite，也不接收 `APP_MASTER_KEY`、Gate API Key 或 Secret。Worker 对该卷为只读挂载；API/Web 不接触它。`.env` 通过 `MARKET_ENGINE_MODE=python|shadow|rust` 明确选择决策模式，并通过 `MARKET_ENGINE_EVALUATION_MODE=event_driven|micro_batch` 选择 Rust 求值方式；`event_driven` 为默认模式，逐条 BBO 即时求值，`micro_batch` 仅作为显式配置的 100 ms 回滚模式。二进制、Compose 缺省值和 `.env.example` 均默认使用 `event_driven`；已有 `.env` 的显式旧值仍需在部署时更新。`python` 保持原路径，`shadow` 仍由 Python 唯一下单并严格比对 Rust 候选，`rust` 才由 Rust 产生候选并经 Python 安全校验后提交。任何 Rust 断开、健康超时、代际/版本缺口、队列溢出或未知下单结果都会停写，不会自动回退到另一条决策路径。
 
 仓位审计每秒合并刷新一次，不进入行情热路径；页面显示 Rust mode/status、WS generation、即时求值与队列延迟、BBO、补仓/止盈峰值与回调，以及策略组唯一目标的币种、方向、当前价格层级、冻结完整首仓、真实剩余仓位、回补缺口、GTC 价格和订单状态。每个来源明确标记为“同向聚合”“同币种跨仓聚合”或“跨币种聚合”；只有第三种显示两腿组合盈亏。部署必须先关闭执行栅栏完成仓位/订单核对，并保留切回 `micro_batch` 与上一镜像的回滚路径；完整门槛见 [Rust 行情策略引擎上线与回滚手册](docs/runbooks/rust-market-engine-rollout.md)。
 

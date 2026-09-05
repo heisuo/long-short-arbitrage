@@ -55,7 +55,7 @@ services:
     image: gate-quant-market-engine:local
     environment:
       MARKET_ENGINE_SOCKET_PATH: ${MARKET_ENGINE_SOCKET_PATH:-/run/gate-quant/market-engine.sock}
-      MARKET_ENGINE_EVALUATION_MODE: ${MARKET_ENGINE_EVALUATION_MODE:-micro_batch}
+      MARKET_ENGINE_EVALUATION_MODE: ${MARKET_ENGINE_EVALUATION_MODE:-event_driven}
     volumes:
       - gate_quant_market_engine_runtime:/run/gate-quant
     read_only: true

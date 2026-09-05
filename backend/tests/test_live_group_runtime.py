@@ -19,6 +19,7 @@ from app.models import (
     GroupTargetSelection,
     NotificationOutbox,
     NotificationSetting,
+    SideCycle,
     StrategyConfig,
     StrategyGroup,
     StrategyGroupSymbol,
@@ -26,6 +27,7 @@ from app.models import (
 )
 from app.services.execution_authority import build_execution_authority
 from app.services.execution_fence import ExecutionFence, ExecutionFenceClosed
+from app.services.gate_client import GateApiError
 from app.services.gate_stream_client import GateStreamFailure
 from app.services.gate_stream_protocol import GateStreamEvent
 from app.services.live_execution_worker import MarketEnginePrivateLaneStage
@@ -2675,6 +2677,213 @@ async def test_group_runtime_resets_trailing_trackers_only_once_across_reconnect
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "label"), [
+    (502, "NETWORK_ERROR"), (502, "HTTP_502"), (503, "SERVICE_UNAVAILABLE"),
+    (504, "HTTP_504"), (500, "INTERNAL_SERVER_ERROR"),
+    (408, "HTTP_408"), (429, "TOO_MANY_REQUESTS"),
+])
+async def test_group_runtime_retries_transient_account_errors_before_opening_stream(
+    tmp_path, monkeypatch, status, label,
+):
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+    with database.session() as session:
+        session.add(NotificationSetting(
+            id=1, enabled=True, token_encrypted="encrypted-fixture-token",
+            token_masked="fixture", network_enabled=True,
+        ))
+        session.commit()
+    stop = asyncio.Event()
+    account_calls = 0
+    stream_calls = 0
+
+    class Stream:
+        async def observe(self, *, on_ready, **_kwargs):
+            nonlocal stream_calls
+            assert account_calls == 2
+            stream_calls += 1
+            on_ready()
+            stop.set()
+
+    monkeypatch.setattr(live_group_runtime_module, "reconnect_delay", lambda _: 0.001)
+    worker = LiveGroupExecutionWorker(
+        settings=settings, database=database,
+        authority=build_execution_authority(settings), stream_factory=Stream,
+    )
+
+    async def account(_connection, _contracts):
+        nonlocal account_calls
+        account_calls += 1
+        if account_calls == 1:
+            raise GateApiError(status, label, "fixture account request failed")
+        return "1", "fixture-key", "fixture-secret"
+
+    worker._account = account
+    await worker.run(stop)
+
+    assert account_calls == 2
+    assert stream_calls == 1
+    with database.session() as session:
+        assert session.scalar(select(ExecutionIntent)) is None
+        assert session.scalar(select(NotificationOutbox)) is None
+
+
+@pytest.mark.asyncio
+async def test_group_runtime_account_retry_preserves_initialized_trackers(
+    tmp_path, monkeypatch,
+):
+    database, ids, settings = _prepare_live_group(tmp_path, "group_websocket")
+    with database.session() as session:
+        session.add(NotificationSetting(
+            id=1, enabled=True, token_encrypted="encrypted-fixture-token",
+            token_masked="fixture", network_enabled=True,
+        ))
+        session.commit()
+    stop = asyncio.Event()
+    checkpoint = object()
+    account_calls = 0
+    stream_calls = 0
+
+    class Stream:
+        async def observe(self, *, on_ready, **_kwargs):
+            nonlocal stream_calls
+            stream_calls += 1
+            on_ready()
+            if stream_calls == 1:
+                worker._market_engine_tracker_checkpoint = checkpoint
+                with database.session() as session:
+                    cycle = session.scalar(select(SideCycle).where(
+                        SideCycle.run_id == ids["BTC_USDT:run"], SideCycle.side == "long",
+                    ))
+                    cycle.armed = True
+                    cycle.extremum_price = Decimal("90")
+                    session.commit()
+                raise GateStreamFailure("STREAM_STALE")
+            assert worker._market_engine_tracker_checkpoint is checkpoint
+            with database.session() as session:
+                cycle = session.scalar(select(SideCycle).where(
+                    SideCycle.run_id == ids["BTC_USDT:run"], SideCycle.side == "long",
+                ))
+                assert cycle.armed is True
+                assert cycle.extremum_price == Decimal("90")
+            await asyncio.sleep(0.03)
+            stop.set()
+
+    monkeypatch.setattr(live_group_runtime_module, "reconnect_delay", lambda _: 0.001)
+    monkeypatch.setattr(live_group_runtime_module, "_STREAM_STABLE_RECOVERY_SECONDS", 0.01)
+    worker = LiveGroupExecutionWorker(
+        settings=settings, database=database,
+        authority=build_execution_authority(settings), stream_factory=Stream,
+        lane_factory=lambda **kwargs: _Lane(**kwargs),
+    )
+
+    async def account(_connection, _contracts):
+        nonlocal account_calls
+        account_calls += 1
+        if account_calls == 2:
+            raise GateApiError(502, "NETWORK_ERROR", "fixture account request failed")
+        return "1", "fixture-key", "fixture-secret"
+
+    worker._account = account
+    await worker.run(stop)
+
+    assert account_calls == 3
+    assert stream_calls == 2
+    with database.session() as session:
+        assert session.scalar(select(NotificationOutbox)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [
+    GateApiError(401, "INVALID_KEY", "fixture invalid key"),
+    GateApiError(403, "FORBIDDEN", "fixture forbidden"),
+    GateApiError(400, "INVALID_PARAM_VALUE", "fixture invalid request"),
+    GateApiError(502, "INVALID_RESPONSE", "fixture malformed account payload"),
+    live_group_runtime_module.LiveExecutionError("group_account_identity_conflicts"),
+    RuntimeError("fixture fatal error"),
+])
+async def test_group_runtime_does_not_retry_fatal_account_errors(
+    tmp_path, monkeypatch, failure,
+):
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+    stop = asyncio.Event()
+    account_calls = 0
+
+    class Stream:
+        async def observe(self, **_kwargs):
+            pytest.fail("an unverified account must not open a stream")
+
+    monkeypatch.setattr(live_group_runtime_module, "reconnect_delay", lambda _: 0.001)
+    worker = LiveGroupExecutionWorker(
+        settings=settings, database=database,
+        authority=build_execution_authority(settings), stream_factory=Stream,
+    )
+
+    async def account(_connection, _contracts):
+        nonlocal account_calls
+        account_calls += 1
+        if account_calls > 1:
+            stop.set()
+        raise failure
+
+    worker._account = account
+    with pytest.raises(type(failure)) as caught:
+        await worker.run(stop)
+    assert caught.value is failure
+    assert account_calls == 1
+    assert worker._repository.acquire_lease("execution-observer", "next-owner", 30)
+    worker._repository.release_lease("execution-observer", "next-owner")
+
+
+@pytest.mark.asyncio
+async def test_group_runtime_account_outage_uses_delayed_failure_and_stable_recovery(
+    tmp_path, monkeypatch,
+):
+    database, _ids, settings = _prepare_live_group(tmp_path, "group_shadow")
+    stop = asyncio.Event()
+    alerted = asyncio.Event()
+    notifications = []
+    account_calls = 0
+
+    class Notifications:
+        def emit_failure(self, error_code, _diagnostic_code=None):
+            notifications.append(("failure", error_code))
+            alerted.set()
+
+        def emit_recovered(self):
+            notifications.append(("recovered", None))
+            stop.set()
+
+    class Stream:
+        async def observe(self, *, on_ready, **_kwargs):
+            on_ready()
+            await stop.wait()
+
+    monkeypatch.setattr(live_group_runtime_module, "reconnect_delay", lambda _: 0.001)
+    monkeypatch.setattr(live_group_runtime_module, "_STREAM_INCIDENT_ALERT_SECONDS", 0.02)
+    monkeypatch.setattr(live_group_runtime_module, "_STREAM_STABLE_RECOVERY_SECONDS", 0.01)
+    worker = LiveGroupExecutionWorker(
+        settings=settings, database=database,
+        authority=build_execution_authority(settings), stream_factory=Stream,
+        notification_sink=Notifications(),
+    )
+
+    async def account(_connection, _contracts):
+        nonlocal account_calls
+        account_calls += 1
+        if account_calls == 1:
+            assert notifications == []
+            raise GateApiError(502, "NETWORK_ERROR", "fixture account request failed")
+        await asyncio.wait_for(alerted.wait(), timeout=1)
+        return "1", "fixture-key", "fixture-secret"
+
+    worker._account = account
+    await asyncio.wait_for(worker.run(stop), timeout=2)
+
+    assert account_calls == 2
+    assert notifications == [("failure", "ACCOUNT_REST_FAILED"), ("recovered", None)]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error_code", [
     "STREAM_DISCONNECTED", "STREAM_STALE",
     "MARKET_ENGINE_CONNECT_FAILED", "MARKET_ENGINE_CONNECT_TIMEOUT",
@@ -3060,7 +3269,9 @@ async def test_group_runtime_suppresses_callback_failure_during_planned_shutdown
     assert notifications.failures == []
 
 
-@pytest.mark.parametrize("error_code", ["STREAM_PROTOCOL", "MARKET_ENGINE_HANDSHAKE_TIMEOUT"])
+@pytest.mark.parametrize("error_code", [
+    "STREAM_PROTOCOL", "MARKET_ENGINE_HANDSHAKE_TIMEOUT", "ACCOUNT_REST_FAILED",
+])
 def test_live_group_notification_sink_persists_formal_stream_failure(tmp_path, error_code):
     database, _ids, _settings = _prepare_live_group(tmp_path, "group_shadow")
     with database.session() as session:
@@ -3087,7 +3298,7 @@ def test_live_group_notification_sink_persists_formal_stream_failure(tmp_path, e
     assert event.event_code == "live_group_stream_disconnected"
     assert error_code in event.body
     assert event.status == "pending"
-    if error_code == "MARKET_ENGINE_HANDSHAKE_TIMEOUT":
+    if error_code in {"MARKET_ENGINE_HANDSHAKE_TIMEOUT", "ACCOUNT_REST_FAILED"}:
         assert "持续未恢复" in event.title
         assert "60秒" in event.body
 

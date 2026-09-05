@@ -311,7 +311,7 @@ class MarketEngineAuditCheckpointService:
         for audit in strategy_audits:
             if (
                 not isinstance(audit, dict)
-                or set(audit) != fields
+                or set(audit) not in (fields, fields | {"take_profit_basis_layer"})
                 or audit.get("contract") not in subscriptions
                 or audit.get("side") not in {"long", "short"}
                 or (
@@ -319,6 +319,13 @@ class MarketEngineAuditCheckpointService:
                     and (
                         type(audit["dynamic_layer"]) is not int
                         or not 0 <= audit["dynamic_layer"] <= 31
+                    )
+                )
+                or (
+                    audit.get("take_profit_basis_layer") is not None
+                    and (
+                        type(audit["take_profit_basis_layer"]) is not int
+                        or not 1 <= audit["take_profit_basis_layer"] <= 31
                     )
                 )
                 or type(audit.get("replenishment_armed")) is not bool

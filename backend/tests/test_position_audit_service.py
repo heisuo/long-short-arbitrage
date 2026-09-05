@@ -24,6 +24,7 @@ from app.services.market_engine_protocol import (
     EngineFrame,
     FrameHeader,
     OrderCandidate,
+    decode_engine_frame,
     order_candidate,
 )
 from app.services.position_audit import (
@@ -241,8 +242,9 @@ def test_position_audit_rejects_incomplete_or_unsafe_inputs(
         )
 
 
+@pytest.mark.parametrize("basis_layer", ["absent", None, 1, 31])
 def test_market_engine_health_checkpoint_coalesces_and_retains_latest_candidate(
-    tmp_path,
+    tmp_path, basis_layer,
 ):
     database, run_id = _audit_domain(tmp_path)
     with database.session() as session:
@@ -346,6 +348,8 @@ def test_market_engine_health_checkpoint_coalesces_and_retains_latest_candidate(
         ],
         "aggregate_audits": [],
     }
+    if basis_layer != "absent":
+        health_payload["strategy_audits"][0]["take_profit_basis_layer"] = basis_layer
     first = EngineFrame(
         header=header("123e4567-e89b-12d3-a456-426614174100"),
         message_type="engine_health",
@@ -416,6 +420,11 @@ def test_market_engine_health_checkpoint_coalesces_and_retains_latest_candidate(
         import json
 
         detail = json.loads(rows[0].redacted_detail)
+        stored_strategy_audit = detail["health"]["strategy_audits"][0]
+        if basis_layer == "absent":
+            assert "take_profit_basis_layer" not in stored_strategy_audit
+        else:
+            assert stored_strategy_audit["take_profit_basis_layer"] == basis_layer
         assert detail["health"]["batch_count"] == 5
         assert detail["health"]["buffer_high_water"] == 5
         assert detail["candidates"]["SOXL_USDT"]["candidate_id"] == (
@@ -424,6 +433,35 @@ def test_market_engine_health_checkpoint_coalesces_and_retains_latest_candidate(
         assert detail["candidates"]["SOXL_USDT"]["calculation_evidence"][
             "quantity_before_rounding"
         ] is None
+
+
+@pytest.mark.parametrize("extra_fields", [
+    {"take_profit_basis_layer": 0}, {"take_profit_basis_layer": -1},
+    {"take_profit_basis_layer": 32}, {"take_profit_basis_layer": True},
+    {"take_profit_basis_layer": 1.0}, {"take_profit_basis_layer": "1"},
+    {"take_profit_basis_layer": 1, "unknown_basis_field": 1},
+])
+def test_health_checkpoint_rejects_invalid_basis_or_unrecognized_strategy_fields(extra_fields):
+    from tests.test_market_engine_client import _health
+
+    audit = {
+        "contract": "SOXL_USDT", "side": "long", "dynamic_layer": 0,
+        "replenishment_armed": False, "replenishment_peak": None,
+        "replenishment_callback_price": None, "take_profit_tier": None,
+        "take_profit_peak_rate": "0.000000000000000000",
+        "take_profit_callback_price": None, **extra_fields,
+    }
+    frame = decode_engine_frame(_health(
+        strategy_audits=[audit], payload_overrides={
+            "subscriptions": ["SOXL_USDT"], "subscription_count": 1,
+        },
+        symbol_quotes=[{
+            "contract": "SOXL_USDT", "bid": "100.000000000000000000",
+            "ask": "100.000000000000000000", "received_at": 1786330923124,
+        }],
+    )[4:])
+    with pytest.raises(ValueError, match="market engine strategy audit is invalid"):
+        MarketEngineAuditCheckpointService._validate_health(frame.payload)
 
 
 def test_market_engine_checkpoint_rejects_wrong_group_and_unknown_frames(tmp_path):

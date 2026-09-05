@@ -669,6 +669,7 @@ pub struct EngineStrategyAudit {
     pub take_profit_tier: Option<u8>,
     pub take_profit_peak_rate: Fixed18,
     pub take_profit_callback_price: Option<Fixed18>,
+    pub take_profit_basis_layer: Option<u32>,
 }
 
 struct StrategyTakeProfitPlan {
@@ -678,6 +679,14 @@ struct StrategyTakeProfitPlan {
     share: Option<Fixed18>,
     target_reference_price: Fixed18,
     batch_ids: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StrategyTakeProfitBasis {
+    average: Fixed18,
+    quantity: Fixed18,
+    layer: u32,
+    share: Option<Fixed18>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -722,6 +731,7 @@ struct CrossPlanFingerprint {
 struct CycleRuntime {
     replenishment: ReplenishmentTracker,
     take_profit: TakeProfitTracker,
+    take_profit_basis: Option<StrategyTakeProfitBasis>,
 }
 
 #[derive(Clone)]
@@ -791,6 +801,7 @@ impl InstalledState {
                         target_price: tracker.replenishment_target_price,
                     },
                     take_profit,
+                    take_profit_basis: None,
                 },
             );
         }
@@ -1337,7 +1348,10 @@ impl StrategyEngine {
             return Err(EngineFault::NotInstalled);
         }
         for event in events {
-            if let Err(error) = working.accept_quote(&event) {
+            let result = working.accept_quote(&event).and_then(|_| {
+                working.reconcile_seeded_take_profit_bases(event.contract.as_str())
+            });
+            if let Err(error) = result {
                 if !matches!(
                     error,
                     EngineFault::NotInstalled | EngineFault::ResnapshotRequired
@@ -1349,6 +1363,38 @@ impl StrategyEngine {
         }
         working.last_affected.clear();
         *self = working;
+        Ok(())
+    }
+
+    fn reconcile_seeded_take_profit_bases(&mut self, contract: &str) -> Result<(), EngineFault> {
+        let state = self.state.as_ref().ok_or(EngineFault::NotInstalled)?;
+        let mut plans = Vec::new();
+        for run in state.snapshot.runs.iter().filter(|run| run.contract == contract) {
+            let metadata = state.snapshot.contracts.iter()
+                .find(|metadata| metadata.contract == contract)
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            for cycle in state.snapshot.cycles.iter()
+                .filter(|cycle| cycle.run_id == run.id && cycle.status != "complete")
+            {
+                let batches = self.active_batches(cycle.id)?;
+                if batches.is_empty() {
+                    continue;
+                }
+                let basis = self.take_profit_plan(run, cycle, metadata, &batches)?
+                    .map(|plan| StrategyTakeProfitBasis {
+                        average: plan.average,
+                        quantity: plan.quantity,
+                        layer: plan.layer,
+                        share: plan.share,
+                    });
+                plans.push((run.clone(), cycle.clone(), basis));
+            }
+        }
+        for (run, cycle, basis) in plans {
+            // Seeding may invalidate a restored peak, but must never advance it
+            // or evaluate a trigger before this generation is ready.
+            self.reconcile_take_profit_basis(&run, &cycle, basis)?;
+        }
         Ok(())
     }
 
@@ -1392,12 +1438,6 @@ impl StrategyEngine {
                 .cycles
                 .get(&cycle.id)
                 .ok_or(EngineFault::InvalidSnapshot)?;
-            let symbol = state
-                .snapshot
-                .symbols
-                .iter()
-                .find(|symbol| symbol.id == run.symbol_id)
-                .ok_or(EngineFault::InvalidSnapshot)?;
             let metadata = state
                 .snapshot
                 .contracts
@@ -1409,32 +1449,7 @@ impl StrategyEngine {
             let dynamic_layer = match state.quotes.get(&run.contract).copied() {
                 Some(quote) if !batches.is_empty() => {
                     let close = operation_price(cycle_side, true, quote.bid, quote.ask);
-                    let batch_quotes = batches
-                        .iter()
-                        .map(|batch| BatchQuote {
-                            id: batch.id,
-                            remaining_quantity: batch.remaining_quantity,
-                            average_price: batch.average_price,
-                        })
-                        .collect::<Vec<_>>();
-                    let depth_rules = state
-                        .snapshot
-                        .replenishment_rules
-                        .iter()
-                        .map(|rule| PriceDepthRule {
-                            layer_no: rule.layer_no,
-                            gap_rate: rule.price_gap_rate,
-                        })
-                        .collect::<Vec<_>>();
-                    Some(current_price_depth(&PriceDepthInput {
-                        side: cycle_side,
-                        close_price: close,
-                        batches: &batch_quotes,
-                        last_fill_price: cycle.last_fill_price,
-                        next_layer: cycle.next_layer,
-                        rules: &depth_rules,
-                        max_layers: symbol.max_layers,
-                    })?)
+                    Some(self.cycle_price_depth(run, cycle, &batches, close)?)
                 }
                 Some(_) => Some(0),
                 None => None,
@@ -1457,6 +1472,9 @@ impl StrategyEngine {
                 take_profit_tier: runtime.take_profit.active_tier,
                 take_profit_peak_rate: runtime.take_profit.peak_rate,
                 take_profit_callback_price,
+                take_profit_basis_layer: runtime.take_profit_basis
+                    .filter(|basis| basis.share.is_some())
+                    .map(|basis| basis.layer),
             });
         }
         audits.sort_by(|left, right| {
@@ -3125,20 +3143,30 @@ impl StrategyEngine {
                 if !direction_allows(&symbol.direction, cycle_side) {
                     continue;
                 }
-                let cross_symbol_owned = self
+                let mut cross_symbol_owned = false;
+                for group in &self
                     .state
                     .as_ref()
                     .ok_or(EngineFault::NotInstalled)?
                     .snapshot
                     .cross_symbol_aggregate_groups
-                    .iter()
-                    .any(|group| {
-                        matches!(
-                            group.status.as_str(),
-                            "tracking" | "prepared" | "submitting" | "draining"
-                        ) && (group.source_cycle_id == cycle.id
-                            || group.target_cycle_id == cycle.id)
-                    });
+                {
+                    if matches!(
+                        group.status.as_str(),
+                        "tracking" | "prepared" | "submitting" | "draining"
+                    ) && (group.source_cycle_id == cycle.id || group.target_cycle_id == cycle.id)
+                    {
+                        let source_fallback = group.source_cycle_id == cycle.id
+                            && self.cross_source_uses_direct_profit(
+                                group,
+                                operation_price(cycle_side, true, event.bid, event.ask),
+                            )?;
+                        if !source_fallback {
+                            cross_symbol_owned = true;
+                            break;
+                        }
+                    }
+                }
                 if cross_symbol_owned {
                     continue;
                 }
@@ -3312,6 +3340,121 @@ impl StrategyEngine {
         )?))
     }
 
+    fn incomplete_base_on_profit_side(
+        &self,
+        cycle_id: u64,
+        cycle_side: Side,
+        close: Fixed18,
+    ) -> Result<bool, EngineFault> {
+        let snapshot = &self.state.as_ref().ok_or(EngineFault::NotInstalled)?.snapshot;
+        let tracker = snapshot
+            .cycle_trackers
+            .iter()
+            .find(|tracker| tracker.cycle_id == cycle_id)
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let (Some(batch_id), Some(reference_quantity), Some(reference_price)) = (
+            tracker.rolling_base_batch_id,
+            tracker.rolling_base_reference_quantity,
+            tracker.rolling_base_reference_average_price,
+        ) else {
+            return Ok(false);
+        };
+        let base = snapshot
+            .virtual_batches
+            .iter()
+            .find(|batch| batch.id == batch_id && batch.cycle_id == cycle_id)
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        Ok(base.remaining_quantity > Fixed18::from_scaled(0)
+            && base.remaining_quantity < reference_quantity
+            && match cycle_side {
+                Side::Long => close > reference_price,
+                Side::Short => close < reference_price,
+            })
+    }
+
+    fn cross_source_uses_direct_profit(
+        &self,
+        group: &CrossSymbolAggregateSnapshot,
+        source_close: Fixed18,
+    ) -> Result<bool, EngineFault> {
+        let snapshot = &self.state.as_ref().ok_or(EngineFault::NotInstalled)?.snapshot;
+        let tracker = snapshot
+            .cycle_trackers
+            .iter()
+            .find(|tracker| tracker.cycle_id == group.source_cycle_id)
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let mut active_source_batches = snapshot.virtual_batches.iter().filter(|batch| {
+            batch.cycle_id == group.source_cycle_id
+                && batch.remaining_quantity > Fixed18::from_scaled(0)
+        });
+        // Only a sole, incomplete rolling base may leave cross aggregation for
+        // direct profit taking; an independent source tail retains its owner.
+        if tracker.rolling_base_batch_id != Some(group.source_batch_id)
+            || active_source_batches.next().map(|batch| batch.id) != Some(group.source_batch_id)
+            || active_source_batches.next().is_some()
+        {
+            return Ok(false);
+        }
+        if group.status != "tracking"
+            || snapshot.cross_symbol_legs.iter().any(|leg| {
+                leg.aggregate_group_id == group.id
+                    && (leg.status != "pending" || leg.filled_quantity > Fixed18::from_scaled(0))
+            })
+            || snapshot.pending_order_locks.iter().any(|order| {
+                order.aggregate_owner.as_ref().is_some_and(|owner| {
+                    owner.kind == "cross_symbol" && owner.aggregate_group_id == group.id
+                })
+            })
+        {
+            return Ok(false);
+        }
+        self.incomplete_base_on_profit_side(
+            group.source_cycle_id,
+            side(&group.source_side)?,
+            source_close,
+        )
+    }
+
+    fn cycle_price_depth(
+        &self,
+        run: &crate::state::StrategyRunSnapshot,
+        cycle: &SideCycleSnapshot,
+        batches: &[VirtualBatch],
+        close: Fixed18,
+    ) -> Result<u8, EngineFault> {
+        let snapshot = &self.state.as_ref().ok_or(EngineFault::NotInstalled)?.snapshot;
+        let symbol = snapshot
+            .symbols
+            .iter()
+            .find(|symbol| symbol.id == run.symbol_id)
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        let batch_quotes = batches
+            .iter()
+            .map(|batch| BatchQuote {
+                id: batch.id,
+                remaining_quantity: batch.remaining_quantity,
+                average_price: batch.average_price,
+            })
+            .collect::<Vec<_>>();
+        let rules = snapshot
+            .replenishment_rules
+            .iter()
+            .map(|rule| PriceDepthRule {
+                layer_no: rule.layer_no,
+                gap_rate: rule.price_gap_rate,
+            })
+            .collect::<Vec<_>>();
+        Ok(current_price_depth(&PriceDepthInput {
+            side: side(&cycle.side)?,
+            close_price: close,
+            batches: &batch_quotes,
+            last_fill_price: cycle.last_fill_price,
+            next_layer: cycle.next_layer,
+            rules: &rules,
+            max_layers: symbol.max_layers,
+        })?)
+    }
+
     fn take_profit_plan(
         &self,
         run: &crate::state::StrategyRunSnapshot,
@@ -3328,25 +3471,12 @@ impl StrategyEngine {
             .iter()
             .find(|tracker| tracker.cycle_id == cycle.id)
             .ok_or(EngineFault::InvalidSnapshot)?;
-        let incomplete_base_on_profit_side = match (
-            tracker.rolling_base_batch_id,
-            tracker.rolling_base_reference_quantity,
-            tracker.rolling_base_reference_average_price,
-            state.quotes.get(&run.contract),
-        ) {
-            (Some(batch_id), Some(reference_quantity), Some(reference_price), Some(quote)) => {
-                let base = batches
-                    .iter()
-                    .find(|batch| batch.id == batch_id)
-                    .ok_or(EngineFault::InvalidSnapshot)?;
-                let close = operation_price(cycle_side, true, quote.bid, quote.ask);
-                base.remaining_quantity < reference_quantity
-                    && match cycle_side {
-                        Side::Long => close > reference_price,
-                        Side::Short => close < reference_price,
-                    }
-            }
-            _ => false,
+        let close = state.quotes.get(&run.contract).map(|quote| {
+            operation_price(cycle_side, true, quote.bid, quote.ask)
+        });
+        let incomplete_base_on_profit_side = match close {
+            Some(close) => self.incomplete_base_on_profit_side(cycle.id, cycle_side, close)?,
+            None => false,
         };
         if incomplete_base_on_profit_side {
             let tail = batches.last().ok_or(EngineFault::InvalidSnapshot)?;
@@ -3374,6 +3504,17 @@ impl StrategyEngine {
             return Ok(None);
         }
         if let Some(selection) = selected_target {
+            let current_depth = match close {
+                Some(close) => self.cycle_price_depth(run, cycle, batches, close)?,
+                None => selection.max_loss_layers,
+            };
+            // With no adverse layer, retain the existing complete-base exit.
+            // Whenever adverse depth is positive, sizing uses this quote's depth.
+            let target_depth = if current_depth > 0 {
+                current_depth
+            } else {
+                selection.max_loss_layers
+            };
             let reference_quantity = tracker
                 .rolling_base_reference_quantity
                 .ok_or(EngineFault::InvalidSnapshot)?;
@@ -3391,9 +3532,9 @@ impl StrategyEngine {
                 return Ok(Some(StrategyTakeProfitPlan {
                     average: reference_price,
                     quantity: batch.remaining_quantity,
-                    layer: u32::from(selection.max_loss_layers),
+                    layer: u32::from(target_depth),
                     share: Some(crate::domain::cross_symbol::aggregate_share(
-                        selection.max_loss_layers,
+                        target_depth,
                     )?),
                     target_reference_price: reference_price,
                     batch_ids: vec![batch.id.to_string()],
@@ -3401,7 +3542,7 @@ impl StrategyEngine {
             }
             let plan = plan_rounded_aggregate_exit(
                 batches,
-                selection.max_loss_layers,
+                target_depth,
                 rolling_base_batch_id,
                 reference_quantity,
                 metadata.quantity_step,
@@ -3417,7 +3558,7 @@ impl StrategyEngine {
             return Ok(Some(StrategyTakeProfitPlan {
                 average: plan.virtual_average_price,
                 quantity: plan.actual_quantity,
-                layer: u32::from(selection.max_loss_layers),
+                layer: u32::from(target_depth),
                 share: Some(plan.selection_share),
                 target_reference_price: reference_price,
                 batch_ids,
@@ -3471,6 +3612,30 @@ impl StrategyEngine {
         }))
     }
 
+    fn reconcile_take_profit_basis(
+        &mut self,
+        run: &crate::state::StrategyRunSnapshot,
+        cycle: &SideCycleSnapshot,
+        basis: Option<StrategyTakeProfitBasis>,
+    ) -> Result<(), EngineFault> {
+        let state = self.state.as_mut().ok_or(EngineFault::NotInstalled)?;
+        let runtime = state.cycles.get_mut(&cycle.id).ok_or(EngineFault::InvalidSnapshot)?;
+        let persisted_depth_changed = runtime.take_profit_basis.is_none()
+            && basis.is_some_and(|basis| basis.share.is_some()
+                && state.snapshot.target_selections.iter().any(|selection| {
+                    selection.contract == run.contract
+                        && selection.side == cycle.side
+                        && u32::from(selection.max_loss_layers) != basis.layer
+                }));
+        let basis_changed = persisted_depth_changed
+            || runtime.take_profit_basis.is_some_and(|previous| Some(previous) != basis);
+        if basis.is_none() || basis_changed {
+            runtime.take_profit = TakeProfitTracker::default();
+        }
+        runtime.take_profit_basis = basis;
+        Ok(())
+    }
+
     fn evaluate_take_profit(
         &mut self,
         run: &crate::state::StrategyRunSnapshot,
@@ -3483,6 +3648,7 @@ impl StrategyEngine {
         let cycle_side = side(&cycle.side)?;
         let close = operation_price(cycle_side, true, event.bid, event.ask);
         let Some(plan) = self.take_profit_plan(run, cycle, metadata, batches)? else {
+            self.reconcile_take_profit_basis(run, cycle, None)?;
             return Ok(None);
         };
         let StrategyTakeProfitPlan {
@@ -3499,6 +3665,11 @@ impl StrategyEngine {
             .as_ref()
             .ok_or(EngineFault::NotInstalled)?
             .take_profit_rules;
+        self.reconcile_take_profit_basis(
+            run,
+            cycle,
+            Some(StrategyTakeProfitBasis { average, quantity, layer, share }),
+        )?;
         let previous = self
             .state
             .as_ref()
@@ -3506,11 +3677,11 @@ impl StrategyEngine {
             .copied()
             .ok_or(EngineFault::InvalidSnapshot)?;
         let tracker = advance_take_profit(Some(&previous.take_profit), rate, &rules)?;
-        self.state
+        let runtime = self.state
             .as_mut()
             .and_then(|state| state.cycles.get_mut(&cycle.id))
-            .ok_or(EngineFault::InvalidSnapshot)?
-            .take_profit = tracker;
+            .ok_or(EngineFault::InvalidSnapshot)?;
+        runtime.take_profit = tracker;
         if !should_take_profit_from_prices(cycle_side, average, close, &tracker, &rules)? {
             return Ok(None);
         }
@@ -4038,6 +4209,16 @@ impl StrategyEngine {
         }
         let source_side = side(&group.source_side)?;
         let source_close = executable_close(source_side, source_quote.bid, source_quote.ask)?;
+        if self.cross_source_uses_direct_profit(&group, source_close)? {
+            // Only an uncommitted tracking group may release its source.
+            // A later return to aggregation must start with a fresh combined peak.
+            self.state
+                .as_mut()
+                .and_then(|state| state.aggregates.get_mut(&id))
+                .ok_or(EngineFault::InvalidSnapshot)?
+                .clone_from(&TakeProfitTracker::default());
+            return Ok(Vec::new());
+        }
         let prior = state
             .cross_selections
             .get(&group.id)
@@ -4232,29 +4413,12 @@ impl StrategyEngine {
             )?;
             return Ok(Vec::new());
         }
-        let virtual_base_batch_id = target_tracker
-            .rolling_base_batch_id
-            .ok_or(EngineFault::InvalidSnapshot)?;
-        let allocation = allocate_target_contracts(
-            &self.target_allocation_batches(target_cycle_id)?,
-            virtual_base_batch_id,
-            metric.target_quantity,
-        )?;
         let Some(trigger_rate) = tracker.trigger_rate else {
             return Ok(Vec::new());
         };
         if metric.rate > trigger_rate {
             return Ok(Vec::new());
         }
-        let mut batch_ids = vec![group.source_batch_id.to_string()];
-        batch_ids.extend(
-            allocation
-                .allocations
-                .iter()
-                .map(|item| item.batch_id.to_string()),
-        );
-        batch_ids.sort();
-        batch_ids.dedup();
         let persisted_legs = self
             .state
             .as_ref()
@@ -4277,6 +4441,36 @@ impl StrategyEngine {
                     && side(&leg.side).ok() == Some(target_side)
             })
             .ok_or(EngineFault::InvalidSnapshot)?;
+        let target_remaining = metric.target_quantity
+            .checked_sub(target_leg.filled_quantity)
+            .map_err(|_| EngineFault::Domain)?;
+        if target_remaining < fixed("0")? {
+            return Err(EngineFault::InvalidSnapshot);
+        }
+        let target_allocations = if target_remaining > fixed("0")? {
+            let virtual_base_batch_id = target_tracker
+                .rolling_base_batch_id
+                .ok_or(EngineFault::InvalidSnapshot)?;
+            allocate_target_contracts(
+                &self.target_allocation_batches(target_cycle_id)?,
+                virtual_base_batch_id,
+                target_remaining,
+            )?.allocations
+        } else {
+            Vec::new()
+        };
+        let mut batch_ids = vec![group.source_batch_id.to_string()];
+        batch_ids.extend(target_allocations.iter().map(|item| item.batch_id.to_string()));
+        // A completed leg remains part of this aggregate's calculation and fill
+        // proof even though it contributes no new target allocation.
+        batch_ids.extend(
+            self.state.as_ref().ok_or(EngineFault::NotInstalled)?
+                .snapshot.cross_symbol_allocations.iter()
+                .filter(|allocation| allocation.aggregate_group_id == group.id)
+                .map(|allocation| allocation.batch_id.to_string()),
+        );
+        batch_ids.sort();
+        batch_ids.dedup();
         let legs = [
             (
                 "source",
@@ -4294,7 +4488,7 @@ impl StrategyEngine {
                 selected.contract.clone(),
                 target_side,
                 target_cycle_id,
-                allocation.actual_quantity,
+                metric.target_quantity,
                 target_leg.filled_quantity,
                 target_quote,
             ),
@@ -4353,7 +4547,7 @@ impl StrategyEngine {
                         role,
                         quantity,
                         group.source_batch_id,
-                        &allocation.allocations,
+                        &target_allocations,
                     )?,
                     leg_id: Some(leg_id),
                 }),
@@ -4752,8 +4946,10 @@ impl StrategyEngine {
                 .iter_mut()
                 .find(|binding| binding.batch_id == allocation.batch_id)
             {
+                // Installed plans already include their unfilled remainder.
+                // Rebuild that remainder instead of appending it a second time.
                 binding.planned_quantity = binding
-                    .planned_quantity
+                    .applied_quantity
                     .checked_add(allocation.quantity)
                     .map_err(|_| EngineFault::Domain)?;
             } else {
