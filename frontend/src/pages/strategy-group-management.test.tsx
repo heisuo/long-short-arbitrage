@@ -120,6 +120,32 @@ test('audit opens group directory then sends only group-scoped requests includin
   expect(requests.every(path => new URL(path, 'http://test').searchParams.get('group_id') === '7')).toBe(true)
 })
 
+test('delete refusal survives background refresh and clears after a successful retry', async () => {
+  let groupReads = 0
+  let attempts = 0
+  const stopped = { ...group, id: 8, name: '停止组', status: 'validated', symbols: [eth] }
+  setup((path, init) => {
+    if (init?.method === 'DELETE') {
+      attempts += 1
+      return attempts === 1 ? json({ detail: '仍有待确认的账户操作' }, 409) : Promise.resolve(new Response(null, { status: 204 }))
+    }
+    if (path.split('?')[0].endsWith('/strategy-groups')) {
+      groupReads += 1
+      return json(attempts > 1 ? [] : [stopped])
+    }
+  })
+  vi.spyOn(window, 'confirm').mockReturnValue(true)
+  window.history.pushState({}, '', '/strategies')
+  render(<App />)
+  fireEvent.click(await screen.findByRole('button', { name: '删除策略组 停止组' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('仍有待确认的账户操作')
+  await waitFor(() => expect(groupReads).toBeGreaterThanOrEqual(2), { timeout: 3500 })
+  expect(screen.getByRole('alert')).toHaveTextContent('仍有待确认的账户操作')
+  fireEvent.click(screen.getByRole('button', { name: '删除策略组 停止组' }))
+  await waitFor(() => expect(screen.queryByText('停止组')).not.toBeInTheDocument())
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
 test('archived groups remain in audit directory but do not reappear as legacy strategies', async () => {
   setup(path => path.split('?')[0].endsWith('/strategy-groups') ? json([{ ...group, removed_at: '2026-09-04T10:00:00Z' }]) : undefined)
   window.history.pushState({}, '', '/strategies')

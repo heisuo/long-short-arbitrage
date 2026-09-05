@@ -2653,6 +2653,11 @@ async def test_dual_cross_leverage_uses_official_endpoint_and_verifies_both_side
 
     assert post_count == 1
     assert {position.lever for position in snapshot.positions} == {Decimal("20")}
+    with _database.session() as session:
+        action = session.scalar(select(AccountActionJournal).where(
+            AccountActionJournal.idempotency_key == "set-cross-leverage-20"
+        ))
+        assert action.status == "confirmed"
 
 
 @pytest.mark.asyncio
@@ -2768,3 +2773,8 @@ async def test_leverage_write_fails_closed_when_post_write_position_field_is_mis
             )
     finally:
         await http_client.aclose()
+    with _database.session() as session:
+        action = session.scalar(select(AccountActionJournal).where(
+            AccountActionJournal.idempotency_key == "missing-lever-recheck"
+        ))
+        assert action.status != "confirmed"

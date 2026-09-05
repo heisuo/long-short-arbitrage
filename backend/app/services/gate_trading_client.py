@@ -3444,12 +3444,16 @@ class GateTradingPreflight:
             consumed,
             managed_position_contracts=managed,
         )
-        after = await self._client.snapshot(binding.settle, binding.contract)
-        return self.validate_startup_snapshot(
-            after,
+        # Reuse the query-only proof path: a valid snapshot must also settle
+        # the durable action before startup continues. Never retry the POST.
+        result = await self.reconcile_dual_cross_leverage(
+            binding.action_id,
             target_leverage=target,
             managed_position_contracts=managed,
         )
+        if result.status != "confirmed":
+            raise GatePreflightBlocked(result.reason)
+        return result.snapshot
 
     @staticmethod
     def validate_startup_snapshot(

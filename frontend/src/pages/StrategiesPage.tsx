@@ -32,6 +32,7 @@ export function StrategiesPage() {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState('')
+  const [loadError, setLoadError] = useState('')
 
   const load = useCallback(async () => {
     const [groupResult, legacyResult] = await Promise.allSettled([
@@ -44,8 +45,8 @@ export function StrategiesPage() {
       if (legacyResult.status === 'fulfilled' && Array.isArray(legacyResult.value)) setLegacy(legacyResult.value.filter((item) => !owned.has(item.id)))
     }
     if (groupResult.status === 'rejected' && legacyResult.status === 'rejected') {
-      setError(groupResult.reason instanceof Error ? groupResult.reason.message : '策略读取失败')
-    } else setError('')
+      setLoadError(groupResult.reason instanceof Error ? groupResult.reason.message : '策略读取失败')
+    } else setLoadError('')
     setLoading(false)
   }, [])
 
@@ -64,7 +65,7 @@ export function StrategiesPage() {
 
   return <main className="page strategy-groups-page">
     <div className="page-heading"><div><span className="eyebrow">MULTI-SYMBOL STRATEGY GROUPS</span><h1>量化策略组</h1><p>同一 Gate 账户统一收集 WS 行情；每个币种可独立启动、仅退出或一键平仓。</p></div><div className="heading-actions"><Link className="button button--secondary" to="/strategies/new"><FilePlus2 size={17} />旧版单币种</Link><Link className="button button--primary" to="/strategy-groups/new"><FilePlus2 size={17} />新建策略组</Link></div></div>
-    {error && <div className="form-error" role="alert">{error}</div>}
+    {(error || loadError) && <div className="form-error" role="alert">{error || loadError}</div>}
     <section className="strategy-group-list">
       {groups.map((group) => <article className="panel strategy-group-card" key={group.id}>
         <div className="panel__heading"><div><span className="eyebrow">策略组 #{group.id} · 配置 v{group.config_version}</span><h2>{group.name}</h2><p>{group.cross_symbol_aggregate_enabled ? '跨币种首仓聚合已启用' : '仅执行各币种独立策略'}</p></div><div className="strategy-group-card__status"><StatusBadge tone={tone(group.status)}>{group.status}</StatusBadge><Link className="icon-button" aria-label={`编辑 ${group.name}`} to={`/strategy-groups/${group.id}`}><Pencil size={16} /></Link><Link className="button button--secondary button--small" to={`/position-audit/groups/${group.id}`}>仓位审计</Link><DeleteStrategyGroupButton id={group.id} name={group.name} disabled={busy !== null || ['running', 'start_requested', 'paused'].includes(group.status) || group.symbols.some(symbol => symbol.lifecycle_state !== 'stopped')} onDeleted={() => void load()} onError={setError} /></div></div>
